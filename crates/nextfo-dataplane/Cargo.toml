@@ -1,0 +1,11 @@
+[package]
+name = "nextfo-dataplane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dataplane adapter trait and mock implementation for Nextfo"
+
+[dependencies]
+nextfo-core = { workspace = true }
+thiserror = { workspace = true }

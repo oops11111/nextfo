@@ -1,0 +1,11 @@
+[package]
+name = "nextfo-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared configuration model and protection state machine for Nextfo"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }

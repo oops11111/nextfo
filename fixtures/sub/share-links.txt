@@ -1,0 +1,9 @@
+# Example share links. Addresses are documentation-only (RFC 5737 / example.com).
+# ss:// coverage: SIP002 userinfo Base64, and plaintext userinfo (method:password@host:port).
+ss://YWVzLTI1Ni1nY206ZXhhbXBsZS1wYXNzd29yZC1ub3QtcmVhbA==@203.0.113.20:8388#ss-b64
+ss://aes-256-gcm:example-password-not-real@203.0.113.21:8388#ss-plain
+vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=aabbccdd&sni=example.com&flow=xtls-rprx-vision#vless-r
+trojan://example-password-not-real@203.0.113.12:443?sni=example.com#trojan-ex
+hysteria2://example-password-not-real@203.0.113.13:443?sni=example.com#hy2-ex
+hy2://example-password-not-real@203.0.113.14:443?sni=example.com#hy2-alias
+vmess://eyJ2IjoiMiIsInBzIjoidm1lc3MtZXgiLCJhZGQiOiIyMDMuMC4xMTMuMTUiLCJwb3J0IjoiNDQzIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJhaWQiOiIwIiwibmV0IjoidGNwIiwidHlwZSI6Im5vbmUiLCJ0bHMiOiJ0bHMifQ==

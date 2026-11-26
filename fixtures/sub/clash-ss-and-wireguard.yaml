@@ -1,0 +1,22 @@
+# Documentation-range addresses only (RFC 5737 / example.com).
+proxies:
+  - name: "ss-example"
+    type: ss
+    server: 203.0.113.20
+    port: 8388
+    cipher: aes-256-gcm
+    password: "example-password-not-real"
+  - name: "wg-skip"
+    type: wireguard
+    server: 203.0.113.30
+    port: 51820
+    ip: 203.0.113.2
+    private-key: "example-private-key-not-real"
+    public-key: "example-public-key-not-real"
+rules:
+  - "MATCH,DIRECT"
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "ss-example"

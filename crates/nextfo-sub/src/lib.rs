@@ -1,0 +1,887 @@
+//! Accelerator subscription parser.
+//!
+//! This crate parses Clash YAML `proxies:` lists and share-link text
+//! (`ss://`, `vmess://`, `vless://`, `trojan://`, `hysteria2://`, `hy2://`).
+//! Rules, rule providers, and proxy groups are ignored. Parsed nodes are
+//! front-hop candidates only; they are never treated as landings.
+//!
+//! Unsupported types such as `wireguard` or `ssh` are recorded in
+//! [`ParseResult::skipped`] with a reason. They are not offered as manual
+//! nodes and are not dropped silently.
+
+mod base64;
+mod sha256;
+
+use std::fs;
+use std::path::Path;
+use std::time::SystemTime;
+
+use nextfo_core::{NodeId, ProxyKind, ProxyNode, Secret};
+use serde::Deserialize;
+use thiserror::Error;
+use url::Url;
+
+/// Errors raised while parsing a subscription body.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SubError {
+    /// The text was not valid YAML when a Clash document was expected.
+    #[error("invalid yaml: {0}")]
+    InvalidYaml(String),
+    /// The document had no `proxies` list and was not share-link text.
+    #[error("no proxies found")]
+    NoProxies,
+    /// A share link could not be parsed.
+    #[error("invalid share link: {0}")]
+    InvalidShareLink(String),
+    /// The file could not be read or was not UTF-8.
+    #[error("io error: {0}")]
+    Io(String),
+}
+
+/// A proxy type that was recognized but is not a supported front-hop node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedNode {
+    /// Display name, if one was present.
+    pub name: Option<String>,
+    /// Original type name (`wireguard`, `ssh`, ...).
+    pub type_name: String,
+    /// Why the entry was skipped.
+    pub reason: String,
+}
+
+/// Result of parsing a subscription body.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParseResult {
+    /// Supported accelerator nodes.
+    pub nodes: Vec<ProxyNode>,
+    /// Unsupported or skipped entries, each with a reason.
+    pub skipped: Vec<SkippedNode>,
+}
+
+/// In-memory subscription cache.
+///
+/// A failed refresh keeps the last successful `nodes` / `skipped` / timestamp
+/// and only records [`SubscriptionCache::last_error`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubscriptionCache {
+    /// Nodes from the last successful parse.
+    pub nodes: Vec<ProxyNode>,
+    /// Skipped entries from the last successful parse.
+    pub skipped: Vec<SkippedNode>,
+    /// Time of the last successful refresh, if any.
+    pub last_success_at: Option<SystemTime>,
+    /// Error from the most recent failed refresh, if any.
+    pub last_error: Option<String>,
+}
+
+impl SubscriptionCache {
+    /// Replaces the cache with a successful parse and clears `last_error`.
+    pub fn apply_success(&mut self, parsed: ParseResult, at: SystemTime) {
+        self.nodes = parsed.nodes;
+        self.skipped = parsed.skipped;
+        self.last_success_at = Some(at);
+        self.last_error = None;
+    }
+
+    /// Records a refresh failure without dropping the last successful nodes.
+    pub fn apply_failure(&mut self, error: impl Into<String>) {
+        self.last_error = Some(error.into());
+    }
+}
+
+/// Masks query-parameter values (and a URL password, if any) in a subscription
+/// URL. Scheme, host, and path are left unchanged.
+///
+/// Example: `https://sub.example.com/path?token=secret-value`
+/// becomes `https://sub.example.com/path?token=•••`.
+pub fn mask_subscription_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(url) => reconstruct_masked(&url),
+        Err(_) => mask_query_fallback(raw),
+    }
+}
+
+fn reconstruct_masked(url: &Url) -> String {
+    let mut out = String::new();
+    out.push_str(url.scheme());
+    out.push_str("://");
+    if !url.username().is_empty() {
+        out.push_str(url.username());
+        if url.password().is_some() {
+            out.push_str(":•••");
+        }
+        out.push('@');
+    }
+    if let Some(host) = url.host_str() {
+        out.push_str(host);
+    }
+    if let Some(port) = url.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    out.push_str(url.path());
+    if url.query().is_some() {
+        let masked = url
+            .query_pairs()
+            .map(|(key, _)| format!("{key}=•••"))
+            .collect::<Vec<_>>()
+            .join("&");
+        out.push('?');
+        out.push_str(&masked);
+    }
+    if let Some(fragment) = url.fragment() {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+fn mask_query_fallback(raw: &str) -> String {
+    let Some((head, query)) = raw.split_once('?') else {
+        return raw.to_string();
+    };
+    let (query, fragment) = match query.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query, None),
+    };
+    let masked = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) => format!("{key}=•••"),
+            None => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    match fragment {
+        Some(fragment) => format!("{head}?{masked}#{fragment}"),
+        None => format!("{head}?{masked}"),
+    }
+}
+
+/// Parses a subscription file from a path, auto-detecting Clash YAML vs share links.
+pub fn parse_path(path: &Path) -> Result<ParseResult, SubError> {
+    let text = fs::read_to_string(path).map_err(|e| SubError::Io(e.to_string()))?;
+    parse_subscription(&text)
+}
+
+/// Auto-detects Clash YAML (`proxies:`) versus share-link text.
+pub fn parse_subscription(text: &str) -> Result<ParseResult, SubError> {
+    if looks_like_share_links(text) {
+        parse_share_links(text)
+    } else {
+        parse_clash_yaml(text)
+    }
+}
+
+fn looks_like_share_links(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        share_scheme(trimmed).is_some()
+    })
+}
+
+fn share_scheme(line: &str) -> Option<&str> {
+    const SCHEMES: &[&str] = &[
+        "ss://",
+        "vmess://",
+        "vless://",
+        "trojan://",
+        "hysteria2://",
+        "hy2://",
+        "wireguard://",
+        "ssh://",
+        "ssr://",
+    ];
+    SCHEMES.iter().copied().find(|scheme| {
+        line.len() >= scheme.len() && line[..scheme.len()].eq_ignore_ascii_case(scheme)
+    })
+}
+
+/// Parses a Clash YAML document, honoring only the `proxies:` list.
+pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
+    let doc: ClashDoc =
+        serde_yaml::from_str(text).map_err(|e| SubError::InvalidYaml(e.to_string()))?;
+    let Some(proxies) = doc.proxies else {
+        return Err(SubError::NoProxies);
+    };
+    let mut result = ParseResult::default();
+    for entry in proxies {
+        ingest_clash_entry(entry, &mut result);
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Deserialize)]
+struct ClashDoc {
+    proxies: Option<Vec<ClashProxy>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClashProxy {
+    name: Option<String>,
+    #[serde(rename = "type")]
+    type_name: Option<String>,
+    server: Option<serde_yaml::Value>,
+    port: Option<serde_yaml::Value>,
+    cipher: Option<String>,
+    method: Option<String>,
+    password: Option<String>,
+    uuid: Option<String>,
+    sni: Option<String>,
+}
+
+fn ingest_clash_entry(entry: ClashProxy, result: &mut ParseResult) {
+    let type_name = entry
+        .type_name
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let name = entry.name.clone().unwrap_or_else(|| type_name.clone());
+
+    match type_name.as_str() {
+        "ss" | "ss-aead" => match clash_ss(&entry, name) {
+            Ok(node) => result.nodes.push(node),
+            Err(reason) => result.skipped.push(SkippedNode {
+                name: entry.name,
+                type_name,
+                reason,
+            }),
+        },
+        "vmess" => match clash_uuid_node(&entry, name, |uuid| ProxyKind::Vmess { uuid }) {
+            Ok(node) => result.nodes.push(node),
+            Err(reason) => skip(result, entry.name, type_name, reason),
+        },
+        "vless" => match clash_uuid_node(&entry, name, |uuid| ProxyKind::Vless { uuid }) {
+            Ok(node) => result.nodes.push(node),
+            Err(reason) => skip(result, entry.name, type_name, reason),
+        },
+        "trojan" => match clash_password_node(&entry, name, "trojan", |password| {
+            ProxyKind::Trojan { password }
+        }) {
+            Ok(node) => result.nodes.push(node),
+            Err(reason) => skip(result, entry.name, type_name, reason),
+        },
+        "hysteria2" | "hy2" => {
+            match clash_password_node(&entry, name, "hysteria2", |password| ProxyKind::Hysteria2 {
+                password,
+                sni: entry.sni.clone(),
+            }) {
+                Ok(node) => result.nodes.push(node),
+                Err(reason) => skip(result, entry.name, type_name, reason),
+            }
+        }
+        other => {
+            let label = if other.is_empty() {
+                "unknown".to_string()
+            } else {
+                other.to_string()
+            };
+            skip(
+                result,
+                entry.name,
+                label.clone(),
+                format!("unsupported proxy type: {label}"),
+            );
+        }
+    }
+}
+
+fn skip(result: &mut ParseResult, name: Option<String>, type_name: String, reason: String) {
+    result.skipped.push(SkippedNode {
+        name,
+        type_name,
+        reason,
+    });
+}
+
+fn clash_ss(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
+    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
+    let method = entry
+        .cipher
+        .as_deref()
+        .or(entry.method.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing method".to_string())?
+        .to_string();
+    let password = required_opt(&entry.password, "password")?;
+    Ok(proxy_node(
+        name,
+        server,
+        port,
+        ProxyKind::Shadowsocks {
+            method,
+            password: Secret::new(password),
+        },
+    ))
+}
+
+fn clash_uuid_node(
+    entry: &ClashProxy,
+    name: String,
+    kind: impl FnOnce(Secret) -> ProxyKind,
+) -> Result<ProxyNode, String> {
+    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
+    let uuid = required_opt(&entry.uuid, "uuid")?;
+    Ok(proxy_node(name, server, port, kind(Secret::new(uuid))))
+}
+
+fn clash_password_node(
+    entry: &ClashProxy,
+    name: String,
+    _protocol: &str,
+    kind: impl FnOnce(Secret) -> ProxyKind,
+) -> Result<ProxyNode, String> {
+    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
+    let password = required_opt(&entry.password, "password")?;
+    Ok(proxy_node(name, server, port, kind(Secret::new(password))))
+}
+
+fn required_opt(value: &Option<String>, field: &str) -> Result<String, String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("missing {field}"))
+}
+
+fn yaml_string(value: &Option<serde_yaml::Value>) -> Option<String> {
+    match value {
+        Some(serde_yaml::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(serde_yaml::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn yaml_port(value: &Option<serde_yaml::Value>) -> Option<u16> {
+    match value {
+        Some(serde_yaml::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|p| *p > 0),
+        Some(serde_yaml::Value::String(s)) => s.trim().parse::<u16>().ok().filter(|p| *p > 0),
+        _ => None,
+    }
+}
+
+/// Parses share-link text, one URI per line. Blank lines and `#` comments are ignored.
+///
+/// `ss://` coverage: SIP002 userinfo Base64 (`ss://BASE64(method:password)@host:port#name`)
+/// and plaintext userinfo (`ss://method:password@host:port#name`).
+pub fn parse_share_links(text: &str) -> Result<ParseResult, SubError> {
+    let mut result = ParseResult::default();
+    let mut saw_any = false;
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        saw_any = true;
+        match share_scheme(line) {
+            Some("wireguard://") | Some("ssh://") | Some("ssr://") => {
+                let type_name = line.split("://").next().unwrap_or("unknown").to_string();
+                result.skipped.push(SkippedNode {
+                    name: fragment_name(line),
+                    type_name: type_name.clone(),
+                    reason: format!("unsupported share-link type: {type_name}"),
+                });
+            }
+            Some(_) => match parse_share_link(line) {
+                Ok(node) => result.nodes.push(node),
+                Err(err) => {
+                    return Err(SubError::InvalidShareLink(format!(
+                        "line {}: {err}",
+                        index + 1
+                    )));
+                }
+            },
+            None => {
+                return Err(SubError::InvalidShareLink(format!(
+                    "line {}: not a supported share link",
+                    index + 1
+                )));
+            }
+        }
+    }
+    if !saw_any {
+        return Err(SubError::NoProxies);
+    }
+    Ok(result)
+}
+
+fn fragment_name(line: &str) -> Option<String> {
+    line.rsplit_once('#')
+        .map(|(_, name)| percent_decode(name))
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_share_link(line: &str) -> Result<ProxyNode, String> {
+    let scheme = share_scheme(line).ok_or_else(|| "missing scheme".to_string())?;
+    match scheme {
+        "ss://" => parse_ss_link(line),
+        "vmess://" => parse_vmess_link(line),
+        "vless://" => parse_uri_link(line, "vless", |uuid, _sni, _password| {
+            Ok(ProxyKind::Vless {
+                uuid: Secret::new(uuid),
+            })
+        }),
+        "trojan://" => parse_uri_link(line, "trojan", |_uuid, _sni, password| {
+            Ok(ProxyKind::Trojan {
+                password: Secret::new(password),
+            })
+        }),
+        "hysteria2://" | "hy2://" => parse_uri_link(line, "hysteria2", |_uuid, sni, password| {
+            Ok(ProxyKind::Hysteria2 {
+                password: Secret::new(password),
+                sni,
+            })
+        }),
+        other => Err(format!("unsupported scheme: {other}")),
+    }
+}
+
+fn parse_ss_link(line: &str) -> Result<ProxyNode, String> {
+    let rest = strip_scheme(line, "ss://")?;
+    let (body, name) = split_fragment(rest);
+    // SIP002: userinfo@host:port, where userinfo is Base64(method:password)
+    // or plaintext method:password. Legacy: Base64(method:password@host:port).
+    if body.contains('@') {
+        let (userinfo, hostport) = body
+            .rsplit_once('@')
+            .ok_or_else(|| "invalid ss userinfo".to_string())?;
+        let (server, port) = split_host_port(hostport)?;
+        let (method, password) = parse_ss_userinfo(userinfo)?;
+        Ok(proxy_node(
+            name.unwrap_or_else(|| "ss".into()),
+            server,
+            port,
+            ProxyKind::Shadowsocks {
+                method,
+                password: Secret::new(password),
+            },
+        ))
+    } else {
+        let decoded = decode_b64_text(body)?;
+        let (userinfo, hostport) = decoded
+            .rsplit_once('@')
+            .ok_or_else(|| "invalid legacy ss payload".to_string())?;
+        let (server, port) = split_host_port(hostport)?;
+        let (method, password) = split_method_password(userinfo)?;
+        Ok(proxy_node(
+            name.unwrap_or_else(|| "ss".into()),
+            server,
+            port,
+            ProxyKind::Shadowsocks {
+                method,
+                password: Secret::new(password),
+            },
+        ))
+    }
+}
+
+fn parse_ss_userinfo(userinfo: &str) -> Result<(String, String), String> {
+    let decoded = percent_decode(userinfo);
+    if let Some(pair) = try_split_method_password(&decoded) {
+        return Ok(pair);
+    }
+    let as_text = decode_b64_text(&decoded)?;
+    split_method_password(&as_text)
+}
+
+fn try_split_method_password(text: &str) -> Option<(String, String)> {
+    let (method, password) = text.split_once(':')?;
+    if method.is_empty() || password.is_empty() {
+        return None;
+    }
+    if method
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        Some((method.to_string(), password.to_string()))
+    } else {
+        None
+    }
+}
+
+fn split_method_password(text: &str) -> Result<(String, String), String> {
+    let (method, password) = text
+        .split_once(':')
+        .ok_or_else(|| "ss userinfo must be method:password".to_string())?;
+    if method.is_empty() || password.is_empty() {
+        return Err("ss userinfo must be method:password".to_string());
+    }
+    Ok((method.to_string(), password.to_string()))
+}
+
+fn parse_vmess_link(line: &str) -> Result<ProxyNode, String> {
+    let rest = strip_scheme(line, "vmess://")?;
+    let (body, frag_name) = split_fragment(rest);
+    let json = decode_b64_text(&percent_decode(body))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&json).map_err(|e| format!("invalid vmess json: {e}"))?;
+    let server = json_string(&value, &["add", "server"])
+        .ok_or_else(|| "vmess missing address".to_string())?;
+    let port = json_port(&value, "port").ok_or_else(|| "vmess missing port".to_string())?;
+    let uuid = json_string(&value, &["id"]).ok_or_else(|| "vmess missing id".to_string())?;
+    let name = frag_name
+        .or_else(|| json_string(&value, &["ps", "name"]))
+        .unwrap_or_else(|| "vmess".into());
+    Ok(proxy_node(
+        name,
+        server,
+        port,
+        ProxyKind::Vmess {
+            uuid: Secret::new(uuid),
+        },
+    ))
+}
+
+fn parse_uri_link(
+    line: &str,
+    protocol: &str,
+    kind: impl FnOnce(String, Option<String>, String) -> Result<ProxyKind, String>,
+) -> Result<ProxyNode, String> {
+    let url = Url::parse(line).map_err(|e| format!("invalid {protocol} uri: {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("{protocol} missing host"))?
+        .to_string();
+    let port = url
+        .port()
+        .ok_or_else(|| format!("{protocol} missing port"))?;
+    let userinfo = percent_decode(url.username());
+    if userinfo.is_empty() {
+        return Err(format!("{protocol} missing userinfo"));
+    }
+    let password = url.password().map(percent_decode).unwrap_or_default();
+    let sni = url
+        .query_pairs()
+        .find(|(k, _)| k == "sni" || k == "serverName" || k == "servername")
+        .map(|(_, v)| v.into_owned())
+        .filter(|s| !s.is_empty());
+    let name = url
+        .fragment()
+        .map(percent_decode)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| protocol.to_string());
+    let kind = if protocol == "vless" {
+        kind(userinfo, sni, password)?
+    } else {
+        // trojan / hysteria2: userinfo is the password. `url` puts it in username
+        // when written as scheme://password@host.
+        kind(String::new(), sni, userinfo)?
+    };
+    Ok(proxy_node(name, host, port, kind))
+}
+
+fn json_string(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let obj = value.as_object()?;
+    for key in keys {
+        if let Some(v) = obj.get(*key) {
+            if let Some(s) = v.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            if let Some(n) = v.as_u64() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn json_port(value: &serde_json::Value, key: &str) -> Option<u16> {
+    let obj = value.as_object()?;
+    let v = obj.get(key)?;
+    if let Some(n) = v.as_u64() {
+        return u16::try_from(n).ok().filter(|p| *p > 0);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<u16>().ok().filter(|p| *p > 0);
+    }
+    None
+}
+
+fn strip_scheme<'a>(line: &'a str, scheme: &str) -> Result<&'a str, String> {
+    if line.len() >= scheme.len() && line[..scheme.len()].eq_ignore_ascii_case(scheme) {
+        Ok(&line[scheme.len()..])
+    } else {
+        Err(format!("missing {scheme}"))
+    }
+}
+
+fn split_fragment(body: &str) -> (&str, Option<String>) {
+    match body.split_once('#') {
+        Some((body, name)) => {
+            let name = percent_decode(name);
+            if name.is_empty() {
+                (body, None)
+            } else {
+                (body, Some(name))
+            }
+        }
+        None => (body, None),
+    }
+}
+
+fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
+    let hostport = percent_decode(hostport);
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, port_part) = rest
+            .split_once("]:")
+            .ok_or_else(|| "invalid ipv6 host:port".to_string())?;
+        let port: u16 = port_part.parse().map_err(|_| "invalid port".to_string())?;
+        if port == 0 {
+            return Err("invalid port".to_string());
+        }
+        return Ok((host.to_string(), port));
+    }
+    let (host, port_part) = hostport
+        .rsplit_once(':')
+        .ok_or_else(|| "missing port".to_string())?;
+    let port: u16 = port_part.parse().map_err(|_| "invalid port".to_string())?;
+    if port == 0 || host.is_empty() {
+        return Err("invalid host or port".to_string());
+    }
+    Ok((host.to_string(), port))
+}
+
+fn decode_b64_text(input: &str) -> Result<String, String> {
+    let bytes = crate::base64::decode(input).map_err(|_| "invalid base64".to_string())?;
+    String::from_utf8(bytes).map_err(|_| "invalid utf-8 in base64 payload".to_string())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn from_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn proxy_node(name: String, server: String, port: u16, kind: ProxyKind) -> ProxyNode {
+    let id = compute_node_id(kind.protocol_key(), &server, port, &kind);
+    ProxyNode {
+        id,
+        name,
+        server,
+        port,
+        kind,
+    }
+}
+
+/// Stable node id: SHA-256 over canonical protocol, server, port, and
+/// identity fields (`method` / `uuid` / `password`). The display name is
+/// not included, so renaming a node does not change its id.
+pub fn compute_node_id(protocol: &str, server: &str, port: u16, kind: &ProxyKind) -> NodeId {
+    let mut canon = String::new();
+    canon.push_str(&protocol.trim().to_ascii_lowercase());
+    canon.push('\n');
+    canon.push_str(&server.trim().to_ascii_lowercase());
+    canon.push('\n');
+    canon.push_str(&port.to_string());
+
+    let (method, uuid, password) = identity_fields(kind);
+    if let Some(method) = method {
+        canon.push_str("\nmethod=");
+        canon.push_str(&method);
+    }
+    if let Some(uuid) = uuid {
+        canon.push_str("\nuuid=");
+        canon.push_str(&uuid.trim().to_ascii_lowercase());
+    }
+    if let Some(password) = password {
+        canon.push_str("\npassword=");
+        canon.push_str(password);
+    }
+
+    NodeId::from_hex(sha256::sha256_hex_prefix16(canon.as_bytes()))
+}
+
+fn identity_fields(kind: &ProxyKind) -> (Option<String>, Option<String>, Option<&str>) {
+    match kind {
+        ProxyKind::Shadowsocks { method, password } => {
+            (Some(method.clone()), None, Some(password.expose()))
+        }
+        ProxyKind::Vmess { uuid } | ProxyKind::Vless { uuid } => {
+            (None, Some(uuid.expose().to_string()), None)
+        }
+        ProxyKind::Trojan { password } => (None, None, Some(password.expose())),
+        ProxyKind::Hysteria2 { password, .. } => (None, None, Some(password.expose())),
+    }
+}
+
+/// A type whose Debug output never contains the original subscription URL.
+pub struct SubscriptionUrl(String);
+
+impl SubscriptionUrl {
+    /// Wraps a subscription URL.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the original URL. Callers must not log this.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the masked form used for logs and Debug.
+    pub fn masked(&self) -> String {
+        mask_subscription_url(&self.0)
+    }
+}
+
+impl std::fmt::Debug for SubscriptionUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SubscriptionUrl")
+            .field(&self.masked())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sub")
+            .join(name)
+    }
+
+    #[test]
+    fn clash_parses_ss_and_skips_wireguard() {
+        let parsed = parse_path(&fixture("clash-ss-and-wireguard.yaml")).unwrap();
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.skipped.len(), 1);
+        let node = &parsed.nodes[0];
+        assert_eq!(node.name, "ss-example");
+        assert_eq!(node.server, "203.0.113.20");
+        assert_eq!(node.port, 8388);
+        match &node.kind {
+            ProxyKind::Shadowsocks { method, password } => {
+                assert_eq!(method, "aes-256-gcm");
+                assert_eq!(password.expose(), "example-password-not-real");
+            }
+            other => panic!("expected ss, got {other:?}"),
+        }
+        let skipped = &parsed.skipped[0];
+        assert_eq!(skipped.type_name, "wireguard");
+        assert!(skipped.reason.contains("unsupported"));
+        assert_eq!(skipped.name.as_deref(), Some("wg-skip"));
+    }
+
+    #[test]
+    fn share_links_cover_base64_and_plaintext_ss_and_other_schemes() {
+        // Covers SIP002 userinfo Base64 and plaintext userinfo forms of ss://.
+        let parsed = parse_path(&fixture("share-links.txt")).unwrap();
+        let names: Vec<&str> = parsed.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert!(
+            names.contains(&"ss-b64"),
+            "missing SIP002 Base64 ss: {names:?}"
+        );
+        assert!(
+            names.contains(&"ss-plain"),
+            "missing plaintext ss: {names:?}"
+        );
+        assert!(names.contains(&"vless-r"));
+        assert!(names.contains(&"trojan-ex"));
+        assert!(names.contains(&"hy2-ex"));
+        assert!(names.contains(&"hy2-alias"));
+        assert!(names.contains(&"vmess-ex"));
+        assert_eq!(parsed.nodes.len(), 7);
+        assert!(parsed.skipped.is_empty());
+    }
+
+    #[test]
+    fn broken_yaml_is_rejected() {
+        match parse_path(&fixture("broken.yaml")).unwrap_err() {
+            SubError::InvalidYaml(_) => {}
+            other => panic!("expected invalid yaml, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn node_id_is_stable_and_ignores_name() {
+        let a = parse_share_links(
+            "ss://aes-256-gcm:example-password-not-real@203.0.113.21:8388#first\n",
+        )
+        .unwrap();
+        let b = parse_share_links(
+            "ss://aes-256-gcm:example-password-not-real@203.0.113.21:8388#renamed\n",
+        )
+        .unwrap();
+        assert_eq!(a.nodes[0].id, b.nodes[0].id);
+        assert_ne!(a.nodes[0].name, b.nodes[0].name);
+        assert_eq!(a.nodes[0].id.as_str().len(), 32);
+    }
+
+    #[test]
+    fn mask_subscription_url_keeps_host_and_path() {
+        let masked = mask_subscription_url("https://sub.example.com/path?token=secret-value");
+        assert_eq!(masked, "https://sub.example.com/path?token=•••");
+        assert!(!masked.contains("secret-value"));
+    }
+
+    #[test]
+    fn subscription_url_debug_is_masked() {
+        let url = SubscriptionUrl::new("https://sub.example.com/path?token=secret-value");
+        let rendered = format!("{url:?}");
+        assert!(rendered.contains("•••"));
+        assert!(!rendered.contains("secret-value"));
+        assert!(rendered.contains("sub.example.com"));
+        assert!(rendered.contains("/path"));
+    }
+
+    #[test]
+    fn cache_keeps_nodes_on_update_failure() {
+        let parsed = parse_path(&fixture("clash-ss-and-wireguard.yaml")).unwrap();
+        let mut cache = SubscriptionCache::default();
+        let t0 = SystemTime::UNIX_EPOCH;
+        cache.apply_success(parsed.clone(), t0);
+        assert_eq!(cache.nodes.len(), 1);
+        assert!(cache.last_error.is_none());
+        cache.apply_failure("simulated refresh failure");
+        assert_eq!(cache.nodes, parsed.nodes);
+        assert_eq!(cache.skipped, parsed.skipped);
+        assert_eq!(cache.last_success_at, Some(t0));
+        assert_eq!(
+            cache.last_error.as_deref(),
+            Some("simulated refresh failure")
+        );
+    }
+}

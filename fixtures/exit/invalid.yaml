@@ -1,0 +1,4 @@
+version: 1
+landing: [
+  this is not: valid:
+    - yaml

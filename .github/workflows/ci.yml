@@ -1,0 +1,93 @@
+# 拟议路径：.github/workflows/ci.yml
+# 门禁：windows-latest 必须 rustfmt、clippy -D warnings、test、build（x86_64-pc-windows-msvc）。
+# 另加 ubuntu-latest 跑平台无关 crate（M1：core / exitfile / sub / dataplane / ipc；cli 无 Win32 依赖时也可列入）。
+# 之后引入 windows / clash-lib 等依赖时，不要删掉 Ubuntu job，只保持其 -p 列表为仍可在 Linux 编译的 crate。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    name: windows-latest (fmt, clippy, test, build)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --workspace --all-targets
+
+      - name: build
+        run: cargo build --workspace
+
+  linux-independent:
+    name: ubuntu-latest (platform-independent crates)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy (platform-independent)
+        run: >
+          cargo clippy
+          -p nextfo-core
+          -p nextfo-exitfile
+          -p nextfo-sub
+          -p nextfo-dataplane
+          -p nextfo-ipc
+          -p nextfo-cli
+          --all-targets
+          -- -D warnings
+
+      - name: test (platform-independent)
+        run: >
+          cargo test
+          -p nextfo-core
+          -p nextfo-exitfile
+          -p nextfo-sub
+          -p nextfo-dataplane
+          -p nextfo-ipc
+          -p nextfo-cli
+          --all-targets

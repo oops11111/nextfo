@@ -1,0 +1,14 @@
+version: 1
+landings:
+  - name: "vps-a"
+    protocol: ss-aead
+    server: "203.0.113.10"
+    port: 443
+    method: aes-256-gcm
+    password: "example-password-not-real"
+  - name: "vps-b"
+    protocol: ss-aead
+    server: "203.0.113.11"
+    port: 443
+    method: aes-256-gcm
+    password: "example-password-not-real"
