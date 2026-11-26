@@ -1,0 +1,8 @@
+version: 1
+landing:
+  name: "ss-bad"
+  protocol: ss-aead
+  server: "203.0.113.10"
+  port: 8388
+  method: rc4-md5
+  password: "example-password-not-real"

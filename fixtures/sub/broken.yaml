@@ -1,0 +1,3 @@
+proxies: [
+  this is :: not valid yaml
+    - name:

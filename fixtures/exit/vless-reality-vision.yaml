@@ -1,0 +1,13 @@
+version: 1
+landing:
+  name: "my-vps"
+  protocol: vless-reality
+  server: "203.0.113.10"
+  port: 443
+  uuid: "00000000-0000-4000-8000-000000000001"
+  flow: "xtls-rprx-vision"
+  reality:
+    public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    short_id: "aabbccdd"
+    server_name: "example.com"
+check_url: "https://check.example.com/ip"

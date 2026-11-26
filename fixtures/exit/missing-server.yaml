@@ -1,0 +1,7 @@
+version: 1
+landing:
+  name: "broken-vps"
+  protocol: ss-aead
+  port: 443
+  method: aes-256-gcm
+  password: "example-password-not-real"

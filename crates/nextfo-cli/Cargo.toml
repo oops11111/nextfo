@@ -1,0 +1,11 @@
+[package]
+name = "nextfo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command-line interface for Nextfo"
+
+[[bin]]
+name = "nextfo-cli"
+path = "src/main.rs"

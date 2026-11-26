@@ -1,0 +1,9 @@
+version: 1
+landing:
+  name: "hy2-vps"
+  protocol: hysteria2
+  server: "2001:db8::10"
+  port: 443
+  password: "example-password-not-real"
+  sni: "example.com"
+check_url: "http://check.example.com/ip"
