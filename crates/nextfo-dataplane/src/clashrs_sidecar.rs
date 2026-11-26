@@ -1,0 +1,548 @@
+//! clash-rs sidecar dataplane: write a temporary profile and spawn the binary.
+//!
+//! The child process name is `clash-rs` / `clash-rs.exe` (not
+//! [`nextfo_core::DATAPLANE_PROCESS_NAME`]). The binary must be supplied by
+//! the caller and must never be committed to the repository. Temporary
+//! profiles are written under the system temp directory (`nextfo-smoke/`) and
+//! are deleted in [`ClashRsSidecar::stop`].
+
+use std::fs;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::clashrs_config::render_clash_rs_config;
+use crate::{ChainConfig, Dataplane, DataplaneError, DataplaneStatus, Inbound};
+
+const READY_TIMEOUT: Duration = Duration::from_secs(15);
+const CONFIG_FILE: &str = "config.yaml";
+
+/// A [`Dataplane`] that runs a caller-supplied clash-rs binary as a child process.
+pub struct ClashRsSidecar {
+    bin: PathBuf,
+    child: Option<Child>,
+    workdir: Option<PathBuf>,
+    status: DataplaneStatus,
+}
+
+impl ClashRsSidecar {
+    /// Creates a sidecar that will invoke `bin` on [`Dataplane::start`].
+    ///
+    /// `bin` is not opened until `start` needs to spawn it, so unit tests can
+    /// exercise rejection paths with a dummy path.
+    pub fn new(bin: impl Into<PathBuf>) -> Self {
+        Self {
+            bin: bin.into(),
+            child: None,
+            workdir: None,
+            status: DataplaneStatus::Stopped,
+        }
+    }
+
+    /// Directory holding the temporary profile for the current session, if any.
+    pub fn workdir(&self) -> Option<&Path> {
+        self.workdir.as_deref()
+    }
+}
+
+impl Dataplane for ClashRsSidecar {
+    fn start(&mut self, chain: &ChainConfig) -> Result<(), DataplaneError> {
+        if self.child.is_some() || self.workdir.is_some() {
+            self.stop()?;
+        }
+
+        match &chain.inbound {
+            Inbound::Tun => {
+                return Err(DataplaneError::StartFailed(
+                    "tun inbound is not supported".into(),
+                ));
+            }
+            Inbound::Socks { .. } => {}
+        }
+        if !chain.landing.enabled_for_connect() {
+            return Err(DataplaneError::StartFailed(
+                "landing is parsed only and not enabled for connect".into(),
+            ));
+        }
+
+        let listen = socks_addr(&chain.inbound)?;
+        let yaml = render_clash_rs_config(chain)
+            .map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
+
+        if !self.bin.is_file() {
+            return Err(DataplaneError::StartFailed(format!(
+                "clash-rs binary not found: {}",
+                self.bin.display()
+            )));
+        }
+
+        let workdir = fresh_smoke_dir()?;
+        let config_path = workdir.join(CONFIG_FILE);
+        if let Err(e) = write_secret_file(&config_path, yaml.as_bytes()) {
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e);
+        }
+
+        let log_path = workdir.join("clash-rs.log");
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("-d")
+            .arg(&workdir)
+            .arg("-c")
+            .arg(&config_path)
+            .arg("-l")
+            .arg(&log_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Keep Ctrl+C on the parent console from killing the child first, so
+        // we can stop it and delete the secret-bearing profile ourselves.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&workdir);
+                return Err(DataplaneError::StartFailed(format!(
+                    "failed to spawn clash-rs: {e}"
+                )));
+            }
+        };
+
+        if let Err(e) = wait_until_ready(listen, &mut child) {
+            terminate(child);
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e);
+        }
+
+        self.child = Some(child);
+        self.workdir = Some(workdir);
+        self.status = DataplaneStatus::Running;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), DataplaneError> {
+        let child = self.child.take();
+        let workdir = self.workdir.take();
+        self.status = DataplaneStatus::Stopped;
+
+        if let Some(child) = child {
+            terminate(child);
+        }
+
+        let mut err = None;
+        if let Some(dir) = workdir {
+            if let Err(e) = fs::remove_dir_all(&dir) {
+                if dir.exists() {
+                    err = Some(DataplaneError::StopFailed(format!(
+                        "failed to delete temporary clash-rs profile: {e}"
+                    )));
+                }
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn status(&self) -> DataplaneStatus {
+        self.status
+    }
+}
+
+impl Drop for ClashRsSidecar {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+/// Writes a rendered clash-rs profile into `dir/config.yaml`.
+///
+/// The directory must already exist. Callers must delete the file when the
+/// session ends. The YAML contains secrets and must not be logged.
+pub fn write_clash_rs_profile(chain: &ChainConfig, dir: &Path) -> Result<PathBuf, DataplaneError> {
+    match &chain.inbound {
+        Inbound::Tun => {
+            return Err(DataplaneError::StartFailed(
+                "tun inbound is not supported".into(),
+            ));
+        }
+        Inbound::Socks { .. } => {}
+    }
+    if !chain.landing.enabled_for_connect() {
+        return Err(DataplaneError::StartFailed(
+            "landing is parsed only and not enabled for connect".into(),
+        ));
+    }
+    let yaml =
+        render_clash_rs_config(chain).map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
+    let path = dir.join(CONFIG_FILE);
+    write_secret_file(&path, yaml.as_bytes())?;
+    Ok(path)
+}
+
+fn socks_addr(inbound: &Inbound) -> Result<SocketAddr, DataplaneError> {
+    match inbound {
+        Inbound::Tun => Err(DataplaneError::StartFailed(
+            "tun inbound is not supported".into(),
+        )),
+        Inbound::Socks { listen } => listen
+            .parse::<SocketAddr>()
+            .map_err(|_| DataplaneError::StartFailed("invalid socks listen address".into())),
+    }
+}
+
+fn fresh_smoke_dir() -> Result<PathBuf, DataplaneError> {
+    let base = std::env::temp_dir().join("nextfo-smoke");
+    fs::create_dir_all(&base).map_err(|e| {
+        DataplaneError::StartFailed(format!("failed to create temp directory: {e}"))
+    })?;
+    tighten_acl(&base)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).map_err(|e| {
+        DataplaneError::StartFailed(format!("failed to create temp directory: {e}"))
+    })?;
+    if let Err(e) = tighten_acl(&dir) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok(dir)
+}
+
+fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), DataplaneError> {
+    fs::write(path, bytes).map_err(|e| {
+        DataplaneError::StartFailed(format!("failed to write temporary profile: {e}"))
+    })?;
+    tighten_acl(path)?;
+    Ok(())
+}
+
+fn tighten_acl(path: &Path) -> Result<(), DataplaneError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+            DataplaneError::StartFailed(format!("failed to restrict temp path permissions: {e}"))
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        let user = std::env::var("USERNAME").map_err(|_| {
+            DataplaneError::StartFailed("USERNAME is not set; cannot tighten ACL".into())
+        })?;
+        let grant = if path.is_dir() {
+            format!("{user}:(OI)(CI)F")
+        } else {
+            format!("{user}:F")
+        };
+        let status = Command::new("icacls")
+            .arg(path)
+            .arg("/inheritance:r")
+            .arg("/grant:r")
+            .arg(&grant)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| DataplaneError::StartFailed(format!("failed to run icacls: {e}")))?;
+        if !status.success() {
+            return Err(DataplaneError::StartFailed(format!(
+                "icacls failed with status {status}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn wait_until_ready(addr: SocketAddr, child: &mut Child) -> Result<(), DataplaneError> {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(DataplaneError::StartFailed(format!(
+                    "clash-rs exited before the socks port was ready (status {status})"
+                )));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(DataplaneError::StartFailed(format!(
+                    "failed to poll clash-rs: {e}"
+                )));
+            }
+        }
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(DataplaneError::StartFailed(format!(
+                "timed out waiting for socks listen on {addr}"
+            )));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn terminate(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    use nextfo_core::{LandingConfig, LandingParams, LandingSupport, Secret, SsMethod};
+    use nextfo_exitfile::parse_path;
+
+    fn fixtures() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+    }
+
+    fn ss_chain(inbound: Inbound) -> ChainConfig {
+        let landing = parse_path(&fixtures().join("exit/ss-aead-no-checkurl.yaml"))
+            .unwrap()
+            .landing;
+        ChainConfig {
+            landing,
+            front: None,
+            inbound,
+        }
+    }
+
+    #[test]
+    fn start_rejects_tun_without_spawning() {
+        let mut dp = ClashRsSidecar::new("clash-rs-not-a-real-binary");
+        let err = dp
+            .start(&ss_chain(Inbound::Tun))
+            .expect_err("tun must fail");
+        assert!(
+            matches!(err, DataplaneError::StartFailed(ref msg) if msg.contains("tun")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(dp.status(), DataplaneStatus::Stopped);
+    }
+
+    #[test]
+    fn start_rejects_hysteria2_without_spawning() {
+        let landing = parse_path(&fixtures().join("exit/hysteria2.yaml"))
+            .unwrap()
+            .landing;
+        assert!(!landing.enabled_for_connect());
+        let mut dp = ClashRsSidecar::new("clash-rs-not-a-real-binary");
+        let err = dp
+            .start(&ChainConfig {
+                landing,
+                front: None,
+                inbound: Inbound::Socks {
+                    listen: "127.0.0.1:17890".into(),
+                },
+            })
+            .expect_err("hy2 must fail");
+        assert!(
+            matches!(
+                err,
+                DataplaneError::StartFailed(ref msg) if msg.contains("parsed only")
+            ),
+            "unexpected error: {err}"
+        );
+        assert_eq!(dp.status(), DataplaneStatus::Stopped);
+    }
+
+    #[test]
+    fn write_profile_uses_only_fixture_addresses() {
+        let dir = tempfile_dir();
+        let chain = ss_chain(Inbound::Socks {
+            listen: "127.0.0.1:17890".into(),
+        });
+        let path = write_clash_rs_profile(&chain, &dir).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_allowed_addresses(&text);
+        assert!(text.contains("203.0.113.10"), "fixture server missing");
+        assert!(text.contains("127.0.0.1"), "loopback bind missing");
+        assert!(!text.contains("154.64.228.17"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_profile_rejects_tun_and_hy2() {
+        let dir = tempfile_dir();
+        let tun_err = write_clash_rs_profile(&ss_chain(Inbound::Tun), &dir).unwrap_err();
+        assert!(matches!(tun_err, DataplaneError::StartFailed(ref msg) if msg.contains("tun")));
+
+        let landing = parse_path(&fixtures().join("exit/hysteria2.yaml"))
+            .unwrap()
+            .landing;
+        let hy2_err = write_clash_rs_profile(
+            &ChainConfig {
+                landing,
+                front: None,
+                inbound: Inbound::Socks {
+                    listen: "127.0.0.1:17890".into(),
+                },
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            hy2_err,
+            DataplaneError::StartFailed(ref msg) if msg.contains("parsed only")
+        ));
+        assert!(!dir.join(CONFIG_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_profile_vless_fixture_addresses_only() {
+        let dir = tempfile_dir();
+        let landing = parse_path(&fixtures().join("exit/vless-reality-vision.yaml"))
+            .unwrap()
+            .landing;
+        let path = write_clash_rs_profile(
+            &ChainConfig {
+                landing,
+                front: None,
+                inbound: Inbound::Socks {
+                    listen: "127.0.0.1:17890".into(),
+                },
+            },
+            &dir,
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_allowed_addresses(&text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constructed_ss_chain_also_stays_in_doc_ranges() {
+        // Guard against accidentally substituting a real address in a helper.
+        let chain = ChainConfig {
+            landing: LandingConfig {
+                name: "ss-vps".into(),
+                server: "203.0.113.10".into(),
+                port: 8388,
+                params: LandingParams::SsAead {
+                    method: SsMethod::Aes256Gcm,
+                    password: Secret::new("example-password-not-real"),
+                },
+                support: LandingSupport::ConnectReady,
+            },
+            front: None,
+            inbound: Inbound::Socks {
+                listen: "127.0.0.1:17890".into(),
+            },
+        };
+        let dir = tempfile_dir();
+        let path = write_clash_rs_profile(&chain, &dir).unwrap();
+        assert_allowed_addresses(&fs::read_to_string(path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn sidecar_listens_then_cleans_up() {
+        let bin = std::env::var_os("NEXTFO_CLASH_BIN").expect("NEXTFO_CLASH_BIN");
+        let port = free_loopback_port();
+        let listen = format!("127.0.0.1:{port}");
+        let addr: SocketAddr = listen.parse().unwrap();
+        let mut dp = ClashRsSidecar::new(bin);
+        dp.start(&ss_chain(Inbound::Socks {
+            listen: listen.clone(),
+        }))
+        .expect("sidecar start");
+        assert_eq!(dp.status(), DataplaneStatus::Running);
+        let workdir = dp.workdir().map(PathBuf::from).unwrap();
+        assert!(workdir.join(CONFIG_FILE).is_file());
+        TcpStream::connect_timeout(&addr, Duration::from_secs(1)).expect("socks up");
+        dp.stop().expect("sidecar stop");
+        assert_eq!(dp.status(), DataplaneStatus::Stopped);
+        assert!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_err(),
+            "socks still accepting after stop"
+        );
+        assert!(!workdir.exists(), "temp profile directory was not deleted");
+    }
+
+    fn tempfile_dir() -> PathBuf {
+        let base = std::env::temp_dir().join("nextfo-smoke-tests");
+        fs::create_dir_all(&base).unwrap();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!("t-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn free_loopback_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn assert_allowed_addresses(text: &str) {
+        for cap in ipv4_candidates(text) {
+            // Skip version-like dotted numbers that are not IPv4 (e.g. "0.10.12").
+            if cap.parse::<std::net::Ipv4Addr>().is_err() {
+                continue;
+            }
+            assert!(
+                is_allowed_ipv4(&cap),
+                "unexpected address {cap} in generated profile"
+            );
+        }
+    }
+
+    fn ipv4_candidates(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                let mut dots = 0;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    if bytes[i] == b'.' {
+                        dots += 1;
+                    }
+                    i += 1;
+                }
+                if dots == 3 {
+                    out.push(text[start..i].to_string());
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn is_allowed_ipv4(s: &str) -> bool {
+        let parts: Vec<&str> = s.split('.').collect();
+        if parts.len() != 4 {
+            return false;
+        }
+        let nums: Option<Vec<u8>> = parts.iter().map(|p| p.parse().ok()).collect();
+        let Some(n) = nums else {
+            return false;
+        };
+        // Loopback or documentation range 203.0.113.0/24 (RFC 5737).
+        n[0] == 127 && n[1] == 0 && n[2] == 0 && n[3] == 1
+            || n[0] == 203 && n[1] == 0 && n[2] == 113
+    }
+}
