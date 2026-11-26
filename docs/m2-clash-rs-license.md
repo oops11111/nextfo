@@ -2,6 +2,8 @@
 
 记录日期：2026-11-27（Australia/Perth）。本文只针对 M2 冒烟所用的 clash-rs，不涉及 WFP / TUN / 服务 / UI。本 PR 不连接任何真实网络。
 
+审查跟进后更新：库模式已评估、不采用；`clashrs` feature、`clashrs_lib.rs`、可选 `clash-lib` 依赖与根 `[patch.crates-io]` 已从本仓库移除。下文第 3 节保留当时的试验记录。
+
 ## 1. 钉死的版本
 
 | 项 | 值 |
@@ -10,7 +12,7 @@
 | tag | `v0.10.12`（实施时仓库最新稳定 tag；另有滚动 tag `latest`，不使用） |
 | 提交 | `2f62452678211746348b97e72fee0e78b8dc1b40`（2026-11-15 00:31 Australia/Perth） |
 | 代码中的常量 | `nextfo_dataplane::clashrs_config::{CLASH_RS_GIT_URL, CLASH_RS_TAG, CLASH_RS_COMMIT}` |
-| 可选依赖 | `crates/nextfo-dataplane/Cargo.toml`：`clash-lib = { git = ".../ibigbug/clash-rs", tag = "v0.10.12", default-features = false, features = ["shadowsocks", "aws-lc-rs"], optional = true }` |
+| 本仓库依赖 | 不引入 `clash-lib`。配置生成器与 sidecar 离线校验（`#[ignore]`）只依赖本仓库代码；sidecar 二进制在仓库外按同一 tag 构建。库模式曾作为可选 feature 试验，已评估、不采用，相关依赖与 `[patch.crates-io]` 已从本仓移除。 |
 
 链式字段按该 tag 核实：`clash-lib/src/config/internal/proxy.rs` 中 `CommonConfigOptions.connect_via`（YAML 键 `connect-via`，另接受别名 `dialer-proxy`）。生成器使用 `connect-via`。
 
@@ -23,13 +25,13 @@
 - 仓库根 `LICENSE` 为 Apache License 2.0。`clash-lib` / `clash-rs` 的 `Cargo.toml` 没有 `license` 字段，以仓库 `LICENSE` 为准。
 - 仓库 `NOTICE.md` 写明：**启用 `tuic` feature 编译时以 GPL-3.0 分发**，否则为 Apache-2.0。
   - `clash-rs` 二进制的默认 feature（`standard`）包含 `tuic`，所以 **不能用默认 feature 构建 sidecar**。
-  - 本仓库库模式与 sidecar 构建一律 `default-features = false` / `--no-default-features`，只开 `shadowsocks` + `aws-lc-rs`。用 `cargo tree` 核对，实际构建图中 **没有** `wind-tuic` / `wind-quic` / `shadowquic`。
-  - 注意：`Cargo.lock` 会列出 `clash-lib` 的全部可选依赖（包括 `wind-tuic`），这是 Cargo 解析行为，不代表会编译它们。
+  - 库模式试验与 sidecar 构建一律 `default-features = false` / `--no-default-features`，只开 `shadowsocks` + `aws-lc-rs`。用 `cargo tree` 核对，实际构建图中 **没有** `wind-tuic` / `wind-quic` / `shadowquic`。
+  - 试验期间的 `Cargo.lock` 会列出 `clash-lib` 的全部可选依赖（包括 `wind-tuic`），那是 Cargo 解析行为，不代表会编译它们。审查后已去掉 `clash-lib`，当前锁文件不再包含这些条目。
 - 上游 feature 的一个怪癖：`aws-lc-rs` feature 里写的是 `russh/aws-lc-rs`、`boringtun/aws-lc-rs`（没有 `?`），因此会顺带编进 `russh`（Apache-2.0）和 `boring-noise`（BSD-3-Clause）。二者都是宽松许可证，可接受，但会增加体积。
 
 ### 2.2 传递依赖（实际构建图，`x86_64-pc-windows-msvc`）
 
-统计方法：在 DESKTOP-K93N3P8 上用 `cargo tree -e normal,build --target x86_64-pc-windows-msvc` 取实际构建图，再用 `cargo metadata` 的 `license` 字段归类。不含 dev-dependencies。
+统计方法：在 DESKTOP-K93N3P8 上用 `cargo tree -e normal,build --target x86_64-pc-windows-msvc` 取实际构建图，再用 `cargo metadata` 的 `license` 字段归类。不含 dev-dependencies。库模式列是试验时的构建图（该 feature 已从本仓移除，数字仅作记录）。
 
 | 许可证表达式 | 库模式（`nextfo-dataplane --features clashrs`，442 个包） | sidecar（`clash-rs --no-default-features --features shadowsocks,aws-lc-rs`，475 个包） |
 |---|---|---|
@@ -53,9 +55,9 @@
 ### 2.3 待处理：`sock2proc`
 
 - 来源：`https://github.com/Watfaq/sock2proc.git` @ `9f9e630`（仓库已移到 `Watfaq-legacy/sock2proc`）。
-- `clash-lib` 在 Linux / macOS / **Windows** 上无条件依赖它（`[target.'cfg(any(target_os="linux", target_os="macos", target_os="windows"))'.dependencies]`），用于按进程匹配规则。库模式与 sidecar 二进制都会编进它。
+- `clash-lib` 在 Linux / macOS / **Windows** 上无条件依赖它（`[target.'cfg(any(target_os="linux", target_os="macos", target_os="windows"))'.dependencies]`），用于按进程匹配规则。库模式试验与 sidecar 二进制都会编进它。
 - 该仓库 **没有 LICENSE 文件，`Cargo.toml` 也没有 `license` 字段**，GitHub 显示无许可证。按默认规则，这意味着没有明确授权。
-- 这不是「必须整仓改 GPL」那种不兼容，但也不能算已确认兼容。本 PR **不在默认构建中引入它**（默认 feature 为空，`cargo tree -p nextfo-dataplane` 只有 `nextfo-core`、`serde_yaml`、`thiserror`）。
+- 这不是「必须整仓改 GPL」那种不兼容，但也不能算已确认兼容。本仓库默认构建不引入它；审查后也不再以可选 feature 引入 `clash-lib`。`cargo tree -p nextfo-dataplane` 只有 `nextfo-core`、`serde_yaml`、`thiserror`。sidecar 构建图仍包含 `sock2proc`。
 - 建议协调方二选一：(a) 请上游 Watfaq 为 `sock2proc` 补许可证（与 clash-rs 同为 Apache-2.0 即可）；(b) 分发前用补丁替换或移除该依赖。在此之前不要分发含 clash-rs 的二进制。
 
 ### 2.4 禁止项核对
@@ -88,7 +90,7 @@ cargo test -p nextfo-dataplane --test sidecar_profile_check -- --ignored
 
 - 运行时注意（留给 PR-b）：`clash-rs` 的崩溃上报只在 `--help-improve` 时启用，默认关闭；生成的配置不含 `external-controller`。
 
-### (A) 库模式：可选 feature `clashrs` 链接 `clash-lib` — **能编，但需要非常规条件**
+### (A) 库模式：可选 feature `clashrs` 链接 `clash-lib` — **能编，但需要非常规条件**（试验记录；已评估、不采用，相关代码已移出仓库）
 
 第一次（只加可选依赖）失败，5 个错误，摘要：
 
@@ -105,10 +107,10 @@ error[E0277]: the size for values of type `[u8]` cannot be known at compilation 
 1. REALITY 依赖 clash-rs 自己 fork 的 `rustls` / `tokio-rustls`。clash-rs 用 `[patch.crates-io]` 引入，而 `[patch]` 不会随 git 依赖传递。
 2. `clash-lib` 用了 nightly 特性（`#![feature(ip)]`、`#![feature(duration_millis_float)]`）。clash-rs 在自己的 `.cargo/config.toml` 里设置 `RUSTC_BOOTSTRAP=1` 与 `--cfg tokio_unstable` 才能在 stable 上编译。
 
-处理后成功：
+处理后成功（以下描述试验当时的仓库状态，这些补丁与 feature 审查后已移除）：
 
-- 根 `Cargo.toml` 增加与 clash-rs v0.10.12 相同的 `[patch.crates-io]`（`rustls` → `Watfaq/rustls` 分支 `watfaq/0.23.45`，`tokio-rustls` → `Watfaq/tokio-rustls` 分支 `watfaq/0.26.4`）。默认构建不使用 `rustls`，因此该 patch 对默认构建没有影响。
-- `Cargo.lock` 以 clash-rs v0.10.12 的 `Cargo.lock` 为基础重新解析，使 patch 版本（0.23.45）能被选中（否则其它包会把 `rustls` 解析到 0.23.46，patch 不生效）。
+- 根 `Cargo.toml` 曾增加与 clash-rs v0.10.12 相同的 `[patch.crates-io]`（`rustls` → `Watfaq/rustls` 分支 `watfaq/0.23.45`，`tokio-rustls` → `Watfaq/tokio-rustls` 分支 `watfaq/0.26.4`）。
+- `Cargo.lock` 曾以 clash-rs v0.10.12 的 `Cargo.lock` 为基础重新解析，使 patch 版本（0.23.45）能被选中（否则其它包会把 `rustls` 解析到 0.23.46，patch 不生效）。
 - 构建时设置环境变量：`RUSTC_BOOTSTRAP=1`、`RUSTFLAGS=--cfg tokio_unstable`。
 
 ```text
@@ -121,14 +123,19 @@ cargo build  -p nextfo-dataplane --features clashrs                             
 
 `clashrs_lib::validate_profile` 用 `clash_lib::Config::Str(..).try_parse_strict()` 解析生成的配置，不启动运行时、不开端口。
 
-### 结论与建议
+### 结论
 
-- **PR-b 采用 sidecar。** 它在 Windows 上用 stable 工具链直接构建成功，进程隔离，也不需要在本仓库启用 `RUSTC_BOOTSTRAP`。
-- 库模式在本 PR 只保留为默认关闭的探针（feature `clashrs`）。CI 不开这个 feature；Ubuntu job 的 `-p` 列表不变。
-- 库模式的代价（供协调方决定是否保留）：
-  1. 需要 `RUSTC_BOOTSTRAP=1`（在 stable 上启用 nightly 特性），不适合作为产品构建方式。
-  2. 根 `Cargo.toml` 带两条指向 fork **分支** 的 `[patch.crates-io]`；`Cargo.lock` 记录了具体提交，但上游若强推分支，锁定的提交可能消失。
-  3. `Cargo.lock` 从 47 个包增加到约 665 个（含未编译的可选依赖），默认构建也要先拉取这些 git 源才能完成解析。
+**库模式已评估、不采用。PR-b 采用 sidecar。**
+
+依据见上文：sidecar 在 Windows 上用 stable 工具链直接构建成功，进程隔离，也不需要在本仓库启用 `RUSTC_BOOTSTRAP`。库模式虽然在补上非常规条件后能编，但代价不可接受作为产品构建方式：
+
+1. 需要 `RUSTC_BOOTSTRAP=1`（在 stable 上启用 nightly 特性）。
+2. 根 `Cargo.toml` 需要两条指向 fork **分支** 的 `[patch.crates-io]`；`Cargo.lock` 虽记录具体提交，但上游若强推分支，锁定的提交可能消失。
+3. `Cargo.lock` 会从约 47 个包增加到约 665 个（含未编译的可选依赖），默认构建也要先拉取这些 git 源才能完成解析。
+
+审查后已从本仓库移除：`clashrs` feature、`clashrs_lib.rs`、可选 `clash-lib` 依赖、根 `[patch.crates-io]`。当前 `Cargo.lock` 已按默认构建重新生成。CI 不加 `--features clashrs` 步骤；Ubuntu job 的 `-p` 列表不变。
+
+`sock2proc` 无许可证仍是 sidecar 构建图中的缺口；在上游补许可证或打补丁去掉之前，不要分发含 clash-rs 的二进制。
 
 ## 4. 生成的配置形状（PR-a）
 

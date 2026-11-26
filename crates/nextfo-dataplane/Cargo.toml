@@ -6,17 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Dataplane adapter trait, mock, and clash-rs profile generator for Nextfo"
 
-[features]
-default = []
-# Library-mode probe. Pulls in clash-lib (pinned tag) with Apache-2.0-only
-# features. Never enable `tuic` (GPL-3.0 per clash-rs NOTICE.md).
-clashrs = ["dep:clash-lib"]
-
 [dependencies]
 nextfo-core = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
-clash-lib = { git = "https://github.com/ibigbug/clash-rs", tag = "v0.10.12", default-features = false, features = ["shadowsocks", "aws-lc-rs"], optional = true }
 
 [dev-dependencies]
 nextfo-exitfile = { path = "../nextfo-exitfile" }

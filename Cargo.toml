@@ -25,10 +25,3 @@ serde_yaml = "0.9"
 thiserror = "2"
 url = "2"
 nextfo-core = { path = "crates/nextfo-core" }
-
-# Required only by the optional `nextfo-dataplane/clashrs` feature: clash-lib
-# v0.10.12 uses REALITY APIs that exist only in these forks (mirrors the
-# `[patch.crates-io]` section of clash-rs v0.10.12). Inactive in default builds.
-[patch.crates-io]
-rustls = { git = "https://github.com/Watfaq/rustls.git", branch = "watfaq/0.23.45" }
-tokio-rustls = { git = "https://github.com/Watfaq/tokio-rustls.git", branch = "watfaq/0.26.4" }

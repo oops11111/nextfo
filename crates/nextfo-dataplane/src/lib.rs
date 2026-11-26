@@ -3,13 +3,8 @@
 //! This crate does not start a real dataplane process or open any sockets
 //! yet. [`clashrs_config`] renders a clash-rs profile from a [`ChainConfig`];
 //! later milestones will provide a Rust implementation behind [`Dataplane`].
-//!
-//! Optional feature `clashrs` (off by default) links the pinned `clash-lib`
-//! to validate generated profiles in library mode.
 
 pub mod clashrs_config;
-#[cfg(feature = "clashrs")]
-pub mod clashrs_lib;
 
 pub use clashrs_config::{render_clash_rs_config, ConfigGenError};
 
