@@ -1,0 +1,144 @@
+# M2 PR-a：clash-rs 钉版、许可证审计与集成尝试
+
+记录日期：2026-11-27（Australia/Perth）。本文只针对 M2 冒烟所用的 clash-rs，不涉及 WFP / TUN / 服务 / UI。本 PR 不连接任何真实网络。
+
+## 1. 钉死的版本
+
+| 项 | 值 |
+|---|---|
+| 仓库 | `https://github.com/ibigbug/clash-rs`（GitHub 会重定向到 `https://github.com/Watfaq/clash-rs`，同一仓库） |
+| tag | `v0.10.12`（实施时仓库最新稳定 tag；另有滚动 tag `latest`，不使用） |
+| 提交 | `2f62452678211746348b97e72fee0e78b8dc1b40`（2026-11-15 00:31 Australia/Perth） |
+| 代码中的常量 | `nextfo_dataplane::clashrs_config::{CLASH_RS_GIT_URL, CLASH_RS_TAG, CLASH_RS_COMMIT}` |
+| 可选依赖 | `crates/nextfo-dataplane/Cargo.toml`：`clash-lib = { git = ".../ibigbug/clash-rs", tag = "v0.10.12", default-features = false, features = ["shadowsocks", "aws-lc-rs"], optional = true }` |
+
+链式字段按该 tag 核实：`clash-lib/src/config/internal/proxy.rs` 中 `CommonConfigOptions.connect_via`（YAML 键 `connect-via`，另接受别名 `dialer-proxy`）。生成器使用 `connect-via`。
+
+## 2. 许可证结论
+
+**结论：在下述 feature 约束下，未发现 GPL / LGPL / AGPL / MPL 等需要本仓改许可证的依赖；有一个待处理缺口（`sock2proc` 无许可证声明），需协调方决定。**
+
+### 2.1 clash-rs 本身
+
+- 仓库根 `LICENSE` 为 Apache License 2.0。`clash-lib` / `clash-rs` 的 `Cargo.toml` 没有 `license` 字段，以仓库 `LICENSE` 为准。
+- 仓库 `NOTICE.md` 写明：**启用 `tuic` feature 编译时以 GPL-3.0 分发**，否则为 Apache-2.0。
+  - `clash-rs` 二进制的默认 feature（`standard`）包含 `tuic`，所以 **不能用默认 feature 构建 sidecar**。
+  - 本仓库库模式与 sidecar 构建一律 `default-features = false` / `--no-default-features`，只开 `shadowsocks` + `aws-lc-rs`。用 `cargo tree` 核对，实际构建图中 **没有** `wind-tuic` / `wind-quic` / `shadowquic`。
+  - 注意：`Cargo.lock` 会列出 `clash-lib` 的全部可选依赖（包括 `wind-tuic`），这是 Cargo 解析行为，不代表会编译它们。
+- 上游 feature 的一个怪癖：`aws-lc-rs` feature 里写的是 `russh/aws-lc-rs`、`boringtun/aws-lc-rs`（没有 `?`），因此会顺带编进 `russh`（Apache-2.0）和 `boring-noise`（BSD-3-Clause）。二者都是宽松许可证，可接受，但会增加体积。
+
+### 2.2 传递依赖（实际构建图，`x86_64-pc-windows-msvc`）
+
+统计方法：在 DESKTOP-K93N3P8 上用 `cargo tree -e normal,build --target x86_64-pc-windows-msvc` 取实际构建图，再用 `cargo metadata` 的 `license` 字段归类。不含 dev-dependencies。
+
+| 许可证表达式 | 库模式（`nextfo-dataplane --features clashrs`，442 个包） | sidecar（`clash-rs --no-default-features --features shadowsocks,aws-lc-rs`，475 个包） |
+|---|---|---|
+| MIT 和/或 Apache-2.0（各种写法） | 378 | 410 |
+| Unicode-3.0（ICU 系列 18 个） | 18 | 18 |
+| BSD-3-Clause（dalek 系、`subtle`、`zstd*`、`sha1_smol`、`boring-noise`） | 10 | 10 |
+| ISC（`rustls-webpki`、`untrusted`、`maxminddb`） | 4 | 4 |
+| `Unlicense OR MIT` / `Unlicense/MIT` | 6 | 6 |
+| Zlib（`foldhash`、`zlib-rs`） | 2 | 2 |
+| `Apache-2.0 OR ISC OR MIT`（`rustls` 等） | 3 | 3 |
+| `ISC AND …`（`aws-lc-rs`、`aws-lc-sys`，含 OpenSSL 派生的 ISC/BSD 条款） | 2 | 2 |
+| CC0-1.0（`notify`）及含 CC0 的多选（`blake3`、`constant_time_eq`、`dunce`） | 4 | 4 |
+| CDLA-Permissive-2.0（`webpki-roots`，CA 证书数据） | 1 | 1 |
+| 其它宽松多选（`ryu` BSL-1.0 可选、`fiat-crypto`、`tinyvec`、`miniz_oxide`、`adler2`、`zerocopy`、`matchit` MIT AND BSD-3、`moka`、`unicode-ident`、`lru_time_cache`、`lru-slab`、`tinyvec_macros`） | 12 | 12 |
+| 无 `license` 字段 | 2（`clash-lib`、`sock2proc`） | 3（另加 `clash-rs`） |
+
+（各行之和与包总数一致；Apache/MIT 行合并了 `MIT OR Apache-2.0`、`Apache-2.0 OR MIT`、`MIT/Apache-2.0`、`MIT`、`Apache-2.0` 等写法。）
+
+以上全部可与 Apache-2.0 产品共存。分发二进制时需要附带各依赖的版权与许可证声明（BSD / ISC / Unicode / CDLA 等的署名义务），在后续打包里程碑处理。
+
+### 2.3 待处理：`sock2proc`
+
+- 来源：`https://github.com/Watfaq/sock2proc.git` @ `9f9e630`（仓库已移到 `Watfaq-legacy/sock2proc`）。
+- `clash-lib` 在 Linux / macOS / **Windows** 上无条件依赖它（`[target.'cfg(any(target_os="linux", target_os="macos", target_os="windows"))'.dependencies]`），用于按进程匹配规则。库模式与 sidecar 二进制都会编进它。
+- 该仓库 **没有 LICENSE 文件，`Cargo.toml` 也没有 `license` 字段**，GitHub 显示无许可证。按默认规则，这意味着没有明确授权。
+- 这不是「必须整仓改 GPL」那种不兼容，但也不能算已确认兼容。本 PR **不在默认构建中引入它**（默认 feature 为空，`cargo tree -p nextfo-dataplane` 只有 `nextfo-core`、`serde_yaml`、`thiserror`）。
+- 建议协调方二选一：(a) 请上游 Watfaq 为 `sock2proc` 补许可证（与 clash-rs 同为 Apache-2.0 即可）；(b) 分发前用补丁替换或移除该依赖。在此之前不要分发含 clash-rs 的二进制。
+
+### 2.4 禁止项核对
+
+- 实际构建图与 `Cargo.lock` 中都 **没有** Go、mihomo、sing-box、golang 相关包。
+- 没有 `windows-wfp`、leaf、shoes、tun2proxy。
+
+## 3. 两种集成方式的编译尝试（DESKTOP-K93N3P8，Windows 10/11 x64，MSVC）
+
+本机未安装 NASM、CMake、LLVM/libclang 或 protoc。
+
+### (B) sidecar：子进程拉起 clash-rs 二进制 — **成功**
+
+```text
+git clone --depth 1 --branch v0.10.12 https://github.com/ibigbug/clash-rs <仓库外目录>
+cd <仓库外目录>
+cargo build -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs
+```
+
+- clash-rs 的 `rust-toolchain.toml` 钉 `1.99.1`，rustup 自动安装后构建。
+- 不需要 NASM / CMake：`aws-lc-sys 0.47` 在 `x86_64-pc-windows-msvc` 上用自带的预生成产物完成构建。
+- 用时约 7 分钟（`detailed-release`：thin LTO、opt-level 1）；产物 `clash-rs.exe` 约 27 MiB。`clash-rs -V` 输出 `clash-rs 0.10.12`。
+- 二进制不提交进 git，CI 也不下载它。
+- 离线校验：`crates/nextfo-dataplane/tests/sidecar_profile_check.rs`（`#[ignore]`）用 fixtures 生成三份配置（单跳 VLESS Reality、单跳 SS、两跳 SS 前置 + Reality 落地），逐份执行 `clash-rs -d <临时目录> -t -c <文件>`（只解析配置，不开端口）。本机结果：**3/3 通过**。运行方式：
+
+```text
+set NEXTFO_CLASH_BIN=<clash-rs.exe 路径>
+cargo test -p nextfo-dataplane --test sidecar_profile_check -- --ignored
+```
+
+- 运行时注意（留给 PR-b）：`clash-rs` 的崩溃上报只在 `--help-improve` 时启用，默认关闭；生成的配置不含 `external-controller`。
+
+### (A) 库模式：可选 feature `clashrs` 链接 `clash-lib` — **能编，但需要非常规条件**
+
+第一次（只加可选依赖）失败，5 个错误，摘要：
+
+```text
+error[E0432]: unresolved import `rustls::client::RealityConfig`
+error[E0554]: `#![feature]` may not be used on the stable release channel   (clash-lib/src/lib.rs: #![feature(ip)])
+error[E0599]: no method named `with_reality` found for struct `ConfigBuilder<Side, State>`
+error[E0599]: no method named `connect_with_session_id_generator` found for struct `TlsConnector`
+error[E0277]: the size for values of type `[u8]` cannot be known at compilation time   (shadow_tls)
+```
+
+原因：
+
+1. REALITY 依赖 clash-rs 自己 fork 的 `rustls` / `tokio-rustls`。clash-rs 用 `[patch.crates-io]` 引入，而 `[patch]` 不会随 git 依赖传递。
+2. `clash-lib` 用了 nightly 特性（`#![feature(ip)]`、`#![feature(duration_millis_float)]`）。clash-rs 在自己的 `.cargo/config.toml` 里设置 `RUSTC_BOOTSTRAP=1` 与 `--cfg tokio_unstable` 才能在 stable 上编译。
+
+处理后成功：
+
+- 根 `Cargo.toml` 增加与 clash-rs v0.10.12 相同的 `[patch.crates-io]`（`rustls` → `Watfaq/rustls` 分支 `watfaq/0.23.45`，`tokio-rustls` → `Watfaq/tokio-rustls` 分支 `watfaq/0.26.4`）。默认构建不使用 `rustls`，因此该 patch 对默认构建没有影响。
+- `Cargo.lock` 以 clash-rs v0.10.12 的 `Cargo.lock` 为基础重新解析，使 patch 版本（0.23.45）能被选中（否则其它包会把 `rustls` 解析到 0.23.46，patch 不生效）。
+- 构建时设置环境变量：`RUSTC_BOOTSTRAP=1`、`RUSTFLAGS=--cfg tokio_unstable`。
+
+```text
+set RUSTC_BOOTSTRAP=1
+set RUSTFLAGS=--cfg tokio_unstable
+cargo clippy -p nextfo-dataplane --features clashrs --all-targets -- -D warnings   # 通过
+cargo test   -p nextfo-dataplane --features clashrs --all-targets                  # 13 passed（含 clash-lib 严格解析三份生成配置）
+cargo build  -p nextfo-dataplane --features clashrs                                # 通过
+```
+
+`clashrs_lib::validate_profile` 用 `clash_lib::Config::Str(..).try_parse_strict()` 解析生成的配置，不启动运行时、不开端口。
+
+### 结论与建议
+
+- **PR-b 采用 sidecar。** 它在 Windows 上用 stable 工具链直接构建成功，进程隔离，也不需要在本仓库启用 `RUSTC_BOOTSTRAP`。
+- 库模式在本 PR 只保留为默认关闭的探针（feature `clashrs`）。CI 不开这个 feature；Ubuntu job 的 `-p` 列表不变。
+- 库模式的代价（供协调方决定是否保留）：
+  1. 需要 `RUSTC_BOOTSTRAP=1`（在 stable 上启用 nightly 特性），不适合作为产品构建方式。
+  2. 根 `Cargo.toml` 带两条指向 fork **分支** 的 `[patch.crates-io]`；`Cargo.lock` 记录了具体提交，但上游若强推分支，锁定的提交可能消失。
+  3. `Cargo.lock` 从 47 个包增加到约 665 个（含未编译的可选依赖），默认构建也要先拉取这些 git 源才能完成解析。
+
+## 4. 生成的配置形状（PR-a）
+
+`nextfo_dataplane::render_clash_rs_config(&ChainConfig) -> Result<String, ConfigGenError>`：
+
+- 顶层只有：`socks-port`、`bind-address: 127.0.0.1`、`allow-lan: false`、`mode: rule`、`log-level: info`、`ipv6: false`、`proxies`、`rules: [MATCH,nextfo-landing]`。
+- 无 `proxy-groups`、规则集、`dns`、`tun`、`external-controller`。
+- 落地代理名固定为 `nextfo-landing`，前置为 `nextfo-front`，不使用用户提供的名称。
+- VLESS Reality：`type: vless`、`tls: true`、`server-name`、`network: tcp`、`flow`、`reality-opts.{public-key, short-id}`、`udp: false`。clash-rs v0.10.12 尚未实现 `client-fingerprint`（uTLS），因此不输出该字段；这可能影响 Reality 握手特征，需在 PR-b 实测时留意。
+- SS AEAD：`type: ss`、`cipher`、`password`、`udp: false`，无 `plugin`。
+- 两跳：前置在前，落地带 `connect-via: nextfo-front`；`MATCH` 指向落地。
+- 拒绝（返回错误，不降级）：`Inbound::Tun`、监听地址不是 `127.0.0.1:<非 0 端口>`、`!landing.enabled_for_connect()`（HY2）、非 SS 前置（VLESS / VMess / Trojan / HY2：当前模型缺传输字段）、不在 clash-rs 支持列表内的 SS cipher。
+- 输出含密钥（来自 `Secret::expose()`），只能写到仓库外的临时文件，不得打印或写日志。
