@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Dataplane adapter trait and mock implementation for Nextfo"
+description = "Dataplane adapter trait, mock, and clash-rs profile generator for Nextfo"
 
 [dependencies]
 nextfo-core = { workspace = true }
+serde_yaml = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+nextfo-exitfile = { path = "../nextfo-exitfile" }
+nextfo-sub = { path = "../nextfo-sub" }

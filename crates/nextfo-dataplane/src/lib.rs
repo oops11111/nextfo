@@ -1,7 +1,12 @@
 //! Dataplane adapter trait and a synchronous mock.
 //!
-//! M1 does not start a real dataplane process or open any sockets. Later
-//! milestones will provide a Rust implementation behind [`Dataplane`].
+//! This crate does not start a real dataplane process or open any sockets
+//! yet. [`clashrs_config`] renders a clash-rs profile from a [`ChainConfig`];
+//! later milestones will provide a Rust implementation behind [`Dataplane`].
+
+pub mod clashrs_config;
+
+pub use clashrs_config::{render_clash_rs_config, ConfigGenError};
 
 use nextfo_core::{LandingConfig, ProxyNode};
 use thiserror::Error;

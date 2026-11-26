@@ -9,3 +9,10 @@
 *~
 .DS_Store
 Thumbs.db
+
+# Local credentials (never commit)
+/private/
+/.nextfo/
+**/*.local.yaml
+**/*.local.json
+**/secrets/

@@ -183,6 +183,9 @@ name = "nextfo-dataplane"
 version = "0.1.0"
 dependencies = [
  "nextfo-core",
+ "nextfo-exitfile",
+ "nextfo-sub",
+ "serde_yaml",
  "thiserror",
 ]
 
