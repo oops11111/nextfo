@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Dataplane adapter trait, mock, and clash-rs profile generator for Nextfo"
+description = "Dataplane adapter trait, mock, clash-rs profile generator, and sidecar"
 
 [dependencies]
 nextfo-core = { workspace = true }

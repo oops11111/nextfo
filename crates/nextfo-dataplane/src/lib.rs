@@ -1,12 +1,15 @@
-//! Dataplane adapter trait and a synchronous mock.
+//! Dataplane adapter trait, a synchronous mock, and a clash-rs sidecar.
 //!
-//! This crate does not start a real dataplane process or open any sockets
-//! yet. [`clashrs_config`] renders a clash-rs profile from a [`ChainConfig`];
-//! later milestones will provide a Rust implementation behind [`Dataplane`].
+//! [`clashrs_config`] renders a clash-rs profile from a [`ChainConfig`].
+//! [`ClashRsSidecar`] writes that profile to a temporary directory and
+//! spawns a caller-supplied clash-rs binary. [`MockDataplane`] is kept for
+//! tests.
 
 pub mod clashrs_config;
+pub mod clashrs_sidecar;
 
 pub use clashrs_config::{render_clash_rs_config, ConfigGenError};
+pub use clashrs_sidecar::{write_clash_rs_profile, ClashRsSidecar};
 
 use nextfo_core::{LandingConfig, ProxyNode};
 use thiserror::Error;
