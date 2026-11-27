@@ -3,13 +3,21 @@
 //! [`clashrs_config`] renders a clash-rs profile from a [`ChainConfig`].
 //! [`ClashRsSidecar`] writes that profile to a temporary directory and
 //! spawns a caller-supplied clash-rs binary. [`MockDataplane`] is kept for
-//! tests.
+//! tests. [`route_exceptions`] builds the TUN bypass list. [`wintun`]
+//! verifies an official `wintun.dll` checksum. On Windows, [`tun_windows`]
+//! snapshots and restores routes and DNS around a TUN session.
 
 pub mod clashrs_config;
 pub mod clashrs_sidecar;
+pub mod route_exceptions;
+#[cfg(windows)]
+pub mod tun_windows;
+pub mod wintun;
 
 pub use clashrs_config::{render_clash_rs_config, ConfigGenError};
 pub use clashrs_sidecar::{write_clash_rs_profile, ClashRsSidecar};
+pub use route_exceptions::{build_route_exceptions, ExceptionRequest, RouteException};
+pub use wintun::{verify_wintun_dll, WintunError};
 
 use nextfo_core::{LandingConfig, ProxyNode};
 use thiserror::Error;
@@ -22,8 +30,21 @@ pub enum Inbound {
         /// Bind address.
         listen: String,
     },
-    /// TUN inbound placeholder. Not implemented in M1.
-    Tun,
+    /// Windows TUN inbound. `control_socks` is a loopback SOCKS listener
+    /// used only as a sidecar readiness probe, not the TUN traffic path.
+    Tun {
+        /// Bind address. Must be `127.0.0.1` with a non-zero port.
+        control_socks: String,
+    },
+}
+
+impl Inbound {
+    /// TUN inbound with the default loopback control SOCKS (`127.0.0.1:17890`).
+    pub fn tun_default() -> Self {
+        Self::Tun {
+            control_socks: "127.0.0.1:17890".into(),
+        }
+    }
 }
 
 /// Chain handed to [`Dataplane::start`]: optional front hop, then landing, plus inbound.
@@ -181,8 +202,13 @@ mod tests {
     }
 
     #[test]
-    fn inbound_tun_is_a_placeholder_variant() {
-        let inbound = Inbound::Tun;
-        assert!(matches!(inbound, Inbound::Tun));
+    fn inbound_tun_carries_control_socks() {
+        let inbound = Inbound::tun_default();
+        assert!(matches!(
+            inbound,
+            Inbound::Tun {
+                ref control_socks
+            } if control_socks == "127.0.0.1:17890"
+        ));
     }
 }

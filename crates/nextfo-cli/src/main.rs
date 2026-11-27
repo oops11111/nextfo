@@ -1,10 +1,15 @@
 //! Nextfo command-line entry point.
 //!
 //! `smoke` starts a local SOCKS5 session through a landing file using the
-//! clash-rs sidecar. An optional subscription file selects a usable front hop
-//! (plugin-free Shadowsocks AEAD/TCP, complete VLESS, Hysteria2, or AnyTLS).
-//! This command does not drive the protection state machine or the IPC service.
+//! clash-rs sidecar. `connect --tun` starts a Windows TUN session (Administrator
+//! required) with the M3 DNS / IPv6 / UDP policy. An optional subscription
+//! file selects a usable front hop (plugin-free Shadowsocks AEAD/TCP, complete
+//! VLESS, Hysteria2, or AnyTLS). Two-hop still requires an explicit
+//! `--front-id` or `--front-name`. This command does not drive the protection
+//! state machine or the IPC service.
 
+#[cfg(windows)]
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -12,6 +17,9 @@ use std::sync::mpsc;
 use clap::{Parser, Subcommand};
 use nextfo_core::{LandingParams, ProxyKind, ProxyNode};
 use nextfo_dataplane::clashrs_config::is_allowed_front_ss_cipher;
+#[cfg(windows)]
+use nextfo_dataplane::route_exceptions::{classify_host, HostLiteral};
+use nextfo_dataplane::wintun::{resolve_wintun_path, verify_wintun_dll};
 use nextfo_dataplane::{ChainConfig, ClashRsSidecar, Dataplane, Inbound};
 use nextfo_exitfile::ExitFile;
 use nextfo_sub::{ParseResult, SkippedNode};
@@ -65,6 +73,27 @@ fn dispatch(cli: Cli) -> ExitCode {
                 run_smoke(exit_file, sub_file, front_id, front_name, listen, clash_bin)
             }
         }
+        Some(Command::Connect {
+            exit_file,
+            sub_file,
+            front_id,
+            front_name,
+            tun,
+            listen,
+            clash_bin,
+            wintun_dll,
+            wintun_sha256,
+        }) => run_connect(
+            exit_file,
+            sub_file,
+            front_id,
+            front_name,
+            tun,
+            listen,
+            clash_bin,
+            wintun_dll,
+            wintun_sha256,
+        ),
     }
 }
 
@@ -170,6 +199,231 @@ fn run_smoke(
     }
     println!("stopped; temporary clash-rs profile deleted.");
     code
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_connect(
+    exit_file: PathBuf,
+    sub_file: Option<PathBuf>,
+    front_id: Option<String>,
+    front_name: Option<String>,
+    tun: bool,
+    listen: String,
+    clash_bin: Option<PathBuf>,
+    wintun_dll: Option<PathBuf>,
+    wintun_sha256: Option<String>,
+) -> ExitCode {
+    if !tun {
+        eprintln!("nextfo-cli: connect requires --tun. See --help.");
+        return ExitCode::from(2);
+    }
+    if (front_id.is_some() || front_name.is_some()) && sub_file.is_none() {
+        eprintln!("nextfo-cli: --front-id / --front-name require --sub-file.");
+        return ExitCode::from(2);
+    }
+    if sub_file.is_some() && front_id.is_none() && front_name.is_none() {
+        eprintln!(
+            "nextfo-cli: --sub-file was given without --front-id or --front-name. Use smoke --list-fronts to inspect usable fronts. Refusing to start a single-hop or direct session."
+        );
+        return ExitCode::from(1);
+    }
+
+    let file = match nextfo_exitfile::parse_path(&exit_file) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("nextfo-cli: failed to parse landing file: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !file.landing.enabled_for_connect() {
+        eprintln!(
+            "nextfo-cli: landing '{}' is parsed only and is not enabled for connect ({}). 仅解析，不作为连接验收。",
+            file.landing.name,
+            protocol_variant(&file.landing.params)
+        );
+        return ExitCode::from(1);
+    }
+    let front = match resolve_front(sub_file, front_id, front_name) {
+        Ok(front) => front,
+        Err((code, msg)) => {
+            eprintln!("nextfo-cli: {msg}");
+            return ExitCode::from(code);
+        }
+    };
+    let bin = match resolve_clash_bin(clash_bin) {
+        Ok(path) => path,
+        Err(msg) => {
+            eprintln!("nextfo-cli: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(dll) = resolve_wintun_path(wintun_dll) else {
+        eprintln!(
+            "nextfo-cli: {}",
+            nextfo_dataplane::wintun::WintunError::MissingPath
+        );
+        return ExitCode::from(1);
+    };
+    if let Err(e) = verify_wintun_dll(&dll, wintun_sha256.as_deref()) {
+        eprintln!("nextfo-cli: {e}");
+        return ExitCode::from(1);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (file, front, bin, dll, listen);
+        eprintln!("nextfo-cli: TUN inbound is only supported on Windows.");
+        return ExitCode::from(1);
+    }
+
+    #[cfg(windows)]
+    {
+        run_connect_windows(file, front, bin, dll, listen)
+    }
+}
+
+#[cfg(windows)]
+fn run_connect_windows(
+    file: ExitFile,
+    front: Option<ProxyNode>,
+    bin: PathBuf,
+    dll: PathBuf,
+    listen: String,
+) -> ExitCode {
+    use nextfo_dataplane::tun_windows::{
+        begin_tun_session, preflight_default_route, resolve_before_tun,
+    };
+
+    let nic = match preflight_default_route() {
+        Ok(nic) => nic,
+        Err(e) => {
+            eprintln!("nextfo-cli: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let landing_resolved = match resolve_host_quietly(&file.landing.server, resolve_before_tun) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("nextfo-cli: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let front_resolved = match &front {
+        Some(node) => match resolve_host_quietly(&node.server, resolve_before_tun) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("nextfo-cli: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => Vec::new(),
+    };
+
+    let mut guard = match begin_tun_session(
+        nic,
+        &file.landing.server,
+        &landing_resolved,
+        front.as_ref().map(|f| f.server.as_str()),
+        &front_resolved,
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("nextfo-cli: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let chain = ChainConfig {
+        landing: file.landing.clone(),
+        front: front.clone(),
+        inbound: Inbound::Tun {
+            control_socks: listen.clone(),
+        },
+    };
+
+    let mut dataplane = ClashRsSidecar::new(bin);
+    dataplane.set_wintun_dll(dll);
+    if let Err(e) = dataplane.start(&chain) {
+        eprintln!("nextfo-cli: {e}");
+        if let Err(rest) = guard.restore() {
+            eprintln!("nextfo-cli: failed to restore routes/DNS after a start error: {rest}");
+        }
+        return ExitCode::from(1);
+    }
+    if let Err(e) = guard.apply_physical_dns_hijack_target() {
+        eprintln!("nextfo-cli: {e}");
+        let _ = dataplane.stop();
+        if let Err(rest) = guard.restore() {
+            eprintln!("nextfo-cli: failed to restore routes/DNS: {rest}");
+        }
+        return ExitCode::from(1);
+    }
+
+    print_connect_banner(&file, front.as_ref());
+    let code = match wait_for_ctrl_c() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("nextfo-cli: {msg}");
+            ExitCode::from(1)
+        }
+    };
+    if let Err(e) = dataplane.stop() {
+        eprintln!("nextfo-cli: {e}");
+        if let Err(rest) = guard.restore() {
+            eprintln!("nextfo-cli: failed to restore routes/DNS: {rest}");
+        }
+        return ExitCode::from(1);
+    }
+    if let Err(e) = guard.restore() {
+        eprintln!("nextfo-cli: failed to restore routes and DNS: {e}");
+        return ExitCode::from(1);
+    }
+    println!("stopped; TUN, routes, and DNS restored; temporary clash-rs profile deleted.");
+    code
+}
+
+#[cfg(windows)]
+fn resolve_host_quietly(
+    host: &str,
+    resolve: fn(&str) -> Result<Vec<IpAddr>, nextfo_dataplane::tun_windows::TunSessionError>,
+) -> Result<Vec<IpAddr>, String> {
+    match classify_host(host) {
+        HostLiteral::Literal(ip) => Ok(vec![ip]),
+        HostLiteral::Domain(_) => {
+            eprintln!(
+                "nextfo-cli: resolving a landing or front host before TUN is up (address not printed)."
+            );
+            resolve(host).map_err(|e| e.to_string())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn print_connect_banner(file: &ExitFile, front: Option<&ProxyNode>) {
+    println!(
+        "mode: Windows TUN (control SOCKS is a readiness probe only; do not use it for checks)"
+    );
+    println!("landing name: {}", file.landing.name);
+    println!("protocol: {}", protocol_variant(&file.landing.params));
+    match front {
+        Some(front) => {
+            println!(
+                "front: id={} name={} protocol={}",
+                front.id.as_str(),
+                front.name,
+                front_protocol(&front.kind)
+            );
+            println!("chain: front -> landing (connect-via), single-hop is not used");
+        }
+        None => println!("front: none (single hop, the default)"),
+    }
+    println!(
+        "dataplane: clash-rs {} sidecar with tun.enable / route-all / dns-hijack",
+        nextfo_dataplane::clashrs_config::CLASH_RS_TAG
+    );
+    println!("policy: DNS through the tunnel; public IPv6 unreachable; public UDP dropped (DHCP excepted)");
+    println!("Press Ctrl+C to stop and restore TUN, routes, and DNS.");
 }
 
 fn resolve_front(
@@ -405,6 +659,10 @@ Usage:
   nextfo-cli smoke --sub-file <path> --list-fronts
   nextfo-cli smoke --exit-file <path> --sub-file <path> --front-id <hex>
              --listen 127.0.0.1:17890 [--clash-bin <path>] [--front-name <name>]
+  nextfo-cli connect --exit-file <path> --tun [--clash-bin <path>]
+             [--wintun-dll <path>] [--listen 127.0.0.1:17890]
+  nextfo-cli connect --exit-file <path> --tun --sub-file <path> --front-id <hex>
+             [--front-name <name>] [--clash-bin <path>] [--wintun-dll <path>]
 
 Options:
   -h, --help       Show this help
@@ -420,6 +678,19 @@ Commands:
                    downgraded to single-hop or direct. Stays in the
                    foreground until Ctrl+C, then stops the sidecar and
                    deletes the temporary profile.
+  connect          Start a Windows TUN session through a landing file
+                   (requires --tun and Administrator). Default is
+                   single-hop; two-hop still needs --front-id or
+                   --front-name. Public IPv4 goes via TUN; landing and
+                   front IPs bypass via the physical NIC; DNS is hijacked
+                   through the sidecar; public IPv6 is unreachable; public
+                   UDP (including QUIC 443) is dropped; DHCP stays on the
+                   LAN. wintun.dll is loaded from --wintun-dll or
+                   NEXTFO_WINTUN_DLL after a SHA-256 check (official
+                   0.14.1 amd64 by default). On Ctrl+C, TUN, routes, and
+                   DNS are restored. If another TUN/VPN already owns the
+                   default route, connect refuses and does not modify
+                   Clash Verge.
 
 This command does not implement import / up / down or the protection
 state machine.
@@ -469,6 +740,37 @@ enum Command {
         /// `clash-rs` is looked up on PATH.
         #[arg(long)]
         clash_bin: Option<PathBuf>,
+    },
+    /// Start a Windows TUN session through a landing file (Administrator required).
+    Connect {
+        /// Path to a landing file (keep this file outside the repository).
+        #[arg(long)]
+        exit_file: PathBuf,
+        /// Path to a local subscription copy (keep this file outside the repository).
+        #[arg(long)]
+        sub_file: Option<PathBuf>,
+        /// NodeId (32-char hex) of a usable front hop.
+        #[arg(long)]
+        front_id: Option<String>,
+        /// Name of a usable front hop (must be unique).
+        #[arg(long)]
+        front_name: Option<String>,
+        /// Enable the TUN inbound (required).
+        #[arg(long)]
+        tun: bool,
+        /// Loopback SOCKS used only as a sidecar readiness probe.
+        #[arg(long, default_value = "127.0.0.1:17890")]
+        listen: String,
+        /// Path to a clash-rs binary built outside the repository. If omitted,
+        /// `clash-rs` is looked up on PATH.
+        #[arg(long)]
+        clash_bin: Option<PathBuf>,
+        /// Path to an official wintun.dll (verified by SHA-256 before load).
+        #[arg(long)]
+        wintun_dll: Option<PathBuf>,
+        /// Expected SHA-256 of wintun.dll (default: official 0.14.1 amd64).
+        #[arg(long)]
+        wintun_sha256: Option<String>,
     },
 }
 

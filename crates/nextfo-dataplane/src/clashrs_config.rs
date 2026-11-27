@@ -15,9 +15,17 @@
 //!   does not apply (`fingerprint`, `client-fingerprint`, idle-session-*)
 //!   are never written.
 //!
-//! The generated profile is exactly one chain plus a single `MATCH` rule. It
-//! has no rule sets, no proxy groups, no DNS hijack, no TUN, and no external
-//! controller. The SOCKS inbound is bound to `127.0.0.1` only.
+//! The generated SOCKS profile is exactly one chain plus a single `MATCH`
+//! rule. It has no rule sets, no proxy groups, no DNS hijack, no TUN, and
+//! no external controller. The SOCKS inbound is bound to `127.0.0.1` only.
+//!
+//! A TUN profile (Windows) additionally emits the clash-rs v0.10.12 `tun`
+//! fields that actually take effect on Windows (`enable`, `device-id`,
+//! `gateway`, `route-all`, `dns-hijack`, `mtu`), a `dns` block, and UDP-drop
+//! rules. It still binds a loopback SOCKS port as a readiness probe only.
+//! Unknown or Linux-only tun keys (`stack`, `auto-route`, `strict-route`,
+//! `so-mark`, `route-table`, `gateway-v6`) are never written. See
+//! `docs/m3-tun-clashrs-v0.10.12.md`.
 //!
 //! The returned text contains secrets taken from [`nextfo_core::Secret`]. It
 //! must only be written to a temporary file outside the source tree and must
@@ -42,6 +50,12 @@ pub const CLASH_RS_GIT_URL: &str = "https://github.com/ibigbug/clash-rs";
 pub const LANDING_PROXY_NAME: &str = "nextfo-landing";
 /// Proxy name used for the optional front node in generated configuration.
 pub const FRONT_PROXY_NAME: &str = "nextfo-front";
+/// clash-rs TUN device-id used in generated profiles (`dev://` form).
+pub const TUN_DEVICE_ID: &str = "dev://nextfo";
+/// IPv4 gateway/prefix assigned to the TUN adapter.
+pub const TUN_GATEWAY: &str = "198.18.0.1/24";
+/// MTU written for the TUN adapter (v0.10.12 Windows default is 65535).
+pub const TUN_MTU: u16 = 1500;
 
 /// Shadowsocks ciphers accepted for a front node. Only AEAD ciphers that the
 /// pinned clash-rs release documents are accepted.
@@ -61,9 +75,6 @@ pub fn is_allowed_front_ss_cipher(method: &str) -> bool {
 /// Why a [`ChainConfig`] could not be rendered.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ConfigGenError {
-    /// TUN inbound is not supported in this milestone.
-    #[error("tun inbound is not supported")]
-    TunNotSupported,
     /// The SOCKS listen address could not be parsed as `ip:port`.
     #[error("invalid socks listen address")]
     InvalidListen,
@@ -86,10 +97,9 @@ pub enum ConfigGenError {
 
 /// Renders a clash-rs YAML profile for `chain`.
 ///
-/// Errors are returned for TUN inbound, a non-loopback or malformed listen
-/// address, a landing that is not enabled for connect, or an unsupported
-/// front node. Nothing is silently downgraded to a direct connection or a
-/// single hop.
+/// Errors are returned for a non-loopback or malformed listen address, a
+/// landing that is not enabled for connect, or an unsupported front node.
+/// Nothing is silently downgraded to a direct connection or a single hop.
 pub fn render_clash_rs_config(chain: &ChainConfig) -> Result<String, ConfigGenError> {
     let port = socks_port(&chain.inbound)?;
     if !chain.landing.enabled_for_connect() {
@@ -114,11 +124,18 @@ pub fn render_clash_rs_config(chain: &ChainConfig) -> Result<String, ConfigGenEr
     insert(&mut root, "log-level", s("info"));
     insert(&mut root, "ipv6", Value::Bool(false));
     insert(&mut root, "proxies", Value::Sequence(proxies));
-    insert(
-        &mut root,
-        "rules",
-        Value::Sequence(vec![s(&format!("MATCH,{LANDING_PROXY_NAME}"))]),
-    );
+    let tun_mode = matches!(chain.inbound, Inbound::Tun { .. });
+    if tun_mode {
+        insert(&mut root, "tun", Value::Mapping(tun_inbound()));
+        insert(&mut root, "dns", Value::Mapping(tun_dns()));
+        insert(&mut root, "rules", Value::Sequence(tun_rules()));
+    } else {
+        insert(
+            &mut root,
+            "rules",
+            Value::Sequence(vec![s(&format!("MATCH,{LANDING_PROXY_NAME}"))]),
+        );
+    }
 
     let body = serde_yaml::to_string(&Value::Mapping(root))
         .map_err(|e| ConfigGenError::Serialize(e.to_string()))?;
@@ -127,10 +144,54 @@ pub fn render_clash_rs_config(chain: &ChainConfig) -> Result<String, ConfigGenEr
     ))
 }
 
+fn tun_inbound() -> Mapping {
+    let mut tun = Mapping::new();
+    insert(&mut tun, "enable", Value::Bool(true));
+    insert(&mut tun, "device-id", s(TUN_DEVICE_ID));
+    insert(&mut tun, "gateway", s(TUN_GATEWAY));
+    insert(&mut tun, "route-all", Value::Bool(true));
+    insert(&mut tun, "dns-hijack", Value::Bool(true));
+    insert(&mut tun, "mtu", Value::from(TUN_MTU));
+    tun
+}
+
+fn tun_dns() -> Mapping {
+    let mut dns = Mapping::new();
+    insert(&mut dns, "enable", Value::Bool(true));
+    insert(&mut dns, "ipv6", Value::Bool(false));
+    insert(&mut dns, "listen", s("127.0.0.1:53"));
+    insert(&mut dns, "enhanced-mode", s("redir-host"));
+    insert(&mut dns, "respect-rules", Value::Bool(true));
+    insert(
+        &mut dns,
+        "default-nameserver",
+        Value::Sequence(vec![s("1.1.1.1"), s("8.8.8.8")]),
+    );
+    insert(
+        &mut dns,
+        "nameserver",
+        Value::Sequence(vec![
+            s("https://1.1.1.1/dns-query"),
+            s("https://8.8.8.8/dns-query"),
+        ]),
+    );
+    dns
+}
+
+fn tun_rules() -> Sequence {
+    vec![
+        s(&format!(
+            "AND,((NETWORK,UDP),(DST-PORT,53)),{LANDING_PROXY_NAME}"
+        )),
+        s("NETWORK,UDP,REJECT"),
+        s(&format!("MATCH,{LANDING_PROXY_NAME}")),
+    ]
+}
+
 fn socks_port(inbound: &Inbound) -> Result<u16, ConfigGenError> {
     let listen = match inbound {
         Inbound::Socks { listen } => listen,
-        Inbound::Tun => return Err(ConfigGenError::TunNotSupported),
+        Inbound::Tun { control_socks } => control_socks,
     };
     let addr: SocketAddr = listen
         .trim()
@@ -553,14 +614,69 @@ mod tests {
         assert!(!text.contains("client-fingerprint"));
     }
 
+    fn assert_no_unsupported_tun_keys(text: &str) {
+        for banned in [
+            "auto-route",
+            "strict-route",
+            "stack:",
+            "so-mark",
+            "route-table",
+            "gateway-v6",
+            "inet4-address",
+            "inet6-address",
+            "endpoint-independent-nat",
+        ] {
+            assert!(
+                !text.contains(banned),
+                "unsupported or no-op tun field emitted: {banned}"
+            );
+        }
+    }
+
     #[test]
-    fn rejects_tun_inbound() {
+    fn tun_profile_emits_supported_windows_fields_and_udp_policy() {
         let mut c = chain(exit_fixture("vless-reality-vision.yaml"), None);
-        c.inbound = Inbound::Tun;
+        c.inbound = Inbound::tun_default();
+        let text = render_clash_rs_config(&c).unwrap();
+        let doc = parse(&text);
+        assert_eq!(get(&doc, "socks-port").as_u64(), Some(17890));
+        assert_eq!(get(&doc, "bind-address").as_str(), Some("127.0.0.1"));
+        assert_eq!(get(&doc, "ipv6").as_bool(), Some(false));
+        let tun = get(&doc, "tun");
+        assert_eq!(get(tun, "enable").as_bool(), Some(true));
+        assert_eq!(get(tun, "device-id").as_str(), Some(TUN_DEVICE_ID));
+        assert_eq!(get(tun, "gateway").as_str(), Some(TUN_GATEWAY));
+        assert_eq!(get(tun, "route-all").as_bool(), Some(true));
+        assert_eq!(get(tun, "dns-hijack").as_bool(), Some(true));
+        assert_eq!(get(tun, "mtu").as_u64(), Some(u64::from(TUN_MTU)));
+        assert!(tun.get(Value::String("gateway-v6".into())).is_none());
+        let dns = get(&doc, "dns");
+        assert_eq!(get(dns, "enable").as_bool(), Some(true));
+        assert_eq!(get(dns, "ipv6").as_bool(), Some(false));
+        assert_eq!(get(dns, "enhanced-mode").as_str(), Some("redir-host"));
+        assert_eq!(get(dns, "respect-rules").as_bool(), Some(true));
+        let rules = get(&doc, "rules").as_sequence().unwrap();
         assert_eq!(
-            render_clash_rs_config(&c).unwrap_err(),
-            ConfigGenError::TunNotSupported
+            rules[0].as_str(),
+            Some("AND,((NETWORK,UDP),(DST-PORT,53)),nextfo-landing")
         );
+        assert_eq!(rules[1].as_str(), Some("NETWORK,UDP,REJECT"));
+        assert_eq!(rules[2].as_str(), Some("MATCH,nextfo-landing"));
+        assert_no_unsupported_tun_keys(&text);
+        // Allowed addresses only: loopback, documentation landing, TUN net, public DNS anycast.
+        assert!(text.contains("203.0.113.10"));
+        assert!(text.contains("198.18.0.1/24"));
+        assert!(text.contains("1.1.1.1"));
+        assert!(!text.contains("auto-route"));
+    }
+
+    #[test]
+    fn socks_profile_still_has_no_tun_or_dns() {
+        let text = render_clash_rs_config(&chain(exit_fixture("vless-reality-vision.yaml"), None))
+            .unwrap();
+        let doc = parse(&text);
+        assert_common(&doc);
+        assert_no_unsupported_tun_keys(&text);
     }
 
     #[test]

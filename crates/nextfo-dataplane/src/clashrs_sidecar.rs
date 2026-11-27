@@ -17,11 +17,13 @@ use crate::clashrs_config::render_clash_rs_config;
 use crate::{ChainConfig, Dataplane, DataplaneError, DataplaneStatus, Inbound};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
+const TUN_READY_TIMEOUT: Duration = Duration::from_secs(45);
 const CONFIG_FILE: &str = "config.yaml";
 
 /// A [`Dataplane`] that runs a caller-supplied clash-rs binary as a child process.
 pub struct ClashRsSidecar {
     bin: PathBuf,
+    wintun_dll: Option<PathBuf>,
     child: Option<Child>,
     workdir: Option<PathBuf>,
     status: DataplaneStatus,
@@ -35,6 +37,7 @@ impl ClashRsSidecar {
     pub fn new(bin: impl Into<PathBuf>) -> Self {
         Self {
             bin: bin.into(),
+            wintun_dll: None,
             child: None,
             workdir: None,
             status: DataplaneStatus::Stopped,
@@ -45,6 +48,12 @@ impl ClashRsSidecar {
     pub fn workdir(&self) -> Option<&Path> {
         self.workdir.as_deref()
     }
+
+    /// Sets the official `wintun.dll` that will be checksum-verified and
+    /// copied next to the session `clash-rs` executable for a TUN start.
+    pub fn set_wintun_dll(&mut self, path: impl Into<PathBuf>) {
+        self.wintun_dll = Some(path.into());
+    }
 }
 
 impl Dataplane for ClashRsSidecar {
@@ -53,13 +62,20 @@ impl Dataplane for ClashRsSidecar {
             self.stop()?;
         }
 
-        match &chain.inbound {
-            Inbound::Tun => {
+        let tun_mode = matches!(chain.inbound, Inbound::Tun { .. });
+        if tun_mode && !cfg!(windows) {
+            return Err(DataplaneError::StartFailed(
+                "TUN inbound is only supported on Windows".into(),
+            ));
+        }
+        if tun_mode {
+            let Some(dll) = self.wintun_dll.as_deref() else {
                 return Err(DataplaneError::StartFailed(
-                    "tun inbound is not supported".into(),
+                    "wintun.dll path is required for TUN; pass --wintun-dll".into(),
                 ));
-            }
-            Inbound::Socks { .. } => {}
+            };
+            crate::wintun::verify_wintun_dll(dll, None)
+                .map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
         }
         if !chain.landing.enabled_for_connect() {
             return Err(DataplaneError::StartFailed(
@@ -67,7 +83,7 @@ impl Dataplane for ClashRsSidecar {
             ));
         }
 
-        let listen = socks_addr(&chain.inbound)?;
+        let listen = control_socks_addr(&chain.inbound)?;
         let yaml = render_clash_rs_config(chain)
             .map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
 
@@ -86,7 +102,19 @@ impl Dataplane for ClashRsSidecar {
         }
 
         let log_path = workdir.join("clash-rs.log");
-        let mut cmd = Command::new(&self.bin);
+        let exe = if tun_mode {
+            match arrange_tun_binaries(&self.bin, self.wintun_dll.as_deref().unwrap(), &workdir) {
+                Ok(exe) => exe,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&workdir);
+                    return Err(e);
+                }
+            }
+        } else {
+            self.bin.clone()
+        };
+
+        let mut cmd = Command::new(&exe);
         cmd.arg("-d")
             .arg(&workdir)
             .arg("-c")
@@ -115,7 +143,12 @@ impl Dataplane for ClashRsSidecar {
             }
         };
 
-        if let Err(e) = wait_until_ready(listen, &mut child) {
+        let ready = if tun_mode {
+            TUN_READY_TIMEOUT
+        } else {
+            READY_TIMEOUT
+        };
+        if let Err(e) = wait_until_ready(listen, &mut child, ready) {
             terminate(child);
             let _ = fs::remove_dir_all(&workdir);
             return Err(e);
@@ -168,14 +201,6 @@ impl Drop for ClashRsSidecar {
 /// The directory must already exist. Callers must delete the file when the
 /// session ends. The YAML contains secrets and must not be logged.
 pub fn write_clash_rs_profile(chain: &ChainConfig, dir: &Path) -> Result<PathBuf, DataplaneError> {
-    match &chain.inbound {
-        Inbound::Tun => {
-            return Err(DataplaneError::StartFailed(
-                "tun inbound is not supported".into(),
-            ));
-        }
-        Inbound::Socks { .. } => {}
-    }
     if !chain.landing.enabled_for_connect() {
         return Err(DataplaneError::StartFailed(
             "landing is parsed only and not enabled for connect".into(),
@@ -188,15 +213,40 @@ pub fn write_clash_rs_profile(chain: &ChainConfig, dir: &Path) -> Result<PathBuf
     Ok(path)
 }
 
-fn socks_addr(inbound: &Inbound) -> Result<SocketAddr, DataplaneError> {
-    match inbound {
-        Inbound::Tun => Err(DataplaneError::StartFailed(
-            "tun inbound is not supported".into(),
-        )),
-        Inbound::Socks { listen } => listen
-            .parse::<SocketAddr>()
-            .map_err(|_| DataplaneError::StartFailed("invalid socks listen address".into())),
-    }
+fn control_socks_addr(inbound: &Inbound) -> Result<SocketAddr, DataplaneError> {
+    let listen = match inbound {
+        Inbound::Tun { control_socks } => control_socks,
+        Inbound::Socks { listen } => listen,
+    };
+    listen
+        .parse::<SocketAddr>()
+        .map_err(|_| DataplaneError::StartFailed("invalid socks listen address".into()))
+}
+
+fn arrange_tun_binaries(
+    clash_bin: &Path,
+    wintun_dll: &Path,
+    workdir: &Path,
+) -> Result<PathBuf, DataplaneError> {
+    let exe_name = if cfg!(windows) {
+        "clash-rs.exe"
+    } else {
+        "clash-rs"
+    };
+    let dest_exe = workdir.join(exe_name);
+    fs::copy(clash_bin, &dest_exe).map_err(|e| {
+        DataplaneError::StartFailed(format!(
+            "failed to copy clash-rs into the session directory: {e}"
+        ))
+    })?;
+    let dest_dll = workdir.join("wintun.dll");
+    fs::copy(wintun_dll, &dest_dll).map_err(|e| {
+        DataplaneError::StartFailed(format!(
+            "failed to copy wintun.dll into the session directory: {e}"
+        ))
+    })?;
+    tighten_acl(&dest_dll)?;
+    Ok(dest_exe)
 }
 
 fn fresh_smoke_dir() -> Result<PathBuf, DataplaneError> {
@@ -265,8 +315,12 @@ fn tighten_acl(path: &Path) -> Result<(), DataplaneError> {
     Ok(())
 }
 
-fn wait_until_ready(addr: SocketAddr, child: &mut Child) -> Result<(), DataplaneError> {
-    let deadline = Instant::now() + READY_TIMEOUT;
+fn wait_until_ready(
+    addr: SocketAddr,
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<(), DataplaneError> {
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -322,16 +376,18 @@ mod tests {
     }
 
     #[test]
-    fn start_rejects_tun_without_spawning() {
+    fn start_rejects_tun_without_spawning_when_preconditions_fail() {
         let mut dp = ClashRsSidecar::new("clash-rs-not-a-real-binary");
         let err = dp
-            .start(&ss_chain(Inbound::Tun))
-            .expect_err("tun must fail");
+            .start(&ss_chain(Inbound::tun_default()))
+            .expect_err("tun must fail closed");
+        let msg = err.to_string();
         assert!(
-            matches!(err, DataplaneError::StartFailed(ref msg) if msg.contains("tun")),
+            msg.contains("Windows") || msg.contains("wintun"),
             "unexpected error: {err}"
         );
         assert_eq!(dp.status(), DataplaneStatus::Stopped);
+        assert!(!PathBuf::from("clash-rs-not-a-real-binary").is_file());
     }
 
     #[test]
@@ -376,10 +432,15 @@ mod tests {
     }
 
     #[test]
-    fn write_profile_rejects_tun_and_hy2() {
+    fn write_profile_accepts_tun_and_rejects_hy2() {
         let dir = tempfile_dir();
-        let tun_err = write_clash_rs_profile(&ss_chain(Inbound::Tun), &dir).unwrap_err();
-        assert!(matches!(tun_err, DataplaneError::StartFailed(ref msg) if msg.contains("tun")));
+        let tun_path = write_clash_rs_profile(&ss_chain(Inbound::tun_default()), &dir).unwrap();
+        let tun_text = fs::read_to_string(&tun_path).unwrap();
+        assert!(tun_text.contains("route-all: true"));
+        assert!(tun_text.contains("dns-hijack: true"));
+        assert!(tun_text.contains("NETWORK,UDP,REJECT"));
+        assert_allowed_addresses(&tun_text);
+        let _ = fs::remove_file(&tun_path);
 
         let landing = parse_path(&fixtures().join("exit/hysteria2.yaml"))
             .unwrap()
@@ -541,8 +602,13 @@ mod tests {
         let Some(n) = nums else {
             return false;
         };
-        // Loopback or documentation range 203.0.113.0/24 (RFC 5737).
+        // Loopback, documentation range 203.0.113.0/24 (RFC 5737),
+        // TUN/benchmark 198.18.0.0/15, and well-known public DNS anycast
+        // used only as nameserver addresses in TUN profiles.
         n[0] == 127 && n[1] == 0 && n[2] == 0 && n[3] == 1
             || n[0] == 203 && n[1] == 0 && n[2] == 113
+            || n[0] == 198 && (n[1] == 18 || n[1] == 19)
+            || n == [1, 1, 1, 1]
+            || n == [8, 8, 8, 8]
     }
 }

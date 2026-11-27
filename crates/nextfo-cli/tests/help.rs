@@ -218,3 +218,48 @@ fn smoke_unknown_front_id_does_not_start() {
     assert!(stderr.contains("no usable"), "stderr was: {stderr}");
     assert!(!stderr.contains("example-password-not-real"));
 }
+
+#[test]
+fn help_mentions_connect_tun() {
+    let output = bin().arg("--help").output().expect("help");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("connect"), "help was: {stdout}");
+    assert!(
+        stdout.contains("--tun") || stdout.contains("tun"),
+        "help was: {stdout}"
+    );
+    assert!(stdout.contains("wintun"), "help was: {stdout}");
+}
+
+#[test]
+fn connect_without_tun_is_usage_error() {
+    let output = bin()
+        .arg("connect")
+        .arg("--exit-file")
+        .arg(fixtures().join("exit/ss-aead-no-checkurl.yaml"))
+        .output()
+        .expect("connect without tun");
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn connect_hy2_exits_nonzero_without_secrets() {
+    let file = fixtures().join("exit/hysteria2.yaml");
+    let output = bin()
+        .arg("connect")
+        .arg("--exit-file")
+        .arg(&file)
+        .arg("--tun")
+        .output()
+        .expect("run connect with hy2 fixture");
+    assert_eq!(output.status.code(), Some(1), "hy2 must be a non-zero exit");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("仅解析，不作为连接验收"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        !stderr.to_lowercase().contains("password"),
+        "stderr leaked a password field: {stderr}"
+    );
+}
