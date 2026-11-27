@@ -2,8 +2,8 @@
 //!
 //! `smoke` starts a local SOCKS5 session through a landing file using the
 //! clash-rs sidecar. An optional subscription file selects a usable front hop
-//! (plugin-free Shadowsocks AEAD/TCP, complete VLESS, or Hysteria2). This
-//! command does not drive the protection state machine or the IPC service.
+//! (plugin-free Shadowsocks AEAD/TCP, complete VLESS, Hysteria2, or AnyTLS).
+//! This command does not drive the protection state machine or the IPC service.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -285,6 +285,7 @@ fn kind_type_name(kind: &ProxyKind) -> &'static str {
         ProxyKind::Vless { .. } => "vless",
         ProxyKind::Trojan { .. } => "trojan",
         ProxyKind::Hysteria2 { .. } => "hysteria2",
+        ProxyKind::Anytls { .. } => "anytls",
     }
 }
 
@@ -412,8 +413,8 @@ Options:
 Commands:
   smoke            Start a local SOCKS5 session through a landing file
                    (clash-rs sidecar), optionally via a front hop
-                   (plugin-free SS AEAD/TCP, complete VLESS, or
-                   Hysteria2). --list-fronts prints usable fronts
+                   (plugin-free SS AEAD/TCP, complete VLESS,
+                   Hysteria2, or AnyTLS). --list-fronts prints usable fronts
                    (id / name / protocol) and a skipped summary (type +
                    reason), with no secrets. A requested front is never
                    downgraded to single-hop or direct. Stays in the
@@ -580,6 +581,33 @@ mod tests {
     }
 
     #[test]
+    fn classify_fronts_keeps_complete_anytls_and_skips_incomplete() {
+        let parsed = parse_path(&fixtures().join("sub/clash-anytls-fronts.yaml")).unwrap();
+        let (usable, skipped) = classify_fronts(&parsed);
+        let labels: Vec<String> = usable.iter().map(|n| front_protocol(&n.kind)).collect();
+        assert_eq!(
+            labels.iter().filter(|s| *s == "anytls").count(),
+            4,
+            "{labels:?}"
+        );
+        assert_eq!(usable.len(), 4);
+        assert!(skipped
+            .iter()
+            .any(|s| s.reason.contains("missing password")));
+        assert!(skipped.iter().any(|s| s.reason.contains("missing server")));
+        assert!(skipped
+            .iter()
+            .any(|s| s.reason.contains("missing or invalid port")));
+        assert!(skipped.iter().any(|s| s.reason.contains("mTLS")));
+        assert!(skipped.iter().any(|s| s.reason.contains("missing name")));
+        for item in &skipped {
+            assert!(!item.reason.contains("example-password"));
+            assert!(!item.reason.contains("example-client"));
+        }
+        assert_eq!(front_protocol(&usable[0].kind), "anytls");
+    }
+
+    #[test]
     fn chain_yaml_has_connect_via_only_with_front() {
         let landing =
             nextfo_exitfile::parse_path(&fixtures().join("exit/vless-reality-vision.yaml"))
@@ -607,6 +635,36 @@ mod tests {
         assert!(chained.contains("connect-via: nextfo-front"));
         assert!(chained.contains("type: ss"));
         assert!(!chained.contains("dialer-proxy"));
+        assert!(!chained.contains("154.64.228.17"));
+    }
+
+    #[test]
+    fn anytls_chain_yaml_uses_connect_via_on_landing_only() {
+        let landing =
+            nextfo_exitfile::parse_path(&fixtures().join("exit/ss-aead-no-checkurl.yaml"))
+                .unwrap()
+                .landing;
+        let parsed = parse_path(&fixtures().join("sub/clash-anytls-fronts.yaml")).unwrap();
+        let (usable, _) = classify_fronts(&parsed);
+        let front = usable
+            .iter()
+            .find(|n| n.name == "anytls-plain")
+            .unwrap()
+            .clone();
+        let chained = render_clash_rs_config(&ChainConfig {
+            landing,
+            front: Some(front),
+            inbound: Inbound::Socks {
+                listen: "127.0.0.1:17890".into(),
+            },
+        })
+        .unwrap();
+        assert!(chained.contains("type: anytls"));
+        assert!(chained.contains("connect-via: nextfo-front"));
+        assert!(!chained.contains("dialer-proxy"));
+        assert!(!chained.contains("client-fingerprint"));
+        assert!(!chained.contains("fingerprint"));
+        assert!(!chained.contains("idle-session"));
         assert!(!chained.contains("154.64.228.17"));
     }
 

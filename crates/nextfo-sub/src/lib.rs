@@ -2,14 +2,17 @@
 //!
 //! This crate parses Clash YAML `proxies:` lists and share-link text
 //! (`ss://`, `vmess://`, `vless://`, `trojan://`, `hysteria2://`, `hy2://`).
-//! Rules, rule providers, and proxy groups are ignored. Parsed nodes are
-//! front-hop candidates only; they are never treated as landings.
+//! Clash YAML `type: anytls` is also accepted as a front hop. Rules, rule
+//! providers, and proxy groups are ignored. Parsed nodes are front-hop
+//! candidates only; they are never treated as landings.
 //!
 //! Shadowsocks entries that set `plugin`, `plugin-opts`, or a non-TCP `network`
 //! are skipped the same way (those fields are read only to filter, not stored).
-//! Unsupported types such as `wireguard` or `ssh` are recorded in
-//! [`ParseResult::skipped`] with a reason. They are not offered as manual
-//! nodes and are not dropped silently.
+//! AnyTLS entries missing a required field (`name`, `server`, `port`,
+//! `password`) or carrying mTLS (`tls-cert` / `tls-key`) are recorded in
+//! [`ParseResult::skipped`] with a reason. Unsupported types such as
+//! `wireguard` or `ssh` are recorded the same way. They are not offered as
+//! manual nodes and are not dropped silently.
 
 mod base64;
 mod sha256;
@@ -269,6 +272,14 @@ struct ClashProxy {
     hop_interval: Option<serde_yaml::Value>,
     up: Option<serde_yaml::Value>,
     down: Option<serde_yaml::Value>,
+    udp: Option<serde_yaml::Value>,
+    alpn: Option<serde_yaml::Value>,
+    /// Read only to skip AnyTLS mTLS fronts. Not stored on [`ProxyKind`].
+    #[serde(rename = "tls-cert")]
+    tls_cert: Option<serde_yaml::Value>,
+    /// Read only to skip AnyTLS mTLS fronts. Not stored on [`ProxyKind`].
+    #[serde(rename = "tls-key")]
+    tls_key: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -324,6 +335,10 @@ fn ingest_clash_entry(entry: ClashProxy, result: &mut ParseResult) {
             Err(reason) => skip(result, entry.name, type_name, reason),
         },
         "hysteria2" | "hy2" => match clash_hysteria2(&entry, name) {
+            Ok(node) => result.nodes.push(node),
+            Err(reason) => skip(result, entry.name, type_name, reason),
+        },
+        "anytls" => match clash_anytls(&entry, name) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => skip(result, entry.name, type_name, reason),
         },
@@ -517,6 +532,87 @@ fn clash_hysteria2(entry: &ClashProxy, name: String) -> Result<ProxyNode, String
             down: yaml_scalar_string(&entry.down),
         },
     ))
+}
+
+fn clash_anytls(entry: &ClashProxy, _name: String) -> Result<ProxyNode, String> {
+    let name = entry
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing name".to_string())?
+        .to_string();
+    if yaml_present(&entry.tls_cert) || yaml_present(&entry.tls_key) {
+        return Err("anytls mTLS (tls-cert/tls-key) is not supported in this stage".into());
+    }
+    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
+    let password = required_opt(&entry.password, "password")?;
+    Ok(proxy_node(
+        name,
+        server,
+        port,
+        ProxyKind::Anytls {
+            password: Secret::new(password),
+            sni: first_nonempty(&[
+                entry.sni.as_deref(),
+                entry.server_name.as_deref(),
+                entry.servername.as_deref(),
+            ]),
+            skip_cert_verify: yaml_bool(&entry.skip_cert_verify),
+            alpn: yaml_string_list(&entry.alpn)?,
+            udp: yaml_bool(&entry.udp),
+        },
+    ))
+}
+
+fn yaml_present(value: &Option<serde_yaml::Value>) -> bool {
+    match value {
+        None | Some(serde_yaml::Value::Null) => false,
+        Some(serde_yaml::Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn yaml_string_list(value: &Option<serde_yaml::Value>) -> Result<Option<Vec<String>>, String> {
+    match value {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::String(s)) => {
+            let items: Vec<String> = s
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if items.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(items))
+            }
+        }
+        Some(serde_yaml::Value::Sequence(seq)) => {
+            let mut items = Vec::new();
+            for item in seq {
+                match item {
+                    serde_yaml::Value::String(s) => {
+                        let s = s.trim();
+                        if !s.is_empty() {
+                            items.push(s.to_string());
+                        }
+                    }
+                    serde_yaml::Value::Number(n) => items.push(n.to_string()),
+                    serde_yaml::Value::Null => {}
+                    _ => return Err("invalid alpn".into()),
+                }
+            }
+            if items.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(items))
+            }
+        }
+        Some(_) => Err("invalid alpn".into()),
+    }
 }
 
 fn first_nonempty(values: &[Option<&str>]) -> Option<String> {
@@ -1262,6 +1358,30 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
                 canon.push_str(down);
             }
         }
+        ProxyKind::Anytls {
+            sni,
+            skip_cert_verify,
+            alpn,
+            udp,
+            ..
+        } => {
+            if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                canon.push_str("\nsni=");
+                canon.push_str(&sni.to_ascii_lowercase());
+            }
+            if let Some(flag) = skip_cert_verify {
+                canon.push_str("\nskip_cert_verify=");
+                canon.push_str(if *flag { "true" } else { "false" });
+            }
+            if let Some(alpn) = alpn.as_ref().filter(|v| !v.is_empty()) {
+                canon.push_str("\nalpn=");
+                canon.push_str(&alpn.join(","));
+            }
+            if let Some(flag) = udp {
+                canon.push_str("\nudp=");
+                canon.push_str(if *flag { "true" } else { "false" });
+            }
+        }
     }
 }
 
@@ -1274,7 +1394,9 @@ fn identity_fields(kind: &ProxyKind) -> (Option<String>, Option<String>, Option<
             (None, Some(uuid.expose().to_string()), None)
         }
         ProxyKind::Trojan { password } => (None, None, Some(password.expose())),
-        ProxyKind::Hysteria2 { password, .. } => (None, None, Some(password.expose())),
+        ProxyKind::Hysteria2 { password, .. } | ProxyKind::Anytls { password, .. } => {
+            (None, None, Some(password.expose()))
+        }
     }
 }
 
@@ -1625,5 +1747,154 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tcp.nodes[0].id, renamed.nodes[0].id);
+    }
+
+    #[test]
+    fn clash_parses_anytls_fronts_and_skips_incomplete() {
+        let parsed = parse_path(&fixture("clash-anytls-fronts.yaml")).unwrap();
+        let names: Vec<&str> = parsed.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "anytls-plain",
+                "anytls-full",
+                "anytls-alpn-string",
+                "anytls-ignored-fields",
+            ]
+        );
+        let plain = parsed
+            .nodes
+            .iter()
+            .find(|n| n.name == "anytls-plain")
+            .unwrap();
+        match &plain.kind {
+            ProxyKind::Anytls {
+                password,
+                sni,
+                skip_cert_verify,
+                alpn,
+                udp,
+            } => {
+                assert_eq!(password.expose(), "example-password-not-real");
+                assert_eq!(sni.as_deref(), Some("example.com"));
+                assert!(skip_cert_verify.is_none());
+                assert!(alpn.is_none());
+                assert!(udp.is_none());
+            }
+            other => panic!("expected anytls, got {other:?}"),
+        }
+        let full = parsed
+            .nodes
+            .iter()
+            .find(|n| n.name == "anytls-full")
+            .unwrap();
+        match &full.kind {
+            ProxyKind::Anytls {
+                skip_cert_verify,
+                alpn,
+                udp,
+                sni,
+                ..
+            } => {
+                assert_eq!(sni.as_deref(), Some("example.com"));
+                assert_eq!(*skip_cert_verify, Some(true));
+                assert_eq!(
+                    alpn.as_deref(),
+                    Some(["h2".to_string(), "http/1.1".to_string()].as_slice())
+                );
+                assert_eq!(*udp, Some(true));
+            }
+            other => panic!("expected anytls, got {other:?}"),
+        }
+        let alpn_s = parsed
+            .nodes
+            .iter()
+            .find(|n| n.name == "anytls-alpn-string")
+            .unwrap();
+        match &alpn_s.kind {
+            ProxyKind::Anytls { alpn, .. } => {
+                assert_eq!(alpn.as_deref(), Some(["h2".to_string()].as_slice()));
+            }
+            other => panic!("expected anytls, got {other:?}"),
+        }
+        assert_eq!(alpn_s.server, "2001:db8::50");
+
+        let reasons: Vec<_> = parsed
+            .skipped
+            .iter()
+            .map(|s| (s.name.as_deref(), s.type_name.as_str(), s.reason.as_str()))
+            .collect();
+        assert!(
+            reasons.iter().any(|(n, t, r)| {
+                *n == Some("anytls-missing-password")
+                    && *t == "anytls"
+                    && r.contains("missing password")
+            }),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(
+                |(n, _, r)| *n == Some("anytls-missing-server") && r.contains("missing server")
+            ),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|(n, _, r)| {
+                *n == Some("anytls-missing-port") && r.contains("missing or invalid port")
+            }),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|(n, _, r)| {
+                *n == Some("anytls-mtls")
+                    && r.contains("mTLS")
+                    && r.contains("tls-cert")
+                    && r.contains("tls-key")
+            }),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|(n, _, r)| n.is_none() && r.contains("missing name")),
+            "{reasons:?}"
+        );
+        for item in &parsed.skipped {
+            assert!(!item.reason.contains("example-password"));
+            assert!(!item.reason.to_lowercase().contains("begin "));
+            assert!(!item.reason.contains("example-client"));
+        }
+        for node in &parsed.nodes {
+            let dbg = format!("{node:?}");
+            assert!(!dbg.contains("example-password-not-real"));
+        }
+
+        let renamed = parse_clash_yaml(
+            r#"
+proxies:
+  - name: "renamed"
+    type: anytls
+    server: 203.0.113.50
+    port: 443
+    password: "example-password-not-real"
+    sni: example.com
+"#,
+        )
+        .unwrap();
+        assert_eq!(plain.id, renamed.nodes[0].id);
+
+        let different_sni = parse_clash_yaml(
+            r#"
+proxies:
+  - name: "anytls-plain"
+    type: anytls
+    server: 203.0.113.50
+    port: 443
+    password: "example-password-not-real"
+    sni: other.example.com
+"#,
+        )
+        .unwrap();
+        assert_ne!(plain.id, different_sni.nodes[0].id);
     }
 }

@@ -1,0 +1,60 @@
+# Documentation-range addresses only (RFC 5737 / RFC 3849 / example.com).
+proxies:
+  - name: "anytls-plain"
+    type: anytls
+    server: 203.0.113.50
+    port: 443
+    password: "example-password-not-real"
+    sni: example.com
+  - name: "anytls-full"
+    type: anytls
+    server: 203.0.113.51
+    port: 443
+    password: "example-password-not-real"
+    sni: example.com
+    skip-cert-verify: true
+    udp: true
+    alpn:
+      - h2
+      - http/1.1
+  - name: "anytls-alpn-string"
+    type: anytls
+    server: 2001:db8::50
+    port: 443
+    password: "example-password-not-real"
+    alpn: h2
+  - name: "anytls-ignored-fields"
+    type: anytls
+    server: 203.0.113.56
+    port: 443
+    password: "example-password-not-real"
+    sni: example.com
+    fingerprint: chrome
+    client-fingerprint: chrome
+    idle-session-check-interval: 30
+    idle-session-timeout: 300
+    min-idle-session: 2
+  - name: "anytls-missing-password"
+    type: anytls
+    server: 203.0.113.52
+    port: 443
+    sni: example.com
+  - name: "anytls-missing-server"
+    type: anytls
+    port: 443
+    password: "example-password-not-real"
+  - name: "anytls-missing-port"
+    type: anytls
+    server: 203.0.113.53
+    password: "example-password-not-real"
+  - name: "anytls-mtls"
+    type: anytls
+    server: 203.0.113.54
+    port: 443
+    password: "example-password-not-real"
+    tls-cert: "example-client-cert-not-real"
+    tls-key: "example-client-key-not-real"
+  - type: anytls
+    server: 203.0.113.55
+    port: 443
+    password: "example-password-not-real"

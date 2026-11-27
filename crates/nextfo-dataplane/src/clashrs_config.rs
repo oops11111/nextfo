@@ -10,6 +10,10 @@
 //! - VLESS REALITY uses `tls: true`, `server-name`, `network: tcp`, `flow`,
 //!   and `reality-opts: { public-key, short-id }`;
 //! - Shadowsocks uses `type: ss`, `cipher`, and `password`.
+//! - AnyTLS uses `type: anytls` with `password` and optional `sni`,
+//!   `skip-cert-verify`, `alpn`, and `udp`. Fields that clash-rs parses but
+//!   does not apply (`fingerprint`, `client-fingerprint`, idle-session-*)
+//!   are never written.
 //!
 //! The generated profile is exactly one chain plus a single `MATCH` rule. It
 //! has no rule sets, no proxy groups, no DNS hijack, no TUN, and no external
@@ -186,9 +190,9 @@ fn landing_proxy(
 }
 
 fn front_proxy(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError> {
-    // Usable fronts: plugin-free SS AEAD/TCP, complete VLESS combinations, and
-    // Hysteria2. connect-via is written only on the Reality landing, never here.
-    // client-fingerprint and dialer-proxy are never written.
+    // Usable fronts: plugin-free SS AEAD/TCP, complete VLESS combinations,
+    // Hysteria2, and AnyTLS. connect-via is written only on the landing,
+    // never here. client-fingerprint and dialer-proxy are never written.
     match &front.kind {
         ProxyKind::Shadowsocks { method, password } => {
             let cipher = method.trim().to_ascii_lowercase();
@@ -207,6 +211,7 @@ fn front_proxy(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError
         }
         ProxyKind::Vless { .. } => front_vless(front),
         ProxyKind::Hysteria2 { .. } => front_hysteria2(front),
+        ProxyKind::Anytls { .. } => front_anytls(front),
         ProxyKind::Vmess { .. } => Err(ConfigGenError::UnsupportedFront("vmess")),
         ProxyKind::Trojan { .. } => Err(ConfigGenError::UnsupportedFront("trojan")),
     }
@@ -348,6 +353,49 @@ fn front_hysteria2(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenE
     }
     if let Some(down) = down.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         insert_numeric_or_string(&mut m, "down", down);
+    }
+    Ok(m)
+}
+
+fn front_anytls(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError> {
+    let ProxyKind::Anytls {
+        password,
+        sni,
+        skip_cert_verify,
+        alpn,
+        udp,
+    } = &front.kind
+    else {
+        unreachable!("front_anytls requires ProxyKind::Anytls");
+    };
+    if front.kind.front_protocol_or_skip().is_err() {
+        return Err(ConfigGenError::UnsupportedFront("anytls"));
+    }
+    let mut m = Mapping::new();
+    insert(&mut m, "name", s(FRONT_PROXY_NAME));
+    insert(&mut m, "type", s("anytls"));
+    insert(&mut m, "server", s(&front.server));
+    insert(&mut m, "port", Value::from(front.port));
+    insert(&mut m, "password", s(password.expose()));
+    if let Some(sni) = sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        insert(&mut m, "sni", s(sni));
+    }
+    if let Some(skip) = skip_cert_verify {
+        insert(&mut m, "skip-cert-verify", Value::Bool(*skip));
+    }
+    if let Some(alpn) = alpn.as_ref().filter(|v| !v.is_empty()) {
+        insert(
+            &mut m,
+            "alpn",
+            Value::Sequence(alpn.iter().map(|v| s(v)).collect()),
+        );
+    }
+    if let Some(udp) = udp {
+        insert(&mut m, "udp", Value::Bool(*udp));
     }
     Ok(m)
 }
@@ -701,6 +749,86 @@ mod tests {
         assert!(front.get("skip-cert-verify").is_none());
         assert!(front.get("connect-via").is_none());
         assert_eq!(get(front, "server").as_str(), Some("203.0.113.40"));
+    }
+
+    fn anytls_front(name: &str) -> ProxyNode {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sub/clash-anytls-fronts.yaml");
+        let parsed = nextfo_sub::parse_path(&path).unwrap();
+        parsed
+            .nodes
+            .into_iter()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("missing fixture front {name}"))
+    }
+
+    #[test]
+    fn two_hop_anytls_front_then_reality_landing() {
+        let text = render_clash_rs_config(&chain(
+            exit_fixture("vless-reality-vision.yaml"),
+            Some(anytls_front("anytls-plain")),
+        ))
+        .unwrap();
+        assert_chain_connect_via_on_landing_only(&text, "anytls");
+        let doc = parse(&text);
+        let front = &proxies(&doc)[0];
+        assert_eq!(get(front, "sni").as_str(), Some("example.com"));
+        assert!(front.get("skip-cert-verify").is_none());
+        assert!(front.get("alpn").is_none());
+        assert!(front.get("udp").is_none());
+        assert!(front.get("connect-via").is_none());
+        assert_eq!(get(front, "server").as_str(), Some("203.0.113.50"));
+        assert!(!text.contains("fingerprint"));
+        assert!(!text.contains("idle-session"));
+        assert_eq!(CLASH_RS_TAG, "v0.10.12");
+    }
+
+    #[test]
+    fn two_hop_anytls_front_then_ss_landing() {
+        let text = render_clash_rs_config(&chain(
+            exit_fixture("ss-aead-no-checkurl.yaml"),
+            Some(anytls_front("anytls-full")),
+        ))
+        .unwrap();
+        assert!(!text.contains("client-fingerprint"));
+        assert!(!text.contains("dialer-proxy"));
+        assert!(!text.contains("fingerprint"));
+        assert!(!text.contains("idle-session"));
+        let doc = parse(&text);
+        assert_common(&doc);
+        let list = proxies(&doc);
+        assert_eq!(list.len(), 2);
+        let front = &list[0];
+        assert_eq!(get(front, "name").as_str(), Some("nextfo-front"));
+        assert_eq!(get(front, "type").as_str(), Some("anytls"));
+        assert_eq!(get(front, "skip-cert-verify").as_bool(), Some(true));
+        assert_eq!(get(front, "udp").as_bool(), Some(true));
+        let alpn = get(front, "alpn").as_sequence().unwrap();
+        assert_eq!(
+            alpn.iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>(),
+            ["h2", "http/1.1"]
+        );
+        assert!(front.get("connect-via").is_none());
+        let landing = &list[1];
+        assert_eq!(get(landing, "type").as_str(), Some("ss"));
+        assert_eq!(get(landing, "connect-via").as_str(), Some("nextfo-front"));
+        assert_eq!(get(landing, "cipher").as_str(), Some("aes-256-gcm"));
+    }
+
+    #[test]
+    fn anytls_ignored_source_fields_are_not_emitted() {
+        let text = render_clash_rs_config(&chain(
+            exit_fixture("vless-reality-vision.yaml"),
+            Some(anytls_front("anytls-ignored-fields")),
+        ))
+        .unwrap();
+        assert_chain_connect_via_on_landing_only(&text, "anytls");
+        assert!(!text.contains("fingerprint"));
+        assert!(!text.contains("idle-session-check-interval"));
+        assert!(!text.contains("idle-session-timeout"));
+        assert!(!text.contains("min-idle-session"));
+        assert!(!text.contains("tls-cert"));
+        assert!(!text.contains("tls-key"));
     }
 
     #[test]
