@@ -61,9 +61,9 @@ curl.exe -sS --max-time 25 --socks5-hostname 127.0.0.1:17890 "<check_url>"
 
 可选：保持单跳运行，每隔几分钟 curl 一次，累计约 1 小时（可与两跳测试分担，但至少有一种成功路径跑满）。
 
-## 7.2 两跳（PR-c）
+## 7.2 两跳（PR-d）
 
-前置只使用**无插件 SS AEAD/TCP**。`--list-fronts` 会打印可用前置的 `id` / `name` / 协议，以及 `skipped` 摘要（类型 + 原因，无密钥）。带 `plugin` / `plugin-opts` 或非 TCP `network` 的 SS、以及传输字段不完整的 VLESS/VMess/Trojan，只用于跳过，不会拿去拨号。链式字段是 clash-rs v0.10.12 的 `connect-via`（落地节点指向 `nextfo-front`）。失败时 CLI **不会**降级成单跳、直连或只走机场。
+可用前置包括：**无插件 SS AEAD/TCP**、传输字段完整的 **VLESS**（`tcp+tls` / `tcp+reality` / `ws+tls` / `grpc+tls`）、以及 **Hysteria2**。`--list-fronts` 会打印可用前置的 `id` / `name` / 协议变体，以及 `skipped` 摘要（类型 + 原因，无密钥）。VMess、Trojan、带 `plugin` / `plugin-opts` 或非 TCP `network` 的 SS、以及传输字段不完整或未支持的 VLESS / 非法 HY2 obfs，只用于跳过，不会拿去拨号。链式字段是 clash-rs v0.10.12 的 `connect-via`（写在 Reality 落地上，指向 `nextfo-front`；不要写在 HY2 前置上）。失败时 CLI **不会**降级成单跳、直连或只走机场。
 
 若列表里没有可用前置，输出会写「链式未测，等待协调方」，不要把它当成内核止损。
 
@@ -75,14 +75,15 @@ curl.exe -sS --max-time 25 --socks5-hostname 127.0.0.1:17890 "<check_url>"
 
 （上面 PowerShell 示例里的路径与简报第 7 节一致。也可加 `--clash-bin`，列出前置时不需要它。）
 
-挑选一个无插件 SS 节点，记住其 `NodeId`。终端 A（也可改用 `--front-name <唯一名称>`）：
+每种可用前置协议至少测一条（同一变体有多条时取列表中第一条）：有 HY2 就测 HY2 → Reality；有完整 VLESS 就测 VLESS → Reality；若还有无插件 SS，也测一条。记住其 `NodeId`。终端 A（也可改用 `--front-name <唯一名称>`）：
 
 ```text
 & $NF smoke --exit-file $env:USERPROFILE\.nextfo\smoke\exit-vless.yaml --sub-file $env:USERPROFILE\.nextfo\smoke\subscription.yaml --front-id <id> --listen 127.0.0.1:17890 --clash-bin <path-to-clash-rs.exe>
 ```
 
-终端 B 重复 7.1 的 curl。期望仍是 **`154.64.228.17`**，不是前置机场的出口 IP。若得到的是其它 IP，视为链式失败（可能走成了只经机场），**不要**把它写成成功。若 Reality 链式失败，再用 `exit-ss.yaml` 测「SS 前置 → SS 落地」；若没有该备用落地文件，如实记录，不要改配置蒙混。
+终端 B 重复 7.1 的 curl。期望仍是 **`154.64.228.17`**，不是前置机场的出口 IP。若得到的是其它 IP，视为链式失败（可能走成了只经机场），**不要**把它写成成功。落地仍是 Reality / `exit-vless.yaml`；没有 `exit-ss.yaml` 时如实记录，不要改配置蒙混，也不要把 HY2 当落地。
 
 ## 7.3 写入报告时
 
 只写：日期（Australia/Perth）、clash-rs tag、集成方式（sidecar）、题目、通过或失败、出口是否为 `154.64.228.17`、大约耗时与稳定性。不要贴落地文件、订阅、完整配置或未打码 URL。
+

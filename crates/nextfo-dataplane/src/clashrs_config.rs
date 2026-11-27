@@ -186,29 +186,178 @@ fn landing_proxy(
 }
 
 fn front_proxy(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError> {
-    // Only plugin-less Shadowsocks AEAD/TCP fronts are supported in M2. Other
-    // front kinds lack transport fields in the current model, so dialing them
-    // would produce misleading chain failures.
-    let (method, password) = match &front.kind {
-        ProxyKind::Shadowsocks { method, password } => (method, password),
-        ProxyKind::Vmess { .. } => return Err(ConfigGenError::UnsupportedFront("vmess")),
-        ProxyKind::Vless { .. } => return Err(ConfigGenError::UnsupportedFront("vless")),
-        ProxyKind::Trojan { .. } => return Err(ConfigGenError::UnsupportedFront("trojan")),
-        ProxyKind::Hysteria2 { .. } => return Err(ConfigGenError::UnsupportedFront("hysteria2")),
+    // Usable fronts: plugin-free SS AEAD/TCP, complete VLESS combinations, and
+    // Hysteria2. connect-via is written only on the Reality landing, never here.
+    // client-fingerprint and dialer-proxy are never written.
+    match &front.kind {
+        ProxyKind::Shadowsocks { method, password } => {
+            let cipher = method.trim().to_ascii_lowercase();
+            if !FRONT_SS_CIPHERS.contains(&cipher.as_str()) {
+                return Err(ConfigGenError::UnsupportedFrontCipher);
+            }
+            let mut m = Mapping::new();
+            insert(&mut m, "name", s(FRONT_PROXY_NAME));
+            insert(&mut m, "type", s("ss"));
+            insert(&mut m, "server", s(&front.server));
+            insert(&mut m, "port", Value::from(front.port));
+            insert(&mut m, "cipher", s(&cipher));
+            insert(&mut m, "password", s(password.expose()));
+            insert(&mut m, "udp", Value::Bool(false));
+            Ok(m)
+        }
+        ProxyKind::Vless { .. } => front_vless(front),
+        ProxyKind::Hysteria2 { .. } => front_hysteria2(front),
+        ProxyKind::Vmess { .. } => Err(ConfigGenError::UnsupportedFront("vmess")),
+        ProxyKind::Trojan { .. } => Err(ConfigGenError::UnsupportedFront("trojan")),
+    }
+}
+
+fn front_vless(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError> {
+    let ProxyKind::Vless {
+        uuid,
+        network,
+        tls,
+        skip_cert_verify,
+        server_name,
+        flow,
+        reality,
+        ws,
+        grpc_service_name,
+    } = &front.kind
+    else {
+        return Err(ConfigGenError::UnsupportedFront("vless"));
     };
-    let cipher = method.trim().to_ascii_lowercase();
-    if !FRONT_SS_CIPHERS.contains(&cipher.as_str()) {
-        return Err(ConfigGenError::UnsupportedFrontCipher);
+    if front.kind.front_protocol_or_skip().is_err() {
+        return Err(ConfigGenError::UnsupportedFront("vless"));
+    }
+    let network = if network.trim().is_empty() {
+        "tcp"
+    } else {
+        network.trim()
+    };
+    let has_reality = reality
+        .as_ref()
+        .is_some_and(|r| !r.public_key.expose().trim().is_empty());
+    let tls = *tls || has_reality;
+
+    let mut m = Mapping::new();
+    insert(&mut m, "name", s(FRONT_PROXY_NAME));
+    insert(&mut m, "type", s("vless"));
+    insert(&mut m, "server", s(&front.server));
+    insert(&mut m, "port", Value::from(front.port));
+    insert(&mut m, "uuid", s(uuid.expose()));
+    insert(&mut m, "tls", Value::Bool(tls));
+    insert(&mut m, "network", s(&network.to_ascii_lowercase()));
+    insert(&mut m, "udp", Value::Bool(false));
+    if let Some(skip) = skip_cert_verify {
+        insert(&mut m, "skip-cert-verify", Value::Bool(*skip));
+    }
+    if let Some(name) = server_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        insert(&mut m, "server-name", s(name));
+    }
+    if let Some(flow) = flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        insert(&mut m, "flow", s(flow));
+    }
+    if let Some(reality) = reality {
+        let mut opts = Mapping::new();
+        insert(&mut opts, "public-key", s(reality.public_key.expose()));
+        insert(&mut opts, "short-id", s(&reality.short_id));
+        insert(&mut m, "reality-opts", Value::Mapping(opts));
+        insert(&mut m, "tls", Value::Bool(true));
+    }
+    if network.eq_ignore_ascii_case("ws") {
+        if let Some(ws) = ws {
+            let mut opts = Mapping::new();
+            insert(&mut opts, "path", s(&ws.path));
+            if !ws.headers.is_empty() {
+                let mut headers = Mapping::new();
+                for (k, v) in &ws.headers {
+                    insert(&mut headers, k, s(v));
+                }
+                insert(&mut opts, "headers", Value::Mapping(headers));
+            }
+            insert(&mut m, "ws-opts", Value::Mapping(opts));
+        }
+    }
+    if network.eq_ignore_ascii_case("grpc") {
+        if let Some(svc) = grpc_service_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut opts = Mapping::new();
+            insert(&mut opts, "grpc-service-name", s(svc));
+            insert(&mut m, "grpc-opts", Value::Mapping(opts));
+        }
+    }
+    Ok(m)
+}
+
+fn front_hysteria2(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError> {
+    let ProxyKind::Hysteria2 {
+        password,
+        sni,
+        skip_cert_verify,
+        obfs,
+        obfs_password,
+        ports,
+        hop_interval,
+        up,
+        down,
+    } = &front.kind
+    else {
+        return Err(ConfigGenError::UnsupportedFront("hysteria2"));
+    };
+    if front.kind.front_protocol_or_skip().is_err() {
+        return Err(ConfigGenError::UnsupportedFront("hysteria2"));
     }
     let mut m = Mapping::new();
     insert(&mut m, "name", s(FRONT_PROXY_NAME));
-    insert(&mut m, "type", s("ss"));
+    insert(&mut m, "type", s("hysteria2"));
     insert(&mut m, "server", s(&front.server));
     insert(&mut m, "port", Value::from(front.port));
-    insert(&mut m, "cipher", s(&cipher));
     insert(&mut m, "password", s(password.expose()));
-    insert(&mut m, "udp", Value::Bool(false));
+    if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        insert(&mut m, "sni", s(sni));
+    }
+    if let Some(skip) = skip_cert_verify {
+        insert(&mut m, "skip-cert-verify", Value::Bool(*skip));
+    }
+    if let Some(obfs) = obfs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        insert(&mut m, "obfs", s(&obfs.to_ascii_lowercase()));
+    }
+    if let Some(pw) = obfs_password {
+        insert(&mut m, "obfs-password", s(pw.expose()));
+    }
+    if let Some(ports) = ports.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        insert(&mut m, "ports", s(ports));
+    }
+    if let Some(hop) = hop_interval
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        insert_numeric_or_string(&mut m, "hop-interval", hop);
+    }
+    if let Some(up) = up.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        insert_numeric_or_string(&mut m, "up", up);
+    }
+    if let Some(down) = down.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        insert_numeric_or_string(&mut m, "down", down);
+    }
     Ok(m)
+}
+
+fn insert_numeric_or_string(map: &mut Mapping, key: &str, raw: &str) {
+    if let Ok(n) = raw.parse::<u64>() {
+        insert(map, key, Value::from(n));
+    } else {
+        insert(map, key, s(raw));
+    }
 }
 
 fn insert(map: &mut Mapping, key: &str, value: Value) {
@@ -222,7 +371,10 @@ fn s(value: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nextfo_core::{LandingConfig, LandingSupport, NodeId, ProxyNode, RealityParams, Secret};
+    use nextfo_core::{
+        LandingConfig, LandingSupport, NodeId, ProxyKind, ProxyNode, RealityParams, Secret,
+        VlessRealityFront, VlessWsOpts,
+    };
     use std::path::PathBuf;
 
     const LISTEN: &str = "127.0.0.1:17890";
@@ -350,6 +502,7 @@ mod tests {
         assert_eq!(get(landing, "type").as_str(), Some("vless"));
         assert_eq!(get(landing, "connect-via").as_str(), Some("nextfo-front"));
         assert!(!text.contains("dialer-proxy"));
+        assert!(!text.contains("client-fingerprint"));
     }
 
     #[test]
@@ -394,6 +547,162 @@ mod tests {
         );
     }
 
+    fn vless_front(
+        network: &str,
+        tls: bool,
+        reality: bool,
+        ws_path: Option<&str>,
+        grpc: Option<&str>,
+    ) -> ProxyNode {
+        use std::collections::BTreeMap;
+        ProxyNode {
+            id: NodeId::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            name: "vless-front".into(),
+            server: "203.0.113.30".into(),
+            port: 443,
+            kind: ProxyKind::Vless {
+                uuid: Secret::new("00000000-0000-4000-8000-000000000003"),
+                network: network.into(),
+                tls,
+                skip_cert_verify: None,
+                server_name: Some("example.com".into()),
+                flow: reality.then(|| "xtls-rprx-vision".into()),
+                reality: reality.then(|| VlessRealityFront {
+                    public_key: Secret::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                    short_id: "aabbccdd".into(),
+                }),
+                ws: ws_path.map(|path| VlessWsOpts {
+                    path: path.into(),
+                    headers: {
+                        let mut h = BTreeMap::new();
+                        h.insert("Host".into(), "example.com".into());
+                        h
+                    },
+                }),
+                grpc_service_name: grpc.map(ToOwned::to_owned),
+            },
+        }
+    }
+
+    fn hy2_front() -> ProxyNode {
+        ProxyNode {
+            id: NodeId::from_hex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            name: "hy2-front".into(),
+            server: "203.0.113.40".into(),
+            port: 443,
+            kind: ProxyKind::hysteria2(
+                Secret::new("example-password-not-real"),
+                Some("example.com".into()),
+            ),
+        }
+    }
+
+    fn assert_chain_connect_via_on_landing_only(text: &str, front_type: &str) {
+        assert!(!text.contains("client-fingerprint"));
+        assert!(!text.contains("dialer-proxy"));
+        let doc = parse(text);
+        assert_common(&doc);
+        let list = proxies(&doc);
+        assert_eq!(list.len(), 2);
+        let front = &list[0];
+        assert_eq!(get(front, "name").as_str(), Some("nextfo-front"));
+        assert_eq!(get(front, "type").as_str(), Some(front_type));
+        assert!(
+            front.get("connect-via").is_none(),
+            "connect-via must not be on the front"
+        );
+        let landing = &list[1];
+        assert_eq!(get(landing, "type").as_str(), Some("vless"));
+        assert_eq!(get(landing, "connect-via").as_str(), Some("nextfo-front"));
+    }
+
+    #[test]
+    fn two_hop_vless_tcp_tls_front_then_reality_landing() {
+        let text = render_clash_rs_config(&chain(
+            exit_fixture("vless-reality-vision.yaml"),
+            Some(vless_front("tcp", true, false, None, None)),
+        ))
+        .unwrap();
+        assert_chain_connect_via_on_landing_only(&text, "vless");
+        let parsed = parse(&text);
+        let front = &proxies(&parsed)[0];
+        assert_eq!(get(front, "tls").as_bool(), Some(true));
+        assert_eq!(get(front, "network").as_str(), Some("tcp"));
+        assert!(front.get("reality-opts").is_none());
+        assert_eq!(get(front, "server-name").as_str(), Some("example.com"));
+        assert_eq!(get(front, "server").as_str(), Some("203.0.113.30"));
+    }
+
+    #[test]
+    fn two_hop_vless_tcp_reality_front_then_reality_landing() {
+        let text = render_clash_rs_config(&chain(
+            exit_fixture("vless-reality-vision.yaml"),
+            Some(vless_front("tcp", false, true, None, None)),
+        ))
+        .unwrap();
+        assert_chain_connect_via_on_landing_only(&text, "vless");
+        let parsed = parse(&text);
+        let front = &proxies(&parsed)[0];
+        assert_eq!(get(front, "tls").as_bool(), Some(true));
+        assert_eq!(get(front, "network").as_str(), Some("tcp"));
+        assert_eq!(get(front, "flow").as_str(), Some("xtls-rprx-vision"));
+        let opts = get(front, "reality-opts");
+        assert!(opts.get("public-key").is_some());
+        assert_eq!(get(opts, "short-id").as_str(), Some("aabbccdd"));
+    }
+
+    #[test]
+    fn two_hop_vless_ws_tls_front_then_reality_landing() {
+        let text = render_clash_rs_config(&chain(
+            exit_fixture("vless-reality-vision.yaml"),
+            Some(vless_front("ws", true, false, Some("/vless-ws"), None)),
+        ))
+        .unwrap();
+        assert_chain_connect_via_on_landing_only(&text, "vless");
+        let parsed = parse(&text);
+        let front = &proxies(&parsed)[0];
+        assert_eq!(get(front, "network").as_str(), Some("ws"));
+        let ws = get(front, "ws-opts");
+        assert_eq!(get(ws, "path").as_str(), Some("/vless-ws"));
+        assert_eq!(
+            get(get(ws, "headers"), "Host").as_str(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn two_hop_vless_grpc_tls_front_then_reality_landing() {
+        let text = render_clash_rs_config(&chain(
+            exit_fixture("vless-reality-vision.yaml"),
+            Some(vless_front("grpc", true, false, None, Some("tun"))),
+        ))
+        .unwrap();
+        assert_chain_connect_via_on_landing_only(&text, "vless");
+        let parsed = parse(&text);
+        let front = &proxies(&parsed)[0];
+        assert_eq!(get(front, "network").as_str(), Some("grpc"));
+        assert_eq!(
+            get(get(front, "grpc-opts"), "grpc-service-name").as_str(),
+            Some("tun")
+        );
+    }
+
+    #[test]
+    fn two_hop_hysteria2_front_then_reality_landing() {
+        let text = render_clash_rs_config(&chain(
+            exit_fixture("vless-reality-vision.yaml"),
+            Some(hy2_front()),
+        ))
+        .unwrap();
+        assert_chain_connect_via_on_landing_only(&text, "hysteria2");
+        let parsed = parse(&text);
+        let front = &proxies(&parsed)[0];
+        assert_eq!(get(front, "sni").as_str(), Some("example.com"));
+        assert!(front.get("skip-cert-verify").is_none());
+        assert!(front.get("connect-via").is_none());
+        assert_eq!(get(front, "server").as_str(), Some("203.0.113.40"));
+    }
+
     #[test]
     fn rejects_unsupported_front_kinds() {
         let base = ss_front_fixture();
@@ -401,6 +710,14 @@ mod tests {
             (
                 ProxyKind::Vless {
                     uuid: Secret::new("00000000-0000-4000-8000-000000000003"),
+                    network: "tcp".into(),
+                    tls: false,
+                    skip_cert_verify: None,
+                    server_name: None,
+                    flow: None,
+                    reality: None,
+                    ws: None,
+                    grpc_service_name: None,
                 },
                 "vless",
             ),
@@ -420,6 +737,13 @@ mod tests {
                 ProxyKind::Hysteria2 {
                     password: Secret::new("example-password-not-real"),
                     sni: None,
+                    skip_cert_verify: None,
+                    obfs: Some("plain".into()),
+                    obfs_password: Some(Secret::new("example-obfs-password")),
+                    ports: None,
+                    hop_interval: None,
+                    up: None,
+                    down: None,
                 },
                 "hysteria2",
             ),
