@@ -241,6 +241,27 @@ pub enum ProxyKind {
         /// Optional down rate, as it appeared in the source.
         down: Option<String>,
     },
+    /// AnyTLS front hop (`type: anytls` in Clash YAML).
+    ///
+    /// Required identity fields are `password` plus the node's server and
+    /// port. Optional fields that clash-rs applies (`sni`, `skip-cert-verify`,
+    /// `alpn`, `udp`) are stored when present. mTLS (`tls-cert` / `tls-key`)
+    /// is not represented: such entries are skipped at parse time. Fields
+    /// that clash-rs parses but does not apply (`fingerprint`,
+    /// `client-fingerprint`, idle-session-*) are not stored.
+    Anytls {
+        /// Password (redacted in Debug).
+        password: Secret,
+        /// Optional SNI. Absent means the source did not set it.
+        sni: Option<String>,
+        /// Optional skip-cert-verify. Absent means the source did not set it;
+        /// callers must not invent `true`.
+        skip_cert_verify: Option<bool>,
+        /// Optional ALPN list, in source order.
+        alpn: Option<Vec<String>>,
+        /// Optional UDP flag. Absent means the source did not set it.
+        udp: Option<bool>,
+    },
 }
 
 impl ProxyKind {
@@ -252,6 +273,18 @@ impl ProxyKind {
             Self::Vless { .. } => "vless",
             Self::Trojan { .. } => "trojan",
             Self::Hysteria2 { .. } => "hysteria2",
+            Self::Anytls { .. } => "anytls",
+        }
+    }
+
+    /// An AnyTLS kind with only password and optional SNI set.
+    pub fn anytls(password: Secret, sni: Option<String>) -> Self {
+        Self::Anytls {
+            password,
+            sni,
+            skip_cert_verify: None,
+            alpn: None,
+            udp: None,
         }
     }
 
@@ -273,8 +306,9 @@ impl ProxyKind {
     /// Display label for a usable front, or a skip reason when the hop is not connectable.
     ///
     /// SS cipher allowlisting is applied by the caller; this method only checks
-    /// VLESS combinations and Hysteria2 obfs rules. VMess and Trojan are never
-    /// usable fronts in this milestone.
+    /// VLESS combinations and Hysteria2 obfs rules. AnyTLS with required
+    /// fields already parsed is always a usable front. VMess and Trojan are
+    /// never usable fronts in this milestone.
     pub fn front_protocol_or_skip(&self) -> Result<String, String> {
         match self {
             Self::Shadowsocks { method, .. } => Ok(format!("ss-aead ({method})")),
@@ -282,6 +316,7 @@ impl ProxyKind {
                 Err("not a supported front in this milestone".into())
             }
             Self::Vless { .. } => vless_front_label(self),
+            Self::Anytls { .. } => Ok("anytls".into()),
             Self::Hysteria2 {
                 obfs,
                 obfs_password,
@@ -531,5 +566,16 @@ mod tests {
             "hysteria2 obfs missing obfs-password"
         );
         assert!(!format!("{missing_pw:?}").contains("example-password-not-real"));
+    }
+
+    #[test]
+    fn anytls_front_is_usable_and_redacts_password() {
+        let ok = ProxyKind::anytls(
+            Secret::new("example-password-not-real"),
+            Some("example.com".into()),
+        );
+        assert_eq!(ok.front_protocol_or_skip().unwrap(), "anytls");
+        assert_eq!(ok.protocol_key(), "anytls");
+        assert!(!format!("{ok:?}").contains("example-password-not-real"));
     }
 }
