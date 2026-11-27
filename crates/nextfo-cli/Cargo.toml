@@ -16,3 +16,4 @@ ctrlc = "3"
 nextfo-core = { workspace = true }
 nextfo-dataplane = { path = "../nextfo-dataplane" }
 nextfo-exitfile = { path = "../nextfo-exitfile" }
+nextfo-sub = { path = "../nextfo-sub" }

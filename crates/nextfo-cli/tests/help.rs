@@ -80,3 +80,104 @@ fn smoke_without_exit_file_is_usage_error() {
     let output = bin().arg("smoke").output().expect("run smoke");
     assert_eq!(output.status.code(), Some(2));
 }
+
+#[test]
+fn help_mentions_front_flags() {
+    let output = bin().arg("--help").output().expect("help");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("list-fronts"), "help was: {stdout}");
+    assert!(stdout.contains("front-id"), "help was: {stdout}");
+}
+
+#[test]
+fn list_fronts_requires_sub_file() {
+    let output = bin()
+        .arg("smoke")
+        .arg("--list-fronts")
+        .output()
+        .expect("list-fronts");
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn list_fronts_prints_usable_ss_and_skipped_without_secrets() {
+    let output = bin()
+        .arg("smoke")
+        .arg("--sub-file")
+        .arg(fixtures().join("sub/clash-ss-and-wireguard.yaml"))
+        .arg("--list-fronts")
+        .output()
+        .expect("list-fronts fixture");
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ss-example"), "stdout was: {stdout}");
+    assert!(
+        stdout.contains("ss-aead (aes-256-gcm)"),
+        "stdout was: {stdout}"
+    );
+    assert!(stdout.contains("wireguard"), "stdout was: {stdout}");
+    assert!(stdout.contains("skipped:"), "stdout was: {stdout}");
+    assert!(!stdout.contains("example-password-not-real"));
+    assert!(!stdout.contains("example-private-key"));
+    assert!(!stdout.to_lowercase().contains("token="));
+}
+
+#[test]
+fn list_fronts_skips_plugin_ss_and_incomplete_vless() {
+    let output = bin()
+        .arg("smoke")
+        .arg("--sub-file")
+        .arg(fixtures().join("sub/clash-ss-plugin.yaml"))
+        .arg("--list-fronts")
+        .output()
+        .expect("list-fronts plugin fixture");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ss-plain"));
+    assert!(stdout.contains("ss-obfs"));
+    assert!(stdout.contains("plugin"));
+    assert!(stdout.contains("vless-incomplete"));
+    assert!(stdout.contains("transport fields not modeled"));
+    assert!(!stdout.contains("example-password-not-real"));
+    assert!(!stdout.contains("00000000-0000-4000-8000-000000000006"));
+}
+
+#[test]
+fn smoke_with_sub_file_but_no_front_does_not_downgrade() {
+    let output = bin()
+        .arg("smoke")
+        .arg("--exit-file")
+        .arg(fixtures().join("exit/vless-reality-vision.yaml"))
+        .arg("--sub-file")
+        .arg(fixtures().join("sub/clash-ss-and-wireguard.yaml"))
+        .output()
+        .expect("smoke sub without front");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Refusing to start a single-hop") || stderr.contains("list-fronts"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn smoke_unknown_front_id_does_not_start() {
+    let output = bin()
+        .arg("smoke")
+        .arg("--exit-file")
+        .arg(fixtures().join("exit/vless-reality-vision.yaml"))
+        .arg("--sub-file")
+        .arg(fixtures().join("sub/clash-ss-and-wireguard.yaml"))
+        .arg("--front-id")
+        .arg("00000000000000000000000000000000")
+        .output()
+        .expect("smoke bad front id");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no usable"), "stderr was: {stderr}");
+    assert!(!stderr.contains("example-password-not-real"));
+}

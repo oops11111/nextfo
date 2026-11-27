@@ -5,6 +5,8 @@
 //! Rules, rule providers, and proxy groups are ignored. Parsed nodes are
 //! front-hop candidates only; they are never treated as landings.
 //!
+//! Shadowsocks entries that set `plugin`, `plugin-opts`, or a non-TCP `network`
+//! are skipped the same way (those fields are read only to filter, not stored).
 //! Unsupported types such as `wireguard` or `ssh` are recorded in
 //! [`ParseResult::skipped`] with a reason. They are not offered as manual
 //! nodes and are not dropped silently.
@@ -192,9 +194,15 @@ fn share_scheme(line: &str) -> Option<&str> {
         "ssh://",
         "ssr://",
     ];
-    SCHEMES.iter().copied().find(|scheme| {
-        line.len() >= scheme.len() && line[..scheme.len()].eq_ignore_ascii_case(scheme)
-    })
+    SCHEMES
+        .iter()
+        .copied()
+        .find(|scheme| starts_with_ignore_ascii(line, scheme))
+}
+
+fn starts_with_ignore_ascii(line: &str, prefix: &str) -> bool {
+    line.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// Parses a Clash YAML document, honoring only the `proxies:` list.
@@ -228,6 +236,14 @@ struct ClashProxy {
     password: Option<String>,
     uuid: Option<String>,
     sni: Option<String>,
+    /// Read only to filter/skip plugin-based Shadowsocks fronts. Not stored
+    /// on [`ProxyKind`].
+    plugin: Option<String>,
+    /// Read only to filter/skip. Contents are never copied into skipped reasons.
+    #[serde(rename = "plugin-opts")]
+    plugin_opts: Option<serde_yaml::Value>,
+    /// Read only to filter/skip non-TCP Shadowsocks fronts.
+    network: Option<String>,
 }
 
 fn ingest_clash_entry(entry: ClashProxy, result: &mut ParseResult) {
@@ -296,6 +312,30 @@ fn skip(result: &mut ParseResult, name: Option<String>, type_name: String, reaso
 }
 
 fn clash_ss(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
+    if let Some(plugin) = entry
+        .plugin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = plugin;
+        return Err("shadowsocks plugin is not supported as a front hop".into());
+    }
+    if entry.plugin_opts.is_some() {
+        return Err("shadowsocks plugin-opts are not supported as a front hop".into());
+    }
+    if let Some(network) = entry
+        .network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !network.eq_ignore_ascii_case("tcp") {
+            return Err(
+                "shadowsocks network is not TCP and is not supported as a front hop".into(),
+            );
+        }
+    }
     let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
     let method = entry
@@ -400,6 +440,14 @@ pub fn parse_share_links(text: &str) -> Result<ParseResult, SubError> {
             }
             Some(_) => match parse_share_link(line) {
                 Ok(node) => result.nodes.push(node),
+                Err(err) if is_skipped_front_reason(&err) => {
+                    let type_name = line.split("://").next().unwrap_or("unknown").to_string();
+                    result.skipped.push(SkippedNode {
+                        name: fragment_name(line),
+                        type_name,
+                        reason: err,
+                    });
+                }
                 Err(err) => {
                     return Err(SubError::InvalidShareLink(format!(
                         "line {}: {err}",
@@ -461,6 +509,10 @@ fn parse_ss_link(line: &str) -> Result<ProxyNode, String> {
         let (userinfo, hostport) = body
             .rsplit_once('@')
             .ok_or_else(|| "invalid ss userinfo".to_string())?;
+        let (hostport, query) = split_query(hostport);
+        if query_has_plugin(query) {
+            return Err("shadowsocks plugin is not supported as a front hop".into());
+        }
         let (server, port) = split_host_port(hostport)?;
         let (method, password) = parse_ss_userinfo(userinfo)?;
         Ok(proxy_node(
@@ -617,7 +669,7 @@ fn json_port(value: &serde_json::Value, key: &str) -> Option<u16> {
 }
 
 fn strip_scheme<'a>(line: &'a str, scheme: &str) -> Result<&'a str, String> {
-    if line.len() >= scheme.len() && line[..scheme.len()].eq_ignore_ascii_case(scheme) {
+    if starts_with_ignore_ascii(line, scheme) {
         Ok(&line[scheme.len()..])
     } else {
         Err(format!("missing {scheme}"))
@@ -636,6 +688,30 @@ fn split_fragment(body: &str) -> (&str, Option<String>) {
         }
         None => (body, None),
     }
+}
+
+fn is_skipped_front_reason(reason: &str) -> bool {
+    reason == "shadowsocks plugin is not supported as a front hop"
+}
+
+fn split_query(s: &str) -> (&str, Option<&str>) {
+    match s.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (s, None),
+    }
+}
+
+fn query_has_plugin(query: Option<&str>) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    for part in query.split('&') {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        if key.eq_ignore_ascii_case("plugin") && !percent_decode(value).trim().is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
@@ -806,6 +882,50 @@ mod tests {
     }
 
     #[test]
+    fn clash_skips_ss_with_plugin_and_keeps_plugin_free_ss() {
+        let parsed = parse_path(&fixture("clash-ss-plugin.yaml")).unwrap();
+        let names: Vec<&str> = parsed.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["ss-plain", "vless-incomplete"]);
+        let plugin = parsed
+            .skipped
+            .iter()
+            .find(|s| s.name.as_deref() == Some("ss-obfs"))
+            .expect("plugin ss should be skipped");
+        assert_eq!(plugin.type_name, "ss");
+        assert!(plugin.reason.contains("plugin"));
+        assert!(!plugin.reason.contains("example-password"));
+        assert!(!plugin.reason.to_lowercase().contains("obfs-host"));
+        let ws = parsed
+            .skipped
+            .iter()
+            .find(|s| s.name.as_deref() == Some("ss-ws"))
+            .expect("ws ss should be skipped");
+        assert!(ws.reason.contains("TCP"));
+        // vless is still parsed as a node (not a landing, not a usable front)
+        assert!(parsed.nodes.iter().any(|n| n.name == "vless-incomplete"));
+    }
+
+    #[test]
+    fn share_link_ss_with_plugin_is_skipped() {
+        let parsed = parse_path(&fixture("share-ss-plugin.txt")).unwrap();
+        assert!(parsed.nodes.iter().any(|n| n.name == "ss-plain"));
+        let skipped = parsed
+            .skipped
+            .iter()
+            .find(|s| s.reason.contains("plugin"))
+            .expect("plugin link should be skipped");
+        assert!(!skipped.reason.contains("example-password"));
+        assert_eq!(
+            parsed
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.kind, ProxyKind::Shadowsocks { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn share_links_cover_base64_and_plaintext_ss_and_other_schemes() {
         // Covers SIP002 userinfo Base64 and plaintext userinfo forms of ss://.
         let parsed = parse_path(&fixture("share-links.txt")).unwrap();
@@ -883,5 +1003,26 @@ mod tests {
             cache.last_error.as_deref(),
             Some("simulated refresh failure")
         );
+    }
+
+    #[test]
+    fn clash_yaml_with_cjk_names_does_not_panic_on_scheme_scan() {
+        // "  - name: " is 10 bytes; a 3-byte CJK scalar starting there makes
+        // byte index 12 (the length of "hysteria2://") fall inside the character.
+        // share_scheme used to slice by byte length and panic.
+        let text = concat!(
+            "proxies:\n",
+            "  - name: 剩余示例节点\n",
+            "    type: ss\n",
+            "    server: 203.0.113.20\n",
+            "    port: 8388\n",
+            "    cipher: aes-256-gcm\n",
+            "    password: example-password-not-real\n",
+        );
+        let parsed = parse_subscription(text).expect("CJK names must not panic the scheme scanner");
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].name, "剩余示例节点");
+        assert!(share_scheme("  - name: 剩余示例节点").is_none());
+        assert_eq!(share_scheme("hysteria2://example"), Some("hysteria2://"));
     }
 }
