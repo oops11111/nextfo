@@ -1,0 +1,30 @@
+# Documentation-range addresses only (RFC 5737 / example.com).
+proxies:
+  - name: "ss-plain"
+    type: ss
+    server: 203.0.113.20
+    port: 8388
+    cipher: aes-256-gcm
+    password: "example-password-not-real"
+  - name: "ss-obfs"
+    type: ss
+    server: 203.0.113.21
+    port: 8388
+    cipher: aes-256-gcm
+    password: "example-password-not-real"
+    plugin: obfs
+    plugin-opts:
+      mode: http
+      host: example.com
+  - name: "ss-ws"
+    type: ss
+    server: 203.0.113.22
+    port: 8388
+    cipher: aes-256-gcm
+    password: "example-password-not-real"
+    network: ws
+  - name: "vless-incomplete"
+    type: vless
+    server: 203.0.113.10
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000006"

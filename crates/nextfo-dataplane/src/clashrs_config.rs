@@ -41,13 +41,18 @@ pub const FRONT_PROXY_NAME: &str = "nextfo-front";
 
 /// Shadowsocks ciphers accepted for a front node. Only AEAD ciphers that the
 /// pinned clash-rs release documents are accepted.
-const FRONT_SS_CIPHERS: &[&str] = &[
+pub const FRONT_SS_CIPHERS: &[&str] = &[
     "aes-128-gcm",
     "aes-256-gcm",
     "chacha20-ietf-poly1305",
     "2022-blake3-aes-128-gcm",
     "2022-blake3-aes-256-gcm",
 ];
+
+/// Returns true if `method` is an accepted plugin-free SS AEAD cipher for a front hop.
+pub fn is_allowed_front_ss_cipher(method: &str) -> bool {
+    FRONT_SS_CIPHERS.contains(&method)
+}
 
 /// Why a [`ChainConfig`] could not be rendered.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

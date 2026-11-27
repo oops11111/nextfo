@@ -61,21 +61,27 @@ curl.exe -sS --max-time 25 --socks5-hostname 127.0.0.1:17890 "<check_url>"
 
 可选：保持单跳运行，每隔几分钟 curl 一次，累计约 1 小时（可与两跳测试分担，但至少有一种成功路径跑满）。
 
-## 7.2 两跳（PR-c，本 PR 尚未实现前置选择）
+## 7.2 两跳（PR-c）
 
-先列出前置（命令若略有不同，以当时实现的 `--help` 为准，但要能列出 id / name / 协议，且无密钥）：
+前置只使用**无插件 SS AEAD/TCP**。`--list-fronts` 会打印可用前置的 `id` / `name` / 协议，以及 `skipped` 摘要（类型 + 原因，无密钥）。带 `plugin` / `plugin-opts` 或非 TCP `network` 的 SS、以及传输字段不完整的 VLESS/VMess/Trojan，只用于跳过，不会拿去拨号。链式字段是 clash-rs v0.10.12 的 `connect-via`（落地节点指向 `nextfo-front`）。失败时 CLI **不会**降级成单跳、直连或只走机场。
+
+若列表里没有可用前置，输出会写「链式未测，等待协调方」，不要把它当成内核止损。
+
+先列出前置：
 
 ```text
 & $NF smoke --sub-file $env:USERPROFILE\.nextfo\smoke\subscription.yaml --list-fronts
 ```
 
-挑选一个无插件 SS 节点，记住其 `NodeId`。终端 A：
+（上面 PowerShell 示例里的路径与简报第 7 节一致。也可加 `--clash-bin`，列出前置时不需要它。）
+
+挑选一个无插件 SS 节点，记住其 `NodeId`。终端 A（也可改用 `--front-name <唯一名称>`）：
 
 ```text
 & $NF smoke --exit-file $env:USERPROFILE\.nextfo\smoke\exit-vless.yaml --sub-file $env:USERPROFILE\.nextfo\smoke\subscription.yaml --front-id <id> --listen 127.0.0.1:17890 --clash-bin <path-to-clash-rs.exe>
 ```
 
-终端 B 重复 7.1 的 curl。期望仍是 **`154.64.228.17`**，不是前置机场的出口 IP。若得到的是其它 IP，视为链式失败（可能走成了只经机场），改测 SS 落地，**不要**把它写成成功。
+终端 B 重复 7.1 的 curl。期望仍是 **`154.64.228.17`**，不是前置机场的出口 IP。若得到的是其它 IP，视为链式失败（可能走成了只经机场），**不要**把它写成成功。若 Reality 链式失败，再用 `exit-ss.yaml` 测「SS 前置 → SS 落地」；若没有该备用落地文件，如实记录，不要改配置蒙混。
 
 ## 7.3 写入报告时
 

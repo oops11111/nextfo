@@ -1,17 +1,20 @@
 //! Nextfo command-line entry point.
 //!
-//! M2 PR-b adds `smoke`, which starts a local SOCKS5 session through a
-//! landing file using the clash-rs sidecar. This command does not drive the
-//! protection state machine or the IPC service.
+//! `smoke` starts a local SOCKS5 session through a landing file using the
+//! clash-rs sidecar. An optional subscription file selects a plugin-free
+//! Shadowsocks AEAD/TCP front hop. This command does not drive the protection
+//! state machine or the IPC service.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
 
 use clap::{Parser, Subcommand};
-use nextfo_core::LandingParams;
+use nextfo_core::{LandingParams, ProxyKind, ProxyNode};
+use nextfo_dataplane::clashrs_config::is_allowed_front_ss_cipher;
 use nextfo_dataplane::{ChainConfig, ClashRsSidecar, Dataplane, Inbound};
 use nextfo_exitfile::ExitFile;
+use nextfo_sub::{ParseResult, SkippedNode};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -49,13 +52,63 @@ fn dispatch(cli: Cli) -> ExitCode {
         }
         Some(Command::Smoke {
             exit_file,
+            sub_file,
+            front_id,
+            front_name,
+            list_fronts,
             listen,
             clash_bin,
-        }) => run_smoke(exit_file, listen, clash_bin),
+        }) => {
+            if list_fronts {
+                run_list_fronts(sub_file)
+            } else {
+                run_smoke(exit_file, sub_file, front_id, front_name, listen, clash_bin)
+            }
+        }
     }
 }
 
-fn run_smoke(exit_file: PathBuf, listen: String, clash_bin: Option<PathBuf>) -> ExitCode {
+fn run_list_fronts(sub_file: Option<PathBuf>) -> ExitCode {
+    let Some(path) = sub_file else {
+        eprintln!("nextfo-cli: --list-fronts requires --sub-file <path>. See --help.");
+        return ExitCode::from(2);
+    };
+    let parsed = match nextfo_sub::parse_path(&path) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("nextfo-cli: failed to parse subscription file: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let (usable, skipped) = classify_fronts(&parsed);
+    print_front_listing(&usable, &skipped);
+    ExitCode::SUCCESS
+}
+
+fn run_smoke(
+    exit_file: Option<PathBuf>,
+    sub_file: Option<PathBuf>,
+    front_id: Option<String>,
+    front_name: Option<String>,
+    listen: String,
+    clash_bin: Option<PathBuf>,
+) -> ExitCode {
+    if exit_file.is_none() {
+        eprintln!("nextfo-cli: --exit-file is required unless --list-fronts is used. See --help.");
+        return ExitCode::from(2);
+    }
+    if (front_id.is_some() || front_name.is_some()) && sub_file.is_none() {
+        eprintln!("nextfo-cli: --front-id / --front-name require --sub-file.");
+        return ExitCode::from(2);
+    }
+    if sub_file.is_some() && front_id.is_none() && front_name.is_none() {
+        eprintln!(
+            "nextfo-cli: --sub-file was given without --front-id or --front-name. Use --list-fronts to inspect usable fronts. Refusing to start a single-hop or direct session."
+        );
+        return ExitCode::from(1);
+    }
+
+    let exit_file = exit_file.unwrap();
     let file = match nextfo_exitfile::parse_path(&exit_file) {
         Ok(file) => file,
         Err(e) => {
@@ -73,6 +126,14 @@ fn run_smoke(exit_file: PathBuf, listen: String, clash_bin: Option<PathBuf>) -> 
         return ExitCode::from(1);
     }
 
+    let front = match resolve_front(sub_file, front_id, front_name) {
+        Ok(front) => front,
+        Err((code, msg)) => {
+            eprintln!("nextfo-cli: {msg}");
+            return ExitCode::from(code);
+        }
+    };
+
     let bin = match resolve_clash_bin(clash_bin) {
         Ok(path) => path,
         Err(msg) => {
@@ -83,7 +144,7 @@ fn run_smoke(exit_file: PathBuf, listen: String, clash_bin: Option<PathBuf>) -> 
 
     let chain = ChainConfig {
         landing: file.landing.clone(),
-        front: None,
+        front: front.clone(),
         inbound: Inbound::Socks {
             listen: listen.clone(),
         },
@@ -95,7 +156,7 @@ fn run_smoke(exit_file: PathBuf, listen: String, clash_bin: Option<PathBuf>) -> 
         return ExitCode::from(1);
     }
 
-    print_smoke_banner(&listen, &file);
+    print_smoke_banner(&listen, &file, front.as_ref());
     let code = match wait_for_ctrl_c() {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -111,7 +172,158 @@ fn run_smoke(exit_file: PathBuf, listen: String, clash_bin: Option<PathBuf>) -> 
     code
 }
 
-fn print_smoke_banner(listen: &str, file: &ExitFile) {
+fn resolve_front(
+    sub_file: Option<PathBuf>,
+    front_id: Option<String>,
+    front_name: Option<String>,
+) -> Result<Option<ProxyNode>, (u8, String)> {
+    let Some(path) = sub_file else {
+        return Ok(None);
+    };
+    let parsed = nextfo_sub::parse_path(&path)
+        .map_err(|e| (1, format!("failed to parse subscription file: {e}")))?;
+    let (usable, skipped) = classify_fronts(&parsed);
+    if usable.is_empty() {
+        print_front_listing(&usable, &skipped);
+        return Err((
+            1,
+            "no usable plugin-free SS AEAD/TCP front hop in the subscription. 链式未测，等待协调方。".into(),
+        ));
+    }
+    let selected = select_usable_front(&usable, front_id.as_deref(), front_name.as_deref())?;
+    Ok(Some(selected))
+}
+
+fn select_usable_front(
+    usable: &[ProxyNode],
+    front_id: Option<&str>,
+    front_name: Option<&str>,
+) -> Result<ProxyNode, (u8, String)> {
+    let by_id = if let Some(id) = front_id {
+        let want = id.trim().to_ascii_lowercase();
+        let matches: Vec<&ProxyNode> = usable.iter().filter(|n| n.id.as_str() == want).collect();
+        if matches.is_empty() {
+            return Err((
+                1,
+                format!(
+                    "no usable plugin-free SS front has id {want}. Use --list-fronts. Refusing to start without the requested front."
+                ),
+            ));
+        }
+        Some(matches[0].clone())
+    } else {
+        None
+    };
+    let by_name = if let Some(name) = front_name {
+        let matches: Vec<&ProxyNode> = usable.iter().filter(|n| n.name == name).collect();
+        if matches.is_empty() {
+            return Err((
+                1,
+                format!(
+                    "no usable plugin-free SS front has name '{name}'. Use --list-fronts. Refusing to start without the requested front."
+                ),
+            ));
+        }
+        if matches.len() > 1 {
+            let ids: Vec<&str> = matches.iter().map(|n| n.id.as_str()).collect();
+            return Err((
+                1,
+                format!(
+                    "name '{name}' is ambiguous (ids: {}). Use --front-id.",
+                    ids.join(", ")
+                ),
+            ));
+        }
+        Some(matches[0].clone())
+    } else {
+        None
+    };
+    match (by_id, by_name) {
+        (Some(a), Some(b)) if a.id != b.id => Err((
+            1,
+            "--front-id and --front-name refer to different nodes.".into(),
+        )),
+        (Some(a), _) => Ok(a),
+        (None, Some(b)) => Ok(b),
+        (None, None) => unreachable!("caller requires a front selector"),
+    }
+}
+
+fn classify_fronts(parsed: &ParseResult) -> (Vec<ProxyNode>, Vec<SkippedNode>) {
+    let mut usable = Vec::new();
+    let mut skipped = parsed.skipped.clone();
+    for node in &parsed.nodes {
+        match front_skip_reason(&node.kind) {
+            None => usable.push(node.clone()),
+            Some(reason) => skipped.push(SkippedNode {
+                name: Some(node.name.clone()),
+                type_name: kind_type_name(&node.kind).into(),
+                reason: reason.into(),
+            }),
+        }
+    }
+    (usable, skipped)
+}
+
+fn front_skip_reason(kind: &ProxyKind) -> Option<&'static str> {
+    match kind {
+        ProxyKind::Shadowsocks { method, .. } => {
+            if is_allowed_front_ss_cipher(method) {
+                None
+            } else {
+                Some("unsupported shadowsocks cipher as a front hop")
+            }
+        }
+        ProxyKind::Vmess { .. } | ProxyKind::Vless { .. } | ProxyKind::Trojan { .. } => {
+            Some("not usable as a front hop (transport fields not modeled)")
+        }
+        ProxyKind::Hysteria2 { .. } => {
+            Some("not usable as a front hop (hysteria2 is not a connect-ready front)")
+        }
+    }
+}
+
+fn kind_type_name(kind: &ProxyKind) -> &'static str {
+    match kind {
+        ProxyKind::Shadowsocks { .. } => "ss",
+        ProxyKind::Vmess { .. } => "vmess",
+        ProxyKind::Vless { .. } => "vless",
+        ProxyKind::Trojan { .. } => "trojan",
+        ProxyKind::Hysteria2 { .. } => "hysteria2",
+    }
+}
+
+fn front_protocol(kind: &ProxyKind) -> String {
+    match kind {
+        ProxyKind::Shadowsocks { method, .. } => format!("ss-aead ({method})"),
+        other => kind_type_name(other).into(),
+    }
+}
+
+fn print_front_listing(usable: &[ProxyNode], skipped: &[SkippedNode]) {
+    println!("usable fronts (plugin-free SS AEAD/TCP): {}", usable.len());
+    for node in usable {
+        println!(
+            "  id={}  name={}  protocol={}",
+            node.id.as_str(),
+            node.name,
+            front_protocol(&node.kind)
+        );
+    }
+    println!("skipped: {}", skipped.len());
+    for item in skipped {
+        let name = item.name.as_deref().unwrap_or("-");
+        println!(
+            "  type={}  name={}  reason={}",
+            item.type_name, name, item.reason
+        );
+    }
+    if usable.is_empty() {
+        println!("链式未测，等待协调方（订阅里没有可用的无插件 SS AEAD/TCP 前置）。");
+    }
+}
+
+fn print_smoke_banner(listen: &str, file: &ExitFile, front: Option<&ProxyNode>) {
     let check = match &file.check_url {
         Some(_) => "present",
         None => "absent",
@@ -121,6 +333,18 @@ fn print_smoke_banner(listen: &str, file: &ExitFile) {
     println!("landing server: {}", file.landing.server);
     println!("protocol: {}", protocol_variant(&file.landing.params));
     println!("check_url: {check}");
+    match front {
+        Some(front) => {
+            println!(
+                "front: id={} name={} protocol={}",
+                front.id.as_str(),
+                front.name,
+                front_protocol(&front.kind)
+            );
+            println!("chain: front -> landing (connect-via)");
+        }
+        None => println!("front: none (single hop)"),
+    }
     println!(
         "dataplane: clash-rs {} sidecar (process name clash-rs)",
         nextfo_dataplane::clashrs_config::CLASH_RS_TAG
@@ -184,6 +408,9 @@ Usage:
   nextfo-cli --help
   nextfo-cli --version
   nextfo-cli smoke --exit-file <path> --listen 127.0.0.1:17890 [--clash-bin <path>]
+  nextfo-cli smoke --sub-file <path> --list-fronts
+  nextfo-cli smoke --exit-file <path> --sub-file <path> --front-id <hex>
+             --listen 127.0.0.1:17890 [--clash-bin <path>] [--front-name <name>]
 
 Options:
   -h, --help       Show this help
@@ -191,9 +418,13 @@ Options:
 
 Commands:
   smoke            Start a local SOCKS5 session through a landing file
-                   (clash-rs sidecar). Stays in the foreground until Ctrl+C,
-                   then stops the sidecar and deletes the temporary profile.
-                   Output never includes UUIDs, passwords, or Reality keys.
+                   (clash-rs sidecar), optionally via a plugin-free SS
+                   AEAD/TCP front hop. --list-fronts prints usable fronts
+                   (id / name / protocol) and a skipped summary (type +
+                   reason), with no secrets. A requested front is never
+                   downgraded to single-hop or direct. Stays in the
+                   foreground until Ctrl+C, then stops the sidecar and
+                   deletes the temporary profile.
 
 This command does not implement import / up / down or the protection
 state machine.
@@ -218,11 +449,24 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Start a local SOCKS5 smoke session through a landing file.
+    /// Start a local SOCKS5 smoke session, or list usable front hops.
     Smoke {
         /// Path to a landing file (keep this file outside the repository).
+        /// Required unless --list-fronts is used.
         #[arg(long)]
-        exit_file: PathBuf,
+        exit_file: Option<PathBuf>,
+        /// Path to a local subscription copy (keep this file outside the repository).
+        #[arg(long)]
+        sub_file: Option<PathBuf>,
+        /// NodeId (32-char hex) of a plugin-free SS front hop.
+        #[arg(long)]
+        front_id: Option<String>,
+        /// Name of a plugin-free SS front hop (must be unique).
+        #[arg(long)]
+        front_name: Option<String>,
+        /// List usable plugin-free SS fronts and a skipped summary, then exit.
+        #[arg(long)]
+        list_fronts: bool,
         /// SOCKS5 listen address. Must be 127.0.0.1 with a non-zero port.
         #[arg(long, default_value = "127.0.0.1:17890")]
         listen: String,
@@ -235,13 +479,26 @@ enum Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{help_text, protocol_variant, version_text};
+    use super::{
+        classify_fronts, front_protocol, front_skip_reason, help_text, protocol_variant,
+        version_text,
+    };
     use nextfo_core::{LandingParams, Secret, SsMethod};
+    use nextfo_dataplane::clashrs_config::{is_allowed_front_ss_cipher, FRONT_SS_CIPHERS};
+    use nextfo_dataplane::{render_clash_rs_config, ChainConfig, Inbound};
+    use nextfo_sub::parse_path;
+    use std::path::PathBuf;
+
+    fn fixtures() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+    }
 
     #[test]
     fn help_and_version_mention_nextfo() {
         assert!(help_text().contains("Nextfo"));
         assert!(help_text().contains("smoke"));
+        assert!(help_text().contains("list-fronts"));
+        assert!(help_text().contains("front-id"));
         assert!(version_text().contains("Nextfo"));
         assert!(version_text().contains("0.1.0"));
     }
@@ -270,5 +527,66 @@ mod tests {
         let text = protocol_variant(&ss);
         assert_eq!(text, "ss-aead (aes-256-gcm)");
         assert!(!text.contains("example-password-not-real"));
+    }
+
+    #[test]
+    fn classify_fronts_keeps_plugin_free_ss_and_skips_others() {
+        let parsed = parse_path(&fixtures().join("sub/clash-ss-plugin.yaml")).unwrap();
+        let (usable, skipped) = classify_fronts(&parsed);
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].name, "ss-plain");
+        assert!(front_skip_reason(&usable[0].kind).is_none());
+        assert!(skipped.iter().any(|s| s.name.as_deref() == Some("ss-obfs")));
+        assert!(skipped.iter().any(|s| s.name.as_deref() == Some("ss-ws")));
+        let vless = skipped
+            .iter()
+            .find(|s| s.name.as_deref() == Some("vless-incomplete"))
+            .unwrap();
+        assert_eq!(vless.type_name, "vless");
+        assert!(vless.reason.contains("transport fields not modeled"));
+        for item in &skipped {
+            assert!(!item.reason.contains("example-password"));
+            assert!(!item.reason.contains("00000000"));
+        }
+        assert_eq!(front_protocol(&usable[0].kind), "ss-aead (aes-256-gcm)");
+    }
+
+    #[test]
+    fn chain_yaml_has_connect_via_only_with_front() {
+        let landing =
+            nextfo_exitfile::parse_path(&fixtures().join("exit/vless-reality-vision.yaml"))
+                .unwrap()
+                .landing;
+        let parsed = parse_path(&fixtures().join("sub/clash-ss-and-wireguard.yaml")).unwrap();
+        let (usable, _) = classify_fronts(&parsed);
+        let single = render_clash_rs_config(&ChainConfig {
+            landing: landing.clone(),
+            front: None,
+            inbound: Inbound::Socks {
+                listen: "127.0.0.1:17890".into(),
+            },
+        })
+        .unwrap();
+        assert!(!single.contains("connect-via"));
+        let chained = render_clash_rs_config(&ChainConfig {
+            landing,
+            front: Some(usable[0].clone()),
+            inbound: Inbound::Socks {
+                listen: "127.0.0.1:17890".into(),
+            },
+        })
+        .unwrap();
+        assert!(chained.contains("connect-via: nextfo-front"));
+        assert!(chained.contains("type: ss"));
+        assert!(!chained.contains("dialer-proxy"));
+        assert!(!chained.contains("154.64.228.17"));
+    }
+
+    #[test]
+    fn front_cipher_list_is_the_dataplane_list() {
+        for cipher in FRONT_SS_CIPHERS {
+            assert!(is_allowed_front_ss_cipher(cipher));
+        }
+        assert!(!is_allowed_front_ss_cipher("rc4-md5"));
     }
 }

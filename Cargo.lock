@@ -339,6 +339,7 @@ dependencies = [
  "nextfo-core",
  "nextfo-dataplane",
  "nextfo-exitfile",
+ "nextfo-sub",
 ]
 
 [[package]]
