@@ -1,9 +1,9 @@
 //! Nextfo command-line entry point.
 //!
 //! `smoke` starts a local SOCKS5 session through a landing file using the
-//! clash-rs sidecar. An optional subscription file selects a plugin-free
-//! Shadowsocks AEAD/TCP front hop. This command does not drive the protection
-//! state machine or the IPC service.
+//! clash-rs sidecar. An optional subscription file selects a usable front hop
+//! (plugin-free Shadowsocks AEAD/TCP, complete VLESS, or Hysteria2). This
+//! command does not drive the protection state machine or the IPC service.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -187,7 +187,7 @@ fn resolve_front(
         print_front_listing(&usable, &skipped);
         return Err((
             1,
-            "no usable plugin-free SS AEAD/TCP front hop in the subscription. 链式未测，等待协调方。".into(),
+            "no usable front hop in the subscription. 链式未测，等待协调方。".into(),
         ));
     }
     let selected = select_usable_front(&usable, front_id.as_deref(), front_name.as_deref())?;
@@ -206,7 +206,7 @@ fn select_usable_front(
             return Err((
                 1,
                 format!(
-                    "no usable plugin-free SS front has id {want}. Use --list-fronts. Refusing to start without the requested front."
+                    "no usable front has id {want}. Use --list-fronts. Refusing to start without the requested front."
                 ),
             ));
         }
@@ -220,7 +220,7 @@ fn select_usable_front(
             return Err((
                 1,
                 format!(
-                    "no usable plugin-free SS front has name '{name}'. Use --list-fronts. Refusing to start without the requested front."
+                    "no usable front has name '{name}'. Use --list-fronts. Refusing to start without the requested front."
                 ),
             ));
         }
@@ -258,28 +258,23 @@ fn classify_fronts(parsed: &ParseResult) -> (Vec<ProxyNode>, Vec<SkippedNode>) {
             Some(reason) => skipped.push(SkippedNode {
                 name: Some(node.name.clone()),
                 type_name: kind_type_name(&node.kind).into(),
-                reason: reason.into(),
+                reason,
             }),
         }
     }
     (usable, skipped)
 }
 
-fn front_skip_reason(kind: &ProxyKind) -> Option<&'static str> {
+fn front_skip_reason(kind: &ProxyKind) -> Option<String> {
     match kind {
         ProxyKind::Shadowsocks { method, .. } => {
             if is_allowed_front_ss_cipher(method) {
                 None
             } else {
-                Some("unsupported shadowsocks cipher as a front hop")
+                Some("unsupported shadowsocks cipher as a front hop".into())
             }
         }
-        ProxyKind::Vmess { .. } | ProxyKind::Vless { .. } | ProxyKind::Trojan { .. } => {
-            Some("not usable as a front hop (transport fields not modeled)")
-        }
-        ProxyKind::Hysteria2 { .. } => {
-            Some("not usable as a front hop (hysteria2 is not a connect-ready front)")
-        }
+        other => other.front_protocol_or_skip().err(),
     }
 }
 
@@ -294,14 +289,12 @@ fn kind_type_name(kind: &ProxyKind) -> &'static str {
 }
 
 fn front_protocol(kind: &ProxyKind) -> String {
-    match kind {
-        ProxyKind::Shadowsocks { method, .. } => format!("ss-aead ({method})"),
-        other => kind_type_name(other).into(),
-    }
+    kind.front_protocol_or_skip()
+        .unwrap_or_else(|_| kind_type_name(kind).into())
 }
 
 fn print_front_listing(usable: &[ProxyNode], skipped: &[SkippedNode]) {
-    println!("usable fronts (plugin-free SS AEAD/TCP): {}", usable.len());
+    println!("usable fronts: {}", usable.len());
     for node in usable {
         println!(
             "  id={}  name={}  protocol={}",
@@ -319,7 +312,7 @@ fn print_front_listing(usable: &[ProxyNode], skipped: &[SkippedNode]) {
         );
     }
     if usable.is_empty() {
-        println!("链式未测，等待协调方（订阅里没有可用的无插件 SS AEAD/TCP 前置）。");
+        println!("链式未测，等待协调方（订阅里没有可用的前置）。");
     }
 }
 
@@ -418,8 +411,9 @@ Options:
 
 Commands:
   smoke            Start a local SOCKS5 session through a landing file
-                   (clash-rs sidecar), optionally via a plugin-free SS
-                   AEAD/TCP front hop. --list-fronts prints usable fronts
+                   (clash-rs sidecar), optionally via a front hop
+                   (plugin-free SS AEAD/TCP, complete VLESS, or
+                   Hysteria2). --list-fronts prints usable fronts
                    (id / name / protocol) and a skipped summary (type +
                    reason), with no secrets. A requested front is never
                    downgraded to single-hop or direct. Stays in the
@@ -458,13 +452,13 @@ enum Command {
         /// Path to a local subscription copy (keep this file outside the repository).
         #[arg(long)]
         sub_file: Option<PathBuf>,
-        /// NodeId (32-char hex) of a plugin-free SS front hop.
+        /// NodeId (32-char hex) of a usable front hop.
         #[arg(long)]
         front_id: Option<String>,
-        /// Name of a plugin-free SS front hop (must be unique).
+        /// Name of a usable front hop (must be unique).
         #[arg(long)]
         front_name: Option<String>,
-        /// List usable plugin-free SS fronts and a skipped summary, then exit.
+        /// List usable fronts and a skipped summary, then exit.
         #[arg(long)]
         list_fronts: bool,
         /// SOCKS5 listen address. Must be 127.0.0.1 with a non-zero port.
@@ -543,12 +537,46 @@ mod tests {
             .find(|s| s.name.as_deref() == Some("vless-incomplete"))
             .unwrap();
         assert_eq!(vless.type_name, "vless");
-        assert!(vless.reason.contains("transport fields not modeled"));
+        assert!(
+            vless.reason.contains("supported front combination")
+                || vless.reason.contains("missing"),
+            "unexpected reason: {}",
+            vless.reason
+        );
         for item in &skipped {
             assert!(!item.reason.contains("example-password"));
             assert!(!item.reason.contains("00000000"));
         }
         assert_eq!(front_protocol(&usable[0].kind), "ss-aead (aes-256-gcm)");
+    }
+
+    #[test]
+    fn classify_fronts_keeps_complete_vless_and_hysteria2() {
+        let parsed = parse_path(&fixtures().join("sub/clash-vless-hy2-fronts.yaml")).unwrap();
+        let (usable, skipped) = classify_fronts(&parsed);
+        let labels: Vec<String> = usable.iter().map(|n| front_protocol(&n.kind)).collect();
+        assert!(labels.contains(&"vless (tcp+tls)".into()), "{labels:?}");
+        assert!(labels.contains(&"vless (tcp+reality)".into()), "{labels:?}");
+        assert!(labels.contains(&"vless (ws+tls)".into()), "{labels:?}");
+        assert!(labels.contains(&"vless (grpc+tls)".into()), "{labels:?}");
+        assert_eq!(labels.iter().filter(|s| *s == "hysteria2").count(), 2);
+        assert!(skipped
+            .iter()
+            .any(|s| s.reason.contains("unsupported vless network: xhttp")));
+        assert!(skipped
+            .iter()
+            .any(|s| s.reason.contains("vless ws missing path")));
+        assert!(skipped
+            .iter()
+            .any(|s| s.reason.contains("unsupported hysteria2 obfs")));
+        assert!(skipped
+            .iter()
+            .any(|s| s.reason.contains("unsupported vless flow")));
+        for item in &skipped {
+            assert!(!item.reason.contains("example-password"));
+            assert!(!item.reason.contains("00000000"));
+            assert!(!item.reason.contains("AAAAAAAAAAAAAAAA"));
+        }
     }
 
     #[test]

@@ -1,0 +1,92 @@
+# Documentation-range addresses only (RFC 5737 / example.com).
+proxies:
+  - name: "vless-tcp-tls"
+    type: vless
+    server: 203.0.113.30
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000010"
+    network: tcp
+    tls: true
+    server-name: example.com
+  - name: "vless-tcp-reality"
+    type: vless
+    server: 203.0.113.31
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000011"
+    network: tcp
+    flow: xtls-rprx-vision
+    servername: example.com
+    reality-opts:
+      public-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      short-id: "aabbccdd"
+  - name: "vless-ws-tls"
+    type: vless
+    server: 203.0.113.32
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000012"
+    network: ws
+    tls: true
+    server-name: example.com
+    ws-opts:
+      path: /vless-ws
+      headers:
+        Host: example.com
+  - name: "vless-grpc-tls"
+    type: vless
+    server: 203.0.113.33
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000013"
+    network: grpc
+    tls: true
+    sni: example.com
+    grpc-opts:
+      grpc-service-name: tun
+  - name: "hy2-plain"
+    type: hysteria2
+    server: 203.0.113.40
+    port: 443
+    password: "example-password-not-real"
+    sni: example.com
+  - name: "hy2-auth-alias"
+    type: hysteria2
+    server: 203.0.113.41
+    port: 443
+    auth: "example-password-not-real"
+    sni: example.com
+    skip-cert-verify: true
+    hop-interval: 30
+    up: 100
+    down: 50
+  - name: "vless-xhttp"
+    type: vless
+    server: 203.0.113.34
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000014"
+    network: xhttp
+    tls: true
+    server-name: example.com
+  - name: "vless-ws-nopath"
+    type: vless
+    server: 203.0.113.35
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000015"
+    network: ws
+    tls: true
+  - name: "hy2-bad-obfs"
+    type: hysteria2
+    server: 203.0.113.42
+    port: 443
+    password: "example-password-not-real"
+    obfs: plain
+    obfs-password: "example-obfs-password"
+  - name: "vless-bad-flow"
+    type: vless
+    server: 203.0.113.36
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000016"
+    network: tcp
+    tls: true
+    flow: xtls-rprx-origin
+    reality-opts:
+      public-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      short-id: ""

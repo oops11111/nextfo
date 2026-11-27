@@ -8,7 +8,7 @@ pub mod state;
 
 pub use model::{
     LandingConfig, LandingParams, LandingSupport, NodeId, ProxyKind, ProxyNode, RealityParams,
-    SsMethod, DEFAULT_VLESS_FLOW,
+    SsMethod, VlessRealityFront, VlessWsOpts, DEFAULT_VLESS_FLOW,
 };
 pub use secret::Secret;
 pub use state::{transition, AppState, BlockReason, Command, Context, Reject};

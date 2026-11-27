@@ -1,5 +1,6 @@
 //! Shared landing and accelerator node types.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::secret::Secret;
@@ -67,6 +68,35 @@ impl fmt::Debug for RealityParams {
             .field("server_name", &self.server_name)
             .finish()
     }
+}
+
+/// Optional REALITY parameters on a VLESS front hop.
+///
+/// `short_id` may be empty; `public_key` must be present when this struct is used.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VlessRealityFront {
+    /// REALITY public key (redacted in Debug).
+    pub public_key: Secret,
+    /// REALITY short id; may be an empty string.
+    pub short_id: String,
+}
+
+impl fmt::Debug for VlessRealityFront {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VlessRealityFront")
+            .field("public_key", &self.public_key)
+            .field("short_id", &self.short_id)
+            .finish()
+    }
+}
+
+/// WebSocket options for a VLESS front hop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VlessWsOpts {
+    /// WebSocket path. Must be non-empty for a usable `ws+tls` front.
+    pub path: String,
+    /// Optional headers. The `Host` header is the usual SNI/host override.
+    pub headers: BTreeMap<String, String>,
 }
 
 /// Protocol-specific landing parameters.
@@ -162,10 +192,27 @@ pub enum ProxyKind {
         /// Client UUID (redacted in Debug).
         uuid: Secret,
     },
-    /// VLESS.
+    /// VLESS front hop, with transport fields required for a usable front.
     Vless {
         /// Client UUID (redacted in Debug).
         uuid: Secret,
+        /// Transport: `tcp`, `ws`, `grpc`, or another value that will be skipped.
+        /// Missing source values are stored as `tcp`.
+        network: String,
+        /// Whether TLS is enabled. Reality fronts are treated as TLS.
+        tls: bool,
+        /// Optional skip-cert-verify. Absent means the source did not set it.
+        skip_cert_verify: Option<bool>,
+        /// Optional SNI / server name.
+        server_name: Option<String>,
+        /// Optional XTLS flow.
+        flow: Option<String>,
+        /// Optional REALITY parameters (`public_key` required when present).
+        reality: Option<VlessRealityFront>,
+        /// Optional WebSocket options.
+        ws: Option<VlessWsOpts>,
+        /// Optional gRPC service name.
+        grpc_service_name: Option<String>,
     },
     /// Trojan.
     Trojan {
@@ -178,6 +225,21 @@ pub enum ProxyKind {
         password: Secret,
         /// Optional SNI.
         sni: Option<String>,
+        /// Optional skip-cert-verify. Absent means the source did not set it;
+        /// callers must not invent `true`.
+        skip_cert_verify: Option<bool>,
+        /// Optional obfuscation type (only `salamander` is usable).
+        obfs: Option<String>,
+        /// Optional obfuscation password (redacted in Debug).
+        obfs_password: Option<Secret>,
+        /// Optional port-hopping range.
+        ports: Option<String>,
+        /// Optional hop interval, as it appeared in the source.
+        hop_interval: Option<String>,
+        /// Optional up rate, as it appeared in the source.
+        up: Option<String>,
+        /// Optional down rate, as it appeared in the source.
+        down: Option<String>,
     },
 }
 
@@ -191,6 +253,125 @@ impl ProxyKind {
             Self::Trojan { .. } => "trojan",
             Self::Hysteria2 { .. } => "hysteria2",
         }
+    }
+
+    /// A Hysteria2 kind with only password and optional SNI set.
+    pub fn hysteria2(password: Secret, sni: Option<String>) -> Self {
+        Self::Hysteria2 {
+            password,
+            sni,
+            skip_cert_verify: None,
+            obfs: None,
+            obfs_password: None,
+            ports: None,
+            hop_interval: None,
+            up: None,
+            down: None,
+        }
+    }
+
+    /// Display label for a usable front, or a skip reason when the hop is not connectable.
+    ///
+    /// SS cipher allowlisting is applied by the caller; this method only checks
+    /// VLESS combinations and Hysteria2 obfs rules. VMess and Trojan are never
+    /// usable fronts in this milestone.
+    pub fn front_protocol_or_skip(&self) -> Result<String, String> {
+        match self {
+            Self::Shadowsocks { method, .. } => Ok(format!("ss-aead ({method})")),
+            Self::Vmess { .. } | Self::Trojan { .. } => {
+                Err("not a supported front in this milestone".into())
+            }
+            Self::Vless { .. } => vless_front_label(self),
+            Self::Hysteria2 {
+                obfs,
+                obfs_password,
+                ..
+            } => {
+                if let Some(obfs) = obfs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !obfs.eq_ignore_ascii_case("salamander") {
+                        return Err("unsupported hysteria2 obfs".into());
+                    }
+                    if obfs_password
+                        .as_ref()
+                        .map(|p| p.expose().trim().is_empty())
+                        .unwrap_or(true)
+                    {
+                        return Err("hysteria2 obfs missing obfs-password".into());
+                    }
+                }
+                Ok("hysteria2".into())
+            }
+        }
+    }
+}
+
+fn vless_front_label(kind: &ProxyKind) -> Result<String, String> {
+    let ProxyKind::Vless {
+        network,
+        tls,
+        flow,
+        reality,
+        ws,
+        grpc_service_name,
+        ..
+    } = kind
+    else {
+        unreachable!("vless_front_label requires ProxyKind::Vless");
+    };
+
+    let network = if network.trim().is_empty() {
+        "tcp"
+    } else {
+        network.trim()
+    };
+    let network_l = network.to_ascii_lowercase();
+    if !matches!(network_l.as_str(), "tcp" | "ws" | "grpc") {
+        return Err(format!("unsupported vless network: {network}"));
+    }
+
+    if let Some(flow) = flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if flow != DEFAULT_VLESS_FLOW {
+            return Err("unsupported vless flow".into());
+        }
+    }
+
+    let has_reality = match reality {
+        Some(r) if r.public_key.expose().trim().is_empty() => {
+            return Err("vless reality missing public key".into());
+        }
+        Some(_) => true,
+        None => false,
+    };
+    // Reality implies TLS for classification and generation.
+    let tls = *tls || has_reality;
+
+    match network_l.as_str() {
+        "tcp" if has_reality => Ok("vless (tcp+reality)".into()),
+        "tcp" if tls => Ok("vless (tcp+tls)".into()),
+        "ws" => {
+            if !tls {
+                return Err("vless is not a supported front combination".into());
+            }
+            let path = ws.as_ref().map(|w| w.path.trim()).filter(|s| !s.is_empty());
+            if path.is_none() {
+                return Err("vless ws missing path".into());
+            }
+            Ok("vless (ws+tls)".into())
+        }
+        "grpc" => {
+            if !tls {
+                return Err("vless is not a supported front combination".into());
+            }
+            let name = grpc_service_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if name.is_none() {
+                return Err("vless grpc missing service name".into());
+            }
+            Ok("vless (grpc+tls)".into())
+        }
+        _ => Err("vless is not a supported front combination".into()),
     }
 }
 
@@ -236,5 +417,119 @@ mod tests {
         };
         assert!(!landing.enabled_for_connect());
         assert_eq!(landing.support, LandingSupport::ParsedOnly);
+    }
+
+    #[test]
+    fn vless_front_labels_and_skips() {
+        fn vless(
+            network: &str,
+            tls: bool,
+            reality: bool,
+            ws_path: Option<&str>,
+            grpc: Option<&str>,
+            flow: Option<&str>,
+        ) -> ProxyKind {
+            ProxyKind::Vless {
+                uuid: Secret::new("00000000-0000-4000-8000-000000000001"),
+                network: network.into(),
+                tls,
+                skip_cert_verify: None,
+                server_name: Some("example.com".into()),
+                flow: flow.map(ToOwned::to_owned),
+                reality: reality.then(|| VlessRealityFront {
+                    public_key: Secret::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                    short_id: "aabbccdd".into(),
+                }),
+                ws: ws_path.map(|path| VlessWsOpts {
+                    path: path.into(),
+                    headers: BTreeMap::new(),
+                }),
+                grpc_service_name: grpc.map(ToOwned::to_owned),
+            }
+        }
+
+        assert_eq!(
+            vless("tcp", true, false, None, None, None)
+                .front_protocol_or_skip()
+                .unwrap(),
+            "vless (tcp+tls)"
+        );
+        assert_eq!(
+            vless("tcp", false, true, None, None, Some("xtls-rprx-vision"))
+                .front_protocol_or_skip()
+                .unwrap(),
+            "vless (tcp+reality)"
+        );
+        assert_eq!(
+            vless("ws", true, false, Some("/ws"), None, None)
+                .front_protocol_or_skip()
+                .unwrap(),
+            "vless (ws+tls)"
+        );
+        assert_eq!(
+            vless("grpc", true, false, None, Some("tun"), None)
+                .front_protocol_or_skip()
+                .unwrap(),
+            "vless (grpc+tls)"
+        );
+        let err = vless("xhttp", true, false, None, None, None)
+            .front_protocol_or_skip()
+            .unwrap_err();
+        assert_eq!(err, "unsupported vless network: xhttp");
+        assert!(vless("ws", true, false, None, None, None)
+            .front_protocol_or_skip()
+            .unwrap_err()
+            .contains("missing path"));
+        assert_eq!(
+            vless("tcp", true, true, None, None, Some("xtls-rprx-origin"))
+                .front_protocol_or_skip()
+                .unwrap_err(),
+            "unsupported vless flow"
+        );
+        assert!(vless("tcp", false, false, None, None, None)
+            .front_protocol_or_skip()
+            .is_err());
+    }
+
+    #[test]
+    fn hysteria2_front_obfs_rules() {
+        let ok = ProxyKind::hysteria2(
+            Secret::new("example-password-not-real"),
+            Some("example.com".into()),
+        );
+        assert_eq!(ok.front_protocol_or_skip().unwrap(), "hysteria2");
+
+        let bad = ProxyKind::Hysteria2 {
+            password: Secret::new("example-password-not-real"),
+            sni: None,
+            skip_cert_verify: None,
+            obfs: Some("plain".into()),
+            obfs_password: Some(Secret::new("example-obfs-password")),
+            ports: None,
+            hop_interval: None,
+            up: None,
+            down: None,
+        };
+        assert_eq!(
+            bad.front_protocol_or_skip().unwrap_err(),
+            "unsupported hysteria2 obfs"
+        );
+
+        let missing_pw = ProxyKind::Hysteria2 {
+            password: Secret::new("example-password-not-real"),
+            sni: None,
+            skip_cert_verify: None,
+            obfs: Some("salamander".into()),
+            obfs_password: None,
+            ports: None,
+            hop_interval: None,
+            up: None,
+            down: None,
+        };
+        assert_eq!(
+            missing_pw.front_protocol_or_skip().unwrap_err(),
+            "hysteria2 obfs missing obfs-password"
+        );
+        assert!(!format!("{missing_pw:?}").contains("example-password-not-real"));
     }
 }

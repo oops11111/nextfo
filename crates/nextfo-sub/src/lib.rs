@@ -18,7 +18,9 @@ use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
-use nextfo_core::{NodeId, ProxyKind, ProxyNode, Secret};
+use std::collections::BTreeMap;
+
+use nextfo_core::{NodeId, ProxyKind, ProxyNode, Secret, VlessRealityFront, VlessWsOpts};
 use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
@@ -242,8 +244,51 @@ struct ClashProxy {
     /// Read only to filter/skip. Contents are never copied into skipped reasons.
     #[serde(rename = "plugin-opts")]
     plugin_opts: Option<serde_yaml::Value>,
-    /// Read only to filter/skip non-TCP Shadowsocks fronts.
+    /// Read only to filter/skip non-TCP Shadowsocks fronts. Also used as VLESS transport.
     network: Option<String>,
+    tls: Option<serde_yaml::Value>,
+    #[serde(rename = "skip-cert-verify")]
+    skip_cert_verify: Option<serde_yaml::Value>,
+    flow: Option<String>,
+    #[serde(rename = "server-name")]
+    server_name: Option<String>,
+    servername: Option<String>,
+    #[serde(rename = "reality-opts")]
+    reality_opts: Option<ClashRealityOpts>,
+    #[serde(rename = "ws-opts")]
+    ws_opts: Option<ClashWsOpts>,
+    #[serde(rename = "grpc-opts")]
+    grpc_opts: Option<ClashGrpcOpts>,
+    /// Hysteria2 password alias.
+    auth: Option<String>,
+    obfs: Option<String>,
+    #[serde(rename = "obfs-password")]
+    obfs_password: Option<String>,
+    ports: Option<serde_yaml::Value>,
+    #[serde(rename = "hop-interval")]
+    hop_interval: Option<serde_yaml::Value>,
+    up: Option<serde_yaml::Value>,
+    down: Option<serde_yaml::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClashRealityOpts {
+    #[serde(rename = "public-key")]
+    public_key: Option<String>,
+    #[serde(rename = "short-id")]
+    short_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClashWsOpts {
+    path: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClashGrpcOpts {
+    #[serde(rename = "grpc-service-name")]
+    grpc_service_name: Option<String>,
 }
 
 fn ingest_clash_entry(entry: ClashProxy, result: &mut ParseResult) {
@@ -268,7 +313,7 @@ fn ingest_clash_entry(entry: ClashProxy, result: &mut ParseResult) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => skip(result, entry.name, type_name, reason),
         },
-        "vless" => match clash_uuid_node(&entry, name, |uuid| ProxyKind::Vless { uuid }) {
+        "vless" => match clash_vless(&entry, name) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => skip(result, entry.name, type_name, reason),
         },
@@ -278,15 +323,10 @@ fn ingest_clash_entry(entry: ClashProxy, result: &mut ParseResult) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => skip(result, entry.name, type_name, reason),
         },
-        "hysteria2" | "hy2" => {
-            match clash_password_node(&entry, name, "hysteria2", |password| ProxyKind::Hysteria2 {
-                password,
-                sni: entry.sni.clone(),
-            }) {
-                Ok(node) => result.nodes.push(node),
-                Err(reason) => skip(result, entry.name, type_name, reason),
-            }
-        }
+        "hysteria2" | "hy2" => match clash_hysteria2(&entry, name) {
+            Ok(node) => result.nodes.push(node),
+            Err(reason) => skip(result, entry.name, type_name, reason),
+        },
         other => {
             let label = if other.is_empty() {
                 "unknown".to_string()
@@ -356,6 +396,169 @@ fn clash_ss(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
             password: Secret::new(password),
         },
     ))
+}
+
+fn clash_vless(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
+    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
+    let uuid = required_opt(&entry.uuid, "uuid")?;
+    let network = entry
+        .network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tcp")
+        .to_string();
+    let mut tls = yaml_bool(&entry.tls).unwrap_or(false);
+    let skip_cert_verify = yaml_bool(&entry.skip_cert_verify);
+    let server_name = first_nonempty(&[
+        entry.server_name.as_deref(),
+        entry.servername.as_deref(),
+        entry.sni.as_deref(),
+    ]);
+    let flow = entry
+        .flow
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let reality = match &entry.reality_opts {
+        Some(opts) => {
+            let public_key = opts
+                .public_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match public_key {
+                Some(pk) => {
+                    tls = true;
+                    Some(VlessRealityFront {
+                        public_key: Secret::new(pk),
+                        short_id: opts.short_id.clone().unwrap_or_default(),
+                    })
+                }
+                None => {
+                    return Err("vless reality missing public key".into());
+                }
+            }
+        }
+        None => None,
+    };
+    let ws = entry.ws_opts.as_ref().map(|opts| VlessWsOpts {
+        path: opts.path.clone().unwrap_or_default(),
+        headers: opts.headers.clone().unwrap_or_default(),
+    });
+    let grpc_service_name = entry
+        .grpc_opts
+        .as_ref()
+        .and_then(|o| o.grpc_service_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Ok(proxy_node(
+        name,
+        server,
+        port,
+        ProxyKind::Vless {
+            uuid: Secret::new(uuid),
+            network,
+            tls,
+            skip_cert_verify,
+            server_name,
+            flow,
+            reality,
+            ws,
+            grpc_service_name,
+        },
+    ))
+}
+
+fn clash_hysteria2(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
+    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
+    let password = entry
+        .password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            entry
+                .auth
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .ok_or_else(|| "missing password".to_string())?;
+    Ok(proxy_node(
+        name,
+        server,
+        port,
+        ProxyKind::Hysteria2 {
+            password: Secret::new(password),
+            sni: first_nonempty(&[entry.sni.as_deref(), entry.server_name.as_deref()]),
+            skip_cert_verify: yaml_bool(&entry.skip_cert_verify),
+            obfs: entry
+                .obfs
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            obfs_password: entry
+                .obfs_password
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Secret::new),
+            ports: yaml_scalar_string(&entry.ports),
+            hop_interval: yaml_scalar_string(&entry.hop_interval),
+            up: yaml_scalar_string(&entry.up),
+            down: yaml_scalar_string(&entry.down),
+        },
+    ))
+}
+
+fn first_nonempty(values: &[Option<&str>]) -> Option<String> {
+    values
+        .iter()
+        .flatten()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn yaml_bool(value: &Option<serde_yaml::Value>) -> Option<bool> {
+    match value {
+        Some(serde_yaml::Value::Bool(b)) => Some(*b),
+        Some(serde_yaml::Value::String(s)) => parse_boolish(s),
+        Some(serde_yaml::Value::Number(n)) => n.as_i64().map(|v| v != 0),
+        _ => None,
+    }
+}
+
+fn yaml_scalar_string(value: &Option<serde_yaml::Value>) -> Option<String> {
+    match value {
+        Some(serde_yaml::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Some(serde_yaml::Value::Number(n)) => Some(n.to_string()),
+        Some(serde_yaml::Value::Bool(b)) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_boolish(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn clash_uuid_node(
@@ -480,22 +683,13 @@ fn parse_share_link(line: &str) -> Result<ProxyNode, String> {
     match scheme {
         "ss://" => parse_ss_link(line),
         "vmess://" => parse_vmess_link(line),
-        "vless://" => parse_uri_link(line, "vless", |uuid, _sni, _password| {
-            Ok(ProxyKind::Vless {
-                uuid: Secret::new(uuid),
-            })
-        }),
+        "vless://" => parse_vless_link(line),
         "trojan://" => parse_uri_link(line, "trojan", |_uuid, _sni, password| {
             Ok(ProxyKind::Trojan {
                 password: Secret::new(password),
             })
         }),
-        "hysteria2://" | "hy2://" => parse_uri_link(line, "hysteria2", |_uuid, sni, password| {
-            Ok(ProxyKind::Hysteria2 {
-                password: Secret::new(password),
-                sni,
-            })
-        }),
+        "hysteria2://" | "hy2://" => parse_hysteria2_link(line),
         other => Err(format!("unsupported scheme: {other}")),
     }
 }
@@ -575,6 +769,139 @@ fn split_method_password(text: &str) -> Result<(String, String), String> {
         return Err("ss userinfo must be method:password".to_string());
     }
     Ok((method.to_string(), password.to_string()))
+}
+
+fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
+    let url = Url::parse(line).map_err(|e| format!("invalid vless uri: {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "vless missing host".to_string())?
+        .to_string();
+    let port = url.port().ok_or_else(|| "vless missing port".to_string())?;
+    let uuid = percent_decode(url.username());
+    if uuid.is_empty() {
+        return Err("vless missing userinfo".into());
+    }
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let q = |names: &[&str]| -> Option<String> { query_value(&pairs, names) };
+    let mut tls = false;
+    let security = q(&["security"]).unwrap_or_default();
+    let security_l = security.to_ascii_lowercase();
+    let mut reality = None;
+    if security_l == "reality" {
+        tls = true;
+        let pk = q(&["pbk", "public-key", "public_key"]).unwrap_or_default();
+        if pk.is_empty() {
+            return Err("vless reality missing public key".into());
+        }
+        reality = Some(VlessRealityFront {
+            public_key: Secret::new(pk),
+            short_id: q(&["sid", "short-id", "short_id"]).unwrap_or_default(),
+        });
+    } else if security_l == "tls" {
+        tls = true;
+    }
+    let network = q(&["type", "network"]).unwrap_or_else(|| "tcp".into());
+    let path = q(&["path"]);
+    let host_header = q(&["host"]);
+    let ws = if network.eq_ignore_ascii_case("ws") {
+        let mut headers = BTreeMap::new();
+        if let Some(h) = host_header {
+            headers.insert("Host".into(), h);
+        }
+        Some(VlessWsOpts {
+            path: path.unwrap_or_default(),
+            headers,
+        })
+    } else {
+        None
+    };
+    let name = url
+        .fragment()
+        .map(percent_decode)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "vless".into());
+    Ok(proxy_node(
+        name,
+        host,
+        port,
+        ProxyKind::Vless {
+            uuid: Secret::new(uuid),
+            network,
+            tls,
+            skip_cert_verify: query_flag(&pairs, &["insecure", "allowInsecure", "allowinsecure"]),
+            server_name: q(&["sni", "serverName", "servername", "server-name"]),
+            flow: q(&["flow"]),
+            reality,
+            ws,
+            grpc_service_name: q(&["serviceName", "service-name", "servicename"]),
+        },
+    ))
+}
+
+fn parse_hysteria2_link(line: &str) -> Result<ProxyNode, String> {
+    let url = Url::parse(line).map_err(|e| format!("invalid hysteria2 uri: {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "hysteria2 missing host".to_string())?
+        .to_string();
+    let port = url
+        .port()
+        .ok_or_else(|| "hysteria2 missing port".to_string())?;
+    let password = percent_decode(url.username());
+    if password.is_empty() {
+        return Err("hysteria2 missing userinfo".into());
+    }
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let name = url
+        .fragment()
+        .map(percent_decode)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "hysteria2".into());
+    Ok(proxy_node(
+        name,
+        host,
+        port,
+        ProxyKind::Hysteria2 {
+            password: Secret::new(password),
+            sni: query_value(&pairs, &["sni"]),
+            skip_cert_verify: query_flag(&pairs, &["insecure", "allowInsecure", "allowinsecure"]),
+            obfs: query_value(&pairs, &["obfs"]),
+            obfs_password: query_value(&pairs, &["obfs-password", "obfs_password", "obfsPassword"])
+                .map(Secret::new),
+            ports: query_value(&pairs, &["ports"]),
+            hop_interval: query_value(&pairs, &["hop-interval", "hop_interval"]),
+            up: query_value(&pairs, &["up"]),
+            down: query_value(&pairs, &["down"]),
+        },
+    ))
+}
+
+fn query_value(pairs: &[(String, String)], names: &[&str]) -> Option<String> {
+    for (k, v) in pairs {
+        if names.iter().any(|n| k.eq_ignore_ascii_case(n)) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn query_flag(pairs: &[(String, String)], names: &[&str]) -> Option<bool> {
+    for (k, v) in pairs {
+        if names.iter().any(|n| k.eq_ignore_ascii_case(n)) {
+            return parse_boolish(v);
+        }
+    }
+    None
 }
 
 fn parse_vmess_link(line: &str) -> Result<ProxyNode, String> {
@@ -803,8 +1130,139 @@ pub fn compute_node_id(protocol: &str, server: &str, port: u16, kind: &ProxyKind
         canon.push_str("\npassword=");
         canon.push_str(password);
     }
+    append_kind_identity(&mut canon, kind);
 
     NodeId::from_hex(sha256::sha256_hex_prefix16(canon.as_bytes()))
+}
+
+fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
+    match kind {
+        ProxyKind::Shadowsocks { .. } | ProxyKind::Vmess { .. } | ProxyKind::Trojan { .. } => {}
+        ProxyKind::Vless {
+            network,
+            tls,
+            skip_cert_verify,
+            server_name,
+            flow,
+            reality,
+            ws,
+            grpc_service_name,
+            ..
+        } => {
+            let network = if network.trim().is_empty() {
+                "tcp"
+            } else {
+                network.trim()
+            };
+            canon.push_str("\nnetwork=");
+            canon.push_str(&network.to_ascii_lowercase());
+            canon.push_str("\ntls=");
+            canon.push_str(if *tls || reality.is_some() {
+                "true"
+            } else {
+                "false"
+            });
+            if let Some(flag) = skip_cert_verify {
+                canon.push_str("\nskip_cert_verify=");
+                canon.push_str(if *flag { "true" } else { "false" });
+            }
+            if let Some(name) = server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                canon.push_str("\nserver_name=");
+                canon.push_str(&name.to_ascii_lowercase());
+            }
+            if let Some(flow) = flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                canon.push_str("\nflow=");
+                canon.push_str(flow);
+            }
+            if let Some(reality) = reality {
+                canon.push_str("\nreality_public_key=");
+                canon.push_str(reality.public_key.expose());
+                canon.push_str("\nreality_short_id=");
+                canon.push_str(&reality.short_id);
+            }
+            if let Some(ws) = ws {
+                canon.push_str("\nws_path=");
+                canon.push_str(&ws.path);
+                if let Some((_, host)) = ws
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                {
+                    canon.push_str("\nws_host=");
+                    canon.push_str(host);
+                }
+                for (k, v) in &ws.headers {
+                    if k.eq_ignore_ascii_case("host") {
+                        continue;
+                    }
+                    canon.push_str("\nws_header_");
+                    canon.push_str(&k.to_ascii_lowercase());
+                    canon.push('=');
+                    canon.push_str(v);
+                }
+            }
+            if let Some(svc) = grpc_service_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                canon.push_str("\ngrpc_service_name=");
+                canon.push_str(svc);
+            }
+        }
+        ProxyKind::Hysteria2 {
+            sni,
+            skip_cert_verify,
+            obfs,
+            obfs_password,
+            ports,
+            hop_interval,
+            up,
+            down,
+            ..
+        } => {
+            if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                canon.push_str("\nsni=");
+                canon.push_str(&sni.to_ascii_lowercase());
+            }
+            if let Some(flag) = skip_cert_verify {
+                canon.push_str("\nskip_cert_verify=");
+                canon.push_str(if *flag { "true" } else { "false" });
+            }
+            if let Some(obfs) = obfs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                canon.push_str("\nobfs=");
+                canon.push_str(&obfs.to_ascii_lowercase());
+            }
+            if let Some(pw) = obfs_password {
+                canon.push_str("\nobfs_password=");
+                canon.push_str(pw.expose());
+            }
+            if let Some(ports) = ports.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                canon.push_str("\nports=");
+                canon.push_str(ports);
+            }
+            if let Some(hop) = hop_interval
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                canon.push_str("\nhop_interval=");
+                canon.push_str(hop);
+            }
+            if let Some(up) = up.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                canon.push_str("\nup=");
+                canon.push_str(up);
+            }
+            if let Some(down) = down.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                canon.push_str("\ndown=");
+                canon.push_str(down);
+            }
+        }
+    }
 }
 
 fn identity_fields(kind: &ProxyKind) -> (Option<String>, Option<String>, Option<&str>) {
@@ -812,7 +1270,7 @@ fn identity_fields(kind: &ProxyKind) -> (Option<String>, Option<String>, Option<
         ProxyKind::Shadowsocks { method, password } => {
             (Some(method.clone()), None, Some(password.expose()))
         }
-        ProxyKind::Vmess { uuid } | ProxyKind::Vless { uuid } => {
+        ProxyKind::Vmess { uuid } | ProxyKind::Vless { uuid, .. } => {
             (None, Some(uuid.expose().to_string()), None)
         }
         ProxyKind::Trojan { password } => (None, None, Some(password.expose())),
@@ -1024,5 +1482,148 @@ mod tests {
         assert_eq!(parsed.nodes[0].name, "剩余示例节点");
         assert!(share_scheme("  - name: 剩余示例节点").is_none());
         assert_eq!(share_scheme("hysteria2://example"), Some("hysteria2://"));
+    }
+
+    #[test]
+    fn clash_parses_vless_and_hysteria2_fronts_and_skips_incomplete() {
+        let parsed = parse_path(&fixture("clash-vless-hy2-fronts.yaml")).unwrap();
+        let names: Vec<&str> = parsed.nodes.iter().map(|n| n.name.as_str()).collect();
+        for expected in [
+            "vless-tcp-tls",
+            "vless-tcp-reality",
+            "vless-ws-tls",
+            "vless-grpc-tls",
+            "hy2-plain",
+            "hy2-auth-alias",
+            "vless-xhttp",
+            "vless-ws-nopath",
+            "hy2-bad-obfs",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        let skipped_names: Vec<_> = parsed
+            .skipped
+            .iter()
+            .filter_map(|s| s.name.as_deref())
+            .collect();
+        // plugin SS still skipped at parse; illegal obfs/xhttp stay as nodes
+        // (classify decides usable vs skipped).
+        for item in &parsed.skipped {
+            assert!(!item.reason.to_lowercase().contains("example-password"));
+            assert!(!item.reason.contains("00000000"));
+            assert!(!item.reason.contains("AAAAAAAAAAAAAAAA"));
+        }
+        let reality = parsed
+            .nodes
+            .iter()
+            .find(|n| n.name == "vless-tcp-reality")
+            .unwrap();
+        match &reality.kind {
+            ProxyKind::Vless {
+                tls,
+                reality,
+                flow,
+                network,
+                ..
+            } => {
+                assert_eq!(network, "tcp");
+                assert!(*tls);
+                assert!(reality.is_some());
+                assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"));
+                assert!(!reality.as_ref().unwrap().public_key.expose().is_empty());
+            }
+            other => panic!("expected vless, got {other:?}"),
+        }
+        let _ = skipped_names;
+    }
+
+    #[test]
+    fn share_links_parse_complete_vless_and_hy2_fields() {
+        let parsed = parse_path(&fixture("share-vless-hy2.txt")).unwrap();
+        let tcp_tls = parsed
+            .nodes
+            .iter()
+            .find(|n| n.name == "vless-tcp-tls")
+            .unwrap();
+        match &tcp_tls.kind {
+            ProxyKind::Vless {
+                tls,
+                network,
+                reality,
+                ..
+            } => {
+                assert_eq!(network, "tcp");
+                assert!(*tls);
+                assert!(reality.is_none());
+            }
+            other => panic!("expected vless, got {other:?}"),
+        }
+        let ws = parsed
+            .nodes
+            .iter()
+            .find(|n| n.name == "vless-ws-tls")
+            .unwrap();
+        match &ws.kind {
+            ProxyKind::Vless {
+                network, ws, tls, ..
+            } => {
+                assert_eq!(network, "ws");
+                assert!(*tls);
+                assert_eq!(ws.as_ref().unwrap().path, "/vless-ws");
+                assert_eq!(
+                    ws.as_ref().unwrap().headers.get("Host").map(String::as_str),
+                    Some("example.com")
+                );
+            }
+            other => panic!("expected vless, got {other:?}"),
+        }
+        let hy2 = parsed
+            .nodes
+            .iter()
+            .find(|n| n.name == "hy2-salamander")
+            .unwrap();
+        match &hy2.kind {
+            ProxyKind::Hysteria2 {
+                obfs,
+                obfs_password,
+                sni,
+                ..
+            } => {
+                assert_eq!(obfs.as_deref(), Some("salamander"));
+                assert!(obfs_password.is_some());
+                assert_eq!(sni.as_deref(), Some("example.com"));
+            }
+            other => panic!("expected hy2, got {other:?}"),
+        }
+        for node in &parsed.nodes {
+            let dbg = format!("{node:?}");
+            assert!(!dbg.contains("example-password-not-real"));
+            assert!(!dbg.contains("example-obfs-password"));
+        }
+    }
+
+    #[test]
+    fn ss_node_id_stays_stable_and_vless_ids_depend_on_transport() {
+        let a = parse_share_links(
+            "ss://aes-256-gcm:example-password-not-real@203.0.113.21:8388#first\n",
+        )
+        .unwrap();
+        assert_eq!(a.nodes[0].id.as_str(), "ffca09f6d626afa579702bb08b56823e");
+
+        let tcp = parse_share_links(
+            "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=tls&sni=example.com#a\n",
+        )
+        .unwrap();
+        let ws = parse_share_links(
+            "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=tls&type=ws&path=/ws&host=example.com#b\n",
+        )
+        .unwrap();
+        assert_ne!(tcp.nodes[0].id, ws.nodes[0].id);
+        assert_eq!(tcp.nodes[0].id, tcp.nodes[0].id);
+        let renamed = parse_share_links(
+            "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=tls&sni=example.com#renamed\n",
+        )
+        .unwrap();
+        assert_eq!(tcp.nodes[0].id, renamed.nodes[0].id);
     }
 }

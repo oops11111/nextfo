@@ -141,9 +141,46 @@ fn list_fronts_skips_plugin_ss_and_incomplete_vless() {
     assert!(stdout.contains("ss-obfs"));
     assert!(stdout.contains("plugin"));
     assert!(stdout.contains("vless-incomplete"));
-    assert!(stdout.contains("transport fields not modeled"));
+    assert!(
+        stdout.contains("supported front combination") || stdout.contains("missing"),
+        "stdout was: {stdout}"
+    );
     assert!(!stdout.contains("example-password-not-real"));
     assert!(!stdout.contains("00000000-0000-4000-8000-000000000006"));
+}
+
+#[test]
+fn list_fronts_prints_vless_and_hysteria2_variants() {
+    let output = bin()
+        .arg("smoke")
+        .arg("--sub-file")
+        .arg(fixtures().join("sub/clash-vless-hy2-fronts.yaml"))
+        .arg("--list-fronts")
+        .output()
+        .expect("list-fronts vless hy2 fixture");
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for label in [
+        "vless (tcp+tls)",
+        "vless (tcp+reality)",
+        "vless (ws+tls)",
+        "vless (grpc+tls)",
+        "hysteria2",
+        "unsupported vless network: xhttp",
+        "vless ws missing path",
+        "unsupported hysteria2 obfs",
+        "unsupported vless flow",
+    ] {
+        assert!(stdout.contains(label), "missing {label} in {stdout}");
+    }
+    assert!(!stdout.contains("example-password-not-real"));
+    assert!(!stdout.contains("00000000-0000-4000-8000-000000000010"));
+    assert!(!stdout.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    assert!(!stdout.contains("example-obfs-password"));
 }
 
 #[test]
