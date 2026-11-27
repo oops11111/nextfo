@@ -2,7 +2,7 @@
 
 This is the last M2 document. It records the live trial of the pinned clash-rs sidecar on K93, the diagnosis history that led here, and the default that follows: **single-hop direct to the VPS**. Two-hop stays experimental and off by default.
 
-Live numbers were taken on **2026-11-27, 18:57–19:02 (Australia/Perth)**. Node addresses, passwords, and subscription URLs are omitted. Landing and front endpoints are written as `<VPS>` and `<FRONT>`. The old SS landing port is written `<ss-port>`. Ports 23625 and 8443 may be named because the briefing named them. Egress is reported only as a match or non-match against `154.64.228.17`.
+Live numbers were taken on **2026-11-27, 18:57–19:02 (Australia/Perth)**. Node addresses, passwords, and subscription URLs are omitted. Landing and front endpoints are written as `<VPS>` and `<FRONT>`. The old SS landing port is written `<ss-port>`. Ports 23625 and 8443 may be named because the briefing named them. Egress is reported only as a match or non-match against `<EGRESS>`.
 
 ## Environment
 
@@ -15,7 +15,7 @@ Live numbers were taken on **2026-11-27, 18:57–19:02 (Australia/Perth)**. Node
 | SOCKS | `127.0.0.1:17890` only (`bind-address: 127.0.0.1`) |
 | Ready wait | 5 seconds after the SOCKS port was listening |
 | Check URL | `https://ifconfig.me/ip` via `curl.exe -sS --max-time 30 --socks5-hostname 127.0.0.1:17890`, with `time_total` from `curl -w` |
-| Expected egress | `154.64.228.17` (match / not a match only) |
+| Expected egress | `<EGRESS>` (match / not a match only) |
 | Landings | Reality on port 8443 (`exit-vless.yaml` → `<VPS>:8443`); SS AEAD on port 23625 (`exit-ss-23625.yaml` → `<VPS>:23625`) |
 | Two-hop front | 「日本 Anytls 03」 from `subscription-anytls2.yaml` (display name may include a region-flag prefix and has no space between 日本 and `Anytls`) → SS 23625 |
 
