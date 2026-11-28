@@ -1,6 +1,8 @@
 # Rust 核心加固 A1：客户端可靠性
 
-日期：2026-11-28。基线：main `4acf0be`，分支：`fix/pipe-client-reliability`。状态：本地验证完成，等待主代理审查及 CI；不代表整个 A 阶段通过。
+日期：2026-11-28。基线：main `4acf0be`，分支：`fix/pipe-client-reliability`。状态：A1 已经主代理审查并在 CI 双绿后合并；不代表整个 A 阶段通过。
+
+合并证据：[#29](https://github.com/oops11111/nextfo/pull/29)，最终 head `e7520b1`，squash 为 `074e9ab`；[CI 46145811507](https://github.com/oops11111/nextfo/actions/runs/46145811507)，Windows job `140981542593` 和 Ubuntu job `140981542774` 均成功。首轮 CI 失败与修复见文末。
 
 ## 变化与边界
 
@@ -45,8 +47,8 @@ CLI / UI 对未知结果只复查状态，最多三次、总计六秒，每次�
 ## 剩余验收
 
 - A2：同步服务管道停止取消、FlushFileBuffers 等待和长核心操作持锁的边界；必要调整独立提交。
-- 计划规定的完整负载仍待验收：两个 CLI 各 100 次、完成后间隔 100 毫秒，同时 UI 一秒轮询，含分类及耗时分布。本次两客户端屏障用例仅是传输冒烟。
+- A1 的两客户端屏障用例仅是传输冒烟。后续 A2a 已补两个 CLI 各 100 次 / 100 毫秒和一秒 UI 节奏的隔离 fixture，证据见 [A2a 记录](rust-hardening-a2a.md)；实际 UI 与安装服务的组合仍留 D。
 - D：安装后的真实并发、四态提示、未知结果文案及固定窗口布局仍须当场授权和已验证恢复任务；本次未执行真机验收。
-- CI 与主审待主代理记录，不把本地通过写成 CI 双绿或已合并。
+- A1 主审与 CI 已完成；A2a、A2b 和 D 各自需要独立证据，不能由 A1 合并推断通过。
 
-首轮 CI 的 Ubuntu 集成测试发现固定错误提示缺少服务名：`via_service_without_a_service_fails_cleanly` 要求 stderr 可识别 NextfoGuard。已恢复固定服务名、分类和只读查询提示：`service status` 只查询服务安装 / 运行，`guard status --via-service` 才查询守卫状态；服务运行不等于守卫已保护。保留阶段及未知结果语义，不恢复 OS 原文，也不弱化原有断言。K93 仅运行对应纯函数回归，没有执行依赖「服务未安装」前置的集成测试；CI 将复核该用例。
+首轮 [CI 46145549069](https://github.com/oops11111/nextfo/actions/runs/46145549069) 的 Ubuntu 集成测试发现固定错误提示缺少服务名：`via_service_without_a_service_fails_cleanly` 要求 stderr 可识别 NextfoGuard。已恢复固定服务名、分类和只读查询提示：`service status` 只查询服务安装 / 运行，`guard status --via-service` 才查询守卫状态；服务运行不等于守卫已保护。保留阶段及未知结果语义，不恢复 OS 原文，也不弱化原有断言。修复提交为 `6f27ea9`、`e7520b1`。K93 仅运行对应纯函数回归，没有执行依赖「服务未安装」前置的集成测试；最终 CI 已复核通过。

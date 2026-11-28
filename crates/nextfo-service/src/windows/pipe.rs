@@ -1,13 +1,13 @@
 //! `\\.\pipe\NextfoGuard` server: one instance, local clients only, DACL from
 //! [`crate::pipe_security::PIPE_SDDL`].
 
-use std::fs::File;
-use std::io;
-use std::mem::ManuallyDrop;
-use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::io::{self, BufReader, Read, Write};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -18,7 +18,7 @@ use windows_sys::Win32::Security::{
     SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FlushFileBuffers, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::Pipes::{
@@ -27,6 +27,8 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
+use super::pipe_stop::Operation;
+pub use super::pipe_stop::StopSignal;
 use crate::authz::CallerIdentity;
 use crate::pipe_security::{MAX_INSTANCES, PIPE_SDDL};
 use crate::protocol::PIPE_NAME;
@@ -83,6 +85,7 @@ impl Drop for SecurityDescriptor {
 /// The pipe server handle (single instance, reused for every client).
 pub struct PipeServer {
     handle: HANDLE,
+    stop: StopSignal,
 }
 
 // SAFETY: a pipe handle may be used from any thread; only one thread uses it.
@@ -91,19 +94,28 @@ unsafe impl Send for PipeServer {}
 impl PipeServer {
     /// Creates the first and only instance of the pipe.
     pub fn create() -> io::Result<Self> {
+        Self::create_with_stop(StopSignal::new()?)
+    }
+
+    /// Uses the lifecycle's stop event without changing pipe security.
+    pub fn create_with_stop(stop: StopSignal) -> io::Result<Self> {
+        Self::create_named(PIPE_NAME, stop)
+    }
+
+    fn create_named(name: &str, stop: StopSignal) -> io::Result<Self> {
         let sd = SecurityDescriptor::from_sddl(PIPE_SDDL)?;
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: sd.0,
             bInheritHandle: 0,
         };
-        let name = wide(PIPE_NAME);
+        let name = wide(name);
         // SAFETY: valid NUL-terminated name and security attributes that live
         // for the duration of the call.
         let handle = unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 MAX_INSTANCES,
                 BUFFER,
@@ -115,21 +127,34 @@ impl PipeServer {
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { handle })
+        Ok(Self { handle, stop })
     }
 
     /// Blocks until a client connects.
     pub fn accept(&self) -> io::Result<()> {
-        // SAFETY: valid pipe handle; synchronous (no OVERLAPPED).
-        let ok = unsafe { ConnectNamedPipe(self.handle, std::ptr::null_mut()) };
+        self.accept_after_check(|| {})
+    }
+
+    fn accept_after_check(&self, before_issue: impl FnOnce()) -> io::Result<()> {
+        self.stop.check()?;
+        let mut operation = Operation::new()?;
+        before_issue();
+        // SAFETY: valid pipe handle and stable OVERLAPPED. Every pending
+        // operation is completed/drained before `operation` is dropped.
+        let ok = unsafe { ConnectNamedPipe(self.handle, &mut operation.overlapped) };
         if ok == 0 {
             // SAFETY: trivially safe.
             let err = unsafe { GetLastError() };
             if err != ERROR_PIPE_CONNECTED {
-                return Err(io::Error::from_raw_os_error(err as i32));
+                operation.complete(
+                    self.handle,
+                    &self.stop,
+                    None,
+                    io::Error::from_raw_os_error(err as i32),
+                )?;
             }
         }
-        Ok(())
+        self.stop.check()
     }
 
     /// Reads the connected client's identity: `ImpersonateNamedPipeClient`,
@@ -159,20 +184,137 @@ impl PipeServer {
         token_identity(&token)
     }
 
-    /// The connected pipe as a `File` for `Read` / `Write`. Not closed on drop.
-    pub fn io(&self) -> ManuallyDrop<File> {
-        // SAFETY: the handle stays owned by `self`; ManuallyDrop prevents a
-        // double close.
-        ManuallyDrop::new(unsafe { File::from_raw_handle(self.handle as RawHandle) })
+    /// Borrowed I/O; only this server owns and closes the pipe handle.
+    pub fn io(&self) -> PipeIo<'_> {
+        PipeIo {
+            server: self,
+            deadline: None,
+        }
     }
 
-    /// Flushes and disconnects the current client.
+    /// Disconnects after all overlapped operations have completed. Never
+    /// waits in synchronous FlushFileBuffers for an uncooperative peer.
     pub fn disconnect(&self) {
         // SAFETY: valid pipe handle.
         unsafe {
-            FlushFileBuffers(self.handle);
             DisconnectNamedPipe(self.handle);
         }
+    }
+
+    /// Serves serially until stopped. A close-after-reply gets a bounded,
+    /// cancellable grace period for the peer to consume its rejection and
+    /// close; no request received during this drain is dispatched.
+    pub(crate) fn serve<G, S>(&self, core: &Mutex<crate::core::ServiceCore<G, S>>)
+    where
+        G: crate::core::GuardBackend,
+        S: crate::core::SessionBackend,
+    {
+        while self.accept().is_ok() && !self.stop.is_requested() {
+            let io = self.io();
+            let served = crate::server::serve_connection_until(
+                core,
+                BufReader::new(io),
+                self.io(),
+                || self.client_identity().ok(),
+                || self.stop.is_requested(),
+            );
+            if served.is_ok() && !self.stop.is_requested() {
+                let mut drain = PipeIo {
+                    server: self,
+                    deadline: Some(Instant::now() + Duration::from_secs(2)),
+                };
+                let mut discard = [0u8; 1024];
+                while matches!(drain.read(&mut discard), Ok(n) if n != 0) {}
+            }
+            self.disconnect();
+        }
+    }
+}
+
+/// Borrowed server I/O, cancellable by the service's latched stop event.
+pub struct PipeIo<'a> {
+    server: &'a PipeServer,
+    deadline: Option<Instant>,
+}
+
+impl PipeIo<'_> {
+    fn transfer(&self, data: *mut u8, length: usize, write: bool) -> io::Result<usize> {
+        self.transfer_after_check(data, length, write, || {})
+    }
+
+    fn transfer_after_check(
+        &self,
+        data: *mut u8,
+        length: usize,
+        write: bool,
+        before_issue: impl FnOnce(),
+    ) -> io::Result<usize> {
+        self.server.stop.check()?;
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut operation = Operation::new()?;
+        let mut count = 0;
+        let length = length.min(u32::MAX as usize) as u32;
+        before_issue();
+        // SAFETY: buffer, event and OVERLAPPED remain alive through the
+        // call and completion/cancellation drain. WriteFile is const input.
+        let ok = unsafe {
+            if write {
+                WriteFile(
+                    self.server.handle,
+                    data,
+                    length,
+                    &mut count,
+                    &mut operation.overlapped,
+                )
+            } else {
+                ReadFile(
+                    self.server.handle,
+                    data,
+                    length,
+                    &mut count,
+                    &mut operation.overlapped,
+                )
+            }
+        };
+        if ok == 0 {
+            match operation.complete(
+                self.server.handle,
+                &self.server.stop,
+                self.deadline,
+                io::Error::last_os_error(),
+            ) {
+                Ok(n) => count = n,
+                Err(e) if !write && e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => {
+                    return Ok(0)
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.server.stop.check()?;
+        Ok(count as usize)
+    }
+}
+
+impl Read for PipeIo<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.transfer(bytes.as_mut_ptr(), bytes.len(), false)
+    }
+}
+
+impl Write for PipeIo<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.transfer(bytes.as_ptr().cast_mut(), bytes.len(), true)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.server.stop.check()
     }
 }
 
@@ -309,6 +451,10 @@ impl Drop for PipeServer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pipe_stop_tests.rs"]
+mod stop_tests;
 
 #[cfg(test)]
 mod tests {
