@@ -139,6 +139,67 @@ copy_table! {
     TraySubDisconnect => "断开后保持阻断", "The block stays after you disconnect";
     TraySubCheck => "经当前隧道验证", "Verified through the current tunnel";
     TraySubExit => "仅关闭界面，阻断在关机、重启或崩溃后仍保持", "Closes only this window; the block stays after shutdown, restart or a crash";
+
+    // First run: five steps in a fixed order (spec §3, policy M6).
+    FrStepGuard => "守卫", "Guard";
+    FrStepPromise => "承诺", "Promises";
+    FrStepExit => "出口", "Exit";
+    FrStepAccel => "加速", "Acceleration";
+    FrStepConnect => "连接", "Connect";
+    FrRequired => "必需", "Required";
+    FrOptional => "可选", "Optional";
+    FrContinue => "继续", "Continue";
+    FrBusy => "处理中…", "Working…";
+
+    // Step 1: hard gate, the only button is 「安装并授权」.
+    FrGuardTitle => "安装守卫并授予管理员权限", "Install the guard and grant administrator rights";
+    FrGuardGate => "这一步不能跳过：没有守卫，跨步不会连接", "This step cannot be skipped: without the guard, 跨步 does not connect";
+    FrGuardBody => "守卫是一个 Windows 服务，由它维持阻断。安装时 Windows 会请求管理员权限。", "The guard is a Windows service that keeps the block in place. Windows asks for administrator rights while it installs.";
+    FrInstall => "安装并授权", "Install and authorize";
+    FrInstalling => "正在安装，请在 Windows 弹窗中确认", "Installing; confirm in the Windows prompt";
+    FrWaitingService => "已安装，正在等待守卫服务响应", "Installed; waiting for the guard service to answer";
+    FrInstallCancelled => "你取消了管理员授权，守卫未安装", "You declined administrator rights; the guard is not installed";
+    FrInstallCliMissing => "找不到 nextfo-cli.exe（应与本界面在同一文件夹）", "nextfo-cli.exe not found (it belongs in the same folder as this window)";
+    FrInstallFailed => "安装未完成", "Installation did not complete";
+
+    // Step 2: what it does and does not do.
+    FrPromiseTitle => "承诺与非承诺", "What it does and does not do";
+    FrPromiseDo => "承诺", "It does";
+    FrPromiseDont => "非承诺", "It does not";
+    FrPromise1 => "公网流量只经你的 VPS 出口", "Send public traffic out only through your VPS";
+    FrPromise2 => "链路失败或你断开时保持阻断，不会改走直连", "Keep the block when the link fails or you disconnect; no fallback to a direct connection";
+    FrPromise3 => "阻断在关机、重启或崩溃后仍保持，直到你紧急解除", "Keep the block after shutdown, restart or a crash, until you use Emergency unlock";
+    FrNot1 => "不对 VPS 运营方隐藏流量：你的 VPS 运营方可以看到出口流量", "Hide traffic from the VPS operator: your VPS operator can see your exit traffic";
+    FrNot2 => "不证明所在国家：出口位置只是地理库估计", "Prove a country: the exit location is only a geo-database estimate";
+    FrUnderstood => "我已了解，继续", "I understand, continue";
+
+    // Step 3: the exit only comes from a local file (no input box).
+    FrExitTitle => "从文件导入出口", "Import the exit from a file";
+    FrExitBody => "只从本地文件导入（.yaml 或 .json，一个落地节点和一个检查地址）。", "Only from a local file (.yaml or .json, with one landing node and one check address).";
+    FrChooseFile => "选择出口文件", "Choose exit file";
+    FrChooseAgain => "重新导入文件", "Import the file again";
+    FrFileName => "文件名", "File name";
+    FrProtocol => "协议", "Protocol";
+    FrParseResult => "解析结果", "Parse result";
+    FrParseOk => "可以用于连接", "Ready to connect";
+    FrParseNotReady => "不能用于连接，请换一个出口文件", "Cannot be used to connect; choose another exit file";
+    FrBadFile => "请选择 .yaml、.yml 或 .json 文件", "Choose a .yaml, .yml or .json file";
+
+    // Step 4: optional acceleration, only from a subscription link.
+    FrAccelTitle => "添加加速订阅并选节点", "Add an acceleration subscription";
+    FrAccelBody => "加速只来自订阅链接；不添加也可以直接连 VPS。", "Acceleration only comes from a subscription link; without one you connect straight to your VPS.";
+    FrSubUrlHint => "订阅链接（https）", "Subscription link (https)";
+    FrUpdateSub => "更新订阅", "Update subscription";
+    FrSubBadUrl => "订阅链接须以 https 开头，且不含空格", "The subscription link must start with https and contain no spaces";
+    FrSubUsable => "可用节点", "Usable nodes";
+    FrSubSkipped => "已跳过", "Skipped";
+    FrSubSaved => "订阅已保存；本次连接直连 VPS", "Subscription saved; this connection goes straight to your VPS";
+    FrSkipAccel => "跳过，直接连 VPS", "Skip, connect straight to the VPS";
+
+    // Step 5: summary, then the fixed main button.
+    FrReadyTitle => "准备就绪", "Ready";
+    FrAccelNone => "不使用（直连 VPS）", "None (straight to the VPS)";
+    FrAccelSavedShort => "订阅已保存 · 本次直连 VPS", "Subscription saved · straight to the VPS this time";
 }
 
 impl Key {
@@ -271,6 +332,23 @@ mod tests {
         assert_eq!(Key::TraySubDisconnect.zh(), "断开后保持阻断");
         assert_eq!(Key::TraySubCheck.zh(), "经当前隧道验证");
         assert_eq!(Key::CheckNoUrl.zh(), "无法检查；不会改用第三方");
+    }
+
+    #[test]
+    fn first_run_fixed_texts() {
+        assert_eq!(Key::FrInstall.zh(), "安装并授权");
+        assert_eq!(Key::FrGuardTitle.zh(), "安装守卫并授予管理员权限");
+        assert_eq!(Key::FrPromiseTitle.zh(), "承诺与非承诺");
+        assert_eq!(Key::FrUnderstood.zh(), "我已了解，继续");
+        assert_eq!(Key::FrExitTitle.zh(), "从文件导入出口");
+        assert_eq!(Key::FrSkipAccel.zh(), "跳过，直接连 VPS");
+        assert_eq!(Key::FrReadyTitle.zh(), "准备就绪");
+        // The non-promise names the VPS operator, as on the protected footer.
+        assert!(Key::FrNot1.zh().contains(Key::FooterProtected.zh()));
+        // Step 3 has no input box and never mentions a subscription.
+        for k in [Key::FrExitTitle, Key::FrExitBody] {
+            assert!(!k.zh().contains("订阅"), "{k:?}");
+        }
     }
 
     #[test]

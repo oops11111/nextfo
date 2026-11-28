@@ -1,0 +1,728 @@
+//! First run: five steps in a fixed order (spec §3, policy M6 "首次运行顺序
+//! （硬门槛，不得重排）").
+//!
+//! 1. Install the guard and grant administrator rights: the only button is
+//!    「安装并授权」, there is no skip; the step completes only when the
+//!    service answers on its pipe.
+//! 2. Promises and non-promises: 「我已了解，继续」.
+//! 3. Import the exit from a file (file picker, no input box).
+//! 4. Optional acceleration subscription: 「更新订阅」 or 「跳过，直接连 VPS」.
+//! 5. Ready: summary and 「先启用保护，再连接」.
+//!
+//! There is no way back or forward other than completing the current step.
+//! This module only holds the state and decides what may happen; the app
+//! performs the returned [`Action`]s and reports their results.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use nextfo_service::protocol::LandingSummary;
+
+use crate::copy::Key;
+use crate::elevate::InstallError;
+use crate::model::Failure;
+
+/// The five steps, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    /// ① 守卫 (hard gate).
+    Guard,
+    /// ② 承诺.
+    Promise,
+    /// ③ 出口.
+    Exit,
+    /// ④ 加速 (optional).
+    Accel,
+    /// ⑤ 连接.
+    Ready,
+}
+
+impl Step {
+    /// All steps, in the only order they can be taken.
+    pub const ORDER: [Step; 5] = [
+        Step::Guard,
+        Step::Promise,
+        Step::Exit,
+        Step::Accel,
+        Step::Ready,
+    ];
+
+    /// Position, 0-based.
+    pub fn index(self) -> usize {
+        Self::ORDER.iter().position(|s| *s == self).unwrap_or(0)
+    }
+
+    /// Short label in the progress row.
+    pub fn label(self) -> Key {
+        match self {
+            Step::Guard => Key::FrStepGuard,
+            Step::Promise => Key::FrStepPromise,
+            Step::Exit => Key::FrStepExit,
+            Step::Accel => Key::FrStepAccel,
+            Step::Ready => Key::FrStepConnect,
+        }
+    }
+
+    /// Heading of the step.
+    pub fn title(self) -> Key {
+        match self {
+            Step::Guard => Key::FrGuardTitle,
+            Step::Promise => Key::FrPromiseTitle,
+            Step::Exit => Key::FrExitTitle,
+            Step::Accel => Key::FrAccelTitle,
+            Step::Ready => Key::FrReadyTitle,
+        }
+    }
+
+    /// 「必需」 / 「可选」 badge.
+    pub fn badge(self) -> Option<Key> {
+        match self {
+            Step::Guard => Some(Key::FrRequired),
+            Step::Accel => Some(Key::FrOptional),
+            _ => None,
+        }
+    }
+}
+
+/// What the app has to do next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Run the elevated install (step 1).
+    Install,
+    /// Open the file picker (step 3).
+    PickExitFile,
+    /// Send `import_landing` with this absolute path (step 3).
+    Import(PathBuf),
+    /// Send `update_subscription` with this URL (step 4). The URL is a
+    /// secret: it is never shown again or logged.
+    Subscribe(String),
+    /// Send `connect` (step 5); first run is then complete.
+    Connect,
+}
+
+/// The imported exit file, as far as the UI may show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedExit {
+    /// File name only (no directory).
+    pub file_name: String,
+    /// Protocol family reported by the service.
+    pub protocol: String,
+    /// Whether the landing can be used for `connect`.
+    pub connect_ready: bool,
+}
+
+/// Step 4 result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accel {
+    /// Nothing chosen yet.
+    Undecided,
+    /// 「跳过，直接连 VPS」.
+    Skipped,
+    /// Subscription stored by the service.
+    Subscribed {
+        /// Usable fronts.
+        usable: usize,
+        /// Skipped entries.
+        skipped: usize,
+    },
+}
+
+/// The last problem, shown under the step (fixed texts only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    /// Step 1 did not complete.
+    Install(InstallError),
+    /// A service call failed.
+    Service(Failure),
+    /// Not a `.yaml` / `.yml` / `.json` file, or not an absolute path.
+    BadFile,
+    /// The subscription link is not an https URL.
+    BadUrl,
+}
+
+impl Problem {
+    /// Fixed text.
+    pub fn key(self) -> Key {
+        match self {
+            Problem::Install(InstallError::Cancelled) => Key::FrInstallCancelled,
+            Problem::Install(InstallError::CliMissing) => Key::FrInstallCliMissing,
+            Problem::Install(_) => Key::FrInstallFailed,
+            Problem::Service(f) => f.key(),
+            Problem::BadFile => Key::FrBadFile,
+            Problem::BadUrl => Key::FrSubBadUrl,
+        }
+    }
+
+    /// Code shown after the text, when there is one.
+    pub fn code(self) -> Option<String> {
+        match self {
+            Problem::Install(e) => e.code(),
+            Problem::Service(f) => f.code().map(str::to_string),
+            Problem::BadFile | Problem::BadUrl => None,
+        }
+    }
+}
+
+/// Work in flight (buttons are disabled meanwhile).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    /// Elevated install running.
+    Install,
+    /// File picker open.
+    Pick,
+    /// `import_landing` sent.
+    Import,
+    /// `update_subscription` sent.
+    Subscribe,
+}
+
+/// First-run state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstRun {
+    step: Step,
+    installed: bool,
+    busy: Option<Busy>,
+    pending_file: Option<String>,
+    exit: Option<ImportedExit>,
+    accel: Accel,
+    problem: Option<Problem>,
+    done: bool,
+}
+
+impl Default for FirstRun {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FirstRun {
+    /// Starts at step 1.
+    pub fn new() -> Self {
+        Self {
+            step: Step::Guard,
+            installed: false,
+            busy: None,
+            pending_file: None,
+            exit: None,
+            accel: Accel::Undecided,
+            problem: None,
+            done: false,
+        }
+    }
+
+    /// Current step.
+    pub fn step(&self) -> Step {
+        self.step
+    }
+
+    /// Work in flight.
+    pub fn busy(&self) -> Option<Busy> {
+        self.busy
+    }
+
+    /// Last problem.
+    pub fn problem(&self) -> Option<Problem> {
+        self.problem
+    }
+
+    /// The imported exit, once step 3 succeeded.
+    pub fn exit(&self) -> Option<&ImportedExit> {
+        self.exit.as_ref()
+    }
+
+    /// Step 4 result.
+    pub fn accel(&self) -> Accel {
+        self.accel
+    }
+
+    /// True once 「先启用保护，再连接」 was pressed.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Step 1 status line: installing / installed and waiting.
+    pub fn guard_line(&self) -> Option<Key> {
+        if self.step != Step::Guard {
+            return None;
+        }
+        match self.busy {
+            Some(Busy::Install) => Some(Key::FrInstalling),
+            _ if self.installed => Some(Key::FrWaitingService),
+            _ => None,
+        }
+    }
+
+    /// Every status poll: step 1 completes only when the guard service
+    /// answers. Later steps are not affected (a lost service shows up as a
+    /// failed call).
+    pub fn on_service(&mut self, reachable: bool) {
+        if self.step == Step::Guard && reachable && self.busy != Some(Busy::Install) {
+            self.problem = None;
+            self.step = Step::Promise;
+        }
+    }
+
+    /// 「安装并授权」 (step 1 only; there is no other button there).
+    pub fn install(&mut self) -> Option<Action> {
+        if self.step != Step::Guard || self.busy.is_some() {
+            return None;
+        }
+        self.busy = Some(Busy::Install);
+        self.problem = None;
+        Some(Action::Install)
+    }
+
+    /// Result of the elevated install. Success still waits for the service
+    /// to answer before step 2.
+    pub fn install_finished(&mut self, result: Result<(), InstallError>) {
+        if self.busy != Some(Busy::Install) {
+            return;
+        }
+        self.busy = None;
+        match result {
+            Ok(()) => self.installed = true,
+            Err(e) => self.problem = Some(Problem::Install(e)),
+        }
+    }
+
+    /// 「我已了解，继续」 (step 2).
+    pub fn understood(&mut self) {
+        if self.step == Step::Promise {
+            self.step = Step::Exit;
+        }
+    }
+
+    /// 「选择出口文件」 / 「重新导入文件」 (step 3).
+    pub fn pick_exit_file(&mut self) -> Option<Action> {
+        if self.step != Step::Exit || self.busy.is_some() {
+            return None;
+        }
+        self.busy = Some(Busy::Pick);
+        self.problem = None;
+        Some(Action::PickExitFile)
+    }
+
+    /// The picker closed: `None` when cancelled.
+    pub fn file_picked(&mut self, path: Option<PathBuf>) -> Option<Action> {
+        if self.busy != Some(Busy::Pick) {
+            return None;
+        }
+        self.busy = None;
+        let path = path?;
+        if !is_exit_file(&path) {
+            self.problem = Some(Problem::BadFile);
+            return None;
+        }
+        self.pending_file = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.busy = Some(Busy::Import);
+        Some(Action::Import(path))
+    }
+
+    /// Reply to `import_landing`.
+    pub fn import_finished(&mut self, result: Result<LandingSummary, Failure>) {
+        if self.busy != Some(Busy::Import) {
+            return;
+        }
+        self.busy = None;
+        let file_name = self.pending_file.take().unwrap_or_default();
+        match result {
+            Ok(summary) => {
+                self.problem = None;
+                self.exit = Some(ImportedExit {
+                    file_name,
+                    protocol: summary.protocol,
+                    connect_ready: summary.connect_ready,
+                });
+            }
+            Err(f) => self.problem = Some(Problem::Service(f)),
+        }
+    }
+
+    /// 「继续」 in step 3: only with a landing that can connect.
+    pub fn exit_continue(&mut self) {
+        if self.step == Step::Exit
+            && self.busy.is_none()
+            && self.exit.as_ref().is_some_and(|e| e.connect_ready)
+        {
+            self.problem = None;
+            self.step = Step::Accel;
+        }
+    }
+
+    /// Whether step 3's 「继续」 is enabled.
+    pub fn exit_can_continue(&self) -> bool {
+        self.busy.is_none() && self.exit.as_ref().is_some_and(|e| e.connect_ready)
+    }
+
+    /// 「更新订阅」 (step 4).
+    pub fn subscribe(&mut self, url: &str) -> Option<Action> {
+        if self.step != Step::Accel || self.busy.is_some() {
+            return None;
+        }
+        let url = url.trim();
+        if !is_https_url(url) {
+            self.problem = Some(Problem::BadUrl);
+            return None;
+        }
+        self.problem = None;
+        self.busy = Some(Busy::Subscribe);
+        Some(Action::Subscribe(url.to_string()))
+    }
+
+    /// Reply to `update_subscription`.
+    pub fn subscribe_finished(&mut self, result: Result<(usize, usize), Failure>) {
+        if self.busy != Some(Busy::Subscribe) {
+            return;
+        }
+        self.busy = None;
+        match result {
+            Ok((usable, skipped)) => {
+                self.problem = None;
+                self.accel = Accel::Subscribed { usable, skipped };
+            }
+            Err(f) => self.problem = Some(Problem::Service(f)),
+        }
+    }
+
+    /// 「跳过，直接连 VPS」 (step 4).
+    pub fn skip_accel(&mut self) {
+        if self.step == Step::Accel && self.busy.is_none() {
+            self.accel = Accel::Skipped;
+            self.problem = None;
+            self.step = Step::Ready;
+        }
+    }
+
+    /// 「继续」 in step 4, after a subscription was stored.
+    pub fn accel_continue(&mut self) {
+        if self.step == Step::Accel
+            && self.busy.is_none()
+            && matches!(self.accel, Accel::Subscribed { .. })
+        {
+            self.problem = None;
+            self.step = Step::Ready;
+        }
+    }
+
+    /// 「先启用保护，再连接」 (step 5).
+    pub fn connect(&mut self) -> Option<Action> {
+        if self.step != Step::Ready || self.busy.is_some() || self.done {
+            return None;
+        }
+        self.done = true;
+        Some(Action::Connect)
+    }
+}
+
+/// `.yaml` / `.yml` / `.json`, absolute path.
+pub fn is_exit_file(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|e| matches!(e.as_str(), "yaml" | "yml" | "json"))
+}
+
+/// `https://` followed by something, no whitespace.
+pub fn is_https_url(url: &str) -> bool {
+    url.len() > "https://".len()
+        && url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        && !url.chars().any(char::is_whitespace)
+}
+
+/// Where the UI remembers that first run was completed:
+/// `%LOCALAPPDATA%\Nextfo\ui\first-run-complete`.
+pub fn marker_path(local_app_data: Option<&OsStr>) -> Option<PathBuf> {
+    let base = PathBuf::from(local_app_data?);
+    base.is_absolute()
+        .then(|| base.join("Nextfo").join("ui").join("first-run-complete"))
+}
+
+/// First run is shown when it was never completed (or forced).
+pub fn needs_first_run(
+    marker: Option<&Path>,
+    forced: bool,
+    exists: &dyn Fn(&Path) -> bool,
+) -> bool {
+    forced || marker.is_none_or(|m| !exists(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use nextfo_service::protocol::ErrorCode;
+
+    use super::*;
+
+    fn abs(name: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\Users\me\Documents\{name}"))
+        } else {
+            PathBuf::from(format!("/home/me/{name}"))
+        }
+    }
+
+    fn landing(ready: bool) -> LandingSummary {
+        LandingSummary {
+            protocol: "vless-reality".into(),
+            connect_ready: ready,
+        }
+    }
+
+    /// Drives a first run to `step` the normal way.
+    fn at(step: Step) -> FirstRun {
+        let mut fr = FirstRun::new();
+        if step == Step::Guard {
+            return fr;
+        }
+        fr.on_service(true);
+        if step == Step::Promise {
+            return fr;
+        }
+        fr.understood();
+        if step == Step::Exit {
+            return fr;
+        }
+        fr.pick_exit_file();
+        fr.file_picked(Some(abs("vps-exit.yaml")));
+        fr.import_finished(Ok(landing(true)));
+        fr.exit_continue();
+        if step == Step::Accel {
+            return fr;
+        }
+        fr.skip_accel();
+        fr
+    }
+
+    #[test]
+    fn five_steps_in_the_fixed_order() {
+        assert_eq!(
+            Step::ORDER,
+            [
+                Step::Guard,
+                Step::Promise,
+                Step::Exit,
+                Step::Accel,
+                Step::Ready
+            ]
+        );
+        let labels: Vec<&str> = Step::ORDER.iter().map(|s| s.label().zh()).collect();
+        assert_eq!(labels, ["守卫", "承诺", "出口", "加速", "连接"]);
+        for (i, s) in Step::ORDER.iter().enumerate() {
+            assert_eq!(s.index(), i);
+            assert_eq!(at(*s).step(), *s);
+        }
+        assert_eq!(Step::Guard.badge(), Some(Key::FrRequired));
+        assert_eq!(Step::Accel.badge(), Some(Key::FrOptional));
+        assert_eq!(Step::Exit.badge(), None);
+    }
+
+    #[test]
+    fn step_one_is_a_hard_gate() {
+        let mut fr = FirstRun::new();
+        // Nothing but the install moves past step 1.
+        fr.understood();
+        fr.exit_continue();
+        fr.skip_accel();
+        fr.accel_continue();
+        assert_eq!(fr.pick_exit_file(), None);
+        assert_eq!(fr.subscribe("https://example.com/sub"), None);
+        assert_eq!(fr.connect(), None);
+        fr.on_service(false);
+        assert_eq!(fr.step(), Step::Guard);
+
+        // A declined UAC prompt keeps step 1 with a fixed text.
+        assert_eq!(fr.install(), Some(Action::Install));
+        assert_eq!(fr.install(), None, "one install at a time");
+        assert_eq!(fr.guard_line(), Some(Key::FrInstalling));
+        fr.install_finished(Err(InstallError::Cancelled));
+        assert_eq!(fr.step(), Step::Guard);
+        assert_eq!(fr.problem().unwrap().key(), Key::FrInstallCancelled);
+
+        // Installed, but the step completes only when the service answers.
+        fr.install();
+        fr.install_finished(Ok(()));
+        assert_eq!(fr.step(), Step::Guard);
+        assert_eq!(fr.guard_line(), Some(Key::FrWaitingService));
+        fr.on_service(true);
+        assert_eq!(fr.step(), Step::Promise);
+        assert_eq!(fr.problem(), None);
+    }
+
+    #[test]
+    fn an_installed_guard_passes_step_one_without_elevating() {
+        let mut fr = FirstRun::new();
+        fr.on_service(true);
+        assert_eq!(fr.step(), Step::Promise);
+        assert_eq!(fr.install(), None);
+    }
+
+    #[test]
+    fn install_errors_have_fixed_texts() {
+        for (e, key, code) in [
+            (InstallError::CliMissing, Key::FrInstallCliMissing, None),
+            (InstallError::Os(5), Key::FrInstallFailed, Some("os 5")),
+            (
+                InstallError::ExitCode(1),
+                Key::FrInstallFailed,
+                Some("exit 1"),
+            ),
+        ] {
+            let mut fr = FirstRun::new();
+            fr.install();
+            fr.install_finished(Err(e));
+            assert_eq!(fr.problem().unwrap().key(), key);
+            assert_eq!(fr.problem().unwrap().code().as_deref(), code);
+        }
+    }
+
+    #[test]
+    fn promise_step_only_continues() {
+        let mut fr = at(Step::Promise);
+        fr.skip_accel();
+        assert_eq!(fr.connect(), None);
+        assert_eq!(fr.step(), Step::Promise);
+        fr.understood();
+        assert_eq!(fr.step(), Step::Exit);
+    }
+
+    #[test]
+    fn exit_comes_only_from_a_picked_file() {
+        let mut fr = at(Step::Exit);
+        assert!(!fr.exit_can_continue());
+        fr.exit_continue();
+        assert_eq!(fr.step(), Step::Exit, "no landing yet");
+
+        // Cancelled picker: nothing happens.
+        assert_eq!(fr.pick_exit_file(), Some(Action::PickExitFile));
+        assert_eq!(fr.file_picked(None), None);
+        assert_eq!(fr.busy(), None);
+
+        // Wrong kind of file.
+        fr.pick_exit_file();
+        assert_eq!(fr.file_picked(Some(abs("notes.txt"))), None);
+        assert_eq!(fr.problem(), Some(Problem::BadFile));
+        fr.pick_exit_file();
+        assert_eq!(fr.file_picked(Some(PathBuf::from("exit.yaml"))), None);
+
+        // Import refused by the service: fixed text plus code.
+        fr.pick_exit_file();
+        assert_eq!(
+            fr.file_picked(Some(abs("exit.yaml"))),
+            Some(Action::Import(abs("exit.yaml")))
+        );
+        fr.import_finished(Err(Failure::Rejected(ErrorCode::BadRequest)));
+        assert_eq!(fr.problem().unwrap().code().as_deref(), Some("bad_request"));
+        assert!(fr.exit().is_none());
+
+        // Parsed but not usable for connect: cannot continue.
+        fr.pick_exit_file();
+        fr.file_picked(Some(abs("hy2.json")));
+        fr.import_finished(Ok(landing(false)));
+        assert!(!fr.exit_can_continue());
+        fr.exit_continue();
+        assert_eq!(fr.step(), Step::Exit);
+
+        // Re-import a good file: only the file name is kept.
+        fr.pick_exit_file();
+        fr.file_picked(Some(abs("vps-exit.YAML")));
+        fr.import_finished(Ok(landing(true)));
+        let e = fr.exit().unwrap();
+        assert_eq!(e.file_name, "vps-exit.YAML");
+        assert_eq!(e.protocol, "vless-reality");
+        assert!(fr.exit_can_continue());
+        fr.exit_continue();
+        assert_eq!(fr.step(), Step::Accel);
+    }
+
+    #[test]
+    fn acceleration_is_optional_and_only_from_a_subscription_link() {
+        // Skip: 「跳过，直接连 VPS」.
+        let mut fr = at(Step::Accel);
+        fr.accel_continue();
+        assert_eq!(fr.step(), Step::Accel, "continue needs a subscription");
+        fr.skip_accel();
+        assert_eq!(fr.step(), Step::Ready);
+        assert_eq!(fr.accel(), Accel::Skipped);
+
+        // Subscribe.
+        let mut fr = at(Step::Accel);
+        assert_eq!(fr.subscribe("http://example.com/sub"), None);
+        assert_eq!(fr.problem(), Some(Problem::BadUrl));
+        assert_eq!(fr.subscribe("https://exa mple.com"), None);
+        assert_eq!(fr.subscribe("https://"), None);
+        assert_eq!(
+            fr.subscribe("  https://example.com/sub?token=x  "),
+            Some(Action::Subscribe("https://example.com/sub?token=x".into()))
+        );
+        fr.skip_accel();
+        assert_eq!(fr.step(), Step::Accel, "no skip while the update runs");
+        fr.subscribe_finished(Err(Failure::Unreachable));
+        assert_eq!(fr.problem().unwrap().key(), Key::ErrUnreachable);
+        assert_eq!(fr.accel(), Accel::Undecided);
+        fr.subscribe("https://example.com/sub");
+        fr.subscribe_finished(Ok((24, 2)));
+        assert_eq!(
+            fr.accel(),
+            Accel::Subscribed {
+                usable: 24,
+                skipped: 2
+            }
+        );
+        fr.accel_continue();
+        assert_eq!(fr.step(), Step::Ready);
+    }
+
+    #[test]
+    fn ready_connects_once() {
+        let mut fr = at(Step::Ready);
+        assert!(!fr.is_done());
+        assert_eq!(fr.connect(), Some(Action::Connect));
+        assert!(fr.is_done());
+        assert_eq!(fr.connect(), None);
+    }
+
+    #[test]
+    fn late_replies_are_ignored() {
+        let mut fr = at(Step::Exit);
+        fr.import_finished(Ok(landing(true)));
+        assert!(fr.exit().is_none(), "no import was sent");
+        fr.install_finished(Ok(()));
+        fr.subscribe_finished(Ok((1, 0)));
+        assert_eq!(fr.accel(), Accel::Undecided);
+        assert_eq!(fr.step(), Step::Exit);
+    }
+
+    #[test]
+    fn marker_and_when_first_run_shows() {
+        let base = if cfg!(windows) {
+            r"C:\Users\me\AppData\Local"
+        } else {
+            "/home/me/.local"
+        };
+        let m = marker_path(Some(OsStr::new(base))).unwrap();
+        assert!(m.ends_with(Path::new("Nextfo").join("ui").join("first-run-complete")));
+        assert_eq!(marker_path(None), None);
+        assert_eq!(marker_path(Some(OsStr::new("relative"))), None);
+
+        assert!(needs_first_run(Some(&m), false, &|_| false));
+        assert!(!needs_first_run(Some(&m), false, &|_| true));
+        assert!(needs_first_run(Some(&m), true, &|_| true), "forced");
+        assert!(needs_first_run(None, false, &|_| true));
+    }
+
+    #[test]
+    fn exit_file_and_url_checks() {
+        assert!(is_exit_file(&abs("a.yaml")));
+        assert!(is_exit_file(&abs("a.YML")));
+        assert!(is_exit_file(&abs("a.json")));
+        assert!(!is_exit_file(&abs("a.txt")));
+        assert!(!is_exit_file(&abs("yaml")));
+        assert!(is_https_url("https://example.com/sub"));
+        assert!(is_https_url("HTTPS://example.com"));
+        assert!(!is_https_url("https://"));
+        assert!(!is_https_url("ftp://example.com"));
+    }
+}

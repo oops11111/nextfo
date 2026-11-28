@@ -2,6 +2,7 @@
 //! only draws what [`crate::model::ViewModel`] says; all decisions live
 //! there and are unit-tested.
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
@@ -12,8 +13,14 @@ use eframe::egui::{
 use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::backend::{run_worker, Backend, Job, PipeBackend, Update, POLL_INTERVAL};
+use nextfo_service::protocol::SecretUrl;
+
+use crate::backend::{
+    run_worker, Backend, FirstRunCall, FirstRunReply, Job, PipeBackend, Update, POLL_INTERVAL,
+};
 use crate::copy::{Key, Lang};
+use crate::elevate::{install_guard, InstallError, ShellRunas};
+use crate::first_run::{self, Accel, Action, Busy, FirstRun, Step};
 use crate::fonts;
 use crate::icons;
 use crate::model::{
@@ -50,7 +57,7 @@ fn c(rgb: Rgb) -> Color32 {
 
 /// Runs the UI until the tray「退出」 (or the window, when no tray could be
 /// created) closes it.
-pub fn run(backend: BackendChoice) -> eframe::Result {
+pub fn run(backend: BackendChoice, force_first_run: bool) -> eframe::Result {
     let icon = egui::IconData {
         rgba: icons::render(Shape::SolidShield, 64),
         width: 64,
@@ -71,7 +78,7 @@ pub fn run(backend: BackendChoice) -> eframe::Result {
     eframe::run_native(
         "nextfo-ui",
         options,
-        Box::new(move |cc| Ok(Box::new(NextfoApp::new(cc, backend)))),
+        Box::new(move |cc| Ok(Box::new(NextfoApp::new(cc, backend, force_first_run)))),
     )
 }
 
@@ -154,6 +161,53 @@ enum TrayMsg {
     DoubleClick,
 }
 
+/// Results of first-run work that runs on its own thread (the elevated
+/// install waits for the UAC prompt and the CLI; the file dialog is modal).
+enum SideMsg {
+    Installed(Result<(), InstallError>),
+    Picked(Option<PathBuf>),
+}
+
+/// The system file-open dialog for an exit file (`.yaml` / `.yml` /
+/// `.json`). `None` when cancelled.
+fn pick_exit_file(lang: Lang) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+    let filter: Vec<u16> = format!(
+        "{} (*.yaml; *.yml; *.json)\0*.yaml;*.yml;*.json\0\0",
+        Key::FrStepExit.text(lang)
+    )
+    .encode_utf16()
+    .collect();
+    let mut buf = vec![0u16; 32 * 1024];
+    // SAFETY: OPENFILENAMEW is a plain C struct; all-zero is "unset".
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    // SAFETY: `ofn` and the buffers it points to outlive the call.
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+/// Remembers that first run was completed (best effort: without the file,
+/// first run simply shows again next time).
+fn write_marker(marker: &Path) {
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(marker, b"");
+}
+
 struct NextfoApp {
     vm: ViewModel,
     jobs: Sender<Job>,
@@ -162,10 +216,21 @@ struct NextfoApp {
     tray: Option<Tray>,
     exiting: bool,
     textures: Vec<(Shape, TextureHandle)>,
+    first_run: Option<FirstRun>,
+    marker: Option<PathBuf>,
+    side_tx: Sender<SideMsg>,
+    side_rx: Receiver<SideMsg>,
+    /// Step 4 subscription link while it is typed (masked on screen,
+    /// cleared once sent).
+    sub_input: String,
 }
 
 impl NextfoApp {
-    fn new(cc: &eframe::CreationContext<'_>, backend: BackendChoice) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        backend: BackendChoice,
+        force_first_run: bool,
+    ) -> Self {
         let ctx = cc.egui_ctx.clone();
         install_fonts(&ctx);
         ctx.set_visuals(egui::Visuals::light());
@@ -226,6 +291,12 @@ impl NextfoApp {
                 shape,
             });
 
+        let marker = first_run::marker_path(std::env::var_os("LOCALAPPDATA").as_deref());
+        let first_run =
+            first_run::needs_first_run(marker.as_deref(), force_first_run, &|p| p.exists())
+                .then(FirstRun::new);
+        let (side_tx, side_rx) = mpsc::channel();
+
         Self {
             vm,
             jobs: job_tx,
@@ -234,6 +305,90 @@ impl NextfoApp {
             tray,
             exiting: false,
             textures: Vec::new(),
+            first_run,
+            marker,
+            side_tx,
+            side_rx,
+            sub_input: String::new(),
+        }
+    }
+
+    /// Performs what first run asked for.
+    fn perform(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Install => {
+                let tx = self.side_tx.clone();
+                let wake = ctx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("nextfo-ui-install".into())
+                    .spawn(move || {
+                        let result = match std::env::current_exe() {
+                            Ok(exe) => install_guard(&ShellRunas, &exe, &|p| p.is_file()),
+                            Err(_) => Err(InstallError::CliMissing),
+                        };
+                        let _ = tx.send(SideMsg::Installed(result));
+                        wake.request_repaint();
+                    });
+            }
+            Action::PickExitFile => {
+                let tx = self.side_tx.clone();
+                let wake = ctx.clone();
+                let lang = self.vm.lang;
+                let _ = std::thread::Builder::new()
+                    .name("nextfo-ui-pick".into())
+                    .spawn(move || {
+                        let _ = tx.send(SideMsg::Picked(pick_exit_file(lang)));
+                        wake.request_repaint();
+                    });
+            }
+            Action::Import(path) => {
+                let _ = self.jobs.send(Job::FirstRun(FirstRunCall::Import(
+                    path.to_string_lossy().into_owned(),
+                )));
+            }
+            Action::Subscribe(url) => {
+                self.sub_input.clear();
+                let _ = self
+                    .jobs
+                    .send(Job::FirstRun(FirstRunCall::Subscribe(SecretUrl(url))));
+            }
+            Action::Connect => {
+                self.send(Command::Connect);
+                if let Some(m) = &self.marker {
+                    write_marker(m);
+                }
+                self.first_run = None;
+            }
+        }
+    }
+
+    fn handle_side(&mut self, ctx: &egui::Context, msg: SideMsg) {
+        let Some(fr) = &mut self.first_run else {
+            return;
+        };
+        let action = match msg {
+            SideMsg::Installed(result) => {
+                let ok = result.is_ok();
+                fr.install_finished(result);
+                if ok {
+                    self.refresh();
+                }
+                None
+            }
+            SideMsg::Picked(path) => fr.file_picked(path),
+        };
+        if let Some(a) = action {
+            self.perform(ctx, a);
+        }
+    }
+
+    fn handle_first_run_reply(&mut self, reply: FirstRunReply) {
+        let Some(fr) = &mut self.first_run else {
+            return;
+        };
+        match reply {
+            FirstRunReply::Imported(r) => fr.import_finished(r),
+            FirstRunReply::Subscribed(r) => fr.subscribe_finished(r),
         }
     }
 
@@ -581,15 +736,289 @@ impl NextfoApp {
     }
 }
 
+/// A full-width button; returns true when clicked.
+fn wide_button(ui: &mut egui::Ui, text: &str, fill: Rgb, enabled: bool) -> bool {
+    let width = ui.available_width();
+    let button = egui::Button::new(RichText::new(text).size(15.0).color(Color32::WHITE))
+        .fill(c(fill))
+        .stroke(Stroke::new(1.0, c(fill)))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(width, 40.0));
+    ui.add_enabled(enabled, button).clicked()
+}
+
+/// A full-width outline button; returns true when clicked.
+fn outline_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    let width = ui.available_width();
+    let button = egui::Button::new(RichText::new(text).size(14.0).color(c(palette::INK)))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.5, c(palette::INK)))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(width, 36.0));
+    ui.add_enabled(enabled, button).clicked()
+}
+
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(c(palette::CARD))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(0xE2, 0xDA, 0xCB)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(key).color(c(palette::MUTED)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(value).color(c(palette::INK)));
+        });
+    });
+}
+
+impl NextfoApp {
+    /// The five first-run steps (spec §3). Only the current step's buttons
+    /// are drawn; there is no way back and no skip except step 4's.
+    fn first_run_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(fr) = self.first_run.clone() else {
+            return;
+        };
+        let lang = self.vm.lang;
+        let t = |k: Key| k.text(lang);
+        let idle = fr.busy().is_none();
+        let mut action: Option<Action> = None;
+        let mut edit: Option<fn(&mut FirstRun)> = None;
+
+        // Progress row: ① 守卫 ② 承诺 ③ 出口 ④ 加速 ⑤ 连接.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (i, step) in Step::ORDER.iter().enumerate() {
+                let marks = ['①', '②', '③', '④', '⑤'];
+                let text = format!("{} {}", marks[i], t(step.label()));
+                let rich = if *step == fr.step() {
+                    RichText::new(text).strong().color(c(palette::TEAL))
+                } else if *step < fr.step() {
+                    RichText::new(text).color(c(palette::INK))
+                } else {
+                    RichText::new(text).color(c(palette::MUTED))
+                };
+                ui.label(rich.size(12.0));
+            }
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t(fr.step().title()))
+                    .size(17.0)
+                    .strong()
+                    .color(c(palette::INK)),
+            );
+            if let Some(badge) = fr.step().badge() {
+                let color = if fr.step() == Step::Guard {
+                    palette::OCHRE_RED
+                } else {
+                    palette::MUTED
+                };
+                ui.label(
+                    RichText::new(format!("[{}]", t(badge)))
+                        .size(12.0)
+                        .color(c(color)),
+                );
+            }
+        });
+        ui.add_space(8.0);
+
+        match fr.step() {
+            Step::Guard => {
+                // Hard gate, more prominent than the other steps.
+                egui::Frame::new()
+                    .fill(c(palette::OCHRE_LIGHT))
+                    .stroke(Stroke::new(1.5, c(palette::OCHRE_RED)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(t(Key::FrGuardGate))
+                                .strong()
+                                .color(c(palette::OCHRE_TEXT)),
+                        );
+                    });
+                ui.add_space(8.0);
+                ui.label(RichText::new(t(Key::FrGuardBody)).color(c(palette::INK)));
+                ui.add_space(12.0);
+                if let Some(line) = fr.guard_line() {
+                    ui.label(RichText::new(t(line)).color(c(palette::STEEL_BLUE)));
+                    ui.add_space(6.0);
+                }
+                if wide_button(ui, t(Key::FrInstall), palette::TEAL, idle) {
+                    action = self.first_run.as_mut().and_then(FirstRun::install);
+                }
+            }
+            Step::Promise => {
+                card(ui, |ui| {
+                    ui.label(RichText::new(t(Key::FrPromiseDo)).strong());
+                    for k in [Key::FrPromise1, Key::FrPromise2, Key::FrPromise3] {
+                        ui.label(format!("· {}", t(k)));
+                    }
+                });
+                ui.add_space(6.0);
+                card(ui, |ui| {
+                    ui.label(RichText::new(t(Key::FrPromiseDont)).strong());
+                    for k in [Key::FrNot1, Key::FrNot2] {
+                        ui.label(format!("· {}", t(k)));
+                    }
+                });
+                ui.add_space(12.0);
+                if wide_button(ui, t(Key::FrUnderstood), palette::TEAL, true) {
+                    edit = Some(FirstRun::understood);
+                }
+            }
+            Step::Exit => {
+                ui.label(RichText::new(t(Key::FrExitBody)).color(c(palette::INK)));
+                ui.add_space(8.0);
+                if let Some(e) = fr.exit() {
+                    card(ui, |ui| {
+                        kv_row(ui, t(Key::FrFileName), &e.file_name);
+                        kv_row(ui, t(Key::FrProtocol), &e.protocol);
+                        let result = if e.connect_ready {
+                            Key::FrParseOk
+                        } else {
+                            Key::FrParseNotReady
+                        };
+                        kv_row(ui, t(Key::FrParseResult), t(result));
+                    });
+                    ui.add_space(8.0);
+                }
+                let pick = if fr.exit().is_some() {
+                    Key::FrChooseAgain
+                } else {
+                    Key::FrChooseFile
+                };
+                if outline_button(ui, t(pick), idle) {
+                    action = self.first_run.as_mut().and_then(FirstRun::pick_exit_file);
+                }
+                ui.add_space(6.0);
+                if wide_button(
+                    ui,
+                    t(Key::FrContinue),
+                    palette::TEAL,
+                    fr.exit_can_continue(),
+                ) {
+                    edit = Some(FirstRun::exit_continue);
+                }
+            }
+            Step::Accel => {
+                ui.label(RichText::new(t(Key::FrAccelBody)).color(c(palette::INK)));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(t(Key::FrSubUrlHint))
+                        .size(12.0)
+                        .color(c(palette::MUTED)),
+                );
+                let width = ui.available_width();
+                ui.add_enabled(
+                    idle,
+                    egui::TextEdit::singleline(&mut self.sub_input)
+                        .password(true)
+                        .desired_width(width),
+                );
+                ui.add_space(6.0);
+                if outline_button(
+                    ui,
+                    t(Key::FrUpdateSub),
+                    idle && !self.sub_input.trim().is_empty(),
+                ) {
+                    let url = self.sub_input.clone();
+                    action = self.first_run.as_mut().and_then(|f| f.subscribe(&url));
+                }
+                if let Accel::Subscribed { usable, skipped } = fr.accel() {
+                    ui.add_space(6.0);
+                    card(ui, |ui| {
+                        kv_row(ui, t(Key::FrSubUsable), &usable.to_string());
+                        kv_row(ui, t(Key::FrSubSkipped), &skipped.to_string());
+                        ui.label(
+                            RichText::new(t(Key::FrSubSaved))
+                                .size(12.0)
+                                .color(c(palette::MUTED)),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    if wide_button(ui, t(Key::FrContinue), palette::TEAL, idle) {
+                        edit = Some(FirstRun::accel_continue);
+                    }
+                }
+                ui.add_space(6.0);
+                if outline_button(ui, t(Key::FrSkipAccel), idle) {
+                    edit = Some(FirstRun::skip_accel);
+                }
+            }
+            Step::Ready => {
+                card(ui, |ui| {
+                    let landing = fr
+                        .exit()
+                        .map(|e| format!("{} · {}", e.file_name, e.protocol))
+                        .unwrap_or_else(|| t(Key::RowEmpty).to_string());
+                    kv_row(ui, t(Key::RowLanding), &landing);
+                    let accel = match fr.accel() {
+                        Accel::Subscribed { .. } => t(Key::FrAccelSavedShort),
+                        Accel::Skipped | Accel::Undecided => t(Key::FrAccelNone),
+                    };
+                    kv_row(ui, t(Key::RowAccel), accel);
+                });
+                ui.add_space(12.0);
+                if wide_button(ui, t(Key::BtnEnableConnect), palette::TEAL, idle) {
+                    action = self.first_run.as_mut().and_then(FirstRun::connect);
+                }
+            }
+        }
+
+        if matches!(fr.busy(), Some(Busy::Import | Busy::Subscribe | Busy::Pick)) {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(t(Key::FrBusy))
+                    .size(12.0)
+                    .color(c(palette::MUTED)),
+            );
+        }
+        if let Some(p) = fr.problem() {
+            ui.add_space(6.0);
+            let text = match p.code() {
+                Some(code) => format!("{} ({code})", t(p.key())),
+                None => t(p.key()).to_string(),
+            };
+            ui.label(RichText::new(text).size(12.0).color(c(palette::OCHRE_RED)));
+        }
+
+        if let (Some(f), Some(fr)) = (edit, self.first_run.as_mut()) {
+            f(fr);
+        }
+        if let Some(a) = action {
+            let ctx = ui.ctx().clone();
+            self.perform(&ctx, a);
+        }
+    }
+}
+
 impl eframe::App for NextfoApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::Status(s) => {
+                    if let Some(fr) = &mut self.first_run {
+                        fr.on_service(s.is_some());
+                    }
                     self.vm.apply_status(s);
                 }
                 Update::Outcome(o) => self.handle_outcome(o),
+                Update::FirstRun(r) => self.handle_first_run_reply(r),
             }
+        }
+        while let Ok(msg) = self.side_rx.try_recv() {
+            self.handle_side(ctx, msg);
         }
         while let Ok(msg) = self.tray_rx.try_recv() {
             let effect = match msg {
@@ -598,6 +1027,14 @@ impl eframe::App for NextfoApp {
                     Some(id) => self.vm.on_tray(id),
                     None => TrayEffect::None,
                 },
+            };
+            // During first run the steps are the only way to connect; the
+            // tray still opens the window, unlocks and exits.
+            let effect = match effect {
+                TrayEffect::Send(_) | TrayEffect::Refresh if self.first_run.is_some() => {
+                    TrayEffect::ShowWindow
+                }
+                other => other,
             };
             match effect {
                 TrayEffect::None => {}
@@ -623,6 +1060,11 @@ impl eframe::App for NextfoApp {
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 self.header(ui);
+                if self.first_run.is_some() {
+                    ui.add_space(10.0);
+                    self.first_run_ui(ui);
+                    return;
+                }
                 ui.add_space(12.0);
                 self.state_block(ui);
                 ui.add_space(12.0);
