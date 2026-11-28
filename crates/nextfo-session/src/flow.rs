@@ -1,0 +1,963 @@
+//! The guarded TUN session, shared by `nextfo-cli connect --tun --guard` and
+//! (from M5 PR-d2) the NextfoGuard service. Moved from `nextfo-cli`'s
+//! `connect_guard` in M5 PR-d1 and split into [`start`] / [`ActiveSession`] /
+//! [`stop`] so a caller that does not block (the service) can hold a running
+//! session between requests. [`run_guarded`] is the blocking composition
+//! the CLI uses.
+//!
+//! Order (see `docs/policy/m4-wfp.md`, "connect --tun --guard"):
+//!
+//! 1. Before any TUN / route / DNS change: build a policy from the first
+//!    hop's exact IPs / port / protocol plus the physical NIC's private LAN
+//!    prefix(es), **without** a TUN permit, and apply it. Public traffic is
+//!    blocked from here on.
+//! 2. Start routes + the clash-rs TUN and read the TUN LUID.
+//! 3. Re-apply the same policy **with** the TUN permit (one WFP transaction;
+//!    a failure keeps the phase-1 block, `GuardError::KeptPrevious`).
+//! 4. Point DNS at the hijack target. The session is now active.
+//! 5. While active, debounced network changes re-detect the LAN and
+//!    re-apply the whole policy in one transaction (PR-c `LanReapplier`);
+//!    first hop and TUN permit never change; a failure keeps the previous
+//!    policy and never unlocks.
+//! 6. [`stop`]: restore routes / DNS. By default the block is **kept**
+//!    (fail-closed); with `unlock_on_exit` cleanup runs only after routes and
+//!    DNS were restored successfully.
+//!
+//! Every failure is fail-closed: once phase 1 succeeded, no failure path
+//! removes the Nextfo filters.
+
+use nextfo_guard::{
+    build_policy, ApplyReport, CleanupReport, FirstHopInput, GuardError, GuardInput, GuardPolicy,
+};
+use nextfo_netwatch::{Debouncer, LanDetector, LanReapplier, PolicyApplier, ReapplyOutcome};
+
+use crate::lan::LanSelection;
+use crate::UNLOCK_COMMAND;
+
+/// Guard engine operations used by a session (real: `nextfo_guard`).
+pub trait GuardOps {
+    /// Installs `policy` (re-apply is one transaction, `KeptPrevious` on
+    /// failure).
+    fn apply(&mut self, policy: &GuardPolicy) -> Result<ApplyReport, GuardError>;
+    /// Removes every Nextfo WFP object.
+    fn cleanup(&mut self) -> Result<CleanupReport, GuardError>;
+}
+
+/// TUN session steps (real: routes + clash-rs + DNS on Windows).
+pub trait TunSteps {
+    /// Adds bypass routes, starts the clash-rs TUN, returns the TUN LUID.
+    fn start_tun(&mut self) -> Result<u64, String>;
+    /// Points the physical NIC DNS at the hijack target.
+    fn finish_setup(&mut self) -> Result<(), String>;
+    /// Stops clash-rs and restores routes / DNS. Idempotent.
+    fn restore(&mut self) -> Result<(), String>;
+}
+
+/// What happened, for the caller and the tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Phase 1 failed: TUN never started, routes / DNS untouched. `kept`
+    /// says whether a previous Nextfo policy is still installed.
+    Phase1Failed { kept_previous: bool },
+    /// A later step failed: routes / DNS restored (or restore error
+    /// reported), Nextfo block kept.
+    FailedBlockKept { step: &'static str },
+    /// Normal exit; block kept (default).
+    StoppedBlockKept,
+    /// Normal exit with unlock-on-exit; cleanup ran.
+    StoppedUnlocked,
+    /// Normal exit, but restore failed: block kept even with
+    /// unlock-on-exit.
+    RestoreFailedBlockKept,
+    /// Normal exit, restore ok, unlock-on-exit cleanup failed.
+    UnlockFailed,
+    /// The wait step failed, but unlock-on-exit cleanup then succeeded.
+    /// Exit 1 (the wait failed); the Nextfo block is gone.
+    WaitFailedUnlocked,
+}
+
+impl Outcome {
+    /// CLI exit code.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Outcome::StoppedBlockKept | Outcome::StoppedUnlocked => 0,
+            _ => 1,
+        }
+    }
+
+    /// Whether the Nextfo block was removed.
+    pub fn unlocked(&self) -> bool {
+        matches!(self, Outcome::StoppedUnlocked | Outcome::WaitFailedUnlocked)
+    }
+}
+
+/// Builds the guard policy (`tun_luid = None` for phase 1).
+pub fn assemble_policy(
+    first_hop: &FirstHopInput,
+    lan: &LanSelection,
+    tun_luid: Option<u64>,
+) -> Result<GuardPolicy, GuardError> {
+    build_policy(&guard_input(first_hop, lan, tun_luid)).map_err(GuardError::from)
+}
+
+fn guard_input(first_hop: &FirstHopInput, lan: &LanSelection, tun_luid: Option<u64>) -> GuardInput {
+    GuardInput {
+        first_hop: first_hop.clone(),
+        tun_luid,
+        lan: lan.accepted.clone(),
+        extra_lan: Vec::new(),
+    }
+}
+
+/// [`GuardOps`] as the PR-c [`PolicyApplier`]: one `apply` transaction, no
+/// cleanup reachable.
+struct GuardApplier<'a>(&'a mut dyn GuardOps);
+
+impl PolicyApplier for GuardApplier<'_> {
+    fn apply_policy(&mut self, policy: &GuardPolicy) -> Result<(), String> {
+        self.0.apply(policy).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// A session after phase 2 and DNS setup: the TUN is up and the policy with
+/// the TUN permit is installed. Holds the input of that policy for LAN
+/// re-apply. Dropping it changes nothing (the block stays); end it with
+/// [`stop`].
+#[derive(Debug)]
+pub struct ActiveSession {
+    reapplier: LanReapplier,
+}
+
+impl ActiveSession {
+    /// The input of the policy currently installed.
+    pub fn input(&self) -> &GuardInput {
+        self.reapplier.current()
+    }
+
+    /// TUN LUID permitted by the installed policy.
+    pub fn tun_luid(&self) -> Option<u64> {
+        self.reapplier.current().tun_luid
+    }
+
+    /// Records a network-change / resume event (debounced).
+    pub fn network_event(&mut self, now_ms: u64) {
+        self.reapplier.on_event(now_ms);
+    }
+
+    /// When [`poll_network`](Self::poll_network) can next act.
+    pub fn network_deadline(&self) -> Option<u64> {
+        self.reapplier.deadline()
+    }
+
+    /// If a debounced change is due: re-detect the LAN and re-apply in one
+    /// transaction. Never unlocks.
+    pub fn poll_network(
+        &mut self,
+        now_ms: u64,
+        guard: &mut dyn GuardOps,
+        detector: &mut dyn LanDetector,
+    ) -> ReapplyOutcome {
+        self.reapplier
+            .poll(now_ms, detector, &mut GuardApplier(guard))
+    }
+
+    /// Re-detect and re-apply now (the service debounces on its own).
+    pub fn refresh_now(
+        &mut self,
+        guard: &mut dyn GuardOps,
+        detector: &mut dyn LanDetector,
+    ) -> ReapplyOutcome {
+        self.reapplier
+            .reapply_now(detector, &mut GuardApplier(guard))
+    }
+}
+
+/// A user-facing line for a re-apply result (no addresses).
+pub fn describe_reapply(out: &ReapplyOutcome) -> Option<String> {
+    match out {
+        ReapplyOutcome::NotDue | ReapplyOutcome::Unchanged => None,
+        ReapplyOutcome::Applied { lan } => Some(format!(
+            "network changed: LAN exception re-applied ({} prefix(es)); first hop and TUN permit unchanged",
+            lan.len()
+        )),
+        ReapplyOutcome::KeptPrevious { reason } => Some(format!(
+            "network changed, but the LAN re-apply failed ({reason}); the previous Nextfo policy is still enforced (fail-closed)"
+        )),
+    }
+}
+
+/// Phases 1 and 2 plus DNS setup. On failure the TUN / routes / DNS are
+/// restored and the block is kept; the returned [`Outcome`] says why.
+pub fn start(
+    guard: &mut dyn GuardOps,
+    steps: &mut dyn TunSteps,
+    first_hop: &FirstHopInput,
+    lan: &LanSelection,
+    debouncer: Debouncer,
+    say: &mut dyn FnMut(String),
+    warn: &mut dyn FnMut(String),
+) -> Result<ActiveSession, Outcome> {
+    // Phase 1: block before any TUN / route / DNS change.
+    let phase1 = match assemble_policy(first_hop, lan, None) {
+        Ok(p) => p,
+        Err(e) => {
+            warn(format!("guard policy rejected; TUN not started: {e}"));
+            return Err(Outcome::Phase1Failed {
+                kept_previous: false,
+            });
+        }
+    };
+    match guard.apply(&phase1) {
+        Ok(report) => say(format!(
+            "guard phase 1: {} filter(s) installed (first hop, LAN, DHCP; no TUN permit yet; public traffic blocked)",
+            report.filters_added
+        )),
+        Err(e) => {
+            let kept_previous = matches!(e, GuardError::KeptPrevious { .. });
+            warn(format!("guard phase 1 failed; TUN not started: {e}"));
+            if kept_previous {
+                warn(format!(
+                    "a previous Nextfo block is still installed. Remove it with: {UNLOCK_COMMAND}"
+                ));
+            }
+            return Err(Outcome::Phase1Failed { kept_previous });
+        }
+    }
+
+    let fail = |steps: &mut dyn TunSteps,
+                warn: &mut dyn FnMut(String),
+                step: &'static str,
+                why: String| {
+        warn(format!("{step} failed: {why}"));
+        if let Err(rest) = steps.restore() {
+            warn(format!("failed to restore routes/DNS: {rest}"));
+        }
+        warn(format!(
+            "the Nextfo WFP block is KEPT (fail-closed). Remove it with: {UNLOCK_COMMAND}"
+        ));
+        Outcome::FailedBlockKept { step }
+    };
+
+    let luid = match steps.start_tun() {
+        Ok(luid) => luid,
+        Err(why) => return Err(fail(steps, warn, "TUN start", why)),
+    };
+
+    // Phase 2: same policy plus the TUN permit, one transaction.
+    let phase2 = match assemble_policy(first_hop, lan, Some(luid)) {
+        Ok(p) => p,
+        Err(e) => return Err(fail(steps, warn, "guard phase 2", e.to_string())),
+    };
+    match guard.apply(&phase2) {
+        Ok(report) => say(format!(
+            "guard phase 2: {} filter(s) installed (TUN permitted by LUID)",
+            report.filters_added
+        )),
+        Err(e) => return Err(fail(steps, warn, "guard phase 2", e.to_string())),
+    }
+
+    if let Err(why) = steps.finish_setup() {
+        return Err(fail(steps, warn, "DNS setup", why));
+    }
+    Ok(ActiveSession {
+        reapplier: LanReapplier::new(guard_input(first_hop, lan, Some(luid)), debouncer),
+    })
+}
+
+/// Ends an active session: restore routes / DNS, then unlock only if
+/// `unlock_on_exit` and the restore succeeded. `waited` is the result of
+/// whatever kept the session alive (Ctrl+C wait, or `Ok` for a service
+/// disconnect). The service's stop / shutdown path passes
+/// `unlock_on_exit = false` unconditionally.
+pub fn stop(
+    session: ActiveSession,
+    guard: &mut dyn GuardOps,
+    steps: &mut dyn TunSteps,
+    unlock_on_exit: bool,
+    waited: Result<(), String>,
+    say: &mut dyn FnMut(String),
+    warn: &mut dyn FnMut(String),
+) -> Outcome {
+    drop(session);
+    if let Err(why) = &waited {
+        warn(why.clone());
+    }
+    if let Err(why) = steps.restore() {
+        warn(format!("failed to restore routes and DNS: {why}"));
+        warn(format!(
+            "the Nextfo WFP block is KEPT (fail-closed). Remove it with: {UNLOCK_COMMAND}"
+        ));
+        return Outcome::RestoreFailedBlockKept;
+    }
+    say("stopped; TUN, routes, and DNS restored; temporary clash-rs profile deleted.".into());
+
+    if unlock_on_exit {
+        match guard.cleanup() {
+            Ok(report) => {
+                say(format!(
+                    "--unlock-on-exit: {report}. Protection is OFF: public traffic is no longer blocked."
+                ));
+                if waited.is_err() {
+                    say("the wait step failed, but the Nextfo WFP block was unlocked.".into());
+                    Outcome::WaitFailedUnlocked
+                } else {
+                    Outcome::StoppedUnlocked
+                }
+            }
+            Err(e) => {
+                warn(format!(
+                    "--unlock-on-exit cleanup failed: {e}. The block may still be installed; run: {UNLOCK_COMMAND}"
+                ));
+                Outcome::UnlockFailed
+            }
+        }
+    } else {
+        say(format!(
+            "the Nextfo WFP block is KEPT (fail-closed): public traffic stays blocked. Remove it with: {UNLOCK_COMMAND}"
+        ));
+        if waited.is_err() {
+            Outcome::FailedBlockKept { step: "wait" }
+        } else {
+            Outcome::StoppedBlockKept
+        }
+    }
+}
+
+/// What a blocking waiter can do with the running session.
+pub trait LiveLan {
+    /// Records a network-change / resume event.
+    fn network_event(&mut self, now_ms: u64);
+    /// Next time [`poll`](Self::poll) can act.
+    fn deadline(&self) -> Option<u64>;
+    /// Re-detect + re-apply if a debounced change is due.
+    fn poll(&mut self, now_ms: u64) -> ReapplyOutcome;
+}
+
+struct Live<'a> {
+    session: &'a mut ActiveSession,
+    guard: &'a mut dyn GuardOps,
+    detector: &'a mut dyn LanDetector,
+}
+
+impl LiveLan for Live<'_> {
+    fn network_event(&mut self, now_ms: u64) {
+        self.session.network_event(now_ms);
+    }
+    fn deadline(&self) -> Option<u64> {
+        self.session.network_deadline()
+    }
+    fn poll(&mut self, now_ms: u64) -> ReapplyOutcome {
+        self.session.poll_network(now_ms, self.guard, self.detector)
+    }
+}
+
+/// Blocking composition for the CLI: [`start`], `wait` (Ctrl+C plus
+/// network events through [`LiveLan`]), [`stop`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_guarded(
+    guard: &mut dyn GuardOps,
+    steps: &mut dyn TunSteps,
+    detector: &mut dyn LanDetector,
+    wait: &mut dyn FnMut(&mut dyn LiveLan) -> Result<(), String>,
+    first_hop: &FirstHopInput,
+    lan: &LanSelection,
+    unlock_on_exit: bool,
+    say: &mut dyn FnMut(String),
+    warn: &mut dyn FnMut(String),
+) -> Outcome {
+    let mut session = match start(
+        guard,
+        steps,
+        first_hop,
+        lan,
+        Debouncer::default(),
+        say,
+        warn,
+    ) {
+        Ok(s) => s,
+        Err(out) => return out,
+    };
+    let waited = wait(&mut Live {
+        session: &mut session,
+        guard,
+        detector,
+    });
+    stop(session, guard, steps, unlock_on_exit, waited, say, warn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hop::first_hop_input;
+    use crate::hop::fixtures::{hy2_front, ip, landing};
+    use crate::lan::{select_lan, StaticLan};
+    use nextfo_guard::rules::{generate_rules, RuleKind};
+    use nextfo_guard::{HopRole, Transport, TunPermit};
+    use std::cell::RefCell;
+    use std::net::IpAddr;
+    use std::rc::Rc;
+
+    const TUN: u64 = 0x0011_2233;
+
+    // ---------- policy assembly ----------
+
+    fn lan() -> LanSelection {
+        select_lan(&StaticLan(vec![(ip("192.168.50.23"), 24)]))
+    }
+
+    #[test]
+    fn single_hop_policy_permits_only_the_landing() {
+        let l = landing("example.com");
+        let hop = first_hop_input(&l, &[ip("203.0.113.10"), ip("203.0.113.11")], None);
+        assert_eq!(hop.role, HopRole::Landing);
+        let p = assemble_policy(&hop, &lan(), None).unwrap();
+        assert_eq!(
+            p.first_hop_addrs,
+            vec![ip("203.0.113.10"), ip("203.0.113.11")]
+        );
+        assert_eq!(p.port, 443);
+        assert_eq!(p.transport, Transport::Tcp);
+        assert_eq!(p.tun, TunPermit::Pending);
+        assert_eq!(p.lan.len(), 1);
+        let p2 = assemble_policy(&hop, &lan(), Some(TUN)).unwrap();
+        assert_eq!(p2.tun, TunPermit::Luid(TUN));
+    }
+
+    #[test]
+    fn two_hop_policy_permits_only_the_front() {
+        let l = landing("203.0.113.20");
+        let f = hy2_front("example.com", None);
+        let front_ips = [ip("203.0.113.30")];
+        let hop = first_hop_input(&l, &[ip("203.0.113.20")], Some((&f, &front_ips)));
+        assert_eq!(hop.role, HopRole::Front);
+        let p = assemble_policy(&hop, &lan(), Some(TUN)).unwrap();
+        assert_eq!(p.first_hop_addrs, vec![ip("203.0.113.30")]);
+        assert_eq!(p.port, 8443);
+        assert_eq!(p.transport, Transport::Udp);
+        let rules = generate_rules(&p);
+        let first_hop: Vec<_> = rules
+            .iter()
+            .filter(|r| r.kind == RuleKind::FirstHop)
+            .collect();
+        assert!(!first_hop.is_empty());
+        for r in &first_hop {
+            assert!(r.label.starts_with("front-"), "{}", r.label);
+        }
+        // The landing address is never permitted directly.
+        let text = nextfo_guard::audit_lines(&rules, nextfo_guard::Redaction::None).join("\n");
+        assert!(!text.contains("203.0.113.20"), "{text}");
+    }
+
+    #[test]
+    fn unresolved_domain_is_rejected() {
+        let l = landing("example.com");
+        let hop = first_hop_input(&l, &[], None);
+        assert!(matches!(
+            assemble_policy(&hop, &lan(), None),
+            Err(GuardError::Policy(
+                nextfo_guard::PolicyError::UnresolvedDomain
+            ))
+        ));
+    }
+
+    // ---------- two-phase flow ----------
+
+    #[derive(Default)]
+    struct FakeGuard {
+        applied: Vec<TunPermit>,
+        policies: Vec<GuardPolicy>,
+        installed: bool,
+        fail_apply_at: Option<usize>,
+        fail_kept_previous: bool,
+        fail_cleanup: bool,
+        cleanups: usize,
+        log: Vec<&'static str>,
+    }
+
+    impl GuardOps for FakeGuard {
+        fn apply(&mut self, policy: &GuardPolicy) -> Result<ApplyReport, GuardError> {
+            self.log.push("apply");
+            let n = self.applied.len();
+            self.applied.push(policy.tun);
+            self.policies.push(policy.clone());
+            if self.fail_apply_at == Some(n) {
+                let cause = Box::new(GuardError::Injected);
+                return Err(if self.installed || self.fail_kept_previous {
+                    GuardError::KeptPrevious { cause }
+                } else {
+                    GuardError::RolledBack {
+                        cause,
+                        cleanup: Ok(CleanupReport::default()),
+                    }
+                });
+            }
+            self.installed = true;
+            Ok(ApplyReport {
+                replaced: CleanupReport::default(),
+                filters_added: 10,
+            })
+        }
+        fn cleanup(&mut self) -> Result<CleanupReport, GuardError> {
+            self.log.push("cleanup");
+            self.cleanups += 1;
+            if self.fail_cleanup {
+                return Err(GuardError::Injected);
+            }
+            self.installed = false;
+            Ok(CleanupReport::default())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeSteps {
+        fail: Option<&'static str>,
+        shared: Rc<RefCell<Vec<&'static str>>>,
+        tun_up: bool,
+    }
+
+    impl FakeSteps {
+        fn log(&self) -> Vec<&'static str> {
+            self.shared.borrow().clone()
+        }
+        fn step(&mut self, name: &'static str) -> Result<(), String> {
+            self.shared.borrow_mut().push(name);
+            if self.fail == Some(name) {
+                Err(format!("{name} broke"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl TunSteps for FakeSteps {
+        fn start_tun(&mut self) -> Result<u64, String> {
+            self.step("start_tun")?;
+            self.tun_up = true;
+            Ok(TUN)
+        }
+        fn finish_setup(&mut self) -> Result<(), String> {
+            self.step("finish_setup")
+        }
+        fn restore(&mut self) -> Result<(), String> {
+            self.tun_up = false;
+            self.step("restore")
+        }
+    }
+
+    struct NoDetector;
+    impl LanDetector for NoDetector {
+        fn detect(&mut self) -> Result<Vec<(IpAddr, u8)>, String> {
+            Err("not used".into())
+        }
+    }
+
+    fn run(guard: &mut FakeGuard, steps: &mut FakeSteps, unlock: bool) -> (Outcome, Vec<String>) {
+        let log = steps.shared.clone();
+        let fail = steps.fail;
+        let mut wait = move |_live: &mut dyn LiveLan| -> Result<(), String> {
+            log.borrow_mut().push("wait");
+            if fail == Some("wait") {
+                Err("wait broke".into())
+            } else {
+                Ok(())
+            }
+        };
+        run_with(guard, steps, &mut NoDetector, &mut wait, unlock)
+    }
+
+    fn run_with(
+        guard: &mut FakeGuard,
+        steps: &mut FakeSteps,
+        detector: &mut dyn LanDetector,
+        wait: &mut dyn FnMut(&mut dyn LiveLan) -> Result<(), String>,
+        unlock: bool,
+    ) -> (Outcome, Vec<String>) {
+        let l = landing("203.0.113.10");
+        let hop = first_hop_input(&l, &[ip("203.0.113.10")], None);
+        let mut lines = Vec::new();
+        let mut errs = Vec::new();
+        let out = run_guarded(
+            guard,
+            steps,
+            detector,
+            wait,
+            &hop,
+            &lan(),
+            unlock,
+            &mut |s| lines.push(s),
+            &mut |s| errs.push(s),
+        );
+        lines.extend(errs);
+        (out, lines)
+    }
+
+    #[test]
+    fn happy_path_applies_block_before_tun_then_tun_permit() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps::default();
+        let (out, lines) = run(&mut g, &mut s, false);
+        assert_eq!(out, Outcome::StoppedBlockKept);
+        assert_eq!(out.exit_code(), 0);
+        assert_eq!(g.applied, vec![TunPermit::Pending, TunPermit::Luid(TUN)]);
+        assert_eq!(
+            s.log(),
+            vec!["start_tun", "finish_setup", "wait", "restore"]
+        );
+        assert_eq!(g.cleanups, 0, "default exit keeps the block");
+        assert!(g.installed);
+        let text = lines.join("\n");
+        assert!(text.contains(UNLOCK_COMMAND), "{text}");
+        assert!(text.contains("KEPT"), "{text}");
+    }
+
+    #[test]
+    fn unlock_on_exit_cleans_up_only_after_restore() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps::default();
+        let (out, _) = run(&mut g, &mut s, true);
+        assert_eq!(out, Outcome::StoppedUnlocked);
+        assert_eq!(out.exit_code(), 0);
+        assert_eq!(g.cleanups, 1);
+        assert!(!g.installed);
+        assert_eq!(s.log().last().copied(), Some("restore"));
+        assert!(!s.tun_up);
+    }
+
+    #[test]
+    fn unlock_on_exit_is_skipped_when_restore_fails() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps {
+            fail: Some("restore"),
+            ..Default::default()
+        };
+        let (out, lines) = run(&mut g, &mut s, true);
+        assert_eq!(out, Outcome::RestoreFailedBlockKept);
+        assert_eq!(out.exit_code(), 1);
+        assert_eq!(g.cleanups, 0);
+        assert!(g.installed);
+        assert!(lines.join("\n").contains(UNLOCK_COMMAND));
+    }
+
+    #[test]
+    fn unlock_on_exit_cleanup_failure_exits_non_zero() {
+        let mut g = FakeGuard {
+            fail_cleanup: true,
+            ..Default::default()
+        };
+        let mut s = FakeSteps::default();
+        let (out, _) = run(&mut g, &mut s, true);
+        assert_eq!(out, Outcome::UnlockFailed);
+        assert_eq!(out.exit_code(), 1);
+    }
+
+    #[test]
+    fn phase1_failure_never_starts_tun() {
+        for kept in [false, true] {
+            let mut g = FakeGuard {
+                fail_apply_at: Some(0),
+                fail_kept_previous: kept,
+                ..Default::default()
+            };
+            let mut s = FakeSteps::default();
+            let (out, lines) = run(&mut g, &mut s, true);
+            assert_eq!(
+                out,
+                Outcome::Phase1Failed {
+                    kept_previous: kept
+                }
+            );
+            assert_eq!(out.exit_code(), 1);
+            assert!(
+                s.log().is_empty(),
+                "no TUN / route / DNS step: {:?}",
+                s.log()
+            );
+            assert_eq!(g.cleanups, 0);
+            assert_eq!(lines.join("\n").contains(UNLOCK_COMMAND), kept);
+        }
+    }
+
+    #[test]
+    fn tun_start_failure_restores_and_keeps_block() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps {
+            fail: Some("start_tun"),
+            ..Default::default()
+        };
+        let (out, lines) = run(&mut g, &mut s, true);
+        assert_eq!(out, Outcome::FailedBlockKept { step: "TUN start" });
+        assert_eq!(s.log(), vec!["start_tun", "restore"]);
+        assert_eq!(g.applied, vec![TunPermit::Pending]);
+        assert_eq!(
+            g.cleanups, 0,
+            "failure never unlocks, even with --unlock-on-exit"
+        );
+        assert!(g.installed);
+        assert!(lines.join("\n").contains(UNLOCK_COMMAND));
+    }
+
+    #[test]
+    fn phase2_failure_keeps_phase1_block_and_restores() {
+        let mut g = FakeGuard {
+            fail_apply_at: Some(1),
+            ..Default::default()
+        };
+        let mut s = FakeSteps::default();
+        let (out, lines) = run(&mut g, &mut s, true);
+        assert_eq!(
+            out,
+            Outcome::FailedBlockKept {
+                step: "guard phase 2"
+            }
+        );
+        assert_eq!(s.log(), vec!["start_tun", "restore"]);
+        assert_eq!(g.cleanups, 0);
+        assert!(g.installed);
+        let text = lines.join("\n");
+        assert!(text.contains("previous Nextfo policy"), "{text}");
+    }
+
+    #[test]
+    fn dns_setup_failure_restores_and_keeps_block() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps {
+            fail: Some("finish_setup"),
+            ..Default::default()
+        };
+        let (out, _) = run(&mut g, &mut s, true);
+        assert_eq!(out, Outcome::FailedBlockKept { step: "DNS setup" });
+        assert_eq!(s.log(), vec!["start_tun", "finish_setup", "restore"]);
+        assert_eq!(g.cleanups, 0);
+    }
+
+    #[test]
+    fn wait_error_without_unlock_keeps_block() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps {
+            fail: Some("wait"),
+            ..Default::default()
+        };
+        let (out, lines) = run(&mut g, &mut s, false);
+        assert_eq!(out, Outcome::FailedBlockKept { step: "wait" });
+        assert_eq!(out.exit_code(), 1);
+        assert_eq!(
+            s.log(),
+            vec!["start_tun", "finish_setup", "wait", "restore"]
+        );
+        assert!(g.installed);
+        let text = lines.join("\n");
+        assert!(text.contains("KEPT"), "{text}");
+        assert!(text.contains(UNLOCK_COMMAND), "{text}");
+    }
+
+    #[test]
+    fn wait_error_with_unlock_success_reports_unlocked() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps {
+            fail: Some("wait"),
+            ..Default::default()
+        };
+        let (out, lines) = run(&mut g, &mut s, true);
+        assert_eq!(out, Outcome::WaitFailedUnlocked);
+        assert_eq!(out.exit_code(), 1);
+        assert_eq!(g.cleanups, 1);
+        assert!(!g.installed, "cleanup succeeded; the block must be gone");
+        let text = lines.join("\n");
+        assert!(text.contains("Protection is OFF"), "{text}");
+        assert!(text.contains("block was unlocked"), "{text}");
+        assert!(!text.contains("block is KEPT"), "{text}");
+        assert!(!text.contains("stays blocked"), "{text}");
+    }
+
+    #[test]
+    fn wait_error_with_unlock_failure_keeps_block() {
+        let mut g = FakeGuard {
+            fail_cleanup: true,
+            ..Default::default()
+        };
+        let mut s = FakeSteps {
+            fail: Some("wait"),
+            ..Default::default()
+        };
+        let (out, lines) = run(&mut g, &mut s, true);
+        // Cleanup also failed, so UnlockFailed (the block may still be
+        // installed) rather than WaitFailedUnlocked or a success code.
+        assert_eq!(out, Outcome::UnlockFailed);
+        assert_eq!(out.exit_code(), 1);
+        assert!(g.installed);
+        let text = lines.join("\n");
+        assert!(text.contains("cleanup failed"), "{text}");
+        assert!(text.contains(UNLOCK_COMMAND), "{text}");
+        assert!(!text.contains("Protection is OFF"), "{text}");
+    }
+
+    // ---------- network change during the session (PR-d1) ----------
+
+    struct SeqDetector(Vec<Result<Vec<(IpAddr, u8)>, String>>);
+    impl LanDetector for SeqDetector {
+        fn detect(&mut self) -> Result<Vec<(IpAddr, u8)>, String> {
+            self.0.remove(0)
+        }
+    }
+
+    #[test]
+    fn network_change_reapplies_lan_with_first_hop_and_tun_unchanged() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps::default();
+        let mut det = SeqDetector(vec![Ok(vec![(ip("10.1.2.3"), 24)])]);
+        let mut seen = Vec::new();
+        let mut wait = |live: &mut dyn LiveLan| -> Result<(), String> {
+            live.network_event(0);
+            live.network_event(500);
+            assert_eq!(live.poll(1_000), ReapplyOutcome::NotDue);
+            let d = live.deadline().unwrap();
+            seen.push(live.poll(d));
+            Ok(())
+        };
+        let (out, _) = run_with(&mut g, &mut s, &mut det, &mut wait, false);
+        assert_eq!(out, Outcome::StoppedBlockKept);
+        assert_eq!(
+            seen,
+            vec![ReapplyOutcome::Applied {
+                lan: vec!["10.1.2.0/24".parse().unwrap()]
+            }]
+        );
+        assert_eq!(
+            g.applied,
+            vec![
+                TunPermit::Pending,
+                TunPermit::Luid(TUN),
+                TunPermit::Luid(TUN)
+            ]
+        );
+        let (p2, p3) = (&g.policies[1], &g.policies[2]);
+        assert_eq!(p3.first_hop_addrs, p2.first_hop_addrs);
+        assert_eq!(p3.port, p2.port);
+        assert_eq!(p3.transport, p2.transport);
+        assert_ne!(p3.lan, p2.lan);
+        assert_eq!(g.cleanups, 0);
+    }
+
+    #[test]
+    fn failed_network_reapply_keeps_block_and_never_unlocks() {
+        let mut g = FakeGuard {
+            fail_apply_at: Some(2),
+            ..Default::default()
+        };
+        let mut s = FakeSteps::default();
+        let mut det = SeqDetector(vec![Ok(vec![(ip("10.1.2.3"), 24)])]);
+        let mut seen = Vec::new();
+        let mut wait = |live: &mut dyn LiveLan| -> Result<(), String> {
+            live.network_event(0);
+            let d = live.deadline().unwrap();
+            let r = live.poll(d);
+            seen.push(r);
+            Ok(())
+        };
+        let (out, _) = run_with(&mut g, &mut s, &mut det, &mut wait, false);
+        assert!(
+            matches!(seen[0], ReapplyOutcome::KeptPrevious { .. }),
+            "{seen:?}"
+        );
+        assert_eq!(out, Outcome::StoppedBlockKept);
+        assert_eq!(g.cleanups, 0);
+        assert!(g.installed);
+        assert!(describe_reapply(&seen[0])
+            .unwrap()
+            .contains("still enforced"));
+    }
+
+    #[test]
+    fn detect_failure_during_session_keeps_previous() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps::default();
+        let mut det = SeqDetector(vec![Err("adapter query failed".into())]);
+        let mut seen = Vec::new();
+        let mut wait = |live: &mut dyn LiveLan| -> Result<(), String> {
+            live.network_event(0);
+            let d = live.deadline().unwrap();
+            seen.push(live.poll(d));
+            Ok(())
+        };
+        let (out, _) = run_with(&mut g, &mut s, &mut det, &mut wait, true);
+        assert!(matches!(seen[0], ReapplyOutcome::KeptPrevious { .. }));
+        assert_eq!(g.applied.len(), 2, "no third apply after a failed detect");
+        // The normal exit with unlock-on-exit still behaves as before.
+        assert_eq!(out, Outcome::StoppedUnlocked);
+    }
+
+    // ---------- non-blocking use (the service) ----------
+
+    #[test]
+    fn start_then_refresh_then_stop_without_unlock() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps::default();
+        let l = landing("203.0.113.10");
+        let hop = first_hop_input(&l, &[ip("203.0.113.10")], None);
+        let mut sink = Vec::new();
+        let mut session = start(
+            &mut g,
+            &mut s,
+            &hop,
+            &lan(),
+            Debouncer::default(),
+            &mut |x| sink.push(x),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(session.tun_luid(), Some(TUN));
+        let mut det = SeqDetector(vec![
+            Ok(vec![(ip("192.168.50.9"), 24)]),
+            Ok(vec![(ip("10.1.2.3"), 24)]),
+        ]);
+        assert_eq!(
+            session.refresh_now(&mut g, &mut det),
+            ReapplyOutcome::Unchanged
+        );
+        assert!(matches!(
+            session.refresh_now(&mut g, &mut det),
+            ReapplyOutcome::Applied { .. }
+        ));
+        assert_eq!(session.input().tun_luid, Some(TUN));
+        // Service stop / shutdown: never unlock.
+        let out = stop(
+            session,
+            &mut g,
+            &mut s,
+            false,
+            Ok(()),
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert_eq!(out, Outcome::StoppedBlockKept);
+        assert!(!out.unlocked());
+        assert_eq!(g.cleanups, 0);
+        assert!(g.installed);
+        assert_eq!(s.log(), vec!["start_tun", "finish_setup", "restore"]);
+    }
+
+    #[test]
+    fn start_failure_returns_outcome_and_no_session() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps {
+            fail: Some("start_tun"),
+            ..Default::default()
+        };
+        let l = landing("203.0.113.10");
+        let hop = first_hop_input(&l, &[ip("203.0.113.10")], None);
+        let r = start(
+            &mut g,
+            &mut s,
+            &hop,
+            &lan(),
+            Debouncer::default(),
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert_eq!(
+            r.unwrap_err(),
+            Outcome::FailedBlockKept { step: "TUN start" }
+        );
+        assert_eq!(g.cleanups, 0);
+    }
+}

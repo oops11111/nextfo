@@ -12,9 +12,6 @@
 //! tests use fakes (or a temp directory) and never touch WFP or the
 //! real home directory.
 
-// The Windows guarded path is the only caller outside the unit tests.
-#![cfg_attr(not(windows), allow(dead_code))]
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::IpAddr;
@@ -23,24 +20,24 @@ use std::path::PathBuf;
 use nextfo_dataplane::route_exceptions::{classify_host, HostLiteral};
 
 /// Redacted stand-in for a first-hop address in user-facing output.
-pub(crate) const FIRST_HOP_REDACTION: &str = "<FIRST-HOP>";
+pub const FIRST_HOP_REDACTION: &str = "<FIRST-HOP>";
 
 /// Relative path under the user's home (`.nextfo/`).
-pub(crate) const CACHE_FILE_NAME: &str = "first-hop-cache.txt";
+pub const CACHE_FILE_NAME: &str = "first-hop-cache.txt";
 
 /// Loads and stores resolved addresses, keyed by a normalised hostname.
-pub(crate) trait HopCache {
+pub trait HopCache {
     fn load(&self, host: &str) -> Option<Vec<IpAddr>>;
     fn store(&mut self, host: &str, addrs: &[IpAddr]) -> Result<(), String>;
 }
 
 /// Whether a Nextfo WFP policy is currently installed.
-pub(crate) trait BlockPresence {
+pub trait BlockPresence {
     fn nextfo_block_present(&self) -> Result<bool, String>;
 }
 
 /// The production "is a Nextfo block installed?" check (`guard status`).
-pub(crate) struct RealBlockPresence;
+pub struct RealBlockPresence;
 
 impl BlockPresence for RealBlockPresence {
     fn nextfo_block_present(&self) -> Result<bool, String> {
@@ -52,18 +49,18 @@ impl BlockPresence for RealBlockPresence {
 
 /// On-disk cache. The path is injected so tests can use a temp directory.
 #[derive(Debug, Clone)]
-pub(crate) struct FileHopCache {
+pub struct FileHopCache {
     path: PathBuf,
 }
 
 impl FileHopCache {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self { path }
     }
 
     /// `%USERPROFILE%\.nextfo\first-hop-cache.txt`, or `HOME` if
     /// `USERPROFILE` is unset. `None` when neither is set.
-    pub(crate) fn from_default_path() -> Option<Self> {
+    pub fn from_default_path() -> Option<Self> {
         default_cache_path().map(Self::new)
     }
 
@@ -112,7 +109,7 @@ impl HopCache for FileHopCache {
 }
 
 /// A cache that never hits and whose stores are ignored (no home directory).
-pub(crate) struct EmptyCache;
+pub struct EmptyCache;
 
 impl HopCache for EmptyCache {
     fn load(&self, _host: &str) -> Option<Vec<IpAddr>> {
@@ -124,7 +121,7 @@ impl HopCache for EmptyCache {
 }
 
 /// Default path: `%USERPROFILE%\.nextfo\first-hop-cache.txt`.
-pub(crate) fn default_cache_path() -> Option<PathBuf> {
+pub fn default_cache_path() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     Some(PathBuf::from(home).join(".nextfo").join(CACHE_FILE_NAME))
 }
@@ -191,7 +188,7 @@ fn render_cache(map: &BTreeMap<String, Vec<IpAddr>>) -> String {
 
 /// Result of [`resolve_with_cache`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedHop {
+pub struct ResolvedHop {
     pub addrs: Vec<IpAddr>,
     /// True when the addresses came from the cache, not a fresh resolve.
     pub from_cache: bool,
@@ -202,7 +199,7 @@ pub(crate) struct ResolvedHop {
 /// failure, if a Nextfo block is known to be installed and a cache entry
 /// exists for this hostname, the cached addresses are returned; otherwise
 /// the original error is kept.
-pub(crate) fn resolve_with_cache(
+pub fn resolve_with_cache(
     host: &str,
     resolve: &mut dyn FnMut(&str) -> Result<Vec<IpAddr>, String>,
     cache: &mut dyn HopCache,
@@ -245,7 +242,7 @@ pub(crate) fn resolve_with_cache(
                     if let Some(addrs) = cache.load(host) {
                         say(format!(
                             "first-hop resolution failed (a kept Nextfo block also blocks system DNS); using the cached address for {FIRST_HOP_REDACTION}. If this hop changed, run `{UNLOCK}` and reconnect.",
-                            UNLOCK = crate::connect_guard::UNLOCK_COMMAND
+                            UNLOCK = crate::UNLOCK_COMMAND
                         ));
                         return Ok(ResolvedHop {
                             addrs,
@@ -254,7 +251,7 @@ pub(crate) fn resolve_with_cache(
                     }
                     return Err(format!(
                         "{err}. A previous Nextfo block is still installed and also blocks system DNS; no cached address for this hop was found. Check `nextfo-cli guard status`, or use a literal IP, or run `{}`.",
-                        crate::connect_guard::UNLOCK_COMMAND
+                        crate::UNLOCK_COMMAND
                     ));
                 }
                 Err(err)
@@ -264,10 +261,10 @@ pub(crate) fn resolve_with_cache(
 }
 
 /// Hint used when resolution failed and the cache could not help.
-pub(crate) fn resolution_failed_hint() -> String {
+pub fn resolution_failed_hint() -> String {
     format!(
         "first-hop resolution failed; nothing was started. If a previous Nextfo block is still installed it also blocks system DNS: check `nextfo-cli guard status`, or use a literal IP, or run `{}`.",
-        crate::connect_guard::UNLOCK_COMMAND
+        crate::UNLOCK_COMMAND
     )
 }
 
@@ -438,7 +435,7 @@ mod tests {
         let err = out.unwrap_err();
         assert!(err.contains("dns failed"), "{err}");
         assert!(err.contains("no cached address"), "{err}");
-        assert!(err.contains(crate::connect_guard::UNLOCK_COMMAND), "{err}");
+        assert!(err.contains(crate::UNLOCK_COMMAND), "{err}");
     }
 
     #[test]

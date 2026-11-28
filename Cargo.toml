@@ -10,6 +10,7 @@ members = [
     "crates/nextfo-netwatch",
     "crates/nextfo-svc",
     "crates/nextfo-service",
+    "crates/nextfo-session",
     "crates/nextfo-cli",
     "crates/nextfo-ui",
 ]

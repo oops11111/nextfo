@@ -80,6 +80,7 @@ jobs:
           -p nextfo-guard
           -p nextfo-netwatch
           -p nextfo-service
+          -p nextfo-session
           -p nextfo-cli
           --all-targets
           -- -D warnings
@@ -95,5 +96,6 @@ jobs:
           -p nextfo-guard
           -p nextfo-netwatch
           -p nextfo-service
+          -p nextfo-session
           -p nextfo-cli
           --all-targets

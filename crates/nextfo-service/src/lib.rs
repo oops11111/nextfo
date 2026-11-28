@@ -13,6 +13,8 @@
 //! - [`audit`]: audit records for connect / disconnect / unlock and a
 //!   size-rotated file sink that refuses links; failures surface as
 //!   `audit_degraded` in `status`.
+//! - [`fs_trust`]: which client-supplied config files the service may read,
+//!   and which clash-rs binaries it may execute (M5 PR-d1).
 //! - [`logdir_policy`]: startup checks of the log directory (create / reset
 //!   ACL / disable on reparse point).
 //! - [`pipe_security`]: the pipe DACL (SYSTEM, Administrators, interactive
@@ -29,6 +31,7 @@ pub mod audit;
 pub mod authz;
 pub mod client;
 pub mod core;
+pub mod fs_trust;
 pub mod logdir_policy;
 pub mod pipe_security;
 pub mod protocol;
