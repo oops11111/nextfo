@@ -1,0 +1,231 @@
+//! Engine facade: apply, cleanup, emergency unlock, status.
+//!
+//! On Windows these call the WFP engine through a **non-dynamic** session,
+//! so every Nextfo object is persistent and survives process exit, BFE
+//! restart, and reboot until an explicit unlock or cleanup. On other
+//! platforms every call returns [`GuardError::WindowsOnly`].
+
+use std::fmt;
+
+use crate::policy::{GuardPolicy, PolicyError};
+use crate::rules::{generate_rules, Rule};
+use crate::status::GuardStatus;
+use crate::unlock::{require_acknowledgement, AckRequired, CleanupReport};
+
+/// Win32 `ERROR_ACCESS_DENIED`.
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+/// `E_ACCESSDENIED` as an HRESULT.
+pub const E_ACCESSDENIED: u32 = 0x8007_0005;
+
+/// Result of a successful apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyReport {
+    /// Nextfo objects that were replaced (deleted) inside the same transaction.
+    pub replaced: CleanupReport,
+    /// Number of filters added.
+    pub filters_added: usize,
+}
+
+/// Guard engine errors. Messages never include first-hop addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardError {
+    /// The engine is only available on Windows.
+    WindowsOnly,
+    /// The acknowledgement for unlock / cleanup was missing; nothing changed.
+    AckRequired,
+    /// The policy was invalid; nothing changed.
+    Policy(PolicyError),
+    /// A WFP call failed.
+    Wfp {
+        /// API name.
+        op: &'static str,
+        /// Return code (Win32 error or `FWP_E_*` HRESULT).
+        code: u32,
+    },
+    /// Fault injected by an ignored admin test.
+    Injected,
+    /// Apply failed; the transaction was aborted and cleanup ran.
+    RolledBack {
+        /// The original failure.
+        cause: Box<GuardError>,
+        /// Outcome of the follow-up cleanup.
+        cleanup: Result<CleanupReport, Box<GuardError>>,
+    },
+}
+
+impl GuardError {
+    /// Whether the failure looks like missing Administrator rights.
+    pub fn is_access_denied(&self) -> bool {
+        match self {
+            GuardError::Wfp { code, .. } => *code == ERROR_ACCESS_DENIED || *code == E_ACCESSDENIED,
+            GuardError::RolledBack { cause, .. } => cause.is_access_denied(),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for GuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GuardError::WindowsOnly => write!(
+                f,
+                "the WFP guard is Windows only; nothing was changed on this platform"
+            ),
+            GuardError::AckRequired => write!(f, "{AckRequired}"),
+            GuardError::Policy(e) => write!(f, "invalid guard policy: {e}"),
+            GuardError::Wfp { op, code } => {
+                write!(f, "{op} failed with 0x{code:08X}")?;
+                if self.is_access_denied() {
+                    write!(
+                        f,
+                        " (access denied: run from an elevated Administrator prompt)"
+                    )?;
+                }
+                Ok(())
+            }
+            GuardError::Injected => write!(f, "injected test fault"),
+            GuardError::RolledBack { cause, cleanup } => {
+                write!(f, "apply failed ({cause}); transaction aborted")?;
+                match cleanup {
+                    Ok(report) => write!(f, "; cleanup: {report}"),
+                    Err(e) => write!(
+                        f,
+                        "; CLEANUP ALSO FAILED ({e}). Run `nextfo-cli guard cleanup --i-understand` as Administrator, see docs/m4-wfp-recovery.md"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for GuardError {}
+
+impl From<PolicyError> for GuardError {
+    fn from(e: PolicyError) -> Self {
+        GuardError::Policy(e)
+    }
+}
+
+impl From<AckRequired> for GuardError {
+    fn from(_: AckRequired) -> Self {
+        GuardError::AckRequired
+    }
+}
+
+/// Removes every Nextfo provider / sublayer / filter in one transaction.
+/// Idempotent: a second run reports nothing to delete. Safe when nothing
+/// is installed, when no state file exists, and when the dataplane or a
+/// previous CLI crashed.
+pub fn cleanup() -> Result<CleanupReport, GuardError> {
+    imp::cleanup()
+}
+
+/// `guard cleanup --i-understand`: acknowledgement, then [`cleanup`].
+pub fn cleanup_acknowledged(i_understand: bool) -> Result<CleanupReport, GuardError> {
+    require_acknowledgement(i_understand)?;
+    cleanup()
+}
+
+/// `guard unlock` / `guard emergency-unlock`: acknowledgement, then
+/// [`cleanup`]. After success protection is disabled.
+pub fn emergency_unlock(i_understand: bool) -> Result<CleanupReport, GuardError> {
+    require_acknowledgement(i_understand)?;
+    cleanup()
+}
+
+/// Reads Nextfo objects from the engine.
+pub fn status() -> Result<GuardStatus, GuardError> {
+    imp::status()
+}
+
+/// Generates rules for `policy` and installs them as persistent filters in
+/// one transaction, replacing any previous Nextfo objects. On any error the
+/// transaction is aborted and [`cleanup`] runs, so no Nextfo filter is left
+/// behind.
+pub fn apply(policy: &GuardPolicy) -> Result<ApplyReport, GuardError> {
+    apply_rules(&generate_rules(policy))
+}
+
+/// Installs an explicit rule list (used by [`apply`] and by ignored admin
+/// tests with narrow documentation-range rules).
+pub fn apply_rules(rules: &[Rule]) -> Result<ApplyReport, GuardError> {
+    imp::apply_rules(rules, None)
+}
+
+/// Like [`apply_rules`] but fails deliberately before adding the filter at
+/// `fail_before`, to exercise abort + cleanup. For ignored admin tests only.
+#[doc(hidden)]
+pub fn apply_rules_with_fault(
+    rules: &[Rule],
+    fail_before: usize,
+) -> Result<ApplyReport, GuardError> {
+    imp::apply_rules(rules, Some(fail_before))
+}
+
+#[cfg(windows)]
+use crate::wfp_windows as imp;
+
+#[cfg(not(windows))]
+mod imp {
+    use super::{ApplyReport, GuardError};
+    use crate::rules::Rule;
+    use crate::status::GuardStatus;
+    use crate::unlock::CleanupReport;
+
+    pub fn cleanup() -> Result<CleanupReport, GuardError> {
+        Err(GuardError::WindowsOnly)
+    }
+
+    pub fn status() -> Result<GuardStatus, GuardError> {
+        Err(GuardError::WindowsOnly)
+    }
+
+    pub fn apply_rules(_rules: &[Rule], _fault: Option<usize>) -> Result<ApplyReport, GuardError> {
+        Err(GuardError::WindowsOnly)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlock_and_cleanup_without_ack_change_nothing() {
+        // The acknowledgement is checked before any engine call, on every
+        // platform, so this never touches WFP.
+        assert_eq!(emergency_unlock(false), Err(GuardError::AckRequired));
+        assert_eq!(cleanup_acknowledged(false), Err(GuardError::AckRequired));
+        let text = GuardError::AckRequired.to_string();
+        assert!(text.contains(crate::unlock::ACK_LINE));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_engine_calls_are_windows_only() {
+        assert_eq!(cleanup(), Err(GuardError::WindowsOnly));
+        assert_eq!(emergency_unlock(true), Err(GuardError::WindowsOnly));
+        assert_eq!(status(), Err(GuardError::WindowsOnly));
+        assert_eq!(apply_rules(&[]), Err(GuardError::WindowsOnly));
+    }
+
+    #[test]
+    fn access_denied_is_explained() {
+        let e = GuardError::Wfp {
+            op: "FwpmEngineOpen0",
+            code: ERROR_ACCESS_DENIED,
+        };
+        assert!(e.is_access_denied());
+        assert!(e.to_string().contains("Administrator"));
+        let rolled = GuardError::RolledBack {
+            cause: Box::new(GuardError::Injected),
+            cleanup: Err(Box::new(GuardError::Wfp {
+                op: "FwpmFilterDeleteByKey0",
+                code: 0x8032_000A,
+            })),
+        };
+        let text = rolled.to_string();
+        assert!(text.contains("transaction aborted"));
+        assert!(text.contains("guard cleanup --i-understand"));
+        assert!(text.contains("m4-wfp-recovery.md"));
+    }
+}
