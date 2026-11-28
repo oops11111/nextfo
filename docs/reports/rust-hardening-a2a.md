@@ -1,6 +1,8 @@
 # Rust 核心加固 A2a：服务管道停止取消
 
-日期：2026-11-28。基线：main `074e9ab`，分支：`fix/pipe-server-stop-cancellation`。状态：本地验证完成，等待主代理审查和 CI。A 阶段保持 active；A2b 和 D 未完成。
+日期：2026-11-28。基线：main `074e9ab`，分支：`fix/pipe-server-stop-cancellation`。状态：A2a 已经主代理审查并在 CI 双绿后合并。A 阶段保持 active；A2b 和 D 未完成。
+
+合并证据：[#30](https://github.com/oops11111/nextfo/pull/30)，最终 head `5a7c6b0`，squash 为 `0a8b652`；[CI 46147206189](https://github.com/oops11111/nextfo/actions/runs/46147206189)，Windows job `140985780682` 和 Ubuntu job `140985780901` 均成功。
 
 前置 A1 已经主代理审查并合并 [#29](https://github.com/oops11111/nextfo/pull/29)，最终 head `e7520b1`，main `074e9ab`；[CI 46145811507](https://github.com/oops11111/nextfo/actions/runs/46145811507) Windows / Ubuntu 均成功。首轮错误提示兼容失败及追加修复见 [A1 记录](rust-hardening-a1.md)。
 
@@ -46,7 +48,7 @@ control handler 收到停止即发布 StopPending，不等待 core 锁。轻量�
 
 ## 后续与未覆盖
 
-- 本 PR 主审及 Windows / Ubuntu CI 待主代理核对，不提前记为双绿或合并。
+- A2a 主审及 Windows / Ubuntu CI 已完成；A2b 各子阶段仍需独立交付，不由本次合并推断通过。
 - A2b 的业务取消 / 有界 helper / 解析与恢复失败路径仍待实现和验证；A 保持 active，B 尚未开始。
 - 实际 UI 一秒轮询、安装服务、SCM StopPending 显示、真实连接及 DNS / 路由恢复仍属于 D 的现场项目；须操作员当场同意和已验证十分钟恢复任务。
 - 没有更改依赖、许可证、WFP 策略、DNS、sidecar、安装目录或 Clash Verge，没有运行真实 connect / guard / 安装提权流程。

@@ -191,14 +191,56 @@ pub struct WindowsTunGuard {
     nic: PhysicalNic,
     added: Vec<AddedRoute>,
     dns_changed: bool,
-    ipv6_block_added: bool,
+    dns_applied: bool,
     restored: bool,
 }
 
 #[derive(Debug, Clone)]
 struct AddedRoute {
-    cidr: String,
-    kind: ExceptionKind,
+    identity: RouteIdentity,
+    purpose: RoutePurpose,
+    ownership: RouteOwnership,
+}
+
+/// Route keys are typed so generated PowerShell never interpolates an
+/// unvalidated host/alias. ActiveStore, metric 1 and NetMgmt are fixed.
+#[derive(Clone, PartialEq, Eq)]
+struct RouteIdentity {
+    destination: IpAddr,
+    prefix: u8,
+    interface: u32,
+    next_hop: IpAddr,
+}
+
+impl std::fmt::Debug for RouteIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouteIdentity(<redacted>)")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RoutePurpose {
+    Bypass(ExceptionKind),
+    Ipv6Block,
+}
+
+impl RoutePurpose {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bypass(ExceptionKind::Landing) => "landing bypass",
+            Self::Bypass(ExceptionKind::Front) => "front bypass",
+            Self::Bypass(ExceptionKind::Lan) => "LAN bypass",
+            Self::Ipv6Block => "IPv6 unreachability",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteOwnership {
+    /// A controlled helper receipt confirmed this invocation created it.
+    Created,
+    /// The write result is unknown. Presence alone is not ownership proof.
+    Uncertain,
 }
 
 /// Returns true when the current process token is elevated.
@@ -490,7 +532,7 @@ pub fn begin_tun_session(
         nic,
         added: Vec::new(),
         dns_changed: false,
-        ipv6_block_added: false,
+        dns_applied: false,
         restored: false,
     };
 
@@ -514,9 +556,13 @@ impl WindowsTunGuard {
     /// After TUN is up: point the physical NIC DNS at 1.1.1.1 so queries
     /// follow the split default into TUN and are hijacked. Restored on stop.
     pub fn apply_physical_dns_hijack_target(&mut self) -> Result<(), TunSessionError> {
-        if self.dns_changed {
+        if self.dns_applied {
             return Ok(());
         }
+        // A failed helper may already have changed DNS. Keep the original
+        // snapshot recoverable even if no success reply is received.
+        self.dns_changed = true;
+        self.restored = false;
         // By interface index, never by alias: a non-ASCII alias such as
         // 「以太网」 broke the netsh name= form.
         let hijack: IpAddr = IpAddr::from([1, 1, 1, 1]);
@@ -531,7 +577,7 @@ impl WindowsTunGuard {
                 self.nic.index
             ))
         })?;
-        self.dns_changed = true;
+        self.dns_applied = true;
         Ok(())
     }
 
@@ -540,32 +586,33 @@ impl WindowsTunGuard {
         if self.restored {
             return Ok(());
         }
-        self.restored = true;
         let mut errors = Vec::new();
 
         if self.dns_changed {
-            if let Err(e) = self.restore_dns() {
-                errors.push(e.to_string());
+            match self.restore_dns() {
+                Ok(()) => {
+                    self.dns_changed = false;
+                    self.dns_applied = false;
+                }
+                Err(e) => errors.push(e.to_string()),
             }
         }
-        if self.ipv6_block_added {
-            if let Err(e) = delete_route(self.runner.as_ref(), "2000::/3") {
-                errors.push(format!("failed to remove IPv6 unreachability route: {e}"));
+        let runner = Arc::clone(&self.runner);
+        self.added.retain(|added| {
+            match restore_route(runner.as_ref(), &added.identity, added.ownership) {
+                Ok(()) => false,
+                Err(error) => {
+                    errors.push(format!(
+                        "failed to restore {} route: {error}",
+                        added.purpose.label()
+                    ));
+                    true
+                }
             }
-        }
-        for added in self.added.drain(..) {
-            if let Err(e) = delete_route(self.runner.as_ref(), &added.cidr) {
-                errors.push(format!(
-                    "failed to remove {:?} bypass route: {e}",
-                    added.kind
-                ));
-            }
-        }
-        // clash-rs route-all leftovers, in case the adapter is already gone
-        // but the split default stayed behind.
-        for leftover in ["0.0.0.0/1", "128.0.0.0/1"] {
-            let _ = delete_route(self.runner.as_ref(), leftover);
-        }
+        });
+        // Never delete split defaults by destination alone. They are
+        // installed by the sidecar, not owned by this route ledger.
+        self.restored = errors.is_empty() && !self.dns_changed && self.added.is_empty();
 
         if errors.is_empty() {
             Ok(())
@@ -589,7 +636,7 @@ impl WindowsTunGuard {
             return Ok(());
         };
         let gw = match gateway {
-            IpAddr::V4(v) => v.to_string(),
+            IpAddr::V4(v) => IpAddr::V4(v),
             IpAddr::V6(_) => {
                 return Err(TunSessionError::NoPhysicalDefault(
                     "IPv4 gateway was expected for IPv4 bypass routes".into(),
@@ -606,12 +653,20 @@ impl WindowsTunGuard {
                 // path; skip rather than invent a v6 gateway.
                 continue;
             }
-            let cidr = item.cidr_string();
-            add_host_route(self.runner.as_ref(), &cidr, &gw, self.nic.index)?;
-            self.added.push(AddedRoute {
-                cidr,
-                kind: item.kind,
-            });
+            if item.prefix_len != 32 {
+                return Err(TunSessionError::Command(
+                    "IPv4 bypass route must be a host route".into(),
+                ));
+            }
+            self.ensure_route(
+                RouteIdentity {
+                    destination: item.addr,
+                    prefix: 32,
+                    interface: self.nic.index,
+                    next_hop: gw,
+                },
+                RoutePurpose::Bypass(item.kind),
+            )?;
         }
         Ok(())
     }
@@ -619,33 +674,47 @@ impl WindowsTunGuard {
     fn add_ipv6_unreachability(&mut self) -> Result<(), TunSessionError> {
         // Global unicast IPv6 (2000::/3) via loopback, so public IPv6 is
         // unreachable without taking over the TUN. Link-local / ULA remain.
-        let ok = netsh(
-            self.runner.as_ref(),
-            &[
-                "interface",
-                "ipv6",
-                "add",
-                "route",
-                "2000::/3",
-                "interface=1",
-                "metric=1",
-                "store=active",
-            ],
-        )?;
-        if !ok {
-            // Treat "object already exists" as success and still undo on stop
-            // only if we created it. Check by looking at output in a fallback.
-            let existed = route_exists(self.runner.as_ref(), "2000::/3")?;
-            if !existed {
-                return Err(TunSessionError::Command(
-                    "failed to install IPv6 unreachability route (2000::/3)".into(),
-                ));
-            }
-            // Pre-existing: do not delete on restore.
-            return Ok(());
+        self.ensure_route(
+            RouteIdentity {
+                destination: IpAddr::V6(std::net::Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0)),
+                prefix: 3,
+                interface: 1,
+                next_hop: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            },
+            RoutePurpose::Ipv6Block,
+        )
+    }
+
+    fn ensure_route(
+        &mut self,
+        identity: RouteIdentity,
+        purpose: RoutePurpose,
+    ) -> Result<(), TunSessionError> {
+        if let Some(existing) = self.added.iter().find(|route| route.identity == identity) {
+            // Landing and front may share one address while using different
+            // ports. The routing key is identical; reuse confirmed creation
+            // and retain its first purpose label instead of owning it twice.
+            return match existing.ownership {
+                RouteOwnership::Created => Ok(()),
+                RouteOwnership::Uncertain => Err(TunSessionError::Command(
+                    "route setup already has a pending ownership record".into(),
+                )),
+            };
         }
-        self.ipv6_block_added = true;
-        Ok(())
+        self.restored = false;
+        self.added.push(AddedRoute {
+            identity: identity.clone(),
+            purpose,
+            ownership: RouteOwnership::Uncertain,
+        });
+        match route_receipt(self.runner.as_ref(), &route_script(&identity, RouteAction::Ensure)) {
+            Ok(RouteReceipt::Created) => {
+                self.added.last_mut().expect("pending route").ownership = RouteOwnership::Created;
+                Ok(())
+            }
+            Ok(RouteReceipt::Preexisting) => { self.added.pop(); Ok(()) }
+            _ => Err(TunSessionError::Command("route setup result is unconfirmed; no ownership inferred from presence or helper error text".into())),
+        }
     }
 
     fn restore_dns(&self) -> Result<(), TunSessionError> {
@@ -710,7 +779,7 @@ fn set_dns(runner: &dyn Runner, if_index: u32, target: DnsTarget<'_>) -> Result<
     let script = dns_script(if_index, &target);
     let output = runner
         .run("powershell", &ps_args(&script))
-        .map_err(|e| format!("failed to spawn PowerShell: {e}"))?;
+        .map_err(|_| "physical DNS helper result unavailable".to_string())?;
     if output.status.success() {
         return Ok(());
     }
@@ -898,102 +967,121 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
     })
 }
 
-fn add_host_route(
-    runner: &dyn Runner,
-    cidr: &str,
-    gateway: &str,
-    if_index: u32,
-) -> Result<(), TunSessionError> {
-    // `route add a.b.c.d mask 255.255.255.255 gateway metric 1 if <idx>`
-    let (ip, prefix) = cidr.split_once('/').ok_or_else(|| {
-        TunSessionError::Command("internal error: exception was not a CIDR".into())
-    })?;
-    if prefix != "32" {
-        return Err(TunSessionError::Command(
-            "internal error: IPv4 bypass route must be a /32".into(),
-        ));
-    }
-    let if_index = if_index.to_string();
-    let output = runner
-        .run(
-            "route",
-            &[
-                "add",
-                ip,
-                "mask",
-                "255.255.255.255",
-                gateway,
-                "metric",
-                "1",
-                "if",
-                &if_index,
-            ],
-        )
-        .map_err(|e| TunSessionError::Command(format!("failed to spawn route add: {e}")))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = decode_console(&output.stderr);
-    let stdout = decode_console(&output.stdout);
-    let combined = format!("{stdout}{stderr}").to_lowercase();
-    // "The object already exists" — treat as present.
-    if combined.contains("already exists") || combined.contains("对象已存在") {
-        return Ok(());
-    }
-    Err(TunSessionError::Command(
-        "failed to add a host bypass route via the physical NIC".into(),
-    ))
+#[derive(Clone, Copy)]
+enum RouteAction {
+    Ensure,
+    Inspect,
+    RemoveOwned,
 }
 
-fn delete_route(runner: &dyn Runner, cidr: &str) -> Result<(), String> {
-    let output = runner
-        .run("route", &["delete", cidr])
-        .map_err(|e| format!("failed to spawn route delete: {e}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    // Also try netsh for IPv6 prefixes.
-    if cidr.contains(':') {
-        let ok = netsh(
-            runner,
-            &[
-                "interface",
-                "ipv6",
-                "delete",
-                "route",
-                cidr,
-                "interface=1",
-                "store=active",
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        if ok {
-            return Ok(());
-        }
-    }
-    let stderr = decode_console(&output.stderr);
-    let stdout = decode_console(&output.stdout);
-    let combined = format!("{stdout}{stderr}").to_lowercase();
-    if combined.contains("not found")
-        || combined.contains("element not found")
-        || combined.contains("找不到")
-        || combined.contains("the route deletion failed")
-    {
-        return Ok(());
-    }
-    Err("route delete failed".into())
+#[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RouteReceipt {
+    Created,
+    Preexisting,
+    Removed,
+    Absent,
+    Present,
+    Conflict,
 }
 
-fn route_exists(runner: &dyn Runner, cidr: &str) -> Result<bool, TunSessionError> {
+fn route_receipt(runner: &dyn Runner, script: &str) -> Result<RouteReceipt, &'static str> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        state: RouteReceipt,
+    }
     let output = runner
-        .run("route", &["print", cidr])
-        .map_err(|e| TunSessionError::Command(format!("failed to spawn route print: {e}")))?;
-    let text = format!(
-        "{}{}",
-        decode_console(&output.stdout),
-        decode_console(&output.stderr)
+        .run("powershell", &ps_args(script))
+        .map_err(|_| "route helper result unavailable")?;
+    if !output.status.success() {
+        return Err("route helper failed; result unconfirmed");
+    }
+    serde_json::from_slice::<Receipt>(&output.stdout)
+        .map(|receipt| receipt.state)
+        .map_err(|_| "route helper reply invalid; result unconfirmed")
+}
+
+/// Every script queries only the active store of one address family and
+/// matches the full destination/interface/next-hop key. No localized OS
+/// success/error text is interpreted as evidence of ownership or absence.
+fn route_script(route: &RouteIdentity, action: RouteAction) -> String {
+    let family = if route.destination.is_ipv4() {
+        "IPv4"
+    } else {
+        "IPv6"
+    };
+    let header = format!(
+        r#"{PS_UTF8}$ErrorActionPreference = 'Stop'
+$destination = '{}/{}'
+$interface = {}
+$nextHop = '{}'
+function Read-ExactRoute {{
+  @(Get-NetRoute -AddressFamily {family} -PolicyStore ActiveStore -ErrorAction Stop |
+    Where-Object {{ $_.DestinationPrefix -eq $destination -and $_.InterfaceIndex -eq $interface -and $_.NextHop -eq $nextHop }})
+}}
+$rows = @(Read-ExactRoute)
+"#,
+        route.destination, route.prefix, route.interface, route.next_hop
     );
-    Ok(text.contains(cidr) || text.contains(&cidr.replace('/', " ")))
+    let body = match action {
+        RouteAction::Ensure => {
+            r#"if ($rows.Count -ne 0) {
+  [Console]::Out.Write('{"state":"preexisting"}')
+  exit 0
+}
+New-NetRoute -DestinationPrefix $destination -InterfaceIndex $interface -NextHop $nextHop -RouteMetric 1 -Protocol NetMgmt -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+[Console]::Out.Write('{"state":"created"}')
+exit 0"#
+        }
+        RouteAction::Inspect => {
+            r#"if ($rows.Count -eq 0) {
+  [Console]::Out.Write('{"state":"absent"}')
+} else {
+  [Console]::Out.Write('{"state":"present"}')
+}
+exit 0"#
+        }
+        RouteAction::RemoveOwned => {
+            r#"if ($rows.Count -eq 0) {
+  [Console]::Out.Write('{"state":"absent"}')
+  exit 0
+}
+if ($rows.Count -ne 1 -or $rows[0].RouteMetric -ne 1 -or [string]$rows[0].Protocol -ne 'NetMgmt') {
+  [Console]::Out.Write('{"state":"conflict"}')
+  exit 0
+}
+$rows[0] | Remove-NetRoute -Confirm:$false -ErrorAction Stop
+if (@(Read-ExactRoute).Count -ne 0) {
+  [Console]::Out.Write('{"state":"conflict"}')
+  exit 0
+}
+[Console]::Out.Write('{"state":"removed"}')
+exit 0"#
+        }
+    };
+    header + body
+}
+
+fn restore_route(
+    runner: &dyn Runner,
+    route: &RouteIdentity,
+    ownership: RouteOwnership,
+) -> Result<(), &'static str> {
+    let action = match ownership {
+        RouteOwnership::Created => RouteAction::RemoveOwned,
+        RouteOwnership::Uncertain => RouteAction::Inspect,
+    };
+    match (
+        ownership,
+        route_receipt(runner, &route_script(route, action))?,
+    ) {
+        (_, RouteReceipt::Absent) | (RouteOwnership::Created, RouteReceipt::Removed) => Ok(()),
+        (RouteOwnership::Uncertain, _) => {
+            Err("route ownership is unconfirmed; no route was deleted")
+        }
+        _ => Err("owned route cleanup is unconfirmed or conflicts with current metadata"),
+    }
 }
 
 /// Runs a data-producing PowerShell script (not a probe: a non-zero exit is
@@ -1011,12 +1099,9 @@ fn powershell(runner: &dyn Runner, script: &str) -> Result<String, TunSessionErr
     Ok(decode_console(&output.stdout))
 }
 
-fn netsh(runner: &dyn Runner, args: &[&str]) -> Result<bool, TunSessionError> {
-    let output = runner
-        .run("netsh", args)
-        .map_err(|e| TunSessionError::Command(format!("failed to spawn netsh: {e}")))?;
-    Ok(output.status.success())
-}
+#[cfg(test)]
+#[path = "tun_recovery_tests.rs"]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1278,7 +1363,7 @@ mod tests {
             nic,
             added: Vec::new(),
             dns_changed: false,
-            ipv6_block_added: false,
+            dns_applied: false,
             restored: false,
         }
     }
@@ -1324,9 +1409,7 @@ mod tests {
                 assert!(!a.contains("name="), "{prog} {a}: no netsh name= form");
             }
         }
-        // The remaining restore calls are the leftover split-default deletes,
-        // all through the fake (nothing touched the real routing table).
-        assert!(calls[2..].iter().all(|(p, _)| p == "route" || p == "netsh"));
+        assert_eq!(calls.len(), 2, "no destination-only split-default deletion");
     }
 
     #[test]
@@ -1363,7 +1446,11 @@ mod tests {
         assert!(err.contains("interface index 12"), "{err}");
         assert!(err.contains("1.1.1.1"), "{err}");
         assert!(err.contains("找不到 InterfaceIndex"), "{err}");
-        assert!(!g.dns_changed);
+        assert!(
+            g.dns_changed,
+            "failed write may have changed DNS and still needs restore"
+        );
+        assert!(!g.dns_applied);
 
         // Restore failure: the user's own DNS servers are redacted.
         let fake = Arc::new(FakeRunner::default());
