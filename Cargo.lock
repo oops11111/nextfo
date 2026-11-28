@@ -388,8 +388,10 @@ dependencies = [
  "nextfo-dataplane",
  "nextfo-exitfile",
  "nextfo-guard",
+ "nextfo-netwatch",
  "nextfo-service",
  "nextfo-sub",
+ "windows-sys",
 ]
 
 [[package]]
@@ -444,11 +446,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextfo-netwatch"
+version = "0.1.0"
+dependencies = [
+ "nextfo-guard",
+ "windows-sys",
+]
+
+[[package]]
 name = "nextfo-service"
 version = "0.1.0"
 dependencies = [
  "nextfo-core",
  "nextfo-guard",
+ "nextfo-netwatch",
  "serde",
  "serde_json",
  "windows-service",

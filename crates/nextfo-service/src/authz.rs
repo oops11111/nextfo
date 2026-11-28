@@ -7,8 +7,11 @@
 //!
 //! | Operation | Who |
 //! | --- | --- |
-//! | `hello`, `status`, `connect`, `disconnect` without unlock effect | any client the DACL admits |
-//! | `unlock`, `disconnect` that would unlock (`unlock_on_exit`) | member of BUILTIN\Administrators **and** elevated |
+//! | `hello`, `status`, `connect` keeping the block on exit, `disconnect` without unlock effect | any client the DACL admits |
+//! | `unlock`, `connect` with `unlock_on_exit`, `disconnect` that would unlock | member of BUILTIN\Administrators **and** elevated |
+//!
+//! A standard user can therefore only start sessions that keep the block
+//! when they end (M5 PR-c item 4).
 //!
 //! A caller whose identity could not be read is treated as unprivileged.
 
@@ -42,8 +45,12 @@ pub enum Op {
     Hello,
     /// `status`.
     Status,
-    /// `connect`.
-    Connect,
+    /// `connect`; `unlock_on_exit` when the session would remove the block
+    /// when it ends.
+    Connect {
+        /// `ConnectParams::unlock_on_exit`.
+        unlock_on_exit: bool,
+    },
     /// `disconnect`; `unlock_effect` when it would also remove the block.
     Disconnect {
         /// The session was started with `unlock_on_exit`.
@@ -59,6 +66,9 @@ impl Op {
         matches!(
             self,
             Op::Unlock
+                | Op::Connect {
+                    unlock_on_exit: true
+                }
                 | Op::Disconnect {
                     unlock_effect: true
                 }
@@ -140,10 +150,15 @@ mod tests {
     use super::fakes::*;
     use super::*;
 
-    const ALL: [Op; 6] = [
+    const ALL: [Op; 7] = [
         Op::Hello,
         Op::Status,
-        Op::Connect,
+        Op::Connect {
+            unlock_on_exit: false,
+        },
+        Op::Connect {
+            unlock_on_exit: true,
+        },
         Op::Disconnect {
             unlock_effect: false,
         },
@@ -171,6 +186,9 @@ mod tests {
     fn privileged_ops_need_elevated_admin() {
         for op in [
             Op::Unlock,
+            Op::Connect {
+                unlock_on_exit: true,
+            },
             Op::Disconnect {
                 unlock_effect: true,
             },
@@ -199,6 +217,23 @@ mod tests {
             };
             assert_eq!(authorize(Op::Unlock, Some(&c)).is_ok(), ok);
         }
+    }
+
+    #[test]
+    fn privileged_set_is_exactly_the_unlocking_ops() {
+        let privileged: Vec<Op> = ALL.into_iter().filter(|o| o.is_privileged()).collect();
+        assert_eq!(
+            privileged,
+            vec![
+                Op::Connect {
+                    unlock_on_exit: true
+                },
+                Op::Disconnect {
+                    unlock_effect: true
+                },
+                Op::Unlock
+            ]
+        );
     }
 
     #[test]

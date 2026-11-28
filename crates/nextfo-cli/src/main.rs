@@ -359,8 +359,8 @@ fn run_connect_windows_guarded(
     unlock_on_exit: bool,
 ) -> ExitCode {
     use connect_guard::{
-        first_hop_input, pin_front, pin_landing, run_guarded, select_lan, RealGuard, StaticLan,
-        TunSteps,
+        first_hop_input, pin_front, pin_landing, run_guarded, select_lan, AdapterLan, RealGuard,
+        StaticLan, TunSteps,
     };
     use first_hop_cache::{
         resolution_failed_hint, resolve_with_cache, EmptyCache, FileHopCache, HopCache,
@@ -424,7 +424,21 @@ fn run_connect_windows_guarded(
         None => Vec::new(),
     };
 
-    let lan = select_lan(&StaticLan(nic.subnets.clone()));
+    // M5 PR-c: the actual prefixes of the default-route physical adapter
+    // from GetAdaptersAddresses; the preflight snapshot is the fallback.
+    let lan = match nextfo_netwatch::windows::enumerate_adapters() {
+        Ok(adapters) => select_lan(&AdapterLan {
+            adapters,
+            tun_name: nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME.to_string(),
+            only_if_index: Some(nic.index),
+        }),
+        Err(e) => {
+            eprintln!(
+                "nextfo-cli: adapter enumeration failed ({e}); using the preflight NIC subnets"
+            );
+            select_lan(&StaticLan(nic.subnets.clone()))
+        }
+    };
     println!(
         "guard: LAN exception from the physical NIC: {} prefix(es) accepted, {} skipped (not private or too broad)",
         lan.accepted.len(),

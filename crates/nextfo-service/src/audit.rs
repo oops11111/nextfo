@@ -10,10 +10,19 @@
 //! The Windows service writes them with [`RotatingFileSink`] to
 //! `%ProgramData%\Nextfo\logs\audit.log` (JSON lines, size-based rotation).
 //! Tests use [`MemorySink`] or a temp dir.
+//!
+//! A failing sink never blocks a request. Instead [`AuditSink::degraded`]
+//! turns true and the `status` reply carries `audit_degraded: true`. The
+//! file sink refuses to write through a symlink / reparse point (checked
+//! before every write, and on Windows the file is opened with
+//! `FILE_FLAG_OPEN_REPARSE_POINT` so a link swapped in afterwards is not
+//! followed). If the log directory cannot be secured at startup the service
+//! uses [`DisabledSink`] (see [`crate::logdir_policy`]).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -104,6 +113,25 @@ impl AuditRecord {
 pub trait AuditSink: Send {
     /// Records one entry.
     fn record(&mut self, rec: &AuditRecord);
+    /// True once a record could not be written (or logging is disabled).
+    fn degraded(&self) -> bool {
+        false
+    }
+}
+
+/// File logging disabled at startup (log directory could not be secured).
+/// Always degraded.
+#[derive(Debug, Clone)]
+pub struct DisabledSink {
+    /// Why (no paths of user data; e.g. `log directory is a reparse point`).
+    pub reason: String,
+}
+
+impl AuditSink for DisabledSink {
+    fn record(&mut self, _rec: &AuditRecord) {}
+    fn degraded(&self) -> bool {
+        true
+    }
 }
 
 /// Discards records.
@@ -114,23 +142,44 @@ impl AuditSink for NullSink {
     fn record(&mut self, _rec: &AuditRecord) {}
 }
 
-/// Keeps records in memory (tests); clones share the buffer.
+/// Keeps records in memory (tests); clones share the buffer. Can be told to
+/// fail, to exercise `audit_degraded`.
 #[derive(Debug, Default, Clone)]
-pub struct MemorySink(pub Arc<Mutex<Vec<AuditRecord>>>);
+pub struct MemorySink {
+    records: Arc<Mutex<Vec<AuditRecord>>>,
+    failing: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+}
 
 impl MemorySink {
     /// A copy of the records so far.
     pub fn records(&self) -> Vec<AuditRecord> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.records
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// From now on, drop records and report degraded.
+    pub fn set_failing(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
     }
 }
 
 impl AuditSink for MemorySink {
     fn record(&mut self, rec: &AuditRecord) {
-        self.0
+        if self.failing.load(Ordering::SeqCst) {
+            self.failed.store(true, Ordering::SeqCst);
+            return;
+        }
+        self.records
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(rec.clone());
+    }
+
+    fn degraded(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
     }
 }
 
@@ -195,17 +244,59 @@ impl RotatingFileSink {
     }
 
     fn write(&self, line: &str) -> io::Result<()> {
-        let current = fs::metadata(self.path(0)).map(|m| m.len()).unwrap_or(0);
+        if is_link(&self.dir)? || is_link(&self.path(0))? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to write the audit log through a link / reparse point",
+            ));
+        }
+        let current = fs::symlink_metadata(self.path(0))
+            .map(|m| m.len())
+            .unwrap_or(0);
         if current > 0 && current + line.len() as u64 > self.max_bytes {
             self.rotate()?;
         }
-        let mut f: File = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.path(0))?;
+        let mut f: File = open_append_no_follow(&self.path(0))?;
         f.write_all(line.as_bytes())?;
         f.flush()
     }
+}
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT`.
+pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Whether `p` is a symlink, junction or other reparse point (not followed).
+/// A missing path is not a link.
+pub fn is_link(p: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(m) => Ok(metadata_is_link(&m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn metadata_is_link(m: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn metadata_is_link(m: &fs::Metadata) -> bool {
+    m.file_type().is_symlink()
+}
+
+fn open_append_no_follow(p: &Path) -> io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    o.open(p)
 }
 
 fn remove_if_exists(p: &Path) -> io::Result<()> {
@@ -220,6 +311,10 @@ impl AuditSink for RotatingFileSink {
         if self.write(&rec.to_line()).is_err() {
             self.write_errors += 1;
         }
+    }
+
+    fn degraded(&self) -> bool {
+        self.write_errors > 0
     }
 }
 
@@ -419,8 +514,71 @@ mod tests {
     fn write_errors_are_counted_not_raised() {
         let dir = temp_dir("missing").join("does-not-exist");
         let mut sink = RotatingFileSink::new(&dir, 1024, 2);
+        assert!(!sink.degraded());
         sink.record(&rec(0));
         assert_eq!(sink.write_errors(), 1);
+        assert!(sink.degraded());
+    }
+
+    #[test]
+    fn healthy_file_sink_is_not_degraded() {
+        let dir = temp_dir("ok");
+        let mut sink = RotatingFileSink::new(&dir, 1024, 2);
+        sink.record(&rec(0));
+        assert!(!sink.degraded());
+        assert!(!is_link(&dir.join(AUDIT_FILE)).unwrap());
+        assert!(!is_link(&dir.join("missing")).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn disabled_and_failing_sinks_are_degraded() {
+        let mut d = DisabledSink {
+            reason: "log directory is a reparse point".into(),
+        };
+        d.record(&rec(0));
+        assert!(d.degraded());
+        assert!(!NullSink.degraded());
+        let mut m = MemorySink::default();
+        m.record(&rec(0));
+        assert!(!m.degraded());
+        m.set_failing(true);
+        m.record(&rec(1));
+        assert!(m.degraded());
+        assert_eq!(m.records().len(), 1);
+    }
+
+    // Creating links on Windows needs a privilege or changes outside the
+    // temp dir, so the link refusal runs on Unix (the Ubuntu CI job); the
+    // Windows path uses the same check plus FILE_FLAG_OPEN_REPARSE_POINT.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_write_through_a_symlinked_file() {
+        let dir = temp_dir("link");
+        let target = dir.join("elsewhere.txt");
+        fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(AUDIT_FILE)).unwrap();
+        let mut sink = RotatingFileSink::new(&dir, 1024, 2);
+        sink.record(&rec(0));
+        assert!(sink.degraded());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlinked_log_dir() {
+        let base = temp_dir("linkdir");
+        let real = base.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = base.join("logs");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(is_link(&link).unwrap());
+        let mut sink = RotatingFileSink::new(&link, 1024, 2);
+        sink.record(&rec(0));
+        assert!(sink.degraded());
+        assert!(fs::read_dir(&real).unwrap().next().is_none());
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

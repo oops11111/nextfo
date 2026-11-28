@@ -78,6 +78,7 @@ jobs:
           -p nextfo-dataplane
           -p nextfo-ipc
           -p nextfo-guard
+          -p nextfo-netwatch
           -p nextfo-service
           -p nextfo-cli
           --all-targets
@@ -92,6 +93,7 @@ jobs:
           -p nextfo-dataplane
           -p nextfo-ipc
           -p nextfo-guard
+          -p nextfo-netwatch
           -p nextfo-service
           -p nextfo-cli
           --all-targets

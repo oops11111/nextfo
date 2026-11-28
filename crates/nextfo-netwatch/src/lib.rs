@@ -1,0 +1,24 @@
+//! LAN detection and network-change handling for the M4/M5 guard.
+//!
+//! - [`lan`]: which adapters count as the physical NIC and which of their
+//!   subnets may become the guard's LAN exception (platform-independent,
+//!   fed by `GetAdaptersAddresses` on Windows).
+//! - [`debounce`]: coalesces bursts of interface / address / resume events
+//!   (fake-clock tested).
+//! - [`reapply`]: on a debounced change, re-detects the LAN and re-applies the
+//!   whole policy in one transaction; on failure the previous policy stays.
+//!   First hop and TUN permit never change and nothing is ever unlocked.
+//! - `windows` (cfg(windows)): `GetAdaptersAddresses` enumeration and
+//!   `NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange`
+//!   registration. Default tests never register notifications.
+
+pub mod debounce;
+pub mod lan;
+pub mod reapply;
+
+#[cfg(windows)]
+pub mod windows;
+
+pub use debounce::Debouncer;
+pub use lan::{physical_subnets, select_lan_prefixes, AdapterInfo, Exclusion, LanSelection};
+pub use reapply::{LanDetector, LanReapplier, PolicyApplier, ReapplyOutcome};

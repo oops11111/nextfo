@@ -28,10 +28,9 @@
 use std::net::IpAddr;
 
 use nextfo_core::{LandingConfig, LandingParams, ProxyKind, ProxyNode};
-use nextfo_guard::policy::{lan_prefix_allowed, MIN_LAN_PREFIX_V4, MIN_LAN_PREFIX_V6};
 use nextfo_guard::{
     build_policy, ApplyReport, CleanupReport, FirstHopInput, GuardError, GuardInput, GuardPolicy,
-    HopRole, Prefix, Transport,
+    HopRole, Transport,
 };
 
 /// The line a user must acknowledge for `connect --tun --guard`.
@@ -119,39 +118,34 @@ impl LanSource for StaticLan {
     }
 }
 
+/// LAN data from `GetAdaptersAddresses` (M5 PR-c): the physical adapters
+/// that pass `nextfo_netwatch::lan::classify` (up, Ethernet / Wi-Fi, not a
+/// tunnel, not the Nextfo TUN, not a known virtual adapter), optionally
+/// restricted to the default-route interface. Their actual on-link prefixes
+/// are used instead of the preflight snapshot.
+pub(crate) struct AdapterLan {
+    pub adapters: Vec<nextfo_netwatch::AdapterInfo>,
+    pub tun_name: String,
+    pub only_if_index: Option<u32>,
+}
+
+impl LanSource for AdapterLan {
+    fn nic_subnets(&self) -> Vec<(IpAddr, u8)> {
+        nextfo_netwatch::physical_subnets(&self.adapters, &self.tun_name, self.only_if_index)
+    }
+}
+
 /// LAN prefixes accepted for the guard, plus how many NIC subnets were
 /// skipped (not private / too broad / invalid).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LanSelection {
-    pub accepted: Vec<Prefix>,
-    pub skipped: usize,
-}
+pub(crate) type LanSelection = nextfo_netwatch::LanSelection;
 
 /// Picks the NIC subnets that pass the PR-b `--lan` checks (private /
 /// CGNAT / link-local IPv4, ULA / link-local IPv6, and not broader than
-/// /16 or /48). Everything else is dropped, never widened.
+/// /16 or /48). Everything else is dropped, never widened. The logic lives
+/// in `nextfo_netwatch::select_lan_prefixes` so the service re-detect path
+/// uses the same filter.
 pub(crate) fn select_lan(source: &dyn LanSource) -> LanSelection {
-    let mut accepted = Vec::new();
-    let mut skipped = 0;
-    for (addr, len) in source.nic_subnets() {
-        let Ok(p) = Prefix::new(addr, len) else {
-            skipped += 1;
-            continue;
-        };
-        let min = if p.is_ipv4() {
-            MIN_LAN_PREFIX_V4
-        } else {
-            MIN_LAN_PREFIX_V6
-        };
-        if !lan_prefix_allowed(&p) || p.len() < min {
-            skipped += 1;
-            continue;
-        }
-        if !accepted.contains(&p) {
-            accepted.push(p);
-        }
-    }
-    LanSelection { accepted, skipped }
+    nextfo_netwatch::select_lan_prefixes(&source.nic_subnets())
 }
 
 /// Transport of a landing as the first hop.
@@ -527,6 +521,73 @@ mod tests {
             ]
         );
         assert_eq!(sel.skipped, 4);
+    }
+
+    #[test]
+    fn adapter_lan_uses_physical_adapter_prefixes_only() {
+        use nextfo_netwatch::AdapterInfo;
+        let a =
+            |index: u32, name: &str, desc: &str, if_type: u32, addrs: &[(&str, u8)]| AdapterInfo {
+                if_index: index,
+                friendly_name: name.into(),
+                description: desc.into(),
+                if_type,
+                oper_up: true,
+                tunnel_type: 0,
+                addresses: addrs.iter().map(|(s, l)| (ip(s), *l)).collect(),
+            };
+        let src = AdapterLan {
+            adapters: vec![
+                a(
+                    3,
+                    "Ethernet",
+                    "Intel(R) Ethernet",
+                    6,
+                    &[("192.168.50.23", 24), ("fe80::1", 64)],
+                ),
+                a(4, "Wi-Fi", "Intel(R) Wi-Fi 6", 71, &[("10.20.30.40", 24)]),
+                a(20, "nextfo", "Nextfo Tunnel", 53, &[("192.168.200.1", 30)]),
+                a(
+                    21,
+                    "NEXTFO",
+                    "Looks like Ethernet",
+                    6,
+                    &[("172.19.0.1", 30)],
+                ),
+                a(
+                    1,
+                    "Loopback",
+                    "Software Loopback Interface 1",
+                    24,
+                    &[("127.0.0.1", 8)],
+                ),
+                a(
+                    22,
+                    "vEthernet",
+                    "Hyper-V Virtual Ethernet Adapter",
+                    6,
+                    &[("172.30.16.1", 20)],
+                ),
+            ],
+            tun_name: "nextfo".into(),
+            only_if_index: Some(3),
+        };
+        let got: Vec<String> = select_lan(&src)
+            .accepted
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(got, vec!["192.168.50.0/24", "fe80::/64"]);
+        let all = AdapterLan {
+            only_if_index: None,
+            ..src
+        };
+        let got: Vec<String> = select_lan(&all)
+            .accepted
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(got, vec!["192.168.50.0/24", "fe80::/64", "10.20.30.0/24"]);
     }
 
     // ---------- policy assembly ----------
