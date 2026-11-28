@@ -1,0 +1,26 @@
+[package]
+name = "nextfo-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nextfo Guard service: pipe protocol, service core, Windows service skeleton"
+
+[dependencies]
+nextfo-core = { workspace = true }
+nextfo-guard = { path = "../nextfo-guard" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# windows-service (Mullvad): license "MIT OR Apache-2.0" (crates.io, 0.8.1).
+windows-service = "0.8.1"
+# Same windows-sys line that windows-service already pulls in.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+] }

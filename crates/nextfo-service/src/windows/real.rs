@@ -1,0 +1,25 @@
+//! Real guard backend: `nextfo-guard` status / cleanup.
+
+use crate::core::{GuardBackend, UnlockSummary};
+use crate::protocol::GuardSummary;
+
+/// Wraps `nextfo_guard::status` / `nextfo_guard::cleanup`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealGuard;
+
+impl GuardBackend for RealGuard {
+    fn status(&mut self) -> Result<GuardSummary, String> {
+        nextfo_guard::status()
+            .map(|s| GuardSummary::from(&s))
+            .map_err(|e| e.to_string())
+    }
+
+    fn unlock(&mut self) -> Result<UnlockSummary, String> {
+        nextfo_guard::cleanup()
+            .map(|r| UnlockSummary {
+                filters_deleted: r.filters_deleted,
+                was_noop: r.was_noop(),
+            })
+            .map_err(|e| e.to_string())
+    }
+}

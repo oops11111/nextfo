@@ -641,3 +641,100 @@ fn guard_engine_commands_are_windows_only_elsewhere() {
         assert!(stderr.contains("Windows only"), "stderr was: {stderr}");
     }
 }
+
+#[test]
+fn help_mentions_service_commands() {
+    let output = bin().arg("--help").output().expect("run --help");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for needle in [
+        "service install --i-understand",
+        "service uninstall --i-understand",
+        "service status",
+        "--via-service",
+        r"\\.\pipe\NextfoGuard",
+        "never unlocks",
+    ] {
+        assert!(stdout.contains(needle), "missing {needle}: {stdout}");
+    }
+    let output = bin()
+        .args(["service", "--help"])
+        .output()
+        .expect("service --help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for needle in ["install", "uninstall", "status", "disconnect"] {
+        assert!(stdout.contains(needle), "service help was: {stdout}");
+    }
+    assert!(!stdout.contains("  run "), "run is hidden: {stdout}");
+}
+
+// The acknowledgement is checked before the pipe is opened, on every
+// platform.
+#[test]
+fn guard_unlock_via_service_without_ack_is_rejected() {
+    assert_ack_rejected(&["guard", "unlock", "--via-service"]);
+}
+
+// No service is installed on CI runners or on the dev box: the client only
+// tries to open the pipe and reports that it is unreachable. Nothing is
+// created or changed.
+#[test]
+fn via_service_without_a_service_fails_cleanly() {
+    for args in [
+        vec!["guard", "status", "--via-service"],
+        vec!["service", "disconnect"],
+    ] {
+        let output = bin().args(&args).output().expect("via service");
+        assert_eq!(output.status.code(), Some(1), "args: {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("NextfoGuard"), "stderr was: {stderr}");
+    }
+}
+
+// Refused before any file is read and before the pipe is opened.
+#[test]
+fn connect_via_service_requires_acknowledged_guard() {
+    let output = bin()
+        .args([
+            "connect",
+            "--exit-file",
+            "does-not-exist.yaml",
+            "--tun",
+            "--via-service",
+        ])
+        .output()
+        .expect("connect via service");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--via-service requires --guard --i-understand"),
+        "stderr was: {stderr}"
+    );
+}
+
+// Non-Windows only: on (elevated) Windows runners these would reach the SCM.
+#[cfg(not(windows))]
+#[test]
+fn service_install_uninstall_need_ack_and_are_windows_only_elsewhere() {
+    for verb in ["install", "uninstall"] {
+        let output = bin().args(["service", verb]).output().expect("service");
+        assert_eq!(output.status.code(), Some(2), "verb: {verb}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--i-understand"), "stderr was: {stderr}");
+        assert!(stderr.contains("NOT unlock"), "stderr was: {stderr}");
+    }
+    for args in [
+        vec!["service", "install", "--i-understand"],
+        vec!["service", "uninstall", "--i-understand"],
+        vec!["service", "status"],
+        vec!["service", "run"],
+    ] {
+        let output = bin().args(&args).output().expect("service");
+        assert_eq!(output.status.code(), Some(1), "args: {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("only supported on Windows"),
+            "stderr was: {stderr}"
+        );
+    }
+}

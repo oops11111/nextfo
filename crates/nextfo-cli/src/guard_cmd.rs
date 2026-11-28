@@ -26,6 +26,10 @@ pub(crate) enum GuardCommand {
         /// Acknowledge: 我知道此时公网不再经 VPS，保护已关闭
         #[arg(long)]
         i_understand: bool,
+        /// Ask the NextfoGuard service over \\.\pipe\NextfoGuard instead
+        /// of calling WFP from this process.
+        #[arg(long)]
+        via_service: bool,
     },
     /// Recovery: remove every Nextfo WFP object after a failed apply, a
     /// reboot, or lost state. Idempotent. Requires --i-understand.
@@ -34,8 +38,13 @@ pub(crate) enum GuardCommand {
         #[arg(long)]
         i_understand: bool,
     },
-    /// Show Nextfo WFP provider / sublayer / filters (Administrator).
-    Status,
+    /// Show Nextfo WFP provider / sublayer / filters (Administrator), or
+    /// ask the NextfoGuard service with --via-service.
+    Status {
+        /// Ask the NextfoGuard service over \\.\pipe\NextfoGuard.
+        #[arg(long)]
+        via_service: bool,
+    },
     /// Print the fail-closed rule set without touching WFP.
     Plan(GuardInputArgs),
     /// Install the rule set as persistent WFP filters (Administrator).
@@ -104,9 +113,14 @@ pub(crate) struct GuardInputArgs {
 
 pub(crate) fn run(cmd: GuardCommand) -> ExitCode {
     match cmd {
-        GuardCommand::Unlock { i_understand } => run_unlock(i_understand),
+        GuardCommand::Unlock {
+            i_understand,
+            via_service: true,
+        } => crate::service_cmd::via_unlock(i_understand),
+        GuardCommand::Unlock { i_understand, .. } => run_unlock(i_understand),
         GuardCommand::Cleanup { i_understand } => run_cleanup(i_understand),
-        GuardCommand::Status => run_status(),
+        GuardCommand::Status { via_service: true } => crate::service_cmd::via_status(),
+        GuardCommand::Status { .. } => run_status(),
         GuardCommand::Plan(args) => run_plan(args),
         GuardCommand::Apply { i_understand, args } => run_apply(i_understand, args),
     }

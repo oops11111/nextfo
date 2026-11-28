@@ -1,0 +1,11 @@
+//! Windows glue (cfg(windows)): service entry point and stop handler, the
+//! named-pipe server, the real guard backend, and SCM install / uninstall /
+//! status. None of this runs in default tests: the dispatcher only works when
+//! started by the SCM, the pipe server is only created inside the service,
+//! and install / uninstall are only reached from `nextfo-cli service ...`
+//! (real-install tests are `#[ignore]`).
+
+pub mod pipe;
+pub mod real;
+pub mod scm;
+pub mod service;

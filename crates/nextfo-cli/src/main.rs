@@ -11,12 +11,15 @@
 //! set; `guard apply` installs it (Administrator). `connect --tun --guard
 //! --i-understand` applies the guard before TUN starts and adds the TUN
 //! permit once the adapter is up (see `connect_guard`).
-//! This command does not drive the protection state machine or the IPC
-//! service.
+//! `service install|uninstall|status|disconnect` manages the M5 NextfoGuard
+//! Windows service, and `--via-service` (on `guard status`, `guard unlock`
+//! and `connect`) talks to it over `\\.\pipe\NextfoGuard` (see
+//! `service_cmd`).
 
 mod connect_guard;
 mod first_hop_cache;
 mod guard_cmd;
+mod service_cmd;
 
 #[cfg(windows)]
 use std::net::IpAddr;
@@ -96,7 +99,9 @@ fn dispatch(cli: Cli) -> ExitCode {
             guard,
             i_understand,
             unlock_on_exit,
+            via_service,
         }) => run_connect(
+            via_service,
             exit_file,
             sub_file,
             front_id,
@@ -113,6 +118,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             },
         ),
         Some(Command::Guard { action }) => guard_cmd::run(action),
+        Some(Command::Service { action }) => service_cmd::run(action),
     }
 }
 
@@ -222,6 +228,7 @@ fn run_smoke(
 
 #[allow(clippy::too_many_arguments)]
 fn run_connect(
+    via_service: bool,
     exit_file: PathBuf,
     sub_file: Option<PathBuf>,
     front_id: Option<String>,
@@ -253,6 +260,32 @@ fn run_connect(
             "nextfo-cli: --sub-file was given without --front-id or --front-name. Use smoke --list-fronts to inspect usable fronts. Refusing to start a single-hop or direct session."
         );
         return ExitCode::from(1);
+    }
+
+    if via_service {
+        // Before any file is read: the service opens the files itself.
+        let local_only = clash_bin.is_some() || wintun_dll.is_some() || wintun_sha256.is_some();
+        let unlock_on_exit = match service_cmd::via_service_gate(&guard_gate, local_only) {
+            Ok(u) => u,
+            Err(msg) => {
+                eprintln!("nextfo-cli: {msg}");
+                return ExitCode::from(2);
+            }
+        };
+        let _ = listen;
+        return match service_cmd::connect_params(
+            &exit_file,
+            sub_file.as_deref(),
+            front_id,
+            front_name,
+            unlock_on_exit,
+        ) {
+            Ok(params) => service_cmd::via_connect(params),
+            Err(msg) => {
+                eprintln!("nextfo-cli: {msg}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     let file = match nextfo_exitfile::parse_path(&exit_file) {
@@ -907,6 +940,13 @@ Usage:
              --first-hop-port <port>) [--first-hop-ip <ip>]... [--lan <cidr>]...
              [--tun-luid <luid>]
   nextfo-cli guard apply --i-understand <same options as plan>
+  nextfo-cli guard status --via-service
+  nextfo-cli guard unlock --i-understand --via-service
+  nextfo-cli connect --exit-file <path> --tun --guard --i-understand --via-service
+  nextfo-cli service install --i-understand
+  nextfo-cli service uninstall --i-understand
+  nextfo-cli service status
+  nextfo-cli service disconnect
 
 Options:
   -h, --help       Show this help
@@ -975,6 +1015,24 @@ Commands:
                    --lan accepts only private / CGNAT / link-local IPv4 and
                    ULA / link-local IPv6 subnets. connect --guard uses
                    the same engine.
+  service install  Registers and starts the NextfoGuard Windows service
+                   (LocalSystem, auto-start, after BFE; Administrator).
+                   Requires --i-understand; without it exits 2 and changes
+                   nothing. The service serves \\\\.\\pipe\\NextfoGuard (local
+                   clients only; SYSTEM, Administrators and the interactive
+                   user).
+  service uninstall
+                   Stops and deletes the service (--i-understand). Stopping
+                   or removing the service never unlocks the WFP guard.
+  service status   Shows whether the service is installed and running.
+  service disconnect
+                   Asks the service to stop its session; the block stays.
+  --via-service    On guard status, guard unlock and connect: send the
+                   request to the service over the pipe instead of doing it
+                   in this process. guard unlock --via-service still needs
+                   --i-understand (sent as the explicit confirm field).
+                   Service-managed connect sessions are not in this build
+                   yet; the service answers unsupported.
 
 This command does not implement import / up / down or the protection
 state machine.
@@ -1066,11 +1124,21 @@ enum Command {
         /// and DNS were restored. Default: keep the block (fail-closed).
         #[arg(long)]
         unlock_on_exit: bool,
+        /// Ask the NextfoGuard service to run the guarded session (requires
+        /// --guard --i-understand). Not available in this build's service
+        /// yet: it answers `unsupported`.
+        #[arg(long)]
+        via_service: bool,
     },
     /// WFP guard: emergency unlock / cleanup, status, plan, apply.
     Guard {
         #[command(subcommand)]
         action: guard_cmd::GuardCommand,
+    },
+    /// NextfoGuard Windows service: install, uninstall, status, disconnect.
+    Service {
+        #[command(subcommand)]
+        action: service_cmd::ServiceCommand,
     },
 }
 

@@ -17,4 +17,5 @@ nextfo-core = { workspace = true }
 nextfo-dataplane = { path = "../nextfo-dataplane" }
 nextfo-exitfile = { path = "../nextfo-exitfile" }
 nextfo-guard = { path = "../nextfo-guard" }
+nextfo-service = { path = "../nextfo-service" }
 nextfo-sub = { path = "../nextfo-sub" }
