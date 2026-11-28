@@ -7,6 +7,7 @@ members = [
     "crates/nextfo-dataplane",
     "crates/nextfo-ipc",
     "crates/nextfo-guard",
+    "crates/nextfo-netwatch",
     "crates/nextfo-svc",
     "crates/nextfo-service",
     "crates/nextfo-cli",

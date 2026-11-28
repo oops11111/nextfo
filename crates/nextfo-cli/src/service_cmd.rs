@@ -235,6 +235,9 @@ pub(crate) fn format_status(s: &StatusReport) -> String {
         (None, Some(e)) => out.push_str(&format!("guard: unreadable ({e})")),
         (None, None) => out.push_str("guard: unknown"),
     }
+    if s.audit_degraded {
+        out.push_str("\naudit: DEGRADED (the service audit log is not being written; see the service event log / log directory ACL)");
+    }
     out
 }
 
@@ -420,20 +423,25 @@ mod tests {
                 block_filters: 2,
             }),
             guard_error: None,
+            audit_degraded: false,
         };
         let text = format_status(&s);
+        assert!(!text.contains("audit"));
         assert!(text.starts_with("session: connected"));
         assert!(text.contains("not proof"));
         let idle = StatusReport {
             session: SessionState::Idle,
             guard: Some(GuardSummary::default()),
             guard_error: None,
+            audit_degraded: true,
         };
+        assert!(format_status(&idle).contains("audit: DEGRADED"));
         assert!(format_status(&idle).contains("guard off"));
         let err = StatusReport {
             session: SessionState::Idle,
             guard: None,
             guard_error: Some("access denied".into()),
+            audit_degraded: false,
         };
         assert!(format_status(&err).contains("unreadable"));
     }

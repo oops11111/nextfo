@@ -11,7 +11,10 @@
 //! - [`authz`]: per-request authorization tiers (unlock needs an elevated
 //!   Administrator) on a platform-independent caller identity.
 //! - [`audit`]: audit records for connect / disconnect / unlock and a
-//!   size-rotated file sink.
+//!   size-rotated file sink that refuses links; failures surface as
+//!   `audit_degraded` in `status`.
+//! - [`logdir_policy`]: startup checks of the log directory (create / reset
+//!   ACL / disable on reparse point).
 //! - [`pipe_security`]: the pipe DACL (SYSTEM, Administrators, interactive
 //!   user) and the client access mask.
 //! - `windows` (cfg(windows) only): the windows-service entry point and stop
@@ -26,6 +29,7 @@ pub mod audit;
 pub mod authz;
 pub mod client;
 pub mod core;
+pub mod logdir_policy;
 pub mod pipe_security;
 pub mod protocol;
 pub mod server;
@@ -34,11 +38,12 @@ pub mod server;
 pub mod windows;
 
 pub use crate::core::{
-    Connection, DeferredSession, GuardBackend, Reply, ServiceCore, SessionBackend, SessionError,
-    StopReport, UnlockSummary,
+    Connection, DeferredSession, GuardBackend, LanRefresh, NetChangeReport, Reply, ServiceCore,
+    SessionBackend, SessionError, StopReport, UnlockSummary,
 };
 pub use audit::{
-    AuditOp, AuditOutcome, AuditRecord, AuditSink, MemorySink, NullSink, RotatingFileSink,
+    AuditOp, AuditOutcome, AuditRecord, AuditSink, DisabledSink, MemorySink, NullSink,
+    RotatingFileSink,
 };
 pub use authz::{authorize, CallerIdentity, Op};
 pub use client::{Client, ClientError};

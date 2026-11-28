@@ -10,11 +10,17 @@
 //!   `unlock_on_exit`.
 //! - `unlock` needs the exact confirmation text (checked again here, after
 //!   the decoder) and is refused while a session runs.
-//! - `unlock`, and a `disconnect` that would unlock (`unlock_on_exit`), are
-//!   only allowed for an elevated Administrators member
+//! - `unlock`, a `connect` with `unlock_on_exit`, and a `disconnect` that
+//!   would unlock, are only allowed for an elevated Administrators member
 //!   ([`crate::authz::authorize`]); others get
 //!   `forbidden_not_elevated_admin` and nothing changes.
-//! - Every connect / disconnect / unlock is written to the audit sink.
+//! - Every connect / disconnect / unlock is written to the audit sink. A
+//!   sink failure never blocks a request; `status` reports it as
+//!   `audit_degraded`.
+//! - [`ServiceCore::on_network_change`] (debounced interface / address
+//!   change or resume from sleep) asks a running session to re-detect the
+//!   LAN and re-apply in one transaction. Failure keeps the previous policy;
+//!   it never unlocks and never ends the session.
 //! - [`ServiceCore::on_stop`] (service stop / shutdown) stops the session but
 //!   never unlocks, whatever `unlock_on_exit` says. A crash runs no code at
 //!   all, and the persistent WFP filters stay. Both are fail-closed.
@@ -59,6 +65,38 @@ pub trait SessionBackend {
     fn connect(&mut self, params: &ConnectParams) -> Result<(), SessionError>;
     /// Stops the session and restores routes / DNS. Keeps the WFP block.
     fn disconnect(&mut self) -> Result<(), SessionError>;
+    /// Network changed (debounced) or the machine resumed: re-detect the
+    /// physical NIC LAN and re-apply the whole policy in one transaction
+    /// (`nextfo_netwatch::LanReapplier`), first hop and TUN permit unchanged.
+    /// On error the previous policy must still be installed. Default: no-op
+    /// (no service-side session in this build).
+    fn refresh_lan(&mut self) -> Result<LanRefresh, SessionError> {
+        Ok(LanRefresh::Unchanged)
+    }
+}
+
+/// What a LAN refresh did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanRefresh {
+    /// Same LAN; nothing applied.
+    Unchanged,
+    /// New LAN applied (prefix count).
+    Applied {
+        /// Accepted LAN prefixes now in force.
+        prefixes: usize,
+    },
+}
+
+/// What [`ServiceCore::on_network_change`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetChangeReport {
+    /// No session running; nothing to re-apply.
+    NoSession,
+    /// The session re-detected the LAN.
+    Refreshed(LanRefresh),
+    /// Re-detect / re-apply failed; the previous policy is still installed
+    /// and the session keeps running.
+    KeptPrevious(String),
 }
 
 /// Session backend for builds where the service does not run sessions yet
@@ -298,6 +336,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         session: self.state,
                         guard,
                         guard_error,
+                        audit_degraded: self.audit.degraded(),
                     },
                 })
             }
@@ -307,6 +346,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         ErrorCode::AlreadyConnected,
                         "a session is already running".into(),
                     );
+                }
+                let op = Op::Connect {
+                    unlock_on_exit: params.unlock_on_exit,
+                };
+                if let Err(e) = authorize(op, conn.caller()) {
+                    return err(e.code, e.message);
                 }
                 match self.session.connect(&params) {
                     Ok(()) => {
@@ -369,6 +414,25 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 }
             }
         }
+    }
+
+    /// Debounced network change or resume: re-detect and re-apply through the
+    /// session. Never unlocks, never changes the session state.
+    pub fn on_network_change(&mut self) -> NetChangeReport {
+        if self.state != SessionState::Connected {
+            return NetChangeReport::NoSession;
+        }
+        match self.session.refresh_lan() {
+            Ok(r) => NetChangeReport::Refreshed(r),
+            Err(SessionError::Failed(m) | SessionError::Unsupported(m)) => {
+                NetChangeReport::KeptPrevious(m)
+            }
+        }
+    }
+
+    /// Whether the audit sink reported a failure.
+    pub fn audit_degraded(&self) -> bool {
+        self.audit.degraded()
     }
 
     /// Service stop / shutdown: stop the session, keep the block. Never calls
@@ -447,6 +511,8 @@ pub(crate) mod fakes {
         pub fail_disconnect: bool,
         /// Set by connect (the real backend installs the guard).
         pub guard_installed_by_connect: bool,
+        pub refreshes: usize,
+        pub fail_refresh: bool,
     }
 
     impl SessionBackend for FakeSession {
@@ -465,6 +531,16 @@ pub(crate) mod fakes {
                 return Err(SessionError::Failed("route restore failed".into()));
             }
             Ok(())
+        }
+
+        fn refresh_lan(&mut self) -> Result<LanRefresh, SessionError> {
+            self.refreshes += 1;
+            if self.fail_refresh {
+                return Err(SessionError::Failed(
+                    "re-apply failed; previous policy kept".into(),
+                ));
+            }
+            Ok(LanRefresh::Applied { prefixes: 1 })
         }
     }
 }
@@ -971,6 +1047,71 @@ mod tests {
     #[test]
     fn disconnect_with_unlock_effect_needs_elevated_admin() {
         let mut core = core_with_block();
+        let mut admin = hello(&mut core);
+        send(
+            &mut core,
+            &mut admin,
+            Request::Connect {
+                params: params(true),
+            },
+        );
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        let r = send(&mut core, &mut user, Request::Disconnect);
+        assert_eq!(code(&r), ErrorCode::ForbiddenNotElevatedAdmin);
+        // Nothing changed: still connected, session not stopped, no unlock.
+        assert_eq!(core.state(), SessionState::Connected);
+        assert_eq!(core.session().disconnects, 0);
+        assert_eq!(core.guard().unlock_calls, 0);
+        // The elevated admin may.
+        assert_eq!(
+            send(&mut core, &mut admin, Request::Disconnect).line.result,
+            Some(Response::Disconnected { block_kept: false })
+        );
+        assert_eq!(core.guard().unlock_calls, 1);
+    }
+
+    #[test]
+    fn connect_with_unlock_on_exit_needs_elevated_admin() {
+        for caller in [None, Some(standard_user()), Some(filtered_admin())] {
+            let mut core = core_with_block();
+            let mut conn = hello_as(&mut core, caller.clone());
+            let r = send(
+                &mut core,
+                &mut conn,
+                Request::Connect {
+                    params: params(true),
+                },
+            );
+            assert_eq!(code(&r), ErrorCode::ForbiddenNotElevatedAdmin, "{caller:?}");
+            // Refused before the session backend was touched.
+            assert!(core.session().connects.is_empty());
+            assert_eq!(core.state(), SessionState::Idle);
+            // The same caller may start a keep-block session.
+            let r = send(
+                &mut core,
+                &mut conn,
+                Request::Connect {
+                    params: params(false),
+                },
+            );
+            assert_eq!(r.line.result, Some(Response::Connected), "{caller:?}");
+        }
+        let mut core = core_with_block();
+        let mut admin = hello(&mut core);
+        let r = send(
+            &mut core,
+            &mut admin,
+            Request::Connect {
+                params: params(true),
+            },
+        );
+        assert_eq!(r.line.result, Some(Response::Connected));
+    }
+
+    #[test]
+    fn forbidden_unlock_session_connect_is_audited() {
+        let sink = MemorySink::default();
+        let mut core = core_with_block().with_audit(sink.clone());
         let mut user = hello_as(&mut core, Some(standard_user()));
         send(
             &mut core,
@@ -979,19 +1120,111 @@ mod tests {
                 params: params(true),
             },
         );
-        let r = send(&mut core, &mut user, Request::Disconnect);
-        assert_eq!(code(&r), ErrorCode::ForbiddenNotElevatedAdmin);
-        // Nothing changed: still connected, session not stopped, no unlock.
+        let recs = sink.records();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].op, AuditOp::Connect);
+        assert_eq!(
+            recs[0].outcome,
+            AuditOutcome::Error {
+                code: ErrorCode::ForbiddenNotElevatedAdmin
+            }
+        );
+    }
+
+    // ---------- network change ----------
+
+    #[test]
+    fn network_change_without_session_does_nothing() {
+        let mut core = core_with_block();
+        assert_eq!(core.on_network_change(), NetChangeReport::NoSession);
+        assert_eq!(core.session().refreshes, 0);
+        assert_eq!(core.guard().unlock_calls, 0);
+    }
+
+    #[test]
+    fn network_change_refreshes_running_session() {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        send(
+            &mut core,
+            &mut conn,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert_eq!(
+            core.on_network_change(),
+            NetChangeReport::Refreshed(LanRefresh::Applied { prefixes: 1 })
+        );
+        assert_eq!(core.session().refreshes, 1);
+        assert_eq!(core.state(), SessionState::Connected);
+    }
+
+    #[test]
+    fn failed_refresh_keeps_previous_never_unlocks_even_with_unlock_on_exit() {
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            FakeSession {
+                fail_refresh: true,
+                ..Default::default()
+            },
+        );
+        let mut conn = hello(&mut core);
+        send(
+            &mut core,
+            &mut conn,
+            Request::Connect {
+                params: params(true),
+            },
+        );
+        let r = core.on_network_change();
+        assert!(matches!(r, NetChangeReport::KeptPrevious(_)), "{r:?}");
         assert_eq!(core.state(), SessionState::Connected);
         assert_eq!(core.session().disconnects, 0);
         assert_eq!(core.guard().unlock_calls, 0);
-        // An elevated admin on another connection may.
-        let mut admin = hello(&mut core);
-        assert_eq!(
-            send(&mut core, &mut admin, Request::Disconnect).line.result,
-            Some(Response::Disconnected { block_kept: false })
+        assert!(core.guard().installed);
+    }
+
+    #[test]
+    fn deferred_session_refresh_is_a_noop() {
+        let mut s = DeferredSession;
+        assert_eq!(s.refresh_lan(), Ok(LanRefresh::Unchanged));
+    }
+
+    // ---------- audit_degraded ----------
+
+    #[test]
+    fn status_reports_audit_degraded_and_requests_still_succeed() {
+        let sink = MemorySink::default();
+        let mut core = core_with_block().with_audit(sink.clone());
+        let mut conn = hello(&mut core);
+        let status =
+            |core: &mut Core, conn: &mut Connection| match send(core, conn, Request::Status)
+                .line
+                .result
+            {
+                Some(Response::Status { status }) => status,
+                other => panic!("{other:?}"),
+            };
+        assert!(!status(&mut core, &mut conn).audit_degraded);
+        sink.set_failing(true);
+        let r = send(
+            &mut core,
+            &mut conn,
+            Request::Connect {
+                params: params(false),
+            },
         );
-        assert_eq!(core.guard().unlock_calls, 1);
+        assert_eq!(r.line.result, Some(Response::Connected));
+        assert!(status(&mut core, &mut conn).audit_degraded);
+        assert!(core.audit_degraded());
+        assert_eq!(
+            send(&mut core, &mut conn, Request::Disconnect).line.result,
+            Some(Response::Disconnected { block_kept: true })
+        );
     }
 
     #[test]

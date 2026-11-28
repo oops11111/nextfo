@@ -17,5 +17,11 @@ nextfo-core = { workspace = true }
 nextfo-dataplane = { path = "../nextfo-dataplane" }
 nextfo-exitfile = { path = "../nextfo-exitfile" }
 nextfo-guard = { path = "../nextfo-guard" }
+nextfo-netwatch = { path = "../nextfo-netwatch" }
 nextfo-service = { path = "../nextfo-service" }
 nextfo-sub = { path = "../nextfo-sub" }
+
+# Only for the ignored live leak test (bound TCP connect from the NIC).
+# Same windows-sys line already in the lockfile (MIT OR Apache-2.0).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

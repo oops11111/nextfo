@@ -1,31 +1,65 @@
-//! windows-service skeleton: entry point and stop handler.
+//! windows-service skeleton: entry point, stop handler, network-change and
+//! resume handling.
 //!
 //! Stop / shutdown: stop accepting clients, run [`ServiceCore::on_stop`]
 //! (stops a session, never unlocks), report `Stopped`. A crash runs nothing
 //! and the persistent WFP filters stay: fail-closed either way.
+//!
+//! Network change / sleep-wake (M5 PR-c): `NotifyIpInterfaceChange` and
+//! `NotifyUnicastIpAddressChange` callbacks and `SERVICE_CONTROL_POWEREVENT`
+//! (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`) feed one event
+//! channel; a [`Debouncer`] coalesces bursts, then
+//! [`ServiceCore::on_network_change`] asks the session to re-detect the LAN
+//! and re-apply in one transaction. Failure keeps the previous policy; it
+//! never unlocks.
 
 use std::ffi::OsString;
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use nextfo_netwatch::windows::ChangeNotifier;
+use nextfo_netwatch::Debouncer;
 
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
+    ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use super::pipe::PipeServer;
 use super::real::RealGuard;
-use crate::audit::{AuditSink, NullSink, RotatingFileSink, DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES};
 use crate::core::{DeferredSession, ServiceCore};
+use crate::logdir_policy::sink_for;
 use crate::server::serve_connection;
 use crate::SERVICE_NAME;
 
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 /// How long a stop waits for the pipe thread before stopping anyway.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// Idle wake-up of the event loop when nothing is pending.
+const IDLE_TICK: Duration = Duration::from_secs(60);
+
+/// Events for the service main loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Stop,
+    NetChange,
+    Resume,
+}
+
+/// Maps a service control to a loop event.
+fn event_of(control: &ServiceControl) -> Option<Event> {
+    match control {
+        ServiceControl::Stop | ServiceControl::Shutdown => Some(Event::Stop),
+        ServiceControl::PowerEvent(
+            PowerEventParam::ResumeAutomatic | PowerEventParam::ResumeSuspend,
+        ) => Some(Event::Resume),
+        _ => None,
+    }
+}
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -57,15 +91,22 @@ fn status(state: ServiceState, accept: ServiceControlAccept, exit: u32) -> Servi
 }
 
 fn run_service() -> windows_service::Result<()> {
-    let (stop_tx, stop_rx) = mpsc::channel();
-    let handler = move |event| -> ServiceControlHandlerResult {
-        match event {
-            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            ServiceControl::Stop | ServiceControl::Shutdown => {
-                let _ = stop_tx.send(());
+    let (event_tx, event_rx) = mpsc::channel::<Event>();
+    let control_tx = Mutex::new(event_tx.clone());
+    let handler = move |control: ServiceControl| -> ServiceControlHandlerResult {
+        if let ServiceControl::Interrogate = control {
+            return ServiceControlHandlerResult::NoError;
+        }
+        match event_of(&control) {
+            Some(e) => {
+                let _ = control_tx.lock().unwrap_or_else(|p| p.into_inner()).send(e);
                 ServiceControlHandlerResult::NoError
             }
-            _ => ServiceControlHandlerResult::NotImplemented,
+            // Other power events (suspend, battery) need no action.
+            None if matches!(control, ServiceControl::PowerEvent(_)) => {
+                ServiceControlHandlerResult::NoError
+            }
+            None => ServiceControlHandlerResult::NotImplemented,
         }
     };
     let handle = service_control_handler::register(SERVICE_NAME, handler)?;
@@ -81,17 +122,11 @@ fn run_service() -> windows_service::Result<()> {
             return Ok(());
         }
     };
-    // Audit log under %ProgramData%\Nextfo\logs. If the directory cannot be
-    // created the service still runs (unlock must stay reachable) without a
-    // file log.
-    let audit: Box<dyn AuditSink> = match super::logdir::ensure_audit_dir() {
-        Ok(dir) => Box::new(RotatingFileSink::new(
-            dir,
-            DEFAULT_MAX_BYTES,
-            DEFAULT_MAX_FILES,
-        )),
-        Err(_) => Box::new(NullSink),
-    };
+    // Audit log under %ProgramData%\Nextfo\logs: created protected, or an
+    // existing directory reset to SYSTEM / Administrators. A reparse point
+    // or a failed reset disables file logging (status: audit_degraded); the
+    // service still runs so unlock stays reachable.
+    let audit = sink_for(&super::logdir::secure_audit_dir());
     let core = Arc::new(Mutex::new(
         ServiceCore::new(RealGuard, DeferredSession).with_audit_box(audit),
     ));
@@ -112,13 +147,48 @@ fn run_service() -> windows_service::Result<()> {
         });
     }
 
+    // Interface / address change notifications (read-only callbacks). If
+    // registration fails the service still runs; resume events still work.
+    let notify_tx = Mutex::new(event_tx);
+    let _notifier = ChangeNotifier::register(Box::new(move || {
+        let _ = notify_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send(Event::NetChange);
+    }))
+    .ok();
+
     handle.set_service_status(status(
         ServiceState::Running,
-        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        ServiceControlAccept::STOP
+            | ServiceControlAccept::SHUTDOWN
+            | ServiceControlAccept::POWER_EVENT,
         0,
     ))?;
 
-    let _ = stop_rx.recv();
+    let start = Instant::now();
+    let now_ms = || start.elapsed().as_millis() as u64;
+    let mut debouncer = Debouncer::default();
+    loop {
+        let wait = debouncer
+            .deadline()
+            .map(|d| Duration::from_millis(d.saturating_sub(now_ms())))
+            .unwrap_or(IDLE_TICK);
+        match event_rx.recv_timeout(wait) {
+            Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Event::NetChange | Event::Resume) => debouncer.event(now_ms()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if debouncer.fire_if_due(now_ms()) {
+            // Re-detect + one-transaction re-apply inside the session;
+            // failure keeps the previous policy and never unlocks.
+            let _report = core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .on_network_change();
+        }
+    }
+    drop(_notifier);
     handle.set_service_status(status(
         ServiceState::StopPending,
         ServiceControlAccept::empty(),
@@ -138,4 +208,30 @@ fn run_service() -> windows_service::Result<()> {
         0,
     ))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controls_map_to_events() {
+        assert_eq!(event_of(&ServiceControl::Stop), Some(Event::Stop));
+        assert_eq!(event_of(&ServiceControl::Shutdown), Some(Event::Stop));
+        assert_eq!(
+            event_of(&ServiceControl::PowerEvent(
+                PowerEventParam::ResumeAutomatic
+            )),
+            Some(Event::Resume)
+        );
+        assert_eq!(
+            event_of(&ServiceControl::PowerEvent(PowerEventParam::ResumeSuspend)),
+            Some(Event::Resume)
+        );
+        assert_eq!(
+            event_of(&ServiceControl::PowerEvent(PowerEventParam::Suspend)),
+            None
+        );
+        assert_eq!(event_of(&ServiceControl::Interrogate), None);
+    }
 }

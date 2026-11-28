@@ -168,6 +168,16 @@ pub struct StatusReport {
     /// Why the guard state could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_error: Option<String>,
+    /// The audit log could not be written (write error, a link in the log
+    /// path, or file logging disabled at startup). Requests are still
+    /// served. Omitted when false, so a healthy reply is byte-identical to
+    /// protocol version 1 before M5 PR-c.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub audit_degraded: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Successful replies.
@@ -478,6 +488,29 @@ mod tests {
             Decoded::Reject { id, error, close } => (id, error.code, close),
             Decoded::Request(r) => panic!("expected reject, got {r:?}"),
         }
+    }
+
+    #[test]
+    fn audit_degraded_is_optional_on_the_wire() {
+        let healthy = StatusReport {
+            session: SessionState::Idle,
+            guard: None,
+            guard_error: None,
+            audit_degraded: false,
+        };
+        let text = serde_json::to_string(&healthy).unwrap();
+        assert_eq!(text, r#"{"session":"idle"}"#);
+        // A pre-PR-c server reply (no field) still decodes.
+        let old: StatusReport = serde_json::from_str(r#"{"session":"connected"}"#).unwrap();
+        assert!(!old.audit_degraded);
+        let degraded = StatusReport {
+            audit_degraded: true,
+            ..healthy
+        };
+        let text = serde_json::to_string(&degraded).unwrap();
+        assert_eq!(text, r#"{"session":"idle","audit_degraded":true}"#);
+        let back: StatusReport = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, degraded);
     }
 
     #[test]

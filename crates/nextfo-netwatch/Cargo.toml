@@ -1,0 +1,19 @@
+[package]
+name = "nextfo-netwatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nextfo LAN detection (physical NIC subnets), network-change debounce, and fail-closed LAN re-apply"
+
+[dependencies]
+nextfo-guard = { path = "../nextfo-guard" }
+
+[target.'cfg(windows)'.dependencies]
+# Same windows-sys line already in the lockfile (MIT OR Apache-2.0).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }

@@ -26,15 +26,18 @@ CI.** The real install test is `#[ignore]`.
 | `server` / `client` | all | Line framing over any `Read` / `Write` (bounded lines) |
 | `pipe_security` | all | Pipe SDDL, client access mask, constants |
 | `authz` | all | `CallerIdentity`, `authorize(op, caller)` |
-| `audit` | all | `AuditRecord`, `AuditSink`, `RotatingFileSink`, `MemorySink`, log-dir SDDL |
-| `windows::service` | Windows | windows-service entry point + stop handler |
+| `audit` | all | `AuditRecord`, `AuditSink` (+ `degraded()`), `RotatingFileSink` (refuses links), `DisabledSink`, `MemorySink`, log-dir SDDL |
+| `logdir_policy` | all | Startup decision for an existing / missing log dir (create, reset ACL, or disable) |
+| `windows::service` | Windows | windows-service entry point; stop, power-resume and network-change handling |
 | `windows::pipe` | Windows | `CreateNamedPipeW` server (DACL, remote clients rejected); caller token via impersonation |
-| `windows::logdir` | Windows | `%ProgramData%\Nextfo\logs` with a protected DACL |
+| `windows::logdir` | Windows | `%ProgramData%\Nextfo\logs`: create protected, or reset owner / DACL through a no-follow handle |
 | `windows::real` | Windows | Real guard backend (`nextfo_guard::status` / `cleanup`) |
 | `windows::scm` | Windows | Install / uninstall / query via the SCM |
 
 Everything above the `windows` module is unit-tested with fakes and runs in
-the Ubuntu CI job (`-p nextfo-service`).
+the Ubuntu CI job (`-p nextfo-service`). LAN detection, debounce and the
+re-apply state machine live in `crates/nextfo-netwatch` (also in the Ubuntu
+job); see "Network change and sleep / wake" below.
 
 The older placeholder crate `nextfo-svc` is left unchanged; `nextfo-service`
 supersedes it and the placeholder can be removed in a later cleanup PR.
@@ -65,6 +68,7 @@ pulls in the `windows-sys` 0.61 line already in the lockfile. No GPL code.
 | `service uninstall` | stopped | **kept** |
 | `unlock` request with the exact `confirm` text, from an elevated Administrator | must be idle | removed |
 | `unlock` (or unlocking `disconnect`) from anyone else | unchanged | **kept** (`forbidden_not_elevated_admin`) |
+| Network change / resume from sleep, re-apply fails | keeps running | previous policy **kept** (`KeptPrevious`), never unlocked |
 | `nextfo-cli guard unlock --i-understand` (no service) | n/a | removed |
 
 The stop handler only signals the service loop; the loop stops accepting
@@ -115,7 +119,10 @@ Rules:
   refused with `disconnect_first` while a session runs.
 - Unknown fields and unknown request types are `bad_request`.
 - `status` returns the session state and guard counts only (provider /
-  sublayer present, permit / block filter counts), never addresses.
+  sublayer present, permit / block filter counts), never addresses. Since
+  M5 PR-c it may also carry `"audit_degraded":true` (see Audit log). The
+  field is omitted when false, so a healthy reply is unchanged and older
+  replies without it decode as `false`; protocol version stays 1.
 - Error messages never contain secrets, addresses, or file contents.
 
 ## Authorization tiers
@@ -126,10 +133,16 @@ interactive user). Each request is then checked against the caller's token:
 | Request | Allowed for |
 | --- | --- |
 | `hello`, `status` | every admitted client |
-| `connect` | every admitted client (also with `unlock_on_exit`) |
+| `connect` with `unlock_on_exit: false` (keep the block on exit) | every admitted client |
+| `connect` with `unlock_on_exit: true` | elevated member of BUILTIN\Administrators |
 | `disconnect` of a session started without `unlock_on_exit` | every admitted client |
 | `disconnect` of a session started with `unlock_on_exit` (it would unlock) | elevated member of BUILTIN\Administrators |
 | `unlock` | elevated member of BUILTIN\Administrators |
+
+A standard user can therefore only start sessions that keep the block when
+they end; a session that would unlock on exit must be started (and, if it
+unlocks, stopped) by an elevated Administrator. The connect check runs
+before the session backend is touched.
 
 A refused request gets `forbidden_not_elevated_admin` and changes nothing:
 the session keeps running, the block stays. The decision is the
@@ -160,10 +173,23 @@ recorded, whatever the outcome. That includes requests refused by the
 decoder (missing `confirm`, bad request), by authorization, or by the state
 machine.
 
-- Location: `%ProgramData%\Nextfo\logs\audit.log`. The service creates
-  `Nextfo` and `logs` with the DACL `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`
-  (SYSTEM and Administrators only, inherited by the files). A directory that
-  already exists is left as it is.
+- Location: `%ProgramData%\Nextfo\logs\audit.log`. At startup the service
+  checks `Nextfo`, then `logs` (`logdir_policy::secure_log_dirs`), without
+  following links:
+
+  | Found | Action |
+  | --- | --- |
+  | missing | create with `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (SYSTEM and Administrators only, inherited by the files) |
+  | plain directory | reset: owner Administrators, protected DACL `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (inheritance from `%ProgramData%` removed) |
+  | reparse point (junction / symlink / mount point) | **file logging disabled**, `audit_degraded` |
+  | not a directory, or probe / create / reset fails | file logging disabled, `audit_degraded` |
+
+  The reset opens the object with `FILE_FLAG_OPEN_REPARSE_POINT |
+  FILE_FLAG_BACKUP_SEMANTICS`, refuses it if that handle is a reparse point,
+  and calls `SetSecurityInfo` on the handle, so a link swapped in after the
+  check is never followed. Each level is probed again afterwards. Existing
+  `audit.log*` files get the same owner / protected DACL (no inheritance
+  flags), or disable file logging if one is a reparse point.
 - Format: one JSON object per line:
 
   ```text
@@ -181,11 +207,60 @@ machine.
 - Rotation: before a write would take `audit.log` past 1 MiB, the files shift
   (`audit.log` → `audit.log.1` … → `audit.log.4`) and the oldest is dropped.
   At most 5 files of 1 MiB each.
-- If the directory cannot be created, or a write fails, the request still
-  completes and the failure is counted. The audit log must never make
-  `unlock` unreachable.
-- Tests use `MemorySink` or a temp directory. No test writes to
-  `%ProgramData%`.
+- Writes: before every write the sink checks (no-follow) that neither the
+  directory nor `audit.log` is a link, and opens the file with
+  `FILE_FLAG_OPEN_REPARSE_POINT`. A link is refused like a write error.
+- If file logging is disabled, or a write fails, the request still
+  completes, the failure is counted, and every later `status` reply carries
+  `audit_degraded: true` (`nextfo-cli guard status --via-service` prints
+  `audit: DEGRADED`). The audit log must never make `unlock` unreachable.
+- Tests use `MemorySink` (which can be told to fail), fake `DirOps`, or a
+  temp directory. No test writes to `%ProgramData%` or changes an ACL; the
+  symlink refusal tests run on Unix (Ubuntu CI) because creating links on
+  Windows needs a privilege.
+
+## Network change and sleep / wake
+
+LAN detection (`crates/nextfo-netwatch`, also used by `connect --tun
+--guard` in the CLI): `GetAdaptersAddresses` lists the adapters; one counts as
+the physical NIC only if
+
+1. `OperStatus` is `IfOperStatusUp`;
+2. `IfType` is Ethernet (6) or IEEE 802.11 (71), so software loopback (24),
+   PPP (23), tunnel (131) and proprietary virtual (53, Wintun / most TUN and
+   VPN drivers) are skipped;
+3. `TunnelType` is `TUNNEL_TYPE_NONE`;
+4. its friendly name is not the Nextfo TUN (`nextfo`, case-insensitive);
+5. its description has no virtual-adapter marker (Wintun, WireGuard,
+   TAP-Windows, Hyper-V / VMware / VirtualBox virtual, loopback, VPN,
+   ZeroTier, Tailscale, Npcap);
+6. when an interface index is given (the default-route NIC), it is that one.
+
+Their unicast addresses with `OnLinkPrefixLength` become network prefixes,
+which then go through the PR-b private-range whitelist and minimum prefix
+(/16, /48). If enumeration fails the CLI falls back to the preflight
+snapshot; a smaller LAN exception is always the fail-closed direction.
+
+Service events: `NotifyIpInterfaceChange` + `NotifyUnicastIpAddressChange`
+(callbacks only post an event; registration changes nothing on the system)
+and `SERVICE_CONTROL_POWEREVENT` with `PBT_APMRESUMEAUTOMATIC` /
+`PBT_APMRESUMESUSPEND` (`ServiceControlAccept::POWER_EVENT`). A `Debouncer`
+fires once the events are quiet for 2 s, or at most 10 s after the first one
+of a burst. Then `ServiceCore::on_network_change` calls
+`SessionBackend::refresh_lan`, whose real implementation is
+`nextfo_netwatch::LanReapplier`:
+
+- re-detect the LAN; if unchanged, nothing is applied;
+- otherwise rebuild the `GuardInput` with only `lan` replaced (first hop and
+  TUN LUID copied unchanged) and apply the whole policy in **one**
+  transaction (`nextfo_guard::apply`);
+- on any failure (detect, policy, apply) the previous policy stays
+  (`KeptPrevious`), the session keeps running, and nothing is unlocked:
+  `PolicyApplier` has no cleanup method and `on_network_change` never calls
+  `GuardBackend::unlock`, even for `unlock_on_exit` sessions.
+
+Tests: debounce with a fake clock, re-apply with fake detector / applier,
+core with a fake session; none registers real notifications.
 
 ## CLI client (`--via-service`)
 
@@ -208,7 +283,10 @@ non-elevated prompt gets `forbidden_not_elevated_admin` from the service
   two-phase guard apply from `connect_guard`) into a `SessionBackend` in the
   service. In PR-a the service uses `DeferredSession`, which answers
   `connect` with `unsupported`; `connect --tun --guard` in the CLI process
-  is unchanged and remains the way to run a guarded session.
+  is unchanged and remains the way to run a guarded session. Until then the
+  service's network-change path (PR-c) is wired but has no session to
+  refresh (`DeferredSession::refresh_lan` is a no-op), and the in-process
+  CLI session uses the new adapter-based LAN detection at connect time only.
 - A permitted live install / pipe run on a disposable machine (ignored test
   `crates/nextfo-cli/tests/service_admin.rs`).
 - Session-change handling (logoff / user switch) and multiple concurrent
@@ -223,5 +301,9 @@ parse the SDDL with `ConvertStringSecurityDescriptorToSecurityDescriptorW`,
 build a `ServiceInfo` struct, read the test process's own token (duplicated
 as an identification token) through the same identity code the pipe uses,
 create and delete a directory under the user's temp dir with the log-dir
-DACL, and, from the CLI, try to open a pipe that does not exist. `service install` / `uninstall` are exercised only off Windows
+DACL, probe (read-only) files in the temp dir, and, from the CLI, try to open a pipe that does not exist. `service install` / `uninstall` are exercised only off Windows
 (where they print "only supported on Windows") and by the ignored admin test.
+No default test registers network-change notifications, resets an ACL, or
+touches `%ProgramData%`. The live leak checks are in
+`crates/nextfo-cli/tests/leak_live.rs` (ignored, never run in CI) and
+`docs/m5-live-test-checklist.md`.

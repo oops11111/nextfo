@@ -9,6 +9,7 @@ description = "Nextfo Guard service: pipe protocol, service core, Windows servic
 [dependencies]
 nextfo-core = { workspace = true }
 nextfo-guard = { path = "../nextfo-guard" }
+nextfo-netwatch = { path = "../nextfo-netwatch" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
