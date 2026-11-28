@@ -46,3 +46,5 @@ Core 实际新 start 80、真正可注入旧 owner 的事件 36。79 次 Check �
 主审后追加被动诊断证据：生成的 Diagnose 专属断言不仅比较 HTTP 次数，还比较 host stop / refresh / start 次数、pins、retained owner 是否存在及 guard unlock 次数均不变；允许当前 owner 失效使 metadata / probe 变化。此补强不改变事件序列或生产行为。
 
 下一步由主代理依据 C1 + C2 diff / CI 决定 C 开发 gate；D 现场阶段仍要求当场操作员同意、验证 watchdog、真实清理与网络恢复证据，不能由这些纯 fake 测试替代。
+
+合并后记录：主代理已审查 #48 final `b844b8f54074a09aeaea0793b1925a4368496fdb`，run `46173977021` Windows `141068411070` / Ubuntu `141068411106` 均成功，pin squash 为 main `9e05a8ac6cc123d466b2fecfa79f65982d34d1a9`，接受 C 开发 gate；上述 HTTP=0 和 D 未验收边界不变。
