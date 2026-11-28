@@ -73,8 +73,10 @@ probe** only. Live TUN checks must not use that SOCKS port.
 Nextfo selects an IPv4 default route on an adapter reporting
 `HardwareInterface=true`, with the lowest combined route/interface metric.
 Virtual switches (including Hyper-V Default Switch) cannot be selected.
-The selected adapter alias is written to clash-rs's top-level `interface`
-field before starting the sidecar. It is not hardcoded to one machine.
+The selected adapter alias is written to the effective forwarding rules as
+`interface=<alias>` before starting the sidecar (see below). The top-level
+`interface` field is retained for clarity but is parsed-only in this pinned
+release. The alias is not hardcoded to one machine.
 
 The sidecar reserves an available high loopback port for both TCP and UDP
 and writes it to `dns.listen`. It releases those sockets immediately before
@@ -108,3 +110,26 @@ No adapter-description substring is required: tun-rs can use the configured name
 as the adapter's tunnel description. The sidecar no longer requests a raw log
 file (`-l`); stdout/stderr remain discarded. Upstream log output may contain
 addresses, and its file appender does not create a missing log file.
+
+
+### Effective outbound binding in v0.10.12
+
+Source inspection found that top-level `interface` is converted into
+`General.interface` (`config/internal/convert/general.rs`) but is not read by
+runtime initialization. `lib.rs::create_components` calls `init_net_config`
+with only the TUN mark; `app/net/mod.rs` still selects its default interface
+heuristically. On a machine with virtual switches, emitting the top-level field
+alone therefore does not pin physical egress.
+
+The pinned release does apply per-rule options: `interface=<alias>` is parsed
+by `config/internal/rule.rs`, used by `app/dispatcher/dispatcher_impl.rs` for
+TCP/UDP sessions, and by `app/dns/runtime.rs::pick_outbound` when DNS respects
+rules. Nextfo appends this option to both forwarding rules: the UDP/53 composite
+and `MATCH,nextfo-landing`. The `NETWORK,UDP,REJECT` rule stays unchanged. TUN
+DNS interception still uses its internal resolver; its DoH upstream dials match
+the pinned `MATCH` rule and use the same physical interface.
+
+Aliases with commas, parentheses, control characters, or boundary whitespace
+are refused with a fixed error rather than changing the selected interface or
+rule grammar. Chinese aliases and ordinary internal spaces are preserved.
+No WFP exception, direct fallback, dependency, or upstream patch is introduced.
