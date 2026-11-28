@@ -104,6 +104,7 @@ pub(crate) fn apply<B: Backend>(
 
 #[cfg(test)]
 mod tests {
+    include!("txn_seed_tests.rs");
     use super::*;
     use crate::policy::Prefix;
     use crate::rules::{Action, Condition, Family, RuleKind, Tier};

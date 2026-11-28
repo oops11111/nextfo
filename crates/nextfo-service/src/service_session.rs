@@ -825,6 +825,7 @@ mod tests {
     use super::*;
     include!("service_probe_fault_tests.rs");
     include!("service_fixed_fault_tests.rs");
+    include!("service_seed_tests.rs");
     include!("service_session_diagnostics_tests.rs");
     use crate::authz::fakes::{elevated_admin, standard_user};
     use std::collections::BTreeMap;
@@ -859,6 +860,7 @@ mod tests {
         cancel_after_http: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         process_state: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
         state_after_http: Option<u8>,
+        seed_faults: Option<std::sync::Arc<SeedHostFaults>>,
         setup_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         stop_during_start: bool,
         observation_mailbox: Option<
@@ -976,6 +978,17 @@ mod tests {
                     result = Err("fixed setup cancellation".into());
                 }
             }
+            if let Some(faults) = &self.seed_faults {
+                use std::sync::atomic::Ordering;
+                if faults.start.swap(false, Ordering::SeqCst) {
+                    result = Err("fixed seeded start failure".into());
+                }
+                if result.is_ok() {
+                    if let Some(state) = &self.process_state {
+                        state.store(0, Ordering::SeqCst);
+                    }
+                }
+            }
             if let Err(message) = result {
                 return Err(if self.retain_failed_start {
                     StartFailure::with_owner(message, Running { _pins: plan.pins })
@@ -993,6 +1006,13 @@ mod tests {
         }
         fn stop(&mut self, _r: &mut Running) -> Result<(), String> {
             self.log.push("stop".into());
+            if self.seed_faults.as_ref().is_some_and(|faults| {
+                faults
+                    .restore
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            }) {
+                return Err("fixed seeded restore failure".into());
+            }
             if let Some(result) = self.stop_results.pop_front() {
                 return result;
             }
@@ -1026,6 +1046,16 @@ mod tests {
             if let Some(next) = self.state_after_http {
                 if let Some(state) = &self.process_state {
                     state.store(next, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            if let Some(faults) = &self.seed_faults {
+                let next = faults
+                    .http_exit
+                    .swap(0, std::sync::atomic::Ordering::SeqCst);
+                if next != 0 {
+                    if let Some(state) = &self.process_state {
+                        state.store(next, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             }
             Ok(body)

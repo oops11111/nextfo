@@ -422,6 +422,7 @@ pub fn run_guarded(
 #[cfg(test)]
 mod tests {
     include!("flow_fault_tests.rs");
+    include!("flow_seed_tests.rs");
     use super::*;
     use crate::hop::first_hop_input;
     use crate::hop::fixtures::{hy2_front, ip, landing};

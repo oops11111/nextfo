@@ -3,6 +3,7 @@ use super::*;
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::Mutex;
+include!("ledger_seed_tests.rs");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
