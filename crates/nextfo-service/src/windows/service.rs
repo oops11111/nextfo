@@ -284,6 +284,7 @@ fn run_service() -> windows_service::Result<()> {
             // per-caller config under %ProgramData%\Nextfo\config.
             ServiceSession::new(
                 WindowsHost::new(super::logdir::secure_run_dir())
+                    .with_stop(stop.clone())
                     .with_store(super::logdir::secure_config_store()),
             ),
         )

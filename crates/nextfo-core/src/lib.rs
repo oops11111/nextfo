@@ -3,6 +3,7 @@
 //! This crate is platform-independent. It does not perform networking.
 
 pub mod model;
+pub mod operation;
 pub mod secret;
 pub mod state;
 

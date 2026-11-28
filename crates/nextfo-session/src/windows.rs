@@ -267,6 +267,7 @@ impl TunSteps for WindowsTunSteps {
     }
 
     fn restore(&mut self) -> Result<(), String> {
+        let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
         let mut errors = Vec::new();
         // stop is idempotent and must also retry a retained profile from a
         // failed start/stop; the old running bit was cleared too early.
