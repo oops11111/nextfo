@@ -671,6 +671,7 @@ fn help_mentions_service_commands() {
         "import-landing",
         "check",
         "log-dir",
+        "update-subscription",
     ] {
         assert!(stdout.contains(needle), "service help was: {stdout}");
     }
@@ -696,6 +697,8 @@ fn via_service_without_a_service_fails_cleanly() {
         vec!["service", "check"],
         vec!["service", "log-dir"],
         vec!["service", "import-landing", "does-not-exist.yaml"],
+        vec!["service", "update-subscription"],
+        vec!["service", "check", "--egress"],
     ] {
         let output = bin().args(&args).output().expect("via service");
         assert_eq!(output.status.code(), Some(1), "args: {args:?}");
@@ -760,6 +763,29 @@ fn connect_landing_source_usage_errors() {
         vec!["connect", "--tun"],
         // --imported-landing is service-only.
         vec!["connect", "--imported-landing", "--tun"],
+        // --stored-subscription is service-only.
+        vec![
+            "connect",
+            "--exit-file",
+            "does-not-exist.yaml",
+            "--stored-subscription",
+            "--front-name",
+            "f",
+            "--tun",
+        ],
+        // Both front sources.
+        vec![
+            "connect",
+            "--exit-file",
+            "does-not-exist.yaml",
+            "--stored-subscription",
+            "--sub-file",
+            "does-not-exist-sub.yaml",
+            "--front-name",
+            "f",
+            "--tun",
+            "--via-service",
+        ],
         // Both sources.
         vec![
             "connect",
@@ -786,6 +812,10 @@ fn help_mentions_v2_service_commands() {
         "service import-landing <path>",
         "service check",
         "service log-dir [--open]",
+        "service update-subscription [--url-stdin]",
+        "service check [--egress]",
+        "--stored-subscription",
+        "no permit is opened",
         "connect --imported-landing",
         "fronts only from a subscription",
     ] {

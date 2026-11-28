@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use nextfo_service::protocol::{
     BlockReason, CheckReport, ConnectParams, EgressCheck, FirstHopCheck, GuardCheck, Request,
-    Response, ServiceCheck, StatusReport, UiState, UNLOCK_CONFIRM,
+    Response, SecretUrl, ServiceCheck, StatusReport, UiState, UNLOCK_CONFIRM,
 };
 use nextfo_service::{ClientError, PIPE_NAME};
 
@@ -54,7 +54,20 @@ pub(crate) enum ServiceCommand {
         path: std::path::PathBuf,
     },
     /// Read-only health check through the service (enums only, no addresses).
-    Check,
+    Check {
+        /// Also probe the landing's check_url through the running session
+        /// (only behind the block; result and country code only).
+        #[arg(long)]
+        egress: bool,
+    },
+    /// Ask the service to fetch your front subscription and store it (with
+    /// its URL) in your protected per-user config. The URL is never printed.
+    UpdateSubscription {
+        /// Read a new https URL from stdin (one line). Without it, the
+        /// stored URL is used. Never pass the URL as an argument.
+        #[arg(long)]
+        url_stdin: bool,
+    },
     /// Print the service's audit log directory.
     LogDir {
         /// Also open it in Explorer.
@@ -95,7 +108,8 @@ pub(crate) fn run(cmd: ServiceCommand) -> ExitCode {
         ServiceCommand::Disconnect => via_disconnect(),
         ServiceCommand::Retry => via_retry(),
         ServiceCommand::ImportLanding { path } => via_import_landing(&path),
-        ServiceCommand::Check => via_check(),
+        ServiceCommand::Check { egress } => via_check(egress),
+        ServiceCommand::UpdateSubscription { url_stdin } => via_update_subscription(url_stdin),
         ServiceCommand::LogDir { open } => via_log_dir(open),
         ServiceCommand::Run => imp::run_service(),
     }
@@ -309,14 +323,67 @@ pub(crate) fn format_check(r: &CheckReport) -> String {
         FirstHopCheck::NoCache => "no cache",
         FirstHopCheck::Unknown => "unknown",
     };
-    let egress = match r.egress {
-        EgressCheck::NoSession => "no session",
-        EgressCheck::NotAvailable => "not available in this build",
-    };
+    let egress = egress_text(r.egress);
     let session = format!("{:?}", r.session).to_lowercase();
-    format!(
+    let mut out = format!(
         "service: {service}\nguard: {guard}\nsession: {session}\nfirst hop: {first_hop}\negress probe: {egress}"
-    )
+    );
+    if let Some(c) = r.egress_country {
+        out.push_str(&format!("\negress country: {}", c.as_str()));
+    }
+    out
+}
+
+pub(crate) fn egress_text(e: EgressCheck) -> &'static str {
+    match e {
+        EgressCheck::NoSession => "no session",
+        EgressCheck::NotRequested => "not requested (use --egress)",
+        EgressCheck::NotProtected => "not run: the session is not behind the Nextfo block",
+        EgressCheck::NoCheckUrl => "not run: the exit file has no check_url",
+        EgressCheck::MatchesLanding => "egress is the landing",
+        EgressCheck::DiffersFromLanding => "egress is NOT the landing",
+        EgressCheck::Unverified => "answered, but the landing address is unknown",
+        EgressCheck::Unrecognized => "the check URL answer was not recognized",
+        EgressCheck::Failed => "probe failed (timeout, TLS or HTTP error)",
+        EgressCheck::NotAvailable => "not available in this build",
+    }
+}
+
+/// Reads one URL line from `input` (trimmed; empty is an error).
+pub(crate) fn read_url_line(mut input: impl std::io::BufRead) -> Result<SecretUrl, String> {
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|_| "could not read the URL from stdin".to_string())?;
+    let url = line.trim();
+    if url.is_empty() {
+        return Err("no URL on stdin".into());
+    }
+    Ok(SecretUrl(url.to_string()))
+}
+
+/// `service update-subscription [--url-stdin]`.
+pub(crate) fn via_update_subscription(url_stdin: bool) -> ExitCode {
+    let url = if url_stdin {
+        match read_url_line(std::io::stdin().lock()) {
+            Ok(u) => Some(u),
+            Err(msg) => {
+                eprintln!("nextfo-cli: {msg}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+    finish(call(Request::UpdateSubscription { url }), |r| {
+        if let Response::SubscriptionUpdated {
+            usable_fronts,
+            skipped,
+        } = r
+        {
+            println!("subscription updated: {usable_fronts} usable front(s), {skipped} skipped. Use `connect --stored-subscription --front-name <name> --via-service`.");
+        }
+    })
 }
 
 /// `service retry`.
@@ -360,8 +427,8 @@ pub(crate) fn import_text(l: &nextfo_service::LandingSummary) -> String {
 }
 
 /// `service check`.
-pub(crate) fn via_check() -> ExitCode {
-    finish(call(Request::Check), |r| {
+pub(crate) fn via_check(egress: bool) -> ExitCode {
+    finish(call(Request::Check { egress }), |r| {
         if let Response::Check { report } = r {
             println!("{}", format_check(&report));
         }
@@ -496,6 +563,7 @@ pub(crate) fn connect_params(
     Ok(ConnectParams {
         exit_file: exit_file.map(absolute).transpose()?.unwrap_or_default(),
         imported_landing: exit_file.is_none(),
+        stored_subscription: false,
         sub_file: sub_file.map(absolute).transpose()?,
         front_id,
         front_name,
@@ -648,6 +716,7 @@ mod tests {
             session: SessionState::Idle,
             first_hop: FirstHopCheck::CacheAvailable,
             egress: EgressCheck::NoSession,
+            egress_country: None,
         });
         assert_eq!(
             text,
@@ -695,5 +764,35 @@ mod tests {
         )
         .unwrap();
         assert!(!p.imported_landing);
+    }
+
+    #[test]
+    fn egress_result_and_country_are_printed_without_addresses() {
+        let text = format_check(&CheckReport {
+            service: ServiceCheck::Ok,
+            guard: GuardCheck::Blocking,
+            session: SessionState::Connected,
+            first_hop: FirstHopCheck::Pinned,
+            egress: EgressCheck::MatchesLanding,
+            egress_country: nextfo_service::CountryCode::parse("jp"),
+        });
+        assert!(
+            text.ends_with("egress probe: egress is the landing\negress country: JP"),
+            "{text}"
+        );
+        assert_eq!(
+            egress_text(EgressCheck::DiffersFromLanding),
+            "egress is NOT the landing"
+        );
+    }
+
+    #[test]
+    fn subscription_url_comes_from_one_stdin_line() {
+        let u =
+            read_url_line(&b"  https://sub.example.com/x?token=s3cret \nignored\n"[..]).unwrap();
+        assert_eq!(u.expose(), "https://sub.example.com/x?token=s3cret");
+        assert_eq!(format!("{u:?}"), "https://***");
+        assert!(read_url_line(&b"\n"[..]).is_err());
+        assert!(read_url_line(&b""[..]).is_err());
     }
 }

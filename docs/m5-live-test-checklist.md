@@ -139,13 +139,43 @@ nextfo-cli service log-dir
       `unprotected` (after an elevated unlock), and `revision` grows at each
       step but not between polls.
 - [ ] `service check`: enums only (no addresses); `first hop: pinned` while
-      connected; `egress probe: not available in this build`.
+      connected; `egress probe: not requested (use --egress)`.
 - [ ] `service retry` after a disconnect reconnects; after a session with
       `--unlock-on-exit`, retry from a non-elevated console is refused
       (`forbidden_not_elevated_admin`).
 - [ ] `service log-dir` prints `%ProgramData%\Nextfo\logs`; the audit log
       has `retry` / `import_landing` / `check` / `open_log_dir` records with
       enums only (no path, no landing details).
+
+## 7. Subscription update and egress probe (M5 PR-e2)
+
+Same prerequisites as section 5. Never paste the subscription URL into a
+command line, a report or a log; type it into stdin.
+
+```text
+nextfo-cli service update-subscription --url-stdin
+nextfo-cli connect --imported-landing --stored-subscription --front-name <name> --tun --guard --i-understand --via-service
+nextfo-cli service check --egress
+nextfo-cli service update-subscription
+nextfo-cli service disconnect
+nextfo-cli service update-subscription
+```
+
+- [ ] With `guard: clean`, `update-subscription --url-stdin` prints only
+      counts and `https://***`; `config\<SID>\subscription.url` and
+      `subscription.yaml` exist, SYSTEM / Administrators only.
+- [ ] A URL returning an exit file or an empty body: refused, previous copy
+      unchanged.
+- [ ] Connect with `--stored-subscription` works; with both
+      `--stored-subscription` and `--sub-file`: usage error.
+- [ ] `check --egress` while connected: `egress is the landing` (and a
+      country code); no address in the output or the audit log.
+- [ ] `update-subscription` while connected: succeeds through the tunnel
+      (no traffic outside Wintun in the capture).
+- [ ] After a disconnect that keeps the block: `update-subscription` is
+      refused with `blocked_no_session`; `netsh wfp show filters` shows no
+      new permit.
+- [ ] Audit log: `update_subscription` records with counts only, no URL.
 
 ## Report template
 

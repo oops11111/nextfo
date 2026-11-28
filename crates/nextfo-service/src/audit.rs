@@ -49,6 +49,8 @@ pub enum AuditOp {
     Check,
     /// `open_log_dir` (v2).
     OpenLogDir,
+    /// `update_subscription` (PR-e2). The URL is never recorded.
+    UpdateSubscription,
 }
 
 /// Outcome of an audited request.
@@ -71,6 +73,11 @@ pub enum AuditOutcome {
     Imported {
         /// The landing can be used for connect.
         connect_ready: bool,
+    },
+    /// A subscription was fetched and stored (counts only).
+    SubscriptionUpdated {
+        /// Usable fronts.
+        usable_fronts: usize,
     },
     /// `check` answered (the report itself is not logged).
     Checked,

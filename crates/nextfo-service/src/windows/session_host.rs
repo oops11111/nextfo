@@ -25,6 +25,7 @@ use super::fs_trust::{pin_verified_binary, read_client_file, trust_roots, Pinned
 use crate::config_store::ConfigStore;
 use crate::core::LanRefresh;
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
+use crate::http::FetchError;
 use crate::service_session::{BinKind, SessionHost, SessionPlan, StoreItem};
 
 /// clash-rs control SOCKS listener inside a service session.
@@ -247,6 +248,18 @@ impl SessionHost for WindowsHost {
 
     fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
         self.store()?.read(sid, item)
+    }
+
+    fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
+        super::winhttp::get(url, max_bytes)
+    }
+
+    fn resolve_host(&mut self, host: &str) -> Vec<std::net::IpAddr> {
+        use std::net::ToSocketAddrs;
+        (host, 0)
+            .to_socket_addrs()
+            .map(|it| it.map(|a| a.ip()).collect())
+            .unwrap_or_default()
     }
 
     fn first_hop_cache_present(&mut self) -> Option<bool> {

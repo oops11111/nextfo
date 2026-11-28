@@ -129,7 +129,7 @@ mod tests {
             s.read(SID_A, StoreItem::Landing).unwrap().as_deref(),
             Some(&b"landing-a2"[..])
         );
-        assert_eq!(s.read(SID_A, StoreItem::Subscription).unwrap(), None);
+        assert_eq!(s.read(SID_A, StoreItem::SubscriptionUrl).unwrap(), None);
         assert_eq!(s.read(SID_B, StoreItem::Landing).unwrap(), None);
         assert!(base.join(SID_A).join("landing.yaml").is_file());
         assert!(!base.join(SID_A).join("landing.tmp").exists());

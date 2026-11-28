@@ -39,6 +39,21 @@
 //! [`SessionHost::store_write`]). Replies carry only the protocol family and
 //! whether it is connect-ready, never names, servers or secrets.
 //!
+//! `update_subscription` (PR-e2) fetches the caller's front subscription
+//! through [`SessionHost::http_get`] (https only, see [`crate::http`]),
+//! refuses an exit file as a front source, needs at least one usable front,
+//! and only then stores the copy (`subscription.yaml`) and, if a new URL was
+//! given, the URL (`subscription.url`), both in the caller's protected
+//! config. A failed update keeps the previous copy and URL. Every error is a
+//! fixed text: never the URL, the host, or the answer. `connect` with
+//! `stored_subscription` picks the front from that copy.
+//!
+//! The egress probe (PR-e2) GETs the landing's `check_url` while the session
+//! runs (the core only asks while the session runs behind the block, so the
+//! request can only leave through the tunnel) and compares the answer with
+//! the landing's addresses ([`crate::http::classify_egress`]). Only an enum
+//! and a country code are returned.
+//!
 //! `disconnect` restores TUN / routes / DNS through the host and never
 //! unlocks: removing the block for `unlock_on_exit` is done by
 //! [`crate::core::ServiceCore`] after an authorized disconnect, and never on
@@ -47,9 +62,14 @@
 use nextfo_core::{LandingConfig, ProxyNode};
 
 use crate::authz::CallerIdentity;
-use crate::core::{LanRefresh, SessionBackend, SessionError};
-use crate::fs_trust::FileRefusal;
-use crate::protocol::{ConnectParams, FirstHopCheck, LandingSummary};
+use std::net::IpAddr;
+
+use crate::core::{LanRefresh, SessionBackend, SessionError, SubscriptionSummary};
+use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
+use crate::http::{classify_egress, parse_url, validate_subscription_url, FetchError};
+use crate::protocol::{
+    ConnectParams, CountryCode, EgressCheck, FirstHopCheck, LandingSummary, SecretUrl,
+};
 
 /// Items of the per-caller protected config. Landing and subscription are
 /// separate files and never read in place of each other.
@@ -57,8 +77,10 @@ use crate::protocol::{ConnectParams, FirstHopCheck, LandingSummary};
 pub enum StoreItem {
     /// The imported exit file (landing).
     Landing,
-    /// The subscription URL (M5 PR-e2; fronts only).
-    Subscription,
+    /// The subscription URL (secret; fronts only).
+    SubscriptionUrl,
+    /// The last fetched subscription (fronts only).
+    SubscriptionCopy,
 }
 
 impl StoreItem {
@@ -66,7 +88,8 @@ impl StoreItem {
     pub fn file_name(self) -> &'static str {
         match self {
             StoreItem::Landing => "landing.yaml",
-            StoreItem::Subscription => "subscription.url",
+            StoreItem::SubscriptionUrl => "subscription.url",
+            StoreItem::SubscriptionCopy => "subscription.yaml",
         }
     }
 }
@@ -136,6 +159,8 @@ pub struct SessionPlan<P> {
     pub wintun_dll: String,
     /// Pins of both binaries; the host keeps them until the session ends.
     pub pins: Vec<P>,
+    /// The exit file's `check_url` (egress probe), if any.
+    pub check_url: Option<String>,
 }
 
 /// Host operations (real: `windows::session_host::WindowsHost`).
@@ -166,6 +191,14 @@ pub trait SessionHost {
     fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String>;
     /// Reads `item` for `sid`; `Ok(None)` when it was never stored.
     fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String>;
+    /// HTTP GET of `url` (no proxy, routing table decides; at most
+    /// `max_bytes`; status 200 only). Never opens a WFP permit.
+    fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError>;
+    /// Resolves a landing host name (egress probe comparison). Default:
+    /// unknown.
+    fn resolve_host(&mut self, _host: &str) -> Vec<IpAddr> {
+        Vec::new()
+    }
     /// Whether a first-hop cache exists (for `check`); `None` if unknown.
     fn first_hop_cache_present(&mut self) -> Option<bool> {
         None
@@ -217,6 +250,8 @@ pub fn wintun_next_to(clash_bin: &str) -> Option<String> {
 pub struct ServiceSession<H: SessionHost> {
     host: H,
     running: Option<(H::Running, Vec<String>)>,
+    /// `(check_url, landing server)` of the running session.
+    probe_target: Option<(Option<String>, String)>,
 }
 
 impl<H: SessionHost> ServiceSession<H> {
@@ -225,6 +260,7 @@ impl<H: SessionHost> ServiceSession<H> {
         Self {
             host,
             running: None,
+            probe_target: None,
         }
     }
 
@@ -244,11 +280,17 @@ impl<H: SessionHost> ServiceSession<H> {
         caller: Option<&CallerIdentity>,
     ) -> Result<SessionPlan<H::Pin>, SessionError> {
         let has_selector = params.front_id.is_some() || params.front_name.is_some();
-        match (&params.sub_file, has_selector) {
-            (None, true) => return Err(failed("front id / name require a subscription file")),
-            (Some(_), false) => {
+        let has_source = params.sub_file.is_some() || params.stored_subscription;
+        if params.sub_file.is_some() && params.stored_subscription {
+            return Err(failed(
+                "give at most one of a subscription file or the stored subscription",
+            ));
+        }
+        match (has_source, has_selector) {
+            (false, true) => return Err(failed("front id / name require a subscription")),
+            (true, false) => {
                 return Err(failed(
-                    "a subscription file needs a front id or name; refusing a single-hop session",
+                    "a subscription needs a front id or name; refusing a single-hop session",
                 ))
             }
             _ => {}
@@ -271,13 +313,28 @@ impl<H: SessionHost> ServiceSession<H> {
                 "the landing is parsed only and not enabled for connect",
             ));
         }
-        let front = match &params.sub_file {
-            None => None,
-            Some(path) => {
-                let bytes = self
-                    .host
+        let front_bytes = match &params.sub_file {
+            Some(path) => Some(
+                self.host
                     .read_client_file(path, sid)
-                    .map_err(|e| failed(format!("subscription file refused: {e}")))?;
+                    .map_err(|e| failed(format!("subscription file refused: {e}")))?,
+            ),
+            None if params.stored_subscription => {
+                let dir = caller_store(caller)?;
+                Some(
+                    self.host
+                        .store_read(dir, StoreItem::SubscriptionCopy)
+                        .map_err(|e| failed(format!("stored subscription unreadable: {e}")))?
+                        .ok_or_else(|| {
+                            failed("no stored subscription for this user; update it first")
+                        })?,
+                )
+            }
+            None => None,
+        };
+        let front = match front_bytes {
+            None => None,
+            Some(bytes) => {
                 let parsed = fronts_from_bytes(&bytes)?;
                 let node = nextfo_session::front::pick_front(
                     &parsed,
@@ -314,6 +371,7 @@ impl<H: SessionHost> ServiceSession<H> {
             clash_bin,
             wintun_dll,
             pins: vec![clash_pin, wintun_pin],
+            check_url: file.check_url,
         })
     }
 }
@@ -329,9 +387,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         let plan = self.plan(params, caller)?;
         let secrets = node_strings(&plan.landing, plan.front.as_ref());
+        let target = (plan.check_url.clone(), plan.landing.server.clone());
         match self.host.start(plan) {
             Ok(r) => {
                 self.running = Some((r, secrets));
+                self.probe_target = Some(target);
                 Ok(())
             }
             Err(e) => Err(failed(format!(
@@ -345,6 +405,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         let Some((running, secrets)) = self.running.take() else {
             return Ok(());
         };
+        self.probe_target = None;
         self.host.stop(running).map_err(|e| {
             failed(format!(
                 "session stopped with errors: {}; the Nextfo block stays",
@@ -382,6 +443,87 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         })
     }
 
+    fn update_subscription(
+        &mut self,
+        url: Option<&SecretUrl>,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<SubscriptionSummary, SessionError> {
+        let dir = caller_store(caller)?;
+        let (url, is_new) = match url {
+            Some(u) => (u.expose().to_string(), true),
+            None => {
+                let raw = self
+                    .host
+                    .store_read(dir, StoreItem::SubscriptionUrl)
+                    .map_err(|e| failed(format!("stored subscription URL unreadable: {e}")))?
+                    .ok_or_else(|| failed("no subscription URL stored for this user; give one"))?;
+                let text = String::from_utf8(raw)
+                    .map_err(|_| failed("stored subscription URL unreadable"))?;
+                (text.trim().to_string(), false)
+            }
+        };
+        let parts = validate_subscription_url(&url)
+            .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
+        let secrets = vec![url.clone(), parts.host];
+        let bytes = self
+            .host
+            .http_get(&url, MAX_CLIENT_FILE_BYTES as usize)
+            .map_err(|e| {
+                failed(format!(
+                    "subscription fetch failed: {e}; the stored copy was kept"
+                ))
+            })?;
+        let parsed = fronts_from_bytes(&bytes)?;
+        let (usable, skipped) = nextfo_session::front::classify_fronts(&parsed);
+        if usable.is_empty() {
+            return Err(failed(
+                "the subscription has no usable fronts; the stored copy was kept",
+            ));
+        }
+        self.host
+            .store_write(dir, StoreItem::SubscriptionCopy, &bytes)
+            .map_err(|e| {
+                failed(redact(
+                    &format!("could not store the subscription: {e}"),
+                    &secrets,
+                ))
+            })?;
+        if is_new {
+            self.host
+                .store_write(dir, StoreItem::SubscriptionUrl, url.as_bytes())
+                .map_err(|e| {
+                    failed(redact(
+                        &format!("could not store the subscription URL: {e}"),
+                        &secrets,
+                    ))
+                })?;
+        }
+        Ok(SubscriptionSummary {
+            usable_fronts: usable.len(),
+            skipped: skipped.len(),
+        })
+    }
+
+    fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
+        let Some((check_url, server)) = self.probe_target.clone() else {
+            return (EgressCheck::NoSession, None);
+        };
+        let Some(url) = check_url else {
+            return (EgressCheck::NoCheckUrl, None);
+        };
+        if parse_url(&url).is_err() {
+            return (EgressCheck::Failed, None);
+        }
+        let Ok(body) = self.host.http_get(&url, crate::http::MAX_PROBE_BYTES) else {
+            return (EgressCheck::Failed, None);
+        };
+        let landing: Vec<IpAddr> = match server.parse::<IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => self.host.resolve_host(&server),
+        };
+        classify_egress(&body, &landing)
+    }
+
     fn first_hop_check(&mut self, connected: bool) -> FirstHopCheck {
         if connected && self.running.is_some() {
             return FirstHopCheck::Pinned;
@@ -415,6 +557,10 @@ mod tests {
         started: Vec<(String, Option<String>, String, String, usize)>,
         live_pins: std::rc::Rc<std::cell::Cell<usize>>,
         store: BTreeMap<(String, &'static str), Vec<u8>>,
+        /// Fake HTTP: URL → answer. Unknown URLs fail with `Network`.
+        http: BTreeMap<String, Result<Vec<u8>, FetchError>>,
+        fetched: Vec<String>,
+        dns: BTreeMap<String, Vec<IpAddr>>,
     }
 
     struct Pin(std::rc::Rc<std::cell::Cell<usize>>);
@@ -491,6 +637,21 @@ mod tests {
                 .insert((sid.to_string(), item.file_name()), bytes.to_vec());
             Ok(())
         }
+        fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
+            self.fetched.push(url.to_string());
+            let body = self
+                .http
+                .get(url)
+                .cloned()
+                .unwrap_or(Err(FetchError::Network))?;
+            if body.len() > max_bytes {
+                return Err(FetchError::TooLarge);
+            }
+            Ok(body)
+        }
+        fn resolve_host(&mut self, host: &str) -> Vec<IpAddr> {
+            self.dns.get(host).cloned().unwrap_or_default()
+        }
         fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
             self.log.push(format!("store_read {}", item.file_name()));
             Ok(self
@@ -522,6 +683,7 @@ mod tests {
             clash_bin: None,
             wintun_dll: None,
             imported_landing: false,
+            stored_subscription: false,
         }
     }
 
@@ -652,10 +814,12 @@ mod tests {
         assert!(!m.contains("my-vps"), "{m}");
         assert!(s.host().started.is_empty());
         // Store items are separate files.
-        assert_ne!(
+        let names = [
             StoreItem::Landing.file_name(),
-            StoreItem::Subscription.file_name()
-        );
+            StoreItem::SubscriptionUrl.file_name(),
+            StoreItem::SubscriptionCopy.file_name(),
+        ];
+        assert!(names[0] != names[1] && names[1] != names[2] && names[0] != names[2]);
         // The pure checks agree.
         assert!(landing_from_bytes(SUB.as_bytes()).is_err());
         assert!(landing_from_bytes(EXIT.as_bytes()).is_ok());
@@ -892,5 +1056,208 @@ mod tests {
         assert!(redact("MY-VPS unreachable", &secrets).contains("withheld"));
         assert!(redact("sni example.com", &secrets).contains("withheld"));
         assert!(redact("addr 2001:db8::1", &secrets).contains("withheld"));
+    }
+
+    const SUB_URL: &str = "https://sub.example.com/link?token=s3cret-token";
+    const CHECK_URL: &str = "https://check.example.com/ip";
+
+    fn assert_no_url(m: &str) {
+        assert!(
+            !m.contains("s3cret") && !m.contains("sub.example.com") && !m.contains("://"),
+            "{m}"
+        );
+    }
+
+    fn sub_url() -> SecretUrl {
+        SecretUrl(SUB_URL.into())
+    }
+
+    #[test]
+    fn update_subscription_fetches_validates_and_stores_per_caller() {
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        h.http.insert(SUB_URL.into(), Ok(SUB.as_bytes().to_vec()));
+        let mut s = ServiceSession::new(h);
+        let summary = s
+            .update_subscription(Some(&sub_url()), Some(&user))
+            .unwrap();
+        let parsed = nextfo_sub::parse_subscription(SUB).unwrap();
+        let (usable, skipped) = nextfo_session::front::classify_fronts(&parsed);
+        assert_eq!(
+            summary,
+            SubscriptionSummary {
+                usable_fronts: usable.len(),
+                skipped: skipped.len(),
+            }
+        );
+        let store = &s.host().store;
+        assert_eq!(
+            store.get(&(user.sid.clone(), "subscription.url")),
+            Some(&SUB_URL.as_bytes().to_vec())
+        );
+        assert_eq!(
+            store.get(&(user.sid.clone(), "subscription.yaml")),
+            Some(&SUB.as_bytes().to_vec())
+        );
+        assert!(!store.contains_key(&(user.sid.clone(), "landing.yaml")));
+        // Without a URL the stored one is used.
+        s.update_subscription(None, Some(&user)).unwrap();
+        assert_eq!(
+            s.host().fetched,
+            vec![SUB_URL.to_string(), SUB_URL.to_string()]
+        );
+        // Another caller has no stored URL.
+        let SessionError::Failed(m) = s
+            .update_subscription(None, Some(&elevated_admin()))
+            .unwrap_err()
+        else {
+            panic!()
+        };
+        assert!(m.contains("give one"), "{m}");
+    }
+
+    #[test]
+    fn subscription_errors_never_carry_the_url_and_keep_the_old_copy() {
+        let user = standard_user();
+        let key_copy = (user.sid.clone(), "subscription.yaml");
+        let key_url = (user.sid.clone(), "subscription.url");
+        let mut h = host_for(&user.sid);
+        h.store.insert(key_copy.clone(), b"old".to_vec());
+        h.store
+            .insert(key_url.clone(), b"https://old.example.com/x".to_vec());
+        let mut s = ServiceSession::new(h);
+        // http:// refused before any request.
+        let http_url = SecretUrl("http://sub.example.com/link?token=s3cret-token".into());
+        let SessionError::Failed(m) = s
+            .update_subscription(Some(&http_url), Some(&user))
+            .unwrap_err()
+        else {
+            panic!()
+        };
+        assert!(m.contains("https"), "{m}");
+        assert_no_url(&m);
+        assert!(s.host().fetched.is_empty());
+        // Network error, HTTP status, an exit file, no usable fronts.
+        for (answer, needle) in [
+            (Err(FetchError::Network), "network"),
+            (Err(FetchError::HttpStatus(403)), "403"),
+            (
+                Ok(EXIT.as_bytes().to_vec()),
+                "fronts come only from a subscription",
+            ),
+            (Ok(b"proxies: []\n".to_vec()), ""),
+        ] {
+            s.host.http.insert(SUB_URL.into(), answer);
+            let SessionError::Failed(m) = s
+                .update_subscription(Some(&sub_url()), Some(&user))
+                .unwrap_err()
+            else {
+                panic!()
+            };
+            assert!(m.contains(needle), "{m}");
+            assert_no_url(&m);
+            assert!(!m.contains("my-vps") && !m.contains("203.0.113"), "{m}");
+            assert_eq!(s.host().store.get(&key_copy), Some(&b"old".to_vec()));
+            assert_eq!(
+                s.host().store.get(&key_url),
+                Some(&b"https://old.example.com/x".to_vec())
+            );
+        }
+        // No caller identity: nothing fetched.
+        let before = s.host().fetched.len();
+        assert!(s.update_subscription(Some(&sub_url()), None).is_err());
+        assert_eq!(s.host().fetched.len(), before);
+    }
+
+    #[test]
+    fn connect_with_stored_subscription_uses_the_callers_copy() {
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        h.http.insert(SUB_URL.into(), Ok(SUB.as_bytes().to_vec()));
+        let mut s = ServiceSession::new(h);
+        let p = ConnectParams {
+            stored_subscription: true,
+            front_name: Some("ss-plain".into()),
+            ..params()
+        };
+        let SessionError::Failed(m) = s.connect(&p, Some(&user)).unwrap_err() else {
+            panic!()
+        };
+        assert!(m.contains("update it first"), "{m}");
+        s.update_subscription(Some(&sub_url()), Some(&user))
+            .unwrap();
+        // Selector rules apply to the stored source too.
+        let no_selector = ConnectParams {
+            stored_subscription: true,
+            ..params()
+        };
+        assert!(s.connect(&no_selector, Some(&user)).is_err());
+        let both = ConnectParams {
+            sub_file: Some(SUB_PATH.into()),
+            ..p.clone()
+        };
+        assert!(s.connect(&both, Some(&user)).is_err());
+        s.connect(&p, Some(&user)).unwrap();
+        assert_eq!(s.host().started[0].1.as_deref(), Some("ss-plain"));
+    }
+
+    #[test]
+    fn egress_probe_compares_with_the_landing_and_returns_enums_only() {
+        let user = standard_user();
+        let mut s = ServiceSession::new(host_for(&user.sid));
+        assert_eq!(s.egress_probe(), (EgressCheck::NoSession, None));
+        s.connect(&params(), Some(&user)).unwrap();
+        for (answer, expected) in [
+            (
+                Ok(br#"{"ip":"203.0.113.10","country_code":"SG"}"#.to_vec()),
+                (EgressCheck::MatchesLanding, CountryCode::parse("SG")),
+            ),
+            (
+                Ok(b"203.0.113.99".to_vec()),
+                (EgressCheck::DiffersFromLanding, None),
+            ),
+            (Ok(b"hello".to_vec()), (EgressCheck::Unrecognized, None)),
+            (Err(FetchError::Network), (EgressCheck::Failed, None)),
+        ] {
+            s.host.http.insert(CHECK_URL.into(), answer);
+            assert_eq!(s.egress_probe(), expected);
+        }
+        assert!(s.host().fetched.iter().all(|u| u == CHECK_URL));
+        s.disconnect().unwrap();
+        assert_eq!(s.egress_probe(), (EgressCheck::NoSession, None));
+        // A landing without check_url.
+        let mut h = host_for(&user.sid);
+        h.files.insert(
+            EXIT_PATH.into(),
+            (
+                user.sid.clone(),
+                include_bytes!("../../../fixtures/exit/ss-aead-no-checkurl.yaml").to_vec(),
+            ),
+        );
+        let mut s = ServiceSession::new(h);
+        s.connect(&params(), Some(&user)).unwrap();
+        assert_eq!(s.egress_probe(), (EgressCheck::NoCheckUrl, None));
+        assert!(s.host().fetched.is_empty());
+    }
+
+    #[test]
+    fn egress_probe_resolves_a_domain_landing() {
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        let domain_exit = EXIT.replace("\"203.0.113.10\"", "\"landing.example.com\"");
+        h.files.insert(
+            EXIT_PATH.into(),
+            (user.sid.clone(), domain_exit.into_bytes()),
+        );
+        h.http
+            .insert(CHECK_URL.into(), Ok(b"2001:db8::10".to_vec()));
+        let mut s = ServiceSession::new(h);
+        s.connect(&params(), Some(&user)).unwrap();
+        assert_eq!(s.egress_probe(), (EgressCheck::Unverified, None));
+        s.host.dns.insert(
+            "landing.example.com".into(),
+            vec!["2001:db8::10".parse().unwrap()],
+        );
+        assert_eq!(s.egress_probe(), (EgressCheck::MatchesLanding, None));
     }
 }

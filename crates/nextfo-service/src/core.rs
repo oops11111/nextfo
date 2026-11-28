@@ -36,11 +36,20 @@
 use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, CallerIdentity, Op};
 use crate::protocol::{
-    confirm_ok, BlockReason, CheckReport, ConnectParams, EgressCheck, ErrorCode, FirstHopCheck,
-    GuardCheck, GuardSummary, LandingSummary, ProtocolError, Request, RequestLine, Response,
-    ResponseLine, ServiceCheck, SessionState, StatusReport, UiState, CONFIRM_REQUIRED_MSG,
-    PROTOCOL_VERSION,
+    confirm_ok, BlockReason, CheckReport, ConnectParams, CountryCode, EgressCheck, ErrorCode,
+    FirstHopCheck, GuardCheck, GuardSummary, LandingSummary, ProtocolError, Request, RequestLine,
+    Response, ResponseLine, SecretUrl, ServiceCheck, SessionState, StatusReport, UiState,
+    CONFIRM_REQUIRED_MSG, PROTOCOL_VERSION,
 };
+
+/// Counts from a subscription update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptionSummary {
+    /// Fronts usable for connect.
+    pub usable_fronts: usize,
+    /// Skipped entries.
+    pub skipped: usize,
+}
 
 /// Result of a guard unlock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +114,24 @@ pub trait SessionBackend {
     /// First-hop state for `check`. Default: unknown.
     fn first_hop_check(&mut self, _connected: bool) -> FirstHopCheck {
         FirstHopCheck::Unknown
+    }
+    /// Fetches the caller's front subscription (`url`, or the stored one),
+    /// validates it as a subscription and stores it. Error texts never
+    /// contain the URL. Called only when a path out exists (see
+    /// [`ServiceCore`]). Default: unsupported.
+    fn update_subscription(
+        &mut self,
+        _url: Option<&SecretUrl>,
+        _caller: Option<&CallerIdentity>,
+    ) -> Result<SubscriptionSummary, SessionError> {
+        Err(SessionError::Unsupported(
+            "subscription update is not available in this build".into(),
+        ))
+    }
+    /// Egress probe through the running session's tunnel. Called only while
+    /// the session runs behind the Nextfo block. Default: not available.
+    fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
+        (EgressCheck::NotAvailable, None)
     }
 }
 
@@ -280,8 +307,9 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::Unlock { .. } => Some(AuditOp::Unlock),
         Request::Retry => Some(AuditOp::Retry),
         Request::ImportLanding { .. } => Some(AuditOp::ImportLanding),
-        Request::Check => Some(AuditOp::Check),
+        Request::Check { .. } => Some(AuditOp::Check),
         Request::OpenLogDir => Some(AuditOp::OpenLogDir),
+        Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
         Request::Hello { .. } | Request::Status => None,
     }
 }
@@ -304,6 +332,11 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
             connect_ready: landing.connect_ready,
         },
         (Some(Response::Check { .. }), _) => AuditOutcome::Checked,
+        (Some(Response::SubscriptionUpdated { usable_fronts, .. }), _) => {
+            AuditOutcome::SubscriptionUpdated {
+                usable_fronts: *usable_fronts,
+            }
+        }
         (Some(Response::LogDir { .. }), _) => AuditOutcome::LogDirReturned,
         (_, Some(e)) => AuditOutcome::Error { code: e.code },
         _ => AuditOutcome::Error {
@@ -500,6 +533,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         "give exactly one of exit_file or imported_landing".into(),
                     );
                 }
+                if params.stored_subscription && params.sub_file.is_some() {
+                    return err(
+                        ErrorCode::BadRequest,
+                        "give at most one of sub_file or stored_subscription".into(),
+                    );
+                }
                 let op = Op::Connect {
                     unlock_on_exit: params.unlock_on_exit,
                 };
@@ -545,12 +584,25 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
             }
-            Request::Check => {
+            Request::Check { egress } => {
                 if let Err(e) = authorize(Op::Check, conn.caller()) {
                     return err(e.code, e.message);
                 }
                 let g = self.guard.status();
                 let connected = self.state == SessionState::Connected;
+                let blocking = matches!(&g, Ok(s) if s.block_filters > 0);
+                // The probe runs only while the session runs behind the
+                // block: then any public traffic outside the tunnel is
+                // dropped by WFP, so the probe can only leave through it.
+                let (egress_result, egress_country) = if !connected {
+                    (EgressCheck::NoSession, None)
+                } else if !egress {
+                    (EgressCheck::NotRequested, None)
+                } else if !blocking {
+                    (EgressCheck::NotProtected, None)
+                } else {
+                    self.session.egress_probe()
+                };
                 ok(Response::Check {
                     report: CheckReport {
                         service: if self.audit.degraded() {
@@ -561,13 +613,43 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         guard: guard_check(g.as_ref().map_err(|_| ())),
                         session: self.state,
                         first_hop: self.session.first_hop_check(connected),
-                        egress: if connected {
-                            EgressCheck::NotAvailable
-                        } else {
-                            EgressCheck::NoSession
-                        },
+                        egress: egress_result,
+                        egress_country,
                     },
                 })
+            }
+            Request::UpdateSubscription { url } => {
+                if let Err(e) = authorize(Op::UpdateSubscription, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                // Fetch path: through the tunnel while a session runs;
+                // direct when no Nextfo block is installed. With the block
+                // and no session there is no way out, and no WFP permit is
+                // ever opened for the fetch (an unreadable guard counts as
+                // blocked).
+                if self.state != SessionState::Connected {
+                    let blocked = match self.guard.status() {
+                        Ok(g) => g.block_filters > 0,
+                        Err(_) => true,
+                    };
+                    if blocked {
+                        return err(
+                            ErrorCode::BlockedNoSession,
+                            "the Nextfo block is installed and no session runs; connect first (the fetch then goes through the tunnel) or unlock".into(),
+                        );
+                    }
+                }
+                match self
+                    .session
+                    .update_subscription(url.as_ref(), conn.caller())
+                {
+                    Ok(s) => ok(Response::SubscriptionUpdated {
+                        usable_fronts: s.usable_fronts,
+                        skipped: s.skipped,
+                    }),
+                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
+                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
             }
             Request::OpenLogDir => {
                 if let Err(e) = authorize(Op::OpenLogDir, conn.caller()) {
@@ -745,6 +827,10 @@ pub(crate) mod fakes {
         /// (path, caller SID) passed to import_landing.
         pub imports: Vec<(String, Option<String>)>,
         pub fail_import: bool,
+        /// URLs (exposed, test only) passed to update_subscription.
+        pub sub_updates: Vec<Option<String>>,
+        pub fail_update: bool,
+        pub probes: usize,
     }
 
     impl SessionBackend for FakeSession {
@@ -805,6 +891,26 @@ pub(crate) mod fakes {
                 FirstHopCheck::NoCache
             }
         }
+
+        fn update_subscription(
+            &mut self,
+            url: Option<&SecretUrl>,
+            _caller: Option<&CallerIdentity>,
+        ) -> Result<SubscriptionSummary, SessionError> {
+            self.sub_updates.push(url.map(|u| u.expose().to_string()));
+            if self.fail_update {
+                return Err(SessionError::Failed("subscription fetch failed".into()));
+            }
+            Ok(SubscriptionSummary {
+                usable_fronts: 2,
+                skipped: 1,
+            })
+        }
+
+        fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
+            self.probes += 1;
+            (EgressCheck::MatchesLanding, CountryCode::parse("NL"))
+        }
     }
 }
 
@@ -838,6 +944,7 @@ mod tests {
             clash_bin: None,
             wintun_dll: None,
             imported_landing: false,
+            stored_subscription: false,
         }
     }
 
@@ -1592,6 +1699,7 @@ mod tests {
             clash_bin: None,
             wintun_dll: None,
             imported_landing: false,
+            stored_subscription: false,
         };
         send(&mut core, &mut conn, Request::Connect { params: payload });
         let text: String = sink.records().iter().map(|r| r.to_line()).collect();
@@ -1848,7 +1956,7 @@ mod tests {
                 Some(standard_user().sid)
             )]
         );
-        let r = send(&mut core, &mut user, Request::Check);
+        let r = send(&mut core, &mut user, Request::Check { egress: false });
         assert_eq!(
             r.line.result,
             Some(Response::Check {
@@ -1858,6 +1966,7 @@ mod tests {
                     session: SessionState::Idle,
                     first_hop: FirstHopCheck::NoCache,
                     egress: EgressCheck::NoSession,
+                    egress_country: None,
                 }
             })
         );
@@ -1877,12 +1986,15 @@ mod tests {
         let mut conn = hello(&mut core);
         connect(&mut core, &mut conn, false);
         core.guard.fail_status = true;
-        match send(&mut core, &mut conn, Request::Check).line.result {
+        match send(&mut core, &mut conn, Request::Check { egress: false })
+            .line
+            .result
+        {
             Some(Response::Check { report }) => {
                 assert_eq!(report.guard, GuardCheck::Unreadable);
                 assert_eq!(report.session, SessionState::Connected);
                 assert_eq!(report.first_hop, FirstHopCheck::Pinned);
-                assert_eq!(report.egress, EgressCheck::NotAvailable);
+                assert_eq!(report.egress, EgressCheck::NotRequested);
             }
             other => panic!("{other:?}"),
         }
@@ -1926,7 +2038,7 @@ mod tests {
                 path: r"C:\Users\u\exit.yaml".into(),
             },
         );
-        send(&mut core, &mut user, Request::Check);
+        send(&mut core, &mut user, Request::Check { egress: false });
         send(&mut core, &mut user, Request::OpenLogDir);
         send(&mut core, &mut user, Request::Retry);
         let recs = probe.records();
@@ -1956,5 +2068,137 @@ mod tests {
             assert!(!line.contains("yaml"), "{line}");
             assert!(!line.contains("ProgramData"), "{line}");
         }
+    }
+
+    fn update(url: Option<&str>) -> Request {
+        Request::UpdateSubscription {
+            url: url.map(|u| SecretUrl(u.into())),
+        }
+    }
+
+    const SUB_URL: &str = "https://sub.example.com/link?token=s3cret-token";
+
+    #[test]
+    fn subscription_fetch_never_opens_a_path_through_the_block() {
+        // Block installed, no session: refused before the backend.
+        let mut core = core_with_block();
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        let r = send(&mut core, &mut user, update(Some(SUB_URL)));
+        assert_eq!(code(&r), ErrorCode::BlockedNoSession);
+        assert!(!r.line.error.unwrap().message.contains("s3cret"));
+        // Unreadable guard counts as blocked.
+        core.guard.fail_status = true;
+        assert_eq!(
+            code(&send(&mut core, &mut user, update(None))),
+            ErrorCode::BlockedNoSession
+        );
+        assert!(core.session().sub_updates.is_empty());
+        // Session running: the fetch goes through the tunnel.
+        core.guard.fail_status = false;
+        connect(&mut core, &mut user, false);
+        let r = send(&mut core, &mut user, update(Some(SUB_URL)));
+        assert_eq!(
+            r.line.result,
+            Some(Response::SubscriptionUpdated {
+                usable_fronts: 2,
+                skipped: 1
+            })
+        );
+        // No block at all: direct.
+        let mut core = ServiceCore::new(FakeGuard::default(), FakeSession::default());
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        assert!(send(&mut core, &mut user, update(None))
+            .line
+            .result
+            .is_some());
+        assert_eq!(core.session().sub_updates, vec![None]);
+        // Never an unlock on the way.
+        assert_eq!(core.guard().unlock_calls, 0);
+    }
+
+    #[test]
+    fn subscription_update_is_audited_without_the_url() {
+        let sink = MemorySink::default();
+        let probe = sink.clone();
+        let mut core =
+            ServiceCore::new(FakeGuard::default(), FakeSession::default()).with_audit(sink);
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        send(&mut core, &mut user, update(Some(SUB_URL)));
+        core.session.fail_update = true;
+        send(&mut core, &mut user, update(Some(SUB_URL)));
+        let recs = probe.records();
+        assert_eq!(
+            recs.iter().map(|r| (r.op, r.outcome)).collect::<Vec<_>>(),
+            vec![
+                (
+                    AuditOp::UpdateSubscription,
+                    AuditOutcome::SubscriptionUpdated { usable_fronts: 2 }
+                ),
+                (
+                    AuditOp::UpdateSubscription,
+                    AuditOutcome::Error {
+                        code: ErrorCode::Failed
+                    }
+                ),
+            ]
+        );
+        for r in recs.iter() {
+            let line = r.to_line();
+            assert!(
+                !line.contains("s3cret") && !line.contains("example.com"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn egress_probe_runs_only_inside_a_protected_session() {
+        let check = |core: &mut Core, conn: &mut Connection, egress| match send(
+            core,
+            conn,
+            Request::Check { egress },
+        )
+        .line
+        .result
+        {
+            Some(Response::Check { report }) => (report.egress, report.egress_country),
+            other => panic!("{other:?}"),
+        };
+        let mut core = core_with_block();
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        assert_eq!(
+            check(&mut core, &mut user, true),
+            (EgressCheck::NoSession, None)
+        );
+        connect(&mut core, &mut user, false);
+        assert_eq!(
+            check(&mut core, &mut user, false),
+            (EgressCheck::NotRequested, None)
+        );
+        assert_eq!(
+            check(&mut core, &mut user, true),
+            (EgressCheck::MatchesLanding, CountryCode::parse("NL"))
+        );
+        assert_eq!(core.session().probes, 1);
+        // Session but no block (removed outside the service): not run.
+        core.guard.installed = false;
+        assert_eq!(
+            check(&mut core, &mut user, true),
+            (EgressCheck::NotProtected, None)
+        );
+        assert_eq!(core.session().probes, 1);
+    }
+
+    #[test]
+    fn connect_takes_at_most_one_front_source() {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        let mut p = params(false);
+        p.sub_file = Some(r"C:\nextfo\sub.yaml".into());
+        p.stored_subscription = true;
+        p.front_name = Some("f".into());
+        let r = send(&mut core, &mut conn, Request::Connect { params: p });
+        assert_eq!(code(&r), ErrorCode::BadRequest);
+        assert!(core.session().connects.is_empty());
     }
 }

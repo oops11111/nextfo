@@ -16,8 +16,10 @@ Status:
 - PR-e1: protocol version 2: the remaining pipe commands for the M6 UI
   (`retry`, `import_landing`, `check`, `open_log_dir`), the four resident UI
   states with a `revision` counter (UIs poll), and the enforced separation
-  of landing and front sources. PR-e2 (next): `update_subscription` and the
-  live egress probe; see "Deferred to PR-e2".
+  of landing and front sources.
+- PR-e2: `update_subscription` (WinHTTP via `windows-sys`, no new crate),
+  a stored-subscription connect option and the live egress probe for
+  `check --egress`; see "Subscription update and egress probe (PR-e2)".
 
 **No service has been installed and no pipe server has been run on K93 or in
 CI.** The real install test is `#[ignore]`.
@@ -154,6 +156,10 @@ always upgraded together; the M6 UI must speak v2.
 {"v":2,"id":5,"request":{"type":"import_landing","path":"C:\\Users\\me\\exit.yaml"}}
 {"v":2,"id":6,"request":{"type":"check"}}
 {"v":2,"id":7,"request":{"type":"open_log_dir"}}
+{"v":2,"id":8,"request":{"type":"update_subscription","url":"https://sub.example.com/x"}}
+{"v":2,"id":9,"request":{"type":"update_subscription"}}
+{"v":2,"id":10,"request":{"type":"check","egress":true}}
+{"v":2,"id":11,"request":{"type":"connect","params":{"imported_landing":true,"stored_subscription":true}}}
 ```
 
 New requests and replies:
@@ -164,6 +170,8 @@ New requests and replies:
 | `import_landing {path}` | `imported {landing:{protocol, connect_ready}}` | Reads the caller's exit file with the client-file rules (owner = caller or Administrators, no reparse point, at most 4 MiB), validates it as an exit file, and stores a copy in `%ProgramData%\Nextfo\config\<SID>\landing.yaml`. The reply names only the protocol family (`vless-reality`, `ss-aead`, `hysteria2`). |
 | `check` | `check {report}` | Read-only; enums only (below). |
 | `open_log_dir` | `log_dir {path}` | The audit log directory; the client opens it. `unsupported` when file logging is disabled. |
+| `update_subscription {url?}` (PR-e2) | `subscription_updated {usable_fronts, skipped}` | Fetches the front subscription (given URL, else the caller's stored one) and stores it per caller. Counts only; see "Subscription update and egress probe (PR-e2)". |
+| `check {egress?}` (PR-e2) | `check {report}` | `egress: true` runs the live egress probe; omitted / false keeps `check` free of network traffic. |
 
 `connect.params` gains `imported_landing` (default false). Exactly one of
 `exit_file` (now optional on the wire) and `imported_landing: true` must be
@@ -178,7 +186,8 @@ from the caller's own stored copy; another user's copy is never used.
 | `guard` | `clean`, `blocking`, `partial` (Nextfo objects without block filters), `unreadable` |
 | `session` | `idle`, `connected` |
 | `first_hop` | `pinned` (session running), `cache_available`, `no_cache`, `unknown` |
-| `egress` | `no_session`, `not_available` (the probe is PR-e2) |
+| `egress` | `no_session`, `not_requested`, `not_protected`, `no_check_url`, `matches_landing`, `differs_from_landing`, `unverified`, `unrecognized`, `failed`, `not_available` |
+| `egress_country` (PR-e2, optional) | two-letter country code from the probe answer, upper case; omitted when unknown |
 
 ### Resident UI states
 
@@ -229,7 +238,9 @@ from a subscription. Enforced in `service_session.rs`:
 - `fronts_from_bytes`: content that parses as an exit file is refused as a
   front source ("fronts come only from a subscription");
 - the per-caller store keeps them as separate items (`landing.yaml`,
-  `subscription.url` for PR-e2) and never reads one in place of the other.
+  `subscription.url`, `subscription.yaml`) and never reads one in place of
+  the other; `connect` refuses `sub_file` together with
+  `stored_subscription` (at most one front source).
 
 Tests: `service_session::tests::landing_and_front_sources_never_cross`
 (both directions, connect and import, Clash YAML and share links).
@@ -263,6 +274,7 @@ interactive user). Each request is then checked against the caller's token:
 | `retry` reusing `unlock_on_exit: false` (v2) | every admitted client |
 | `retry` reusing `unlock_on_exit: true` (v2) | elevated member of BUILTIN\Administrators |
 | `import_landing`, `check`, `open_log_dir` (v2) | every admitted client |
+| `update_subscription` (v2, PR-e2) | every admitted client (own per-SID store only) |
 
 All four v2 requests are audited (op `retry` / `import_landing` / `check` /
 `open_log_dir`; outcomes `connected`, `imported` with `connect_ready`,
@@ -515,7 +527,9 @@ never by an automated agent or a test.
 | `service retry` | `retry` |
 | `service import-landing <path>` | `import_landing` (absolute path; prints only the protocol family) |
 | `connect --imported-landing --tun --guard --i-understand --via-service` | `connect` with `imported_landing: true` (`--imported-landing` requires `--via-service` and conflicts with `--exit-file`) |
-| `service check` | `check` |
+| `service check [--egress]` | `check` (`--egress` sets `egress: true`; prints the result enum and the country code, never an address) |
+| `service update-subscription [--url-stdin]` | `update_subscription`; the URL is read from one stdin line with `--url-stdin` (never a command-line argument, so it stays out of shell history and process listings); without it the stored URL is refreshed |
+| `connect --imported-landing --stored-subscription --front-name … --via-service` | `connect` with `stored_subscription: true` (requires `--via-service`, conflicts with `--sub-file`) |
 | `service log-dir [--open]` | `open_log_dir`; prints the path, `--open` starts Explorer in the client process |
 | `guard status --via-service` | `status`, now also printing `ui: … (revision N)` |
 
@@ -562,18 +576,95 @@ files, refusal before any binary or start, pins held while running and
 released after stop or a failed start, front selection, redaction,
 refresh / disconnect semantics). Core: `connect_passes_the_pipe_caller_to_the_session`.
 
-## Deferred to PR-e2
+## Subscription update and egress probe (PR-e2)
 
-PR-e was split because it needs an HTTP client, which nothing in the
-workspace has yet:
+PR-e2 adds an HTTP client built on WinHTTP through `windows-sys` (feature
+`Win32_Networking_WinHttp`); no new crate. The protocol stays at version 2:
+v2 (PR-e1) has not been released and no UI client exists yet, so the new
+request, reply, error code and optional fields are additive (`egress` and
+`url` are omitted when false / absent, so PR-e1 v2 messages decode
+unchanged). A released v2 will not change incompatibly again.
 
-- `update_subscription`: fetch the front subscription (front only, never a
-  landing) through WinHTTP (`windows-sys`, no new crate); the URL is stored
-  only in `config\<SID>\subscription.url`, masked in logs and replies
-  (scheme and `***` only); a stored-subscription connect option.
-- The live egress probe for `check` (`egress` gains real result enums; the
-  probe goes through the tunnel and reports match / mismatch / failed, never
-  the address).
+### `update_subscription`
+
+- Input: `url` (optional). With a URL, it must be `https://` (no userinfo,
+  whitespace or control characters, at most 2048 bytes). Without one, the
+  caller's stored `subscription.url` is used (`bad_request` if none).
+- The body (at most 4 MiB) is parsed with `fronts_from_bytes` only, so an
+  exit file is refused ("fronts come only from a subscription"), and the
+  fronts are classified as for `--sub-file`. Zero usable fronts is an error.
+- Only after a successful fetch with at least one usable front is the copy
+  written to `%ProgramData%\Nextfo\config\<SID>\subscription.yaml` and a
+  new URL to `subscription.url` (same SYSTEM / Administrators-only per-SID
+  directory as `landing.yaml`). On any failure the previous copy and URL are
+  kept.
+- The reply and audit record carry counts only (`usable_fronts`,
+  `skipped`). The URL never appears in a reply, error message, log line or
+  audit record: `SecretUrl` has a masked `Debug`, errors are built from fixed
+  texts (`FetchError`) and redacted for the URL and its host, a malformed
+  `update_subscription` request gets a fixed decode error that does not echo
+  the value, and the CLI prints only `https://***`.
+- `connect` with `stored_subscription: true` takes the fronts from the
+  caller's `subscription.yaml` (never another SID's).
+
+**Which path the fetch takes.** WinHTTP is opened with
+`WINHTTP_ACCESS_TYPE_NO_PROXY` (no system or user proxy, no auto-proxy),
+with cookies and automatic authentication disabled and 10 / 10 / 10 / 15 s
+timeouts. The request is an ordinary socket in the service process, so the
+routing table and the WFP filters decide where it goes:
+
+| State | Fetch |
+| --- | --- |
+| Session connected (block installed) | Goes through the session tunnel: the default route points at the Wintun adapter, and the block drops anything else that is not the pinned first hop. |
+| No Nextfo block installed (`guard: clean`), no session | Direct, over the normal default route. |
+| Block installed (`blocking` / `partial`) or `guard: unreadable`, and no session | **Refused** with `blocked_no_session` before any network call. The service does not try a request that would leak if a filter were missing, and does not open a hole. |
+
+**No WFP permit is ever added for subscription fetching.** The permits are
+unchanged from the M4 guard policy (pinned first hop, tunnel adapter and the
+other documented M4 exceptions); this PR does not touch `nextfo-guard`. To refresh the subscription while blocked, connect
+first (with the stored copy or a file) and update inside the tunnel.
+Tests: `core::tests::subscription_fetch_never_opens_a_path_through_the_block`
+(no backend call, no guard change while blocked without a session),
+`subscription_update_is_audited_without_the_url`,
+`service_session::tests` (per-caller store, failure keeps the old copy,
+errors without the URL, connect from the stored copy),
+`protocol::tests::subscription_urls_are_masked_everywhere`.
+
+### Egress probe (`check` with `egress: true`)
+
+- Runs only when a session is connected **and** the block filters are
+  installed (`guard: blocking`). The block then drops all non-tunnel public
+  traffic, so the probe can only leave through the session tunnel. A session
+  without the block gets `not_protected` (probe not sent); no session gets
+  `no_session`; `check` without `egress` gets `not_requested` and sends
+  nothing.
+- It GETs the exit file's `check_url` (`no_check_url` if absent) over
+  WinHTTP as above (at most 64 KiB). The answer may be a plain address or
+  JSON with `ip` / `query` / `origin` and `country_code` / `countryCode` /
+  `country`.
+- The address is compared in memory with the landing's addresses (the
+  landing domain is resolved if it is not a literal): `matches_landing`,
+  `differs_from_landing`, `unverified` (landing addresses unknown),
+  `unrecognized` (no address in the answer), `failed` (network / TLS / HTTP
+  status). Neither the egress nor the landing address is returned, logged or
+  audited; only the enum and an optional two-letter country code.
+- Tests: `core::tests::egress_probe_runs_only_inside_a_protected_session`,
+  `service_session::tests` (probe enums, domain landing resolution),
+  `http::tests` (answer parsing, classification),
+  `protocol::tests::country_codes_are_two_letters_only`.
+
+### Fake HTTP layer and live tests
+
+`SessionHost::http_get` / `resolve_host` are the only network entry points;
+unit tests use `FakeHost` (canned bodies, recorded URLs, fake DNS), so CI
+reaches no network. `windows::winhttp` has one `#[ignore]` live test that
+needs `NEXTFO_LIVE_HTTP_URL` and is run by hand only.
+
+## Deferred after PR-e2
+
+- A front-name listing request for the UI (the CLI still takes
+  `--front-name`).
+- Live subscription / egress tests are manual (checklist section 7).
 
 ## Deferred after PR-d2
 
