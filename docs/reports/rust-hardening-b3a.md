@@ -51,3 +51,7 @@ Checked 只在当前证据为 **Some 且等于结果 stamp** 时接受；None �
 周期从第一个交换前到第二个返回后计时，含 fixture 统计记账；单请求仍从 connect_named 前到完整结果后计时。fixture 检验合法回复、IO 分类与时间，不证明真实 adapter/DNS 健康。service fixture 相关 clippy 和严格区间纯测试另通过；不改写 A 历史记录。D 须用实际 UI/CLI 请求节拍测量，不能将这些合成周期数当作真实 UI 或现场通过。
 
 主代理 diff 审查并 pin 最终 head 双 CI 前不得合并。B3b 仍须完成次级诊断界面和 Unprotected + fresh cleanup pending 的显式 Disconnect 恢复入口；D 实际布局、UI/CLI 负载和现场网络 / stop 门槛仍 pending。
+
+### 首轮 CI 夹具修复
+
+首轮 head `ba51ba0`，run `46167086283` Windows 通过；Ubuntu job `141046912292` 在 UI 81 passed / 1 failed。新增 picker 回归使用 Windows 驱动器字面路径，Linux std::Path 不将其识别为绝对路径，生产 panel_picked 正确拒绝，造成测试预期不成立。本分支正常追加提交，将两个合成路径改为 `std::env::temp_dir().join(...)`（不创建文件），保留生产绝对路径校验、完整旧票据 / 新 picker 断言和 CI 门槛。UI 82 项、fmt / 相关 clippy 增量验证；以新 head 双 CI 为验收依据。

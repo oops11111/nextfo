@@ -115,10 +115,12 @@ fn old_picker_cannot_match_new_pick_busy_after_control_changes_ticket() {
     let control = vm.start_ticketed(Command::Unlock).unwrap();
     vm.apply_ticketed_outcome(control, Outcome::Done(Command::Unlock), 0);
     assert!(vm.panel_pick()); let picker_b = vm.ticket();
+    let path_a = std::env::temp_dir().join("nextfo-fixture-a.yaml");
+    let path_b = std::env::temp_dir().join("nextfo-fixture-b.yaml");
     let mut imported = None;
-    if vm.accepts_ticket(picker_a) { imported = vm.panel_picked(Some(PathBuf::from(r"C:\fixture-a.yaml"))); }
+    if vm.accepts_ticket(picker_a) { imported = vm.panel_picked(Some(path_a)); }
     assert!(imported.is_none()); assert_eq!(vm.panel_busy(), Some(PanelBusy::Pick));
-    if vm.accepts_ticket(picker_b) { imported = vm.panel_picked(Some(PathBuf::from(r"C:\fixture-b.yaml"))); }
-    assert_eq!(imported, Some(PathBuf::from(r"C:\fixture-b.yaml")));
+    if vm.accepts_ticket(picker_b) { imported = vm.panel_picked(Some(path_b.clone())); }
+    assert_eq!(imported, Some(path_b));
     assert_eq!(vm.panel_busy(), Some(PanelBusy::Import));
 }
