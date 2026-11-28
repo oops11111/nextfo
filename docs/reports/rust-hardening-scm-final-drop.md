@@ -1,6 +1,6 @@
 # Rust 核心加固：SCM 最终销毁发布顺序
 
-日期：2026-11-28。基线：main `88889ea`，分支：`fix/service-final-drop-order`。状态：本地验证完成，待主代理审查及双平台 CI；A 保持 active。
+日期：2026-11-28。基线：main `88889ea`，分支：`fix/service-final-drop-order`。状态：主代理审查后已合并 [#38](https://github.com/oops11111/nextfo/pull/38)，最终 head `0db25e5`，main `d362f5a`；[CI 46157135808](https://github.com/oops11111/nextfo/actions/runs/46157135808) Windows / Ubuntu 均成功；A 保持 active。
 
 前置 [#37](https://github.com/oops11111/nextfo/pull/37) 已主审合并，最终 head `bbe5d3f`，main `88889ea`；[CI 46156604208](https://github.com/oops11111/nextfo/actions/runs/46156604208) Windows / Ubuntu 均成功。
 
