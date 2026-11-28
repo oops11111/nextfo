@@ -32,6 +32,7 @@
 pub mod audit;
 pub mod authz;
 pub mod client;
+pub mod config_store;
 pub mod core;
 pub mod fs_trust;
 pub mod logdir_policy;
@@ -54,10 +55,11 @@ pub use audit::{
 pub use authz::{authorize, CallerIdentity, Op};
 pub use client::{Client, ClientError};
 pub use protocol::{
-    ConnectParams, ErrorCode, GuardSummary, ProtocolError, Request, RequestLine, Response,
-    ResponseLine, SessionState, StatusReport, PIPE_NAME, PROTOCOL_VERSION, UNLOCK_CONFIRM,
+    BlockReason, CheckReport, ConnectParams, EgressCheck, ErrorCode, FirstHopCheck, GuardCheck,
+    GuardSummary, LandingSummary, ProtocolError, Request, RequestLine, Response, ResponseLine,
+    ServiceCheck, SessionState, StatusReport, UiState, PIPE_NAME, PROTOCOL_VERSION, UNLOCK_CONFIRM,
 };
-pub use service_session::{BinKind, ServiceSession, SessionHost, SessionPlan};
+pub use service_session::{BinKind, ServiceSession, SessionHost, SessionPlan, StoreItem};
 
 /// Windows service short name.
 pub const SERVICE_NAME: &str = "NextfoGuard";

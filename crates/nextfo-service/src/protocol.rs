@@ -5,18 +5,29 @@
 //! the reply). Requests:
 //!
 //! ```text
-//! {"v":1,"id":1,"request":{"type":"hello","version":1,"client":"nextfo-cli 0.1.0"}}
-//! {"v":1,"id":2,"request":{"type":"status"}}
-//! {"v":1,"id":3,"request":{"type":"connect","params":{"exit_file":"C:\\path\\exit.yaml"}}}
-//! {"v":1,"id":4,"request":{"type":"disconnect"}}
-//! {"v":1,"id":5,"request":{"type":"unlock","confirm":"<UNLOCK_CONFIRM>"}}
+//! {"v":2,"id":1,"request":{"type":"hello","version":2,"client":"nextfo-cli 0.1.0"}}
+//! {"v":2,"id":2,"request":{"type":"status"}}
+//! {"v":2,"id":3,"request":{"type":"connect","params":{"exit_file":"C:\\path\\exit.yaml"}}}
+//! {"v":2,"id":4,"request":{"type":"disconnect"}}
+//! {"v":2,"id":5,"request":{"type":"unlock","confirm":"<UNLOCK_CONFIRM>"}}
+//! {"v":2,"id":6,"request":{"type":"retry"}}
+//! {"v":2,"id":7,"request":{"type":"import_landing","path":"C:\\path\\exit.yaml"}}
+//! {"v":2,"id":8,"request":{"type":"check"}}
+//! {"v":2,"id":9,"request":{"type":"open_log_dir"}}
 //! ```
+//!
+//! **Version 2 (M5 PR-e1)** is a deliberate bump: `status` always carries
+//! the resident UI state (`ui`) and a change counter (`revision`), and there
+//! are four new requests. A v1 client gets `version_mismatch` from `hello`
+//! and must be upgraded together with the service (they ship as one
+//! binary). Clients follow state changes by **polling** `status` and
+//! comparing `revision` (no push channel: the pipe has one instance).
 //!
 //! Replies carry either `result` or `error`:
 //!
 //! ```text
-//! {"v":1,"id":2,"result":{"type":"status","status":{...}}}
-//! {"v":1,"id":5,"error":{"code":"confirm_required","message":"..."}}
+//! {"v":2,"id":2,"result":{"type":"status","status":{...}}}
+//! {"v":2,"id":5,"error":{"code":"confirm_required","message":"..."}}
 //! ```
 //!
 //! `unlock` without a `confirm` field, or with any value other than
@@ -31,7 +42,7 @@ use serde_json::Value;
 /// The service pipe.
 pub const PIPE_NAME: &str = nextfo_core::SUGGESTED_PIPE_NAME;
 /// Current protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Longest accepted line, excluding the newline.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// The exact text `unlock.confirm` must carry (the guard's unlock
@@ -43,8 +54,14 @@ pub const UNLOCK_CONFIRM: &str = nextfo_guard::ACK_LINE;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectParams {
-    /// Landing file.
+    /// Landing file. Empty when `imported_landing` is set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub exit_file: String,
+    /// Use the landing the caller stored with `import_landing` instead of
+    /// `exit_file` (exactly one of the two). The landing still only comes
+    /// from an exit file; fronts only from a subscription.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub imported_landing: bool,
     /// Local subscription copy (two-hop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_file: Option<String>,
@@ -96,6 +113,19 @@ pub enum Request {
         /// Explicit confirmation text.
         confirm: String,
     },
+    /// Reconnect with the parameters of the last `connect` (v2). Files are
+    /// read again, as the retrying caller.
+    Retry,
+    /// Validate an exit file (read as the caller) and store a copy in the
+    /// protected per-caller config (v2). Secrets are never echoed.
+    ImportLanding {
+        /// Absolute path of the caller's exit file.
+        path: String,
+    },
+    /// Read-only health check (v2): enums only, no addresses.
+    Check,
+    /// The audit log directory path (v2); the client opens it.
+    OpenLogDir,
 }
 
 /// One request line.
@@ -184,6 +214,126 @@ pub struct StatusReport {
     /// protocol version 1 before M5 PR-c.
     #[serde(default, skip_serializing_if = "is_false")]
     pub audit_degraded: bool,
+    /// Resident UI state (v2).
+    pub ui: UiState,
+    /// Increases whenever the session / block state changes (v2). A polling
+    /// client redraws when it differs from the last value it saw.
+    pub revision: u64,
+}
+
+/// The four resident UI states (v2).
+///
+/// - `protected`: a session runs and the Nextfo block is installed;
+/// - `connecting`: a `connect` / `retry` is in progress;
+/// - `blocked`: no session, but the Nextfo block is installed (public
+///   traffic is blocked), with a [`BlockReason`]; also used when the guard
+///   cannot be read while a session runs;
+/// - `unprotected`: no Nextfo block (also when a session runs but the block
+///   was removed behind the service's back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UiState {
+    /// No Nextfo block.
+    Unprotected,
+    /// `connect` / `retry` in progress.
+    Connecting,
+    /// Session running behind the block.
+    Protected,
+    /// Block installed, no session.
+    Blocked {
+        /// Why.
+        reason: BlockReason,
+    },
+}
+
+/// Why the block is installed without a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockReason {
+    /// The last session was disconnected without `unlock_on_exit`.
+    KeptAfterDisconnect,
+    /// The last `connect` / `retry` failed; the block stayed.
+    ConnectFailed,
+    /// Found at startup with no record of how (reboot, crash, service
+    /// restart, or a CLI session).
+    FoundAtStartup,
+    /// The guard state could not be read (fail-closed assumption).
+    GuardUnreadable,
+}
+
+/// Result of `check` (v2): enums only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckReport {
+    /// The service itself.
+    pub service: ServiceCheck,
+    /// The WFP guard.
+    pub guard: GuardCheck,
+    /// The session.
+    pub session: SessionState,
+    /// First-hop resolution.
+    pub first_hop: FirstHopCheck,
+    /// Egress probe.
+    pub egress: EgressCheck,
+}
+
+/// Service health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceCheck {
+    /// Running, audit log written.
+    Ok,
+    /// Running, audit log degraded.
+    AuditDegraded,
+}
+
+/// Guard health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardCheck {
+    /// No Nextfo WFP objects.
+    Clean,
+    /// Block filters installed.
+    Blocking,
+    /// Nextfo objects without block filters (incomplete install).
+    Partial,
+    /// Could not be read.
+    Unreadable,
+}
+
+/// First-hop state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirstHopCheck {
+    /// A session runs with pinned first-hop addresses.
+    Pinned,
+    /// No session; a first-hop cache exists (a domain landing can start
+    /// while a block is installed).
+    CacheAvailable,
+    /// No session and no cache.
+    NoCache,
+    /// Not known by this backend.
+    Unknown,
+}
+
+/// Egress probe result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressCheck {
+    /// No session to probe.
+    NoSession,
+    /// The probe is not available in this build (M5 PR-e2).
+    NotAvailable,
+}
+
+/// Non-sensitive summary of an imported landing (v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandingSummary {
+    /// Protocol family, e.g. `vless-reality`, `ss-aead`, `hysteria2`.
+    pub protocol: String,
+    /// Whether the landing can be used for `connect`.
+    pub connect_ready: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -220,6 +370,21 @@ pub enum Response {
         /// Nothing was installed.
         was_noop: bool,
     },
+    /// Reply to `import_landing` (v2).
+    Imported {
+        /// What was stored (no name, server or secrets).
+        landing: LandingSummary,
+    },
+    /// Reply to `check` (v2).
+    Check {
+        /// The report.
+        report: CheckReport,
+    },
+    /// Reply to `open_log_dir` (v2).
+    LogDir {
+        /// The audit log directory; the client opens it.
+        path: String,
+    },
 }
 
 /// Error codes.
@@ -240,6 +405,8 @@ pub enum ErrorCode {
     AlreadyConnected,
     /// `disconnect` without a session.
     NotConnected,
+    /// `retry` before any `connect` (v2).
+    NothingToRetry,
     /// `unlock` while a session is running.
     DisconnectFirst,
     /// Not available in this build.
@@ -437,6 +604,10 @@ pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
         "connect" => Some(AuditOp::Connect),
         "disconnect" => Some(AuditOp::Disconnect),
         "unlock" => Some(AuditOp::Unlock),
+        "retry" => Some(AuditOp::Retry),
+        "import_landing" => Some(AuditOp::ImportLanding),
+        "check" => Some(AuditOp::Check),
+        "open_log_dir" => Some(AuditOp::OpenLogDir),
         _ => None,
     }
 }
@@ -501,26 +672,63 @@ mod tests {
     }
 
     #[test]
-    fn audit_degraded_is_optional_on_the_wire() {
+    fn status_v2_always_carries_ui_and_revision() {
         let healthy = StatusReport {
             session: SessionState::Idle,
             guard: None,
             guard_error: None,
             audit_degraded: false,
+            ui: UiState::Unprotected,
+            revision: 3,
         };
         let text = serde_json::to_string(&healthy).unwrap();
-        assert_eq!(text, r#"{"session":"idle"}"#);
-        // A pre-PR-c server reply (no field) still decodes.
-        let old: StatusReport = serde_json::from_str(r#"{"session":"connected"}"#).unwrap();
-        assert!(!old.audit_degraded);
-        let degraded = StatusReport {
+        assert_eq!(
+            text,
+            r#"{"session":"idle","ui":{"state":"unprotected"},"revision":3}"#
+        );
+        let blocked = StatusReport {
             audit_degraded: true,
+            ui: UiState::Blocked {
+                reason: BlockReason::KeptAfterDisconnect,
+            },
             ..healthy
         };
-        let text = serde_json::to_string(&degraded).unwrap();
-        assert_eq!(text, r#"{"session":"idle","audit_degraded":true}"#);
+        let text = serde_json::to_string(&blocked).unwrap();
+        assert_eq!(
+            text,
+            r#"{"session":"idle","audit_degraded":true,"ui":{"state":"blocked","reason":"kept_after_disconnect"},"revision":3}"#
+        );
         let back: StatusReport = serde_json::from_str(&text).unwrap();
-        assert_eq!(back, degraded);
+        assert_eq!(back, blocked);
+        // A v1 reply (no ui / revision) is not silently accepted as v2.
+        assert!(serde_json::from_str::<StatusReport>(r#"{"session":"connected"}"#).is_err());
+    }
+
+    #[test]
+    fn check_and_import_replies_are_enums_only() {
+        let r = Response::Check {
+            report: CheckReport {
+                service: ServiceCheck::Ok,
+                guard: GuardCheck::Blocking,
+                session: SessionState::Connected,
+                first_hop: FirstHopCheck::Pinned,
+                egress: EgressCheck::NotAvailable,
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"type":"check","report":{"service":"ok","guard":"blocking","session":"connected","first_hop":"pinned","egress":"not_available"}}"#
+        );
+        let r = Response::Imported {
+            landing: LandingSummary {
+                protocol: "vless-reality".into(),
+                connect_ready: true,
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"type":"imported","landing":{"protocol":"vless-reality","connect_ready":true}}"#
+        );
     }
 
     #[test]
@@ -540,12 +748,31 @@ mod tests {
                     unlock_on_exit: true,
                     clash_bin: None,
                     wintun_dll: None,
+                    imported_landing: false,
+                },
+            },
+            Request::Connect {
+                params: ConnectParams {
+                    exit_file: String::new(),
+                    imported_landing: true,
+                    sub_file: None,
+                    front_id: None,
+                    front_name: None,
+                    unlock_on_exit: false,
+                    clash_bin: None,
+                    wintun_dll: None,
                 },
             },
             Request::Disconnect,
             Request::Unlock {
                 confirm: UNLOCK_CONFIRM.into(),
             },
+            Request::Retry,
+            Request::ImportLanding {
+                path: r"C:\nextfo\exit.yaml".into(),
+            },
+            Request::Check,
+            Request::OpenLogDir,
         ];
         for (i, r) in all.into_iter().enumerate() {
             let line = encode_request(&req(i as u64, r.clone()));
@@ -563,7 +790,7 @@ mod tests {
         let line = encode_request(&req(7, Request::Status));
         assert_eq!(
             line,
-            "{\"v\":1,\"id\":7,\"request\":{\"type\":\"status\"}}\n"
+            "{\"v\":2,\"id\":7,\"request\":{\"type\":\"status\"}}\n"
         );
         let line = encode_response(&ResponseLine::ok(
             7,
@@ -571,14 +798,14 @@ mod tests {
         ));
         assert_eq!(
             line,
-            "{\"v\":1,\"id\":7,\"result\":{\"type\":\"disconnected\",\"block_kept\":true}}\n"
+            "{\"v\":2,\"id\":7,\"result\":{\"type\":\"disconnected\",\"block_kept\":true}}\n"
         );
     }
 
     #[test]
     fn optional_fields_may_be_null_or_omitted() {
         let d = decode_request(
-            br#"{"v":1,"id":2,"request":{"type":"connect","params":{"exit_file":"C:\\x.yaml","sub_file":null}}}"#,
+            br#"{"v":2,"id":2,"request":{"type":"connect","params":{"exit_file":"C:\\x.yaml","sub_file":null}}}"#,
         );
         match d {
             Decoded::Request(r) => assert!(matches!(r.request, Request::Connect { .. })),
@@ -590,7 +817,7 @@ mod tests {
     fn audit_op_of_reads_only_the_type() {
         use crate::audit::AuditOp;
         assert_eq!(
-            audit_op_of(br#"{"v":1,"id":1,"request":{"type":"unlock"}}"#),
+            audit_op_of(br#"{"v":2,"id":1,"request":{"type":"unlock"}}"#),
             Some(AuditOp::Unlock)
         );
         assert_eq!(
@@ -598,7 +825,7 @@ mod tests {
             Some(AuditOp::Connect)
         );
         assert_eq!(
-            audit_op_of(br#"{"v":1,"id":1,"request":{"type":"status"}}"#),
+            audit_op_of(br#"{"v":2,"id":1,"request":{"type":"status"}}"#),
             None
         );
         assert_eq!(audit_op_of(b"garbage"), None);
@@ -606,23 +833,23 @@ mod tests {
 
     #[test]
     fn crlf_is_tolerated() {
-        let d = decode_request(b"{\"v\":1,\"id\":3,\"request\":{\"type\":\"status\"}}\r\n");
+        let d = decode_request(b"{\"v\":2,\"id\":3,\"request\":{\"type\":\"status\"}}\r\n");
         assert_eq!(d, Decoded::Request(req(3, Request::Status)));
     }
 
     #[test]
     fn unlock_without_confirm_is_rejected() {
-        let d = decode_request(b"{\"v\":1,\"id\":9,\"request\":{\"type\":\"unlock\"}}");
+        let d = decode_request(b"{\"v\":2,\"id\":9,\"request\":{\"type\":\"unlock\"}}");
         assert_eq!(expect_reject(d), (9, ErrorCode::ConfirmRequired, false));
     }
 
     #[test]
     fn unlock_with_wrong_or_non_string_confirm_is_rejected() {
         for body in [
-            r#"{"v":1,"id":4,"request":{"type":"unlock","confirm":""}}"#,
-            r#"{"v":1,"id":4,"request":{"type":"unlock","confirm":"yes"}}"#,
-            r#"{"v":1,"id":4,"request":{"type":"unlock","confirm":true}}"#,
-            r#"{"v":1,"id":4,"request":{"type":"unlock","confirm":null}}"#,
+            r#"{"v":2,"id":4,"request":{"type":"unlock","confirm":""}}"#,
+            r#"{"v":2,"id":4,"request":{"type":"unlock","confirm":"yes"}}"#,
+            r#"{"v":2,"id":4,"request":{"type":"unlock","confirm":true}}"#,
+            r#"{"v":2,"id":4,"request":{"type":"unlock","confirm":null}}"#,
         ] {
             let d = decode_request(body.as_bytes());
             assert_eq!(
@@ -635,7 +862,7 @@ mod tests {
 
     #[test]
     fn version_mismatch_closes() {
-        let d = decode_request(br#"{"v":2,"id":1,"request":{"type":"status"}}"#);
+        let d = decode_request(br#"{"v":1,"id":1,"request":{"type":"status"}}"#);
         assert_eq!(expect_reject(d), (1, ErrorCode::VersionMismatch, true));
     }
 
@@ -650,13 +877,15 @@ mod tests {
         for body in [
             &b"not json"[..],
             b"\xff\xfe",
-            br#"{"v":1,"id":1,"request":{"type":"reboot"}}"#,
-            br#"{"v":1,"id":1}"#,
-            br#"{"v":1,"id":1,"request":{"type":"status"},"extra":1}"#,
-            br#"{"v":1,"id":1,"request":{"type":"status","extra":1}}"#,
-            br#"{"v":1,"id":1,"request":{"type":"connect","params":{"exit_file":"a","x":1}}}"#,
-            br#"{"v":1,"id":1,"request":{"type":"connect","params":{}}}"#,
-            br#"{"v":1,"id":1,"request":{"type":"disconnect","force":true}}"#,
+            br#"{"v":2,"id":1,"request":{"type":"reboot"}}"#,
+            br#"{"v":2,"id":1}"#,
+            br#"{"v":2,"id":1,"request":{"type":"status"},"extra":1}"#,
+            br#"{"v":2,"id":1,"request":{"type":"status","extra":1}}"#,
+            br#"{"v":2,"id":1,"request":{"type":"connect","params":{"exit_file":"a","x":1}}}"#,
+            br#"{"v":2,"id":1,"request":{"type":"retry","x":1}}"#,
+            br#"{"v":2,"id":1,"request":{"type":"import_landing"}}"#,
+            br#"{"v":2,"id":1,"request":{"type":"open_log_dir","path":"x"}}"#,
+            br#"{"v":2,"id":1,"request":{"type":"disconnect","force":true}}"#,
         ] {
             let (_, code, close) = expect_reject(decode_request(body));
             assert_eq!(
@@ -671,7 +900,7 @@ mod tests {
 
     #[test]
     fn overlong_line_closes() {
-        let mut big = br#"{"v":1,"id":1,"request":{"type":"hello","version":1,"client":""#.to_vec();
+        let mut big = br#"{"v":2,"id":1,"request":{"type":"hello","version":2,"client":""#.to_vec();
         big.extend(std::iter::repeat_n(b'a', MAX_LINE_BYTES));
         big.extend_from_slice(b"\"}}");
         let (_, code, close) = expect_reject(decode_request(&big));
@@ -691,8 +920,8 @@ mod tests {
             ProtocolError::new(ErrorCode::Failed, "x"),
         ));
         assert!(decode_response(err.as_bytes()).unwrap().error.is_some());
-        assert!(decode_response(br#"{"v":1,"id":1}"#).is_err());
-        assert!(decode_response(br#"{"v":2,"id":1,"result":{"type":"connected"}}"#).is_err());
+        assert!(decode_response(br#"{"v":2,"id":1}"#).is_err());
+        assert!(decode_response(br#"{"v":1,"id":1,"result":{"type":"connected"}}"#).is_err());
     }
 
     #[test]

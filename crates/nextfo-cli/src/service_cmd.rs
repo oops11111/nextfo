@@ -1,5 +1,6 @@
-//! `nextfo-cli service install|uninstall|status|disconnect` and the
-//! `--via-service` client mode (`guard status`, `guard unlock`, `connect`).
+//! `nextfo-cli service install|uninstall|status|disconnect|retry|import-landing|check|log-dir`
+//! and the `--via-service` client mode (`guard status`, `guard unlock`,
+//! `connect`).
 //!
 //! The service is the `nextfo-service` crate: a LocalSystem Windows service
 //! (`NextfoGuard`) that serves `\\.\pipe\NextfoGuard`. Its executable is this
@@ -11,7 +12,10 @@
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use nextfo_service::protocol::{ConnectParams, Request, Response, StatusReport, UNLOCK_CONFIRM};
+use nextfo_service::protocol::{
+    BlockReason, CheckReport, ConnectParams, EgressCheck, FirstHopCheck, GuardCheck, Request,
+    Response, ServiceCheck, StatusReport, UiState, UNLOCK_CONFIRM,
+};
 use nextfo_service::{ClientError, PIPE_NAME};
 
 /// Acknowledgement for `service install` / `service uninstall`.
@@ -38,6 +42,25 @@ pub(crate) enum ServiceCommand {
     /// Ask the service to stop its session. The WFP block stays unless the
     /// session was started with --unlock-on-exit.
     Disconnect,
+    /// Ask the service to reconnect with the parameters of the last connect
+    /// (files are read again, as you). Reusing --unlock-on-exit needs an
+    /// elevated prompt.
+    Retry,
+    /// Validate an exit file and store a copy in your protected per-user
+    /// service config (%ProgramData%\Nextfo\config\<SID>\). Then use
+    /// `connect --imported-landing --via-service`. Secrets are never printed.
+    ImportLanding {
+        /// The exit file (landing). A subscription is refused.
+        path: std::path::PathBuf,
+    },
+    /// Read-only health check through the service (enums only, no addresses).
+    Check,
+    /// Print the service's audit log directory.
+    LogDir {
+        /// Also open it in Explorer.
+        #[arg(long)]
+        open: bool,
+    },
     /// Service entry point used by the SCM. Not for interactive use.
     #[command(hide = true)]
     Run,
@@ -70,6 +93,10 @@ pub(crate) fn run(cmd: ServiceCommand) -> ExitCode {
         }
         ServiceCommand::Status => imp::status(),
         ServiceCommand::Disconnect => via_disconnect(),
+        ServiceCommand::Retry => via_retry(),
+        ServiceCommand::ImportLanding { path } => via_import_landing(&path),
+        ServiceCommand::Check => via_check(),
+        ServiceCommand::LogDir { open } => via_log_dir(open),
         ServiceCommand::Run => imp::run_service(),
     }
 }
@@ -238,7 +265,135 @@ pub(crate) fn format_status(s: &StatusReport) -> String {
     if s.audit_degraded {
         out.push_str("\naudit: DEGRADED (the service audit log is not being written; see the service event log / log directory ACL)");
     }
+    out.push_str(&format!(
+        "\nui: {} (revision {})",
+        ui_text(&s.ui),
+        s.revision
+    ));
     out
+}
+
+/// One-line resident UI state.
+pub(crate) fn ui_text(ui: &UiState) -> String {
+    match ui {
+        UiState::Unprotected => "unprotected".into(),
+        UiState::Connecting => "connecting".into(),
+        UiState::Protected => "protected".into(),
+        UiState::Blocked { reason } => format!(
+            "blocked ({})",
+            match reason {
+                BlockReason::KeptAfterDisconnect => "kept after disconnect",
+                BlockReason::ConnectFailed => "connect failed",
+                BlockReason::FoundAtStartup => "found at startup",
+                BlockReason::GuardUnreadable => "guard unreadable",
+            }
+        ),
+    }
+}
+
+/// `service check` output (enums only).
+pub(crate) fn format_check(r: &CheckReport) -> String {
+    let service = match r.service {
+        ServiceCheck::Ok => "ok",
+        ServiceCheck::AuditDegraded => "running, audit log degraded",
+    };
+    let guard = match r.guard {
+        GuardCheck::Clean => "clean (no Nextfo WFP objects)",
+        GuardCheck::Blocking => "blocking (fail-closed filters installed)",
+        GuardCheck::Partial => "partial (Nextfo objects without block filters)",
+        GuardCheck::Unreadable => "unreadable",
+    };
+    let first_hop = match r.first_hop {
+        FirstHopCheck::Pinned => "pinned (session running)",
+        FirstHopCheck::CacheAvailable => "cache available",
+        FirstHopCheck::NoCache => "no cache",
+        FirstHopCheck::Unknown => "unknown",
+    };
+    let egress = match r.egress {
+        EgressCheck::NoSession => "no session",
+        EgressCheck::NotAvailable => "not available in this build",
+    };
+    let session = format!("{:?}", r.session).to_lowercase();
+    format!(
+        "service: {service}\nguard: {guard}\nsession: {session}\nfirst hop: {first_hop}\negress probe: {egress}"
+    )
+}
+
+/// `service retry`.
+pub(crate) fn via_retry() -> ExitCode {
+    finish(call(Request::Retry), |_| {
+        println!(
+            "service session started again (guarded). Stop with `nextfo-cli service disconnect`."
+        );
+    })
+}
+
+/// `service import-landing <path>`: the path is made absolute; the service
+/// reads the file as the caller.
+pub(crate) fn via_import_landing(path: &std::path::Path) -> ExitCode {
+    let path = match absolute(path) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("nextfo-cli: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+    finish(call(Request::ImportLanding { path }), |r| {
+        if let Response::Imported { landing } = r {
+            println!("{}", import_text(&landing));
+        }
+    })
+}
+
+pub(crate) fn import_text(l: &nextfo_service::LandingSummary) -> String {
+    if l.connect_ready {
+        format!(
+            "landing imported ({}); use `nextfo-cli connect --imported-landing --tun --guard --i-understand --via-service`.",
+            l.protocol
+        )
+    } else {
+        format!(
+            "landing imported ({}), but it is parsed only and not enabled for connect.",
+            l.protocol
+        )
+    }
+}
+
+/// `service check`.
+pub(crate) fn via_check() -> ExitCode {
+    finish(call(Request::Check), |r| {
+        if let Response::Check { report } = r {
+            println!("{}", format_check(&report));
+        }
+    })
+}
+
+/// The program and arguments that open `dir` (Explorer).
+pub(crate) fn open_dir_command(dir: &str) -> (&'static str, Vec<String>) {
+    ("explorer.exe", vec![dir.to_string()])
+}
+
+/// `service log-dir [--open]`: prints the path; `--open` starts Explorer
+/// (the client opens it, never the service).
+pub(crate) fn via_log_dir(open: bool) -> ExitCode {
+    let mut opened = Ok(());
+    let code = finish(call(Request::OpenLogDir), |r| {
+        if let Response::LogDir { path } = r {
+            println!("{path}");
+            if open {
+                let (prog, args) = open_dir_command(&path);
+                opened = std::process::Command::new(prog)
+                    .args(args)
+                    .spawn()
+                    .map(|_| ());
+            }
+        }
+    });
+    if let Err(e) = opened {
+        eprintln!("nextfo-cli: could not open the directory: {e}");
+        return ExitCode::from(1);
+    }
+    code
 }
 
 /// `guard status --via-service`.
@@ -328,9 +483,9 @@ fn absolute(p: &std::path::Path) -> Result<String, String> {
 }
 
 /// Builds the connect request (absolute paths; the service has another
-/// working directory).
+/// working directory). `exit_file = None` means the imported landing.
 pub(crate) fn connect_params(
-    exit_file: &std::path::Path,
+    exit_file: Option<&std::path::Path>,
     sub_file: Option<&std::path::Path>,
     front_id: Option<String>,
     front_name: Option<String>,
@@ -339,7 +494,8 @@ pub(crate) fn connect_params(
     wintun_dll: Option<&std::path::Path>,
 ) -> Result<ConnectParams, String> {
     Ok(ConnectParams {
-        exit_file: absolute(exit_file)?,
+        exit_file: exit_file.map(absolute).transpose()?.unwrap_or_default(),
+        imported_landing: exit_file.is_none(),
         sub_file: sub_file.map(absolute).transpose()?,
         front_id,
         front_name,
@@ -385,7 +541,7 @@ mod tests {
     #[test]
     fn connect_params_are_absolute() {
         let p = connect_params(
-            std::path::Path::new("exit.yaml"),
+            Some(std::path::Path::new("exit.yaml")),
             Some(std::path::Path::new("sub.yaml")),
             None,
             Some("front-a".into()),
@@ -434,8 +590,11 @@ mod tests {
             }),
             guard_error: None,
             audit_degraded: false,
+            ui: UiState::Protected,
+            revision: 4,
         };
         let text = format_status(&s);
+        assert!(text.contains("ui: protected (revision 4)"), "{text}");
         assert!(!text.contains("audit"));
         assert!(text.starts_with("session: connected"));
         assert!(text.contains("not proof"));
@@ -444,6 +603,8 @@ mod tests {
             guard: Some(GuardSummary::default()),
             guard_error: None,
             audit_degraded: true,
+            ui: UiState::Unprotected,
+            revision: 0,
         };
         assert!(format_status(&idle).contains("audit: DEGRADED"));
         assert!(format_status(&idle).contains("guard off"));
@@ -452,7 +613,87 @@ mod tests {
             guard: None,
             guard_error: Some("access denied".into()),
             audit_degraded: false,
+            ui: UiState::Blocked {
+                reason: BlockReason::GuardUnreadable,
+            },
+            revision: 1,
         };
         assert!(format_status(&err).contains("unreadable"));
+        assert!(format_status(&err).contains("ui: blocked (guard unreadable)"));
+    }
+
+    #[test]
+    fn ui_text_names_all_four_states() {
+        assert_eq!(ui_text(&UiState::Unprotected), "unprotected");
+        assert_eq!(ui_text(&UiState::Connecting), "connecting");
+        assert_eq!(ui_text(&UiState::Protected), "protected");
+        for (reason, text) in [
+            (BlockReason::KeptAfterDisconnect, "kept after disconnect"),
+            (BlockReason::ConnectFailed, "connect failed"),
+            (BlockReason::FoundAtStartup, "found at startup"),
+            (BlockReason::GuardUnreadable, "guard unreadable"),
+        ] {
+            assert_eq!(
+                ui_text(&UiState::Blocked { reason }),
+                format!("blocked ({text})")
+            );
+        }
+    }
+
+    #[test]
+    fn check_output_is_enums_only() {
+        let text = format_check(&CheckReport {
+            service: ServiceCheck::AuditDegraded,
+            guard: GuardCheck::Partial,
+            session: SessionState::Idle,
+            first_hop: FirstHopCheck::CacheAvailable,
+            egress: EgressCheck::NoSession,
+        });
+        assert_eq!(
+            text,
+            "service: running, audit log degraded\nguard: partial (Nextfo objects without block filters)\nsession: idle\nfirst hop: cache available\negress probe: no session"
+        );
+    }
+
+    #[test]
+    fn import_text_has_no_node_details() {
+        let t = import_text(&nextfo_service::LandingSummary {
+            protocol: "vless-reality".into(),
+            connect_ready: true,
+        });
+        assert!(
+            t.contains("vless-reality") && t.contains("--imported-landing"),
+            "{t}"
+        );
+        let t = import_text(&nextfo_service::LandingSummary {
+            protocol: "hysteria2".into(),
+            connect_ready: false,
+        });
+        assert!(t.contains("not enabled for connect"), "{t}");
+    }
+
+    #[test]
+    fn log_dir_is_opened_by_the_client_with_explorer() {
+        let (prog, args) = open_dir_command(r"C:\ProgramData\Nextfo\logs");
+        assert_eq!(prog, "explorer.exe");
+        assert_eq!(args, vec![r"C:\ProgramData\Nextfo\logs".to_string()]);
+    }
+
+    #[test]
+    fn imported_landing_params_have_no_exit_file() {
+        let p = connect_params(None, None, None, None, false, None, None).unwrap();
+        assert!(p.imported_landing);
+        assert!(p.exit_file.is_empty());
+        let p = connect_params(
+            Some(std::path::Path::new("exit.yaml")),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!p.imported_landing);
     }
 }

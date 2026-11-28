@@ -662,7 +662,16 @@ fn help_mentions_service_commands() {
         .expect("service --help");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for needle in ["install", "uninstall", "status", "disconnect"] {
+    for needle in [
+        "install",
+        "uninstall",
+        "status",
+        "disconnect",
+        "retry",
+        "import-landing",
+        "check",
+        "log-dir",
+    ] {
         assert!(stdout.contains(needle), "service help was: {stdout}");
     }
     assert!(!stdout.contains("  run "), "run is hidden: {stdout}");
@@ -683,6 +692,10 @@ fn via_service_without_a_service_fails_cleanly() {
     for args in [
         vec!["guard", "status", "--via-service"],
         vec!["service", "disconnect"],
+        vec!["service", "retry"],
+        vec!["service", "check"],
+        vec!["service", "log-dir"],
+        vec!["service", "import-landing", "does-not-exist.yaml"],
     ] {
         let output = bin().args(&args).output().expect("via service");
         assert_eq!(output.status.code(), Some(1), "args: {args:?}");
@@ -736,5 +749,46 @@ fn service_install_uninstall_need_ack_and_are_windows_only_elsewhere() {
             stderr.contains("only supported on Windows"),
             "stderr was: {stderr}"
         );
+    }
+}
+
+// Usage errors before any file is read or the pipe is opened.
+#[test]
+fn connect_landing_source_usage_errors() {
+    for args in [
+        // Neither --exit-file nor --imported-landing.
+        vec!["connect", "--tun"],
+        // --imported-landing is service-only.
+        vec!["connect", "--imported-landing", "--tun"],
+        // Both sources.
+        vec![
+            "connect",
+            "--imported-landing",
+            "--exit-file",
+            "does-not-exist.yaml",
+            "--tun",
+            "--via-service",
+        ],
+    ] {
+        let output = bin().args(&args).output().expect("connect usage");
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("NextfoGuard"), "pipe not opened: {stderr}");
+    }
+}
+
+#[test]
+fn help_mentions_v2_service_commands() {
+    let output = bin().arg("--help").output().expect("run --help");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for needle in [
+        "service retry",
+        "service import-landing <path>",
+        "service check",
+        "service log-dir [--open]",
+        "connect --imported-landing",
+        "fronts only from a subscription",
+    ] {
+        assert!(stdout.contains(needle), "missing {needle}: {stdout}");
     }
 }

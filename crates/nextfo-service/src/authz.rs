@@ -8,7 +8,8 @@
 //! | Operation | Who |
 //! | --- | --- |
 //! | `hello`, `status`, `connect` keeping the block on exit, `disconnect` without unlock effect | any client the DACL admits |
-//! | `unlock`, `connect` with `unlock_on_exit`, `disconnect` that would unlock | member of BUILTIN\Administrators **and** elevated |
+//! | `retry` of a session that keeps the block, `import_landing`, `check`, `open_log_dir` (v2) | any client the DACL admits (the interactive user) |
+//! | `unlock`, `connect` with `unlock_on_exit`, `disconnect` that would unlock, `retry` reusing `unlock_on_exit = true` | member of BUILTIN\Administrators **and** elevated |
 //!
 //! A standard user can therefore only start sessions that keep the block
 //! when they end (M5 PR-c item 4).
@@ -58,6 +59,17 @@ pub enum Op {
     },
     /// `unlock`.
     Unlock,
+    /// `retry` (v2); `unlock_on_exit` of the parameters being reused.
+    Retry {
+        /// The reused `ConnectParams::unlock_on_exit`.
+        unlock_on_exit: bool,
+    },
+    /// `import_landing` (v2).
+    ImportLanding,
+    /// `check` (v2).
+    Check,
+    /// `open_log_dir` (v2).
+    OpenLogDir,
 }
 
 impl Op {
@@ -71,6 +83,9 @@ impl Op {
                 }
                 | Op::Disconnect {
                     unlock_effect: true
+                }
+                | Op::Retry {
+                    unlock_on_exit: true
                 }
         )
     }
@@ -150,7 +165,7 @@ mod tests {
     use super::fakes::*;
     use super::*;
 
-    const ALL: [Op; 7] = [
+    const ALL: [Op; 12] = [
         Op::Hello,
         Op::Status,
         Op::Connect {
@@ -166,7 +181,42 @@ mod tests {
             unlock_effect: true,
         },
         Op::Unlock,
+        Op::Retry {
+            unlock_on_exit: false,
+        },
+        Op::Retry {
+            unlock_on_exit: true,
+        },
+        Op::ImportLanding,
+        Op::Check,
+        Op::OpenLogDir,
     ];
+
+    #[test]
+    fn v2_commands_are_open_to_the_interactive_user_except_unlocking_retry() {
+        for op in [
+            Op::Retry {
+                unlock_on_exit: false,
+            },
+            Op::ImportLanding,
+            Op::Check,
+            Op::OpenLogDir,
+        ] {
+            assert!(!op.is_privileged(), "{op:?}");
+            assert!(authorize(op, Some(&standard_user())).is_ok(), "{op:?}");
+        }
+        let op = Op::Retry {
+            unlock_on_exit: true,
+        };
+        assert!(op.is_privileged());
+        for c in [None, Some(standard_user()), Some(filtered_admin())] {
+            assert_eq!(
+                authorize(op, c.as_ref()).unwrap_err().code,
+                ErrorCode::ForbiddenNotElevatedAdmin
+            );
+        }
+        assert!(authorize(op, Some(&elevated_admin())).is_ok());
+    }
 
     #[test]
     fn unprivileged_ops_are_open_to_every_admitted_caller() {
@@ -231,7 +281,10 @@ mod tests {
                 Op::Disconnect {
                     unlock_effect: true
                 },
-                Op::Unlock
+                Op::Unlock,
+                Op::Retry {
+                    unlock_on_exit: true
+                },
             ]
         );
     }
