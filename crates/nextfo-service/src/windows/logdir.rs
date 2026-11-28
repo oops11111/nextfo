@@ -196,6 +196,26 @@ pub fn secure_run_dir() -> Option<PathBuf> {
     }
 }
 
+/// `%ProgramData%\Nextfo\config` secured like the run directory, as a
+/// store with protected per-SID directories; `None` if it could not be
+/// secured (import / imported-landing connect are then refused).
+pub fn secure_config_store() -> Option<crate::config_store::ConfigStore> {
+    let dir = super::session_host::config_dir();
+    let mut levels = Vec::new();
+    if let Some(parent) = dir.parent() {
+        levels.push(parent.to_path_buf());
+    }
+    levels.push(dir);
+    match secure_log_dirs(&mut RealDirOps, &levels) {
+        LogSetup::Enabled(d) => Some(crate::config_store::ConfigStore::new(d, protected_subdir)),
+        LogSetup::Disabled(_) => None,
+    }
+}
+
+fn protected_subdir(p: &Path) -> io::Result<()> {
+    create_protected_dir(p, RESET_DIR_SDDL)
+}
+
 /// `%ProgramData%\Nextfo\logs` (falls back to `C:\ProgramData`).
 pub fn audit_dir() -> PathBuf {
     let base = std::env::var_os("ProgramData")

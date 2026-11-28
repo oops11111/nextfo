@@ -9,6 +9,8 @@
 //!   copied clash-rs.exe and wintun.dll) and the first-hop cache live in
 //!   `%ProgramData%\Nextfo\run`, created / reset to SYSTEM + Administrators
 //!   at service start, never in the (possibly user-writable) `%TEMP%`.
+//! - Per-caller config (`import_landing`): `%ProgramData%\Nextfo\config\<SID>\`
+//!   through [`crate::config_store::ConfigStore`], secured at service start.
 //! - Status lines from the flow are not logged (they may name the landing);
 //!   only the failure step reaches the client, redacted by the caller.
 
@@ -20,9 +22,10 @@ use nextfo_session::windows::{adapter_detector, prepare, RealGuard, WindowsTunSt
 use nextfo_session::{ActiveSession, AdapterDetector, Outcome};
 
 use super::fs_trust::{pin_verified_binary, read_client_file, trust_roots, PinnedFile};
+use crate::config_store::ConfigStore;
 use crate::core::LanRefresh;
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
-use crate::service_session::{BinKind, SessionHost, SessionPlan};
+use crate::service_session::{BinKind, SessionHost, SessionPlan, StoreItem};
 
 /// clash-rs control SOCKS listener inside a service session.
 pub const SERVICE_CONTROL_SOCKS: &str = "127.0.0.1:17890";
@@ -45,6 +48,11 @@ pub fn run_dir() -> PathBuf {
     program_data_dir().join("run")
 }
 
+/// `%ProgramData%\Nextfo\config` (per-caller protected config).
+pub fn config_dir() -> PathBuf {
+    program_data_dir().join("config")
+}
+
 /// A running service session.
 pub struct Running {
     session: ActiveSession,
@@ -56,6 +64,7 @@ pub struct Running {
 /// The real host.
 pub struct WindowsHost {
     run_dir: Option<PathBuf>,
+    store: Option<ConfigStore>,
 }
 
 impl WindowsHost {
@@ -75,7 +84,22 @@ impl WindowsHost {
                 }
             }
         }
-        Self { run_dir }
+        Self {
+            run_dir,
+            store: None,
+        }
+    }
+
+    /// Sets the per-caller config store (`None`: import refused).
+    pub fn with_store(mut self, store: Option<ConfigStore>) -> Self {
+        self.store = store;
+        self
+    }
+
+    fn store(&self) -> Result<&ConfigStore, String> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| "the service config directory could not be secured".to_string())
     }
 }
 
@@ -215,5 +239,18 @@ impl SessionHost for WindowsHost {
             Outcome::StoppedBlockKept => Ok(()),
             other => Err(outcome_text(&other)),
         }
+    }
+
+    fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
+        self.store()?.write(sid, item, bytes)
+    }
+
+    fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
+        self.store()?.read(sid, item)
+    }
+
+    fn first_hop_cache_present(&mut self) -> Option<bool> {
+        let dir = self.run_dir.as_ref()?;
+        Some(dir.join("first-hop-cache.txt").is_file())
     }
 }

@@ -160,7 +160,7 @@ mod tests {
         let mut input = hello_line();
         input.push('\n'); // blank lines are skipped
         input += &encode_request(&RequestLine::new(2, Request::Status));
-        input += "{\"v\":1,\"id\":3,\"request\":{\"type\":\"unlock\"}}\n";
+        input += "{\"v\":2,\"id\":3,\"request\":{\"type\":\"unlock\"}}\n";
         input += &encode_request(&RequestLine::new(
             4,
             Request::Unlock {
@@ -224,8 +224,8 @@ mod tests {
             },
         ));
         // Rejected by the decoder (no confirm) is audited as well.
-        input += "{\"v\":1,\"id\":3,\"request\":{\"type\":\"unlock\"}}\n";
-        input += "{\"v\":1,\"id\":4,\"request\":{\"type\":\"connect\",\"params\":{\"exit_file\":\"\\\\\\\\203.0.113.5\\\\x.yaml\",\"bogus\":\"2001:db8::5\"}}}\n";
+        input += "{\"v\":2,\"id\":3,\"request\":{\"type\":\"unlock\"}}\n";
+        input += "{\"v\":2,\"id\":4,\"request\":{\"type\":\"connect\",\"params\":{\"exit_file\":\"\\\\\\\\203.0.113.5\\\\x.yaml\",\"bogus\":\"2001:db8::5\"}}}\n";
         let out = run_as(&c, input.as_bytes(), Some(standard_user()));
         assert_eq!(
             out[1].error.as_ref().unwrap().code,
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn version_mismatch_closes_the_connection() {
         let c = core();
-        let mut input = "{\"v\":2,\"id\":1,\"request\":{\"type\":\"status\"}}\n".to_string();
+        let mut input = "{\"v\":1,\"id\":1,\"request\":{\"type\":\"status\"}}\n".to_string();
         input += &hello_line();
         let out = run(&c, input.as_bytes());
         assert_eq!(out.len(), 1);

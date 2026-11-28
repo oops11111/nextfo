@@ -128,15 +128,25 @@ fn run_service() -> windows_service::Result<()> {
     // existing directory reset to SYSTEM / Administrators. A reparse point
     // or a failed reset disables file logging (status: audit_degraded); the
     // service still runs so unlock stays reachable.
-    let audit = sink_for(&super::logdir::secure_audit_dir());
+    let log_setup = super::logdir::secure_audit_dir();
+    let log_dir = match &log_setup {
+        crate::logdir_policy::LogSetup::Enabled(d) => Some(d.display().to_string()),
+        crate::logdir_policy::LogSetup::Disabled(_) => None,
+    };
+    let audit = sink_for(&log_setup);
     let core = Arc::new(Mutex::new(
         ServiceCore::new(
             RealGuard,
             // M5 PR-d2: real sessions (shared nextfo-session flow) with the
-            // work directory under %ProgramData%\Nextfo\run.
-            ServiceSession::new(WindowsHost::new(super::logdir::secure_run_dir())),
+            // work directory under %ProgramData%\Nextfo\run; PR-e1: the
+            // per-caller config under %ProgramData%\Nextfo\config.
+            ServiceSession::new(
+                WindowsHost::new(super::logdir::secure_run_dir())
+                    .with_store(super::logdir::secure_config_store()),
+            ),
         )
-        .with_audit_box(audit),
+        .with_audit_box(audit)
+        .with_log_dir(log_dir),
     ));
     let stopping = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = mpsc::channel::<()>();

@@ -26,6 +26,19 @@
 //! through [`redact`] (node names / servers / ids and anything IP-like are
 //! withheld).
 //!
+//! **Landing and fronts never cross** (PLAN): the landing comes only from
+//! an exit file (`exit_file`, or the copy stored by `import_landing`), the
+//! front only from a subscription (`sub_file`; a stored subscription URL in
+//! M5 PR-e2). Content that is a subscription is refused as a landing
+//! ([`landing_from_bytes`]) and an exit file is refused as a front source
+//! ([`fronts_from_bytes`]); the two are kept as separate [`StoreItem`]s.
+//!
+//! `import_landing` (v2) reads the caller's file with the same owner /
+//! reparse checks, validates it as an exit file and stores a copy in the
+//! caller's own protected directory (`%ProgramData%\Nextfo\config\<SID>\`,
+//! [`SessionHost::store_write`]). Replies carry only the protocol family and
+//! whether it is connect-ready, never names, servers or secrets.
+//!
 //! `disconnect` restores TUN / routes / DNS through the host and never
 //! unlocks: removing the block for `unlock_on_exit` is done by
 //! [`crate::core::ServiceCore`] after an authorized disconnect, and never on
@@ -36,7 +49,71 @@ use nextfo_core::{LandingConfig, ProxyNode};
 use crate::authz::CallerIdentity;
 use crate::core::{LanRefresh, SessionBackend, SessionError};
 use crate::fs_trust::FileRefusal;
-use crate::protocol::ConnectParams;
+use crate::protocol::{ConnectParams, FirstHopCheck, LandingSummary};
+
+/// Items of the per-caller protected config. Landing and subscription are
+/// separate files and never read in place of each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreItem {
+    /// The imported exit file (landing).
+    Landing,
+    /// The subscription URL (M5 PR-e2; fronts only).
+    Subscription,
+}
+
+impl StoreItem {
+    /// File name inside the caller's config directory.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            StoreItem::Landing => "landing.yaml",
+            StoreItem::Subscription => "subscription.url",
+        }
+    }
+}
+
+/// Directory name for a caller's config: the SID itself, only if it is a
+/// well-formed SID (`S-1-` digits and dashes); otherwise `None` (refused).
+pub fn store_dir_name(sid: &str) -> Option<&str> {
+    (sid != "unknown" && crate::authz::sanitize_sid(sid) == sid).then_some(sid)
+}
+
+/// Protocol family of a landing, for replies.
+pub fn landing_protocol(landing: &LandingConfig) -> &'static str {
+    match landing.params {
+        nextfo_core::LandingParams::VlessReality { .. } => "vless-reality",
+        nextfo_core::LandingParams::SsAead { .. } => "ss-aead",
+        nextfo_core::LandingParams::Hysteria2 { .. } => "hysteria2",
+    }
+}
+
+/// Parses landing bytes. Refuses subscription content: the landing comes
+/// only from an exit file. Errors carry no file content.
+pub fn landing_from_bytes(bytes: &[u8]) -> Result<nextfo_exitfile::ExitFile, SessionError> {
+    let is_subscription = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|t| nextfo_sub::parse_subscription(t).ok())
+        .is_some_and(|p| !p.nodes.is_empty() || !p.skipped.is_empty());
+    if is_subscription {
+        return Err(failed(
+            "this is a subscription; the landing comes only from an exit file",
+        ));
+    }
+    nextfo_exitfile::parse_bytes(bytes)
+        .map_err(|_| failed("exit file could not be parsed (details withheld)"))
+}
+
+/// Parses front-source bytes. Refuses an exit file: fronts come only from
+/// a subscription. Errors carry no file content.
+pub fn fronts_from_bytes(bytes: &[u8]) -> Result<nextfo_sub::ParseResult, SessionError> {
+    if nextfo_exitfile::parse_bytes(bytes).is_ok() {
+        return Err(failed(
+            "this is an exit file; fronts come only from a subscription",
+        ));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| failed("subscription file is not UTF-8"))?;
+    nextfo_sub::parse_subscription(text)
+        .map_err(|_| failed("subscription file could not be parsed (details withheld)"))
+}
 
 /// Which binary a path is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +161,15 @@ pub trait SessionHost {
     fn refresh(&mut self, running: &mut Self::Running) -> Result<LanRefresh, String>;
     /// Restores TUN / routes / DNS. Never unlocks.
     fn stop(&mut self, running: Self::Running) -> Result<(), String>;
+    /// Writes `item` for the caller `sid` (already checked with
+    /// [`store_dir_name`]) into the protected config, replacing any old copy.
+    fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String>;
+    /// Reads `item` for `sid`; `Ok(None)` when it was never stored.
+    fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String>;
+    /// Whether a first-hop cache exists (for `check`); `None` if unknown.
+    fn first_hop_cache_present(&mut self) -> Option<bool> {
+        None
+    }
 }
 
 /// Replaces `msg` with a fixed text if it mentions any of `secrets` or
@@ -113,6 +199,12 @@ fn node_strings(landing: &LandingConfig, front: Option<&ProxyNode>) -> Vec<Strin
 
 fn failed(msg: impl Into<String>) -> SessionError {
     SessionError::Failed(msg.into())
+}
+
+fn caller_store(caller: Option<&CallerIdentity>) -> Result<&str, SessionError> {
+    caller
+        .and_then(|c| store_dir_name(&c.sid))
+        .ok_or_else(|| failed("caller identity unknown; no per-user config"))
 }
 
 /// Path of `wintun.dll` next to `clash_bin`.
@@ -162,12 +254,18 @@ impl<H: SessionHost> ServiceSession<H> {
             _ => {}
         }
         let sid = caller.map(|c| c.sid.as_str());
-        let exit = self
-            .host
-            .read_client_file(&params.exit_file, sid)
-            .map_err(|e| failed(format!("exit file refused: {e}")))?;
-        let file = nextfo_exitfile::parse_bytes(&exit)
-            .map_err(|_| failed("exit file could not be parsed (details withheld)"))?;
+        let exit = if params.imported_landing {
+            let dir = caller_store(caller)?;
+            self.host
+                .store_read(dir, StoreItem::Landing)
+                .map_err(|e| failed(format!("imported landing unreadable: {e}")))?
+                .ok_or_else(|| failed("no imported landing for this user; import one first"))?
+        } else {
+            self.host
+                .read_client_file(&params.exit_file, sid)
+                .map_err(|e| failed(format!("exit file refused: {e}")))?
+        };
+        let file = landing_from_bytes(&exit)?;
         if !file.landing.enabled_for_connect() {
             return Err(failed(
                 "the landing is parsed only and not enabled for connect",
@@ -180,11 +278,7 @@ impl<H: SessionHost> ServiceSession<H> {
                     .host
                     .read_client_file(path, sid)
                     .map_err(|e| failed(format!("subscription file refused: {e}")))?;
-                let text = String::from_utf8(bytes)
-                    .map_err(|_| failed("subscription file is not UTF-8"))?;
-                let parsed = nextfo_sub::parse_subscription(&text).map_err(|_| {
-                    failed("subscription file could not be parsed (details withheld)")
-                })?;
+                let parsed = fronts_from_bytes(&bytes)?;
                 let node = nextfo_session::front::pick_front(
                     &parsed,
                     params.front_id.as_deref(),
@@ -267,6 +361,37 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             .refresh(running)
             .map_err(|e| failed(redact(&e, secrets)))
     }
+
+    fn import_landing(
+        &mut self,
+        path: &str,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<LandingSummary, SessionError> {
+        let dir = caller_store(caller)?;
+        let bytes = self
+            .host
+            .read_client_file(path, Some(dir))
+            .map_err(|e| failed(format!("exit file refused: {e}")))?;
+        let file = landing_from_bytes(&bytes)?;
+        self.host
+            .store_write(dir, StoreItem::Landing, &bytes)
+            .map_err(|e| failed(format!("could not store the landing: {e}")))?;
+        Ok(LandingSummary {
+            protocol: landing_protocol(&file.landing).into(),
+            connect_ready: file.landing.enabled_for_connect(),
+        })
+    }
+
+    fn first_hop_check(&mut self, connected: bool) -> FirstHopCheck {
+        if connected && self.running.is_some() {
+            return FirstHopCheck::Pinned;
+        }
+        match self.host.first_hop_cache_present() {
+            Some(true) => FirstHopCheck::CacheAvailable,
+            Some(false) => FirstHopCheck::NoCache,
+            None => FirstHopCheck::Unknown,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +414,7 @@ mod tests {
         refresh_result: Option<Result<LanRefresh, String>>,
         started: Vec<(String, Option<String>, String, String, usize)>,
         live_pins: std::rc::Rc<std::cell::Cell<usize>>,
+        store: BTreeMap<(String, &'static str), Vec<u8>>,
     }
 
     struct Pin(std::rc::Rc<std::cell::Cell<usize>>);
@@ -359,6 +485,19 @@ mod tests {
                 None => Ok(()),
             }
         }
+        fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
+            self.log.push(format!("store_write {}", item.file_name()));
+            self.store
+                .insert((sid.to_string(), item.file_name()), bytes.to_vec());
+            Ok(())
+        }
+        fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
+            self.log.push(format!("store_read {}", item.file_name()));
+            Ok(self
+                .store
+                .get(&(sid.to_string(), item.file_name()))
+                .cloned())
+        }
     }
 
     const EXIT_PATH: &str = r"C:\Users\me\nextfo\exit.yaml";
@@ -382,7 +521,175 @@ mod tests {
             unlock_on_exit: false,
             clash_bin: None,
             wintun_dll: None,
+            imported_landing: false,
         }
+    }
+
+    fn imported() -> ConnectParams {
+        ConnectParams {
+            exit_file: String::new(),
+            imported_landing: true,
+            ..params()
+        }
+    }
+
+    #[test]
+    fn import_stores_a_copy_per_caller_and_echoes_no_secrets() {
+        let user = standard_user();
+        let mut s = ServiceSession::new(host_for(&user.sid));
+        let summary = s.import_landing(EXIT_PATH, Some(&user)).unwrap();
+        assert_eq!(
+            summary,
+            LandingSummary {
+                protocol: "vless-reality".into(),
+                connect_ready: true,
+            }
+        );
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(
+            !json.contains("my-vps") && !json.contains("203.0.113"),
+            "{json}"
+        );
+        assert_eq!(
+            s.host().store.get(&(user.sid.clone(), "landing.yaml")),
+            Some(&EXIT.as_bytes().to_vec())
+        );
+        // A parse-only landing is stored but reported as not connect-ready.
+        let mut h = host_for(&user.sid);
+        h.files.insert(
+            EXIT_PATH.into(),
+            (user.sid.clone(), HY2.as_bytes().to_vec()),
+        );
+        let mut s = ServiceSession::new(h);
+        let summary = s.import_landing(EXIT_PATH, Some(&user)).unwrap();
+        assert_eq!(summary.protocol, "hysteria2");
+        assert!(!summary.connect_ready);
+    }
+
+    #[test]
+    fn import_reads_as_the_caller_and_needs_a_valid_sid() {
+        let user = standard_user();
+        let mut s = ServiceSession::new(host_for(&elevated_admin().sid));
+        let SessionError::Failed(m) = s.import_landing(EXIT_PATH, Some(&user)).unwrap_err() else {
+            panic!()
+        };
+        assert!(m.contains("owned by the requesting user"), "{m}");
+        assert!(s.host().store.is_empty());
+        for c in [
+            None,
+            Some(CallerIdentity {
+                sid: r"..\..\Windows".into(),
+                is_admin_member: false,
+                is_elevated: false,
+            }),
+        ] {
+            let mut s = ServiceSession::new(host_for(&user.sid));
+            assert!(s.import_landing(EXIT_PATH, c.as_ref()).is_err());
+            assert!(s.host().log.is_empty(), "nothing read or stored");
+        }
+    }
+
+    #[test]
+    fn connect_with_imported_landing_uses_only_the_callers_store() {
+        let user = standard_user();
+        let admin = elevated_admin();
+        let mut s = ServiceSession::new(host_for(&user.sid));
+        let SessionError::Failed(m) = s.connect(&imported(), Some(&user)).unwrap_err() else {
+            panic!()
+        };
+        assert!(m.contains("import one first"), "{m}");
+        s.import_landing(EXIT_PATH, Some(&user)).unwrap();
+        // Another caller does not get this user's landing.
+        assert!(s.connect(&imported(), Some(&admin)).is_err());
+        s.connect(&imported(), Some(&user)).unwrap();
+        assert_eq!(s.host().started[0].0, "my-vps");
+        let reads: Vec<_> = s
+            .host()
+            .log
+            .iter()
+            .filter(|l| l.starts_with("read") || l.starts_with("store_read"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            reads,
+            vec![
+                "store_read landing.yaml".to_string(),
+                format!("read {EXIT_PATH}"),
+                "store_read landing.yaml".to_string(),
+                "store_read landing.yaml".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn landing_and_front_sources_never_cross() {
+        let user = standard_user();
+        // A subscription is refused as a landing: connect and import.
+        let mut s = ServiceSession::new(host_for(&user.sid));
+        let p = ConnectParams {
+            exit_file: SUB_PATH.into(),
+            ..params()
+        };
+        let SessionError::Failed(m) = s.connect(&p, Some(&user)).unwrap_err() else {
+            panic!()
+        };
+        assert!(m.contains("landing comes only from an exit file"), "{m}");
+        let SessionError::Failed(m) = s.import_landing(SUB_PATH, Some(&user)).unwrap_err() else {
+            panic!()
+        };
+        assert!(m.contains("landing comes only from an exit file"), "{m}");
+        assert!(s.host().store.is_empty());
+        // An exit file is refused as a front source.
+        let p = ConnectParams {
+            sub_file: Some(EXIT_PATH.into()),
+            front_name: Some("my-vps".into()),
+            ..params()
+        };
+        let SessionError::Failed(m) = s.connect(&p, Some(&user)).unwrap_err() else {
+            panic!()
+        };
+        assert!(m.contains("fronts come only from a subscription"), "{m}");
+        assert!(!m.contains("my-vps"), "{m}");
+        assert!(s.host().started.is_empty());
+        // Store items are separate files.
+        assert_ne!(
+            StoreItem::Landing.file_name(),
+            StoreItem::Subscription.file_name()
+        );
+        // The pure checks agree.
+        assert!(landing_from_bytes(SUB.as_bytes()).is_err());
+        assert!(landing_from_bytes(EXIT.as_bytes()).is_ok());
+        assert!(fronts_from_bytes(EXIT.as_bytes()).is_err());
+        assert!(fronts_from_bytes(SUB.as_bytes()).is_ok());
+        let links = include_str!("../../../fixtures/sub/share-links.txt");
+        assert!(landing_from_bytes(links.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn store_dir_name_accepts_only_sids() {
+        assert_eq!(
+            store_dir_name(&standard_user().sid),
+            Some(standard_user().sid.as_str())
+        );
+        for bad in [
+            "",
+            "unknown",
+            r"S-1-5\..",
+            "S-1-5-",
+            "../S-1-5-18",
+            r"S-1-5-18\x",
+        ] {
+            assert_eq!(store_dir_name(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn first_hop_check_reports_pinned_only_with_a_session() {
+        let user = standard_user();
+        let mut s = ServiceSession::new(host_for(&user.sid));
+        assert_eq!(s.first_hop_check(false), FirstHopCheck::Unknown);
+        s.connect(&params(), Some(&user)).unwrap();
+        assert_eq!(s.first_hop_check(true), FirstHopCheck::Pinned);
     }
 
     #[test]

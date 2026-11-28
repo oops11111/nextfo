@@ -13,6 +13,11 @@ Status:
   server glue, SCM install / uninstall / status, CLI client.
 - PR-b: per-request authorization tiers (elevated Administrators for
   anything that unlocks) and the audit log.
+- PR-e1: protocol version 2: the remaining pipe commands for the M6 UI
+  (`retry`, `import_landing`, `check`, `open_log_dir`), the four resident UI
+  states with a `revision` counter (UIs poll), and the enforced separation
+  of landing and front sources. PR-e2 (next): `update_subscription` and the
+  live egress probe; see "Deferred to PR-e2".
 
 **No service has been installed and no pipe server has been run on K93 or in
 CI.** The real install test is `#[ignore]`.
@@ -100,7 +105,7 @@ directly and needs no service, pipe, UI, or state file.
 - One client at a time; the core lock is held only while a request is
   handled.
 
-## Protocol (version 1)
+## Protocol (version 2 since PR-e1; version 1 below is historical)
 
 One JSON object per line (UTF-8, `\n`, at most 64 KiB). Every line has `v`
 and `id`; replies echo `id` and carry exactly one of `result` / `error`.
@@ -131,6 +136,117 @@ Rules:
   replies without it decode as `false`; protocol version stays 1.
 - Error messages never contain secrets, addresses, or file contents.
 
+### Version 2 (PR-e1): a deliberate bump
+
+`PROTOCOL_VERSION` is now 2. The bump is intentional: every `status` reply
+now carries two required fields (`ui`, `revision`), and `StatusReport`,
+like every protocol type, rejects unknown fields, so a v1 client would fail
+on a v2 reply instead of ignoring the new data. A v1 `hello` (or any line
+with `"v":1`) gets `version_mismatch` and the connection is closed. The CLI
+and the service are the same binary (`nextfo-cli service run`), so they are
+always upgraded together; the M6 UI must speak v2.
+
+```text
+{"v":2,"id":1,"request":{"type":"hello","version":2,"client":"nextfo-ui 0.1.0"}}
+{"v":2,"id":2,"request":{"type":"status"}}
+{"v":2,"id":3,"request":{"type":"connect","params":{"imported_landing":true}}}
+{"v":2,"id":4,"request":{"type":"retry"}}
+{"v":2,"id":5,"request":{"type":"import_landing","path":"C:\\Users\\me\\exit.yaml"}}
+{"v":2,"id":6,"request":{"type":"check"}}
+{"v":2,"id":7,"request":{"type":"open_log_dir"}}
+```
+
+New requests and replies:
+
+| Request | Success reply | Notes |
+| --- | --- | --- |
+| `retry` | `connected` | Reconnects from `idle` with the parameters of the last authorized `connect` / `retry` attempt (successful or failed). Files are read again, as the retrying caller. `nothing_to_retry` before any connect, `already_connected` while a session runs. |
+| `import_landing {path}` | `imported {landing:{protocol, connect_ready}}` | Reads the caller's exit file with the client-file rules (owner = caller or Administrators, no reparse point, at most 4 MiB), validates it as an exit file, and stores a copy in `%ProgramData%\Nextfo\config\<SID>\landing.yaml`. The reply names only the protocol family (`vless-reality`, `ss-aead`, `hysteria2`). |
+| `check` | `check {report}` | Read-only; enums only (below). |
+| `open_log_dir` | `log_dir {path}` | The audit log directory; the client opens it. `unsupported` when file logging is disabled. |
+
+`connect.params` gains `imported_landing` (default false). Exactly one of
+`exit_file` (now optional on the wire) and `imported_landing: true` must be
+given, otherwise `bad_request`. With `imported_landing` the landing comes
+from the caller's own stored copy; another user's copy is never used.
+
+`check` report (no addresses, names or paths):
+
+| Field | Values |
+| --- | --- |
+| `service` | `ok`, `audit_degraded` |
+| `guard` | `clean`, `blocking`, `partial` (Nextfo objects without block filters), `unreadable` |
+| `session` | `idle`, `connected` |
+| `first_hop` | `pinned` (session running), `cache_available`, `no_cache`, `unknown` |
+| `egress` | `no_session`, `not_available` (the probe is PR-e2) |
+
+### Resident UI states
+
+`status.ui` is one of four states, derived by `core::derive_ui_state` from
+the session, the guard counts, and the last recorded reason:
+
+| `ui.state` | When |
+| --- | --- |
+| `protected` | A session runs and Nextfo block filters are installed. |
+| `connecting` | A `connect` / `retry` is in progress. |
+| `blocked` (`reason`) | Block filters are installed but no session runs, or the guard cannot be read. |
+| `unprotected` | No Nextfo block filters (also when a session runs but the block was removed outside the service). |
+
+`blocked.reason`: `kept_after_disconnect` (the last session ended without
+`unlock_on_exit`), `connect_failed` (the last connect / retry failed and
+the block stayed), `found_at_startup` (no record in this service process:
+reboot, crash, service restart, or a CLI session), `guard_unreadable`
+(fail-closed assumption; this also wins while a session runs). A successful
+`unlock` or connect clears the recorded reason.
+
+### Update mechanism: polling (chosen)
+
+The UI **polls** `status` (about once a second while visible, slower in the
+background) and redraws only when `revision` differs from the last value it
+saw. `revision` grows on every session / block change made through the
+service (connect or retry attempt, disconnect, unlock, service-stop
+disconnect). Changes made outside the service (a CLI `guard unlock`) do not
+bump it, so the UI should also compare `ui` itself.
+
+A long-lived push subscription was rejected for now: the pipe has exactly
+one instance (`pipe_security::MAX_INSTANCES = 1`) and serves one client at
+a time, so a client parked on a subscription would lock every other client
+(including the emergency `guard unlock --via-service`) out. Polling keeps
+each connection short. Because requests are handled one at a time,
+`connecting` is rarely observable through `status`; the UI shows it locally
+while its own `connect` / `retry` request is pending.
+
+### Landing and front sources never cross
+
+Per PLAN, the landing comes only from files (an exit file, directly or as
+the stored copy from `import_landing`) and the acceleration / front hop only
+from a subscription. Enforced in `service_session.rs`:
+
+- `landing_from_bytes`: content that parses as a subscription (Clash YAML
+  with proxies, or share links) is refused as a landing ("the landing comes
+  only from an exit file"), for `exit_file`, `import_landing` and the stored
+  copy alike;
+- `fronts_from_bytes`: content that parses as an exit file is refused as a
+  front source ("fronts come only from a subscription");
+- the per-caller store keeps them as separate items (`landing.yaml`,
+  `subscription.url` for PR-e2) and never reads one in place of the other.
+
+Tests: `service_session::tests::landing_and_front_sources_never_cross`
+(both directions, connect and import, Clash YAML and share links).
+
+### Per-caller protected config
+
+`%ProgramData%\Nextfo\config` is created / reset to SYSTEM +
+Administrators at service start with the same code as the run and log
+directories (`windows::logdir::secure_config_store`); if that fails, import
+and imported-landing connect are refused. Each caller gets
+`config\<SID>\`, created with the same protected DACL; the SID comes from
+the pipe client's token and must be well-formed (`S-1-` digits and dashes),
+so no caller can reach another caller's directory or escape the base.
+Reparse points are refused at every level; writes go to a temporary file
+and are renamed over the item. Tests (`config_store::tests`) use a temp base
+and never touch `%ProgramData%`.
+
 ## Authorization tiers
 
 The pipe DACL decides who may connect at all (SYSTEM, Administrators, the
@@ -144,6 +260,14 @@ interactive user). Each request is then checked against the caller's token:
 | `disconnect` of a session started without `unlock_on_exit` | every admitted client |
 | `disconnect` of a session started with `unlock_on_exit` (it would unlock) | elevated member of BUILTIN\Administrators |
 | `unlock` | elevated member of BUILTIN\Administrators |
+| `retry` reusing `unlock_on_exit: false` (v2) | every admitted client |
+| `retry` reusing `unlock_on_exit: true` (v2) | elevated member of BUILTIN\Administrators |
+| `import_landing`, `check`, `open_log_dir` (v2) | every admitted client |
+
+All four v2 requests are audited (op `retry` / `import_landing` / `check` /
+`open_log_dir`; outcomes `connected`, `imported` with `connect_ready`,
+`checked`, `log_dir_returned`, or the error code). Records hold enums and
+the caller SID only, never the path, the landing, or the report.
 
 A standard user can therefore only start sessions that keep the block when
 they end; a session that would unlock on exit must be started (and, if it
@@ -388,6 +512,12 @@ never by an automated agent or a test.
 | `guard unlock --i-understand --via-service` | `unlock` with `confirm` (ack checked locally first, exit 2 without it) |
 | `connect --exit-file … --tun --guard --i-understand --via-service` | `connect` (absolute paths; `--clash-bin` / `--wintun-dll` passed as absolute paths and checked by the service; `--wintun-sha256` refused) |
 | `service disconnect` | `disconnect` |
+| `service retry` | `retry` |
+| `service import-landing <path>` | `import_landing` (absolute path; prints only the protocol family) |
+| `connect --imported-landing --tun --guard --i-understand --via-service` | `connect` with `imported_landing: true` (`--imported-landing` requires `--via-service` and conflicts with `--exit-file`) |
+| `service check` | `check` |
+| `service log-dir [--open]` | `open_log_dir`; prints the path, `--open` starts Explorer in the client process |
+| `guard status --via-service` | `status`, now also printing `ui: … (revision N)` |
 
 If the pipe cannot be opened the client exits 1 and points at
 `nextfo-cli service status`. `guard unlock --via-service` from a
@@ -431,6 +561,19 @@ Fake tests: `service_session::tests` (caller-owned and Administrators-owned
 files, refusal before any binary or start, pins held while running and
 released after stop or a failed start, front selection, redaction,
 refresh / disconnect semantics). Core: `connect_passes_the_pipe_caller_to_the_session`.
+
+## Deferred to PR-e2
+
+PR-e was split because it needs an HTTP client, which nothing in the
+workspace has yet:
+
+- `update_subscription`: fetch the front subscription (front only, never a
+  landing) through WinHTTP (`windows-sys`, no new crate); the URL is stored
+  only in `config\<SID>\subscription.url`, masked in logs and replies
+  (scheme and `***` only); a stored-subscription connect option.
+- The live egress probe for `check` (`egress` gains real result enums; the
+  probe goes through the tunnel and reports match / mismatch / failed, never
+  the address).
 
 ## Deferred after PR-d2
 

@@ -111,6 +111,42 @@ nextfo-cli service disconnect
 - [ ] `%ProgramData%\Nextfo\run` is SYSTEM / Administrators only, and no
       session directory remains after disconnect.
 
+## 6. Pipe commands for the UI (M5 PR-e1, protocol v2)
+
+Same prerequisites as section 5. Use a test exit file outside the repository.
+
+```text
+nextfo-cli service import-landing <exit.yaml>
+nextfo-cli connect --imported-landing --tun --guard --i-understand --via-service
+nextfo-cli guard status --via-service
+nextfo-cli service check
+nextfo-cli service disconnect
+nextfo-cli service retry
+nextfo-cli service log-dir
+```
+
+- [ ] `import-landing` from a standard console: prints only the protocol
+      family; `%ProgramData%\Nextfo\config\<SID>\landing.yaml` exists and
+      the directory is SYSTEM / Administrators only.
+- [ ] `import-landing` of a subscription file: refused ("the landing comes
+      only from an exit file"), nothing stored.
+- [ ] `connect --via-service --sub-file <exit.yaml> --front-name x`: refused
+      ("fronts come only from a subscription").
+- [ ] `connect --imported-landing` as another user who imported nothing:
+      refused ("import one first").
+- [ ] `guard status --via-service` walks through `ui: blocked (found at
+      startup)` → `protected` → `blocked (kept after disconnect)` →
+      `unprotected` (after an elevated unlock), and `revision` grows at each
+      step but not between polls.
+- [ ] `service check`: enums only (no addresses); `first hop: pinned` while
+      connected; `egress probe: not available in this build`.
+- [ ] `service retry` after a disconnect reconnects; after a session with
+      `--unlock-on-exit`, retry from a non-elevated console is refused
+      (`forbidden_not_elevated_admin`).
+- [ ] `service log-dir` prints `%ProgramData%\Nextfo\logs`; the audit log
+      has `retry` / `import_landing` / `check` / `open_log_dir` records with
+      enums only (no path, no landing details).
+
 ## Report template
 
 ```text

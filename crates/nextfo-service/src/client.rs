@@ -228,6 +228,7 @@ mod tests {
                 unlock_on_exit: false,
                 clash_bin: None,
                 wintun_dll: None,
+                imported_landing: false,
             },
         })
         .unwrap();

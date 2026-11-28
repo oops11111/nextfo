@@ -85,6 +85,7 @@ fn dispatch(cli: Cli) -> ExitCode {
         }
         Some(Command::Connect {
             exit_file,
+            imported_landing,
             sub_file,
             front_id,
             front_name,
@@ -99,7 +100,14 @@ fn dispatch(cli: Cli) -> ExitCode {
             via_service,
         }) => run_connect(
             via_service,
-            exit_file,
+            if imported_landing {
+                LandingSource::Imported
+            } else {
+                match exit_file {
+                    Some(p) => LandingSource::File(p),
+                    None => LandingSource::Missing,
+                }
+            },
             sub_file,
             front_id,
             front_name,
@@ -223,10 +231,20 @@ fn run_smoke(
     code
 }
 
+/// Where `connect` takes the landing from.
+enum LandingSource {
+    /// `--exit-file`.
+    File(PathBuf),
+    /// `--imported-landing` (service only).
+    Imported,
+    /// Neither (usage error).
+    Missing,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_connect(
     via_service: bool,
-    exit_file: PathBuf,
+    landing: LandingSource,
     sub_file: Option<PathBuf>,
     front_id: Option<String>,
     front_name: Option<String>,
@@ -239,6 +257,12 @@ fn run_connect(
 ) -> ExitCode {
     if !tun {
         eprintln!("nextfo-cli: connect requires --tun. See --help.");
+        return ExitCode::from(2);
+    }
+    if matches!(landing, LandingSource::Missing) {
+        eprintln!(
+            "nextfo-cli: connect requires --exit-file <path> (or --imported-landing with --via-service). See --help."
+        );
         return ExitCode::from(2);
     }
     // Before any file is read and before any TUN / route / DNS / WFP
@@ -270,8 +294,12 @@ fn run_connect(
             }
         };
         let _ = listen;
+        let exit_file = match &landing {
+            LandingSource::File(p) => Some(p.as_path()),
+            _ => None,
+        };
         return match service_cmd::connect_params(
-            &exit_file,
+            exit_file,
             sub_file.as_deref(),
             front_id,
             front_name,
@@ -287,6 +315,10 @@ fn run_connect(
         };
     }
 
+    let LandingSource::File(exit_file) = landing else {
+        eprintln!("nextfo-cli: --imported-landing requires --via-service.");
+        return ExitCode::from(2);
+    };
     let file = match nextfo_exitfile::parse_path(&exit_file) {
         Ok(file) => file,
         Err(e) => {
@@ -745,10 +777,15 @@ Usage:
   nextfo-cli guard status --via-service
   nextfo-cli guard unlock --i-understand --via-service
   nextfo-cli connect --exit-file <path> --tun --guard --i-understand --via-service
+  nextfo-cli connect --imported-landing --tun --guard --i-understand --via-service
   nextfo-cli service install --i-understand
   nextfo-cli service uninstall --i-understand
   nextfo-cli service status
   nextfo-cli service disconnect
+  nextfo-cli service retry
+  nextfo-cli service import-landing <path>
+  nextfo-cli service check
+  nextfo-cli service log-dir [--open]
 
 Options:
   -h, --help       Show this help
@@ -829,6 +866,20 @@ Commands:
   service status   Shows whether the service is installed and running.
   service disconnect
                    Asks the service to stop its session; the block stays.
+  service retry    Asks the service to reconnect with the last connect's
+                   parameters (files read again, as you). Reusing
+                   --unlock-on-exit needs an elevated prompt.
+  service import-landing
+                   Validates an exit file (read by the service as you,
+                   with the usual owner / reparse checks) and stores a copy
+                   in your protected per-user config under
+                   %ProgramData%\\Nextfo\\config. Prints only the protocol
+                   family. A subscription is refused: the landing comes
+                   only from an exit file, fronts only from a subscription.
+  service check    Read-only check through the service: service, guard,
+                   session, first hop, egress probe (enums only).
+  service log-dir  Prints the service audit log directory; --open opens it
+                   in Explorer (this process opens it, not the service).
   --via-service    On guard status, guard unlock and connect: send the
                    request to the service over the pipe instead of doing it
                    in this process. guard unlock --via-service still needs
@@ -838,8 +889,9 @@ Commands:
                    Program Files (default C:\\Program Files\\Nextfo\\) or
                    registered by an admin in %ProgramData%\\Nextfo\\service.json.
 
-This command does not implement import / up / down or the protection
-state machine.
+`guard status --via-service` also prints the resident UI state
+(unprotected / connecting / protected / blocked with a reason) and a
+revision number; UIs poll it.
 "
 }
 
@@ -890,8 +942,13 @@ enum Command {
     /// Start a Windows TUN session through a landing file (Administrator required).
     Connect {
         /// Path to a landing file (keep this file outside the repository).
+        /// Required unless --imported-landing.
         #[arg(long)]
-        exit_file: PathBuf,
+        exit_file: Option<PathBuf>,
+        /// With --via-service: use the landing stored by
+        /// `service import-landing` instead of --exit-file.
+        #[arg(long, requires = "via_service", conflicts_with = "exit_file")]
+        imported_landing: bool,
         /// Path to a local subscription copy (keep this file outside the repository).
         #[arg(long)]
         sub_file: Option<PathBuf>,
@@ -929,8 +986,7 @@ enum Command {
         #[arg(long)]
         unlock_on_exit: bool,
         /// Ask the NextfoGuard service to run the guarded session (requires
-        /// --guard --i-understand). Not available in this build's service
-        /// yet: it answers `unsupported`.
+        /// --guard --i-understand).
         #[arg(long)]
         via_service: bool,
     },

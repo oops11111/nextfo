@@ -24,12 +24,22 @@
 //! - [`ServiceCore::on_stop`] (service stop / shutdown) stops the session but
 //!   never unlocks, whatever `unlock_on_exit` says. A crash runs no code at
 //!   all, and the persistent WFP filters stay. Both are fail-closed.
+//! - Protocol v2 (M5 PR-e1): `retry` reconnects (from `idle`) with the
+//!   parameters of the last authorized `connect`, files read again as the
+//!   retrying caller, and is authorized like that `connect`
+//!   (`unlock_on_exit = true` needs an elevated admin). `import_landing`,
+//!   `check` and `open_log_dir` are open to the interactive user. All four
+//!   are audited (enums only).
+//! - `status` carries the resident [`UiState`] and a `revision` that grows on
+//!   every session / block change; UIs poll it (see `docs/policy/m5-service.md`).
 
 use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, CallerIdentity, Op};
 use crate::protocol::{
-    confirm_ok, ConnectParams, ErrorCode, ProtocolError, Request, RequestLine, Response,
-    ResponseLine, SessionState, StatusReport, CONFIRM_REQUIRED_MSG, PROTOCOL_VERSION,
+    confirm_ok, BlockReason, CheckReport, ConnectParams, EgressCheck, ErrorCode, FirstHopCheck,
+    GuardCheck, GuardSummary, LandingSummary, ProtocolError, Request, RequestLine, Response,
+    ResponseLine, ServiceCheck, SessionState, StatusReport, UiState, CONFIRM_REQUIRED_MSG,
+    PROTOCOL_VERSION,
 };
 
 /// Result of a guard unlock.
@@ -78,6 +88,57 @@ pub trait SessionBackend {
     /// (no service-side session in this build).
     fn refresh_lan(&mut self) -> Result<LanRefresh, SessionError> {
         Ok(LanRefresh::Unchanged)
+    }
+    /// Validates the caller's exit file at `path` (opened as the caller,
+    /// with the usual owner / reparse checks) and stores a copy in the
+    /// caller's protected config. It must be an exit file, never a
+    /// subscription. Default: unsupported.
+    fn import_landing(
+        &mut self,
+        _path: &str,
+        _caller: Option<&CallerIdentity>,
+    ) -> Result<LandingSummary, SessionError> {
+        Err(SessionError::Unsupported(
+            "landing import is not available in this build".into(),
+        ))
+    }
+    /// First-hop state for `check`. Default: unknown.
+    fn first_hop_check(&mut self, _connected: bool) -> FirstHopCheck {
+        FirstHopCheck::Unknown
+    }
+}
+
+/// Derives the resident UI state (pure; see [`UiState`]).
+pub fn derive_ui_state(
+    connecting: bool,
+    session: SessionState,
+    guard: Result<&GuardSummary, ()>,
+    recorded: Option<BlockReason>,
+) -> UiState {
+    if connecting {
+        return UiState::Connecting;
+    }
+    match guard {
+        Err(()) => UiState::Blocked {
+            reason: BlockReason::GuardUnreadable,
+        },
+        Ok(g) if g.block_filters > 0 => match session {
+            SessionState::Connected => UiState::Protected,
+            SessionState::Idle => UiState::Blocked {
+                reason: recorded.unwrap_or(BlockReason::FoundAtStartup),
+            },
+        },
+        Ok(_) => UiState::Unprotected,
+    }
+}
+
+/// Guard enum for `check`.
+pub fn guard_check(guard: Result<&GuardSummary, ()>) -> GuardCheck {
+    match guard {
+        Err(()) => GuardCheck::Unreadable,
+        Ok(g) if g.block_filters > 0 => GuardCheck::Blocking,
+        Ok(g) if g.is_clean() => GuardCheck::Clean,
+        Ok(_) => GuardCheck::Partial,
     }
 }
 
@@ -191,6 +252,16 @@ pub struct ServiceCore<G, S> {
     state: SessionState,
     unlock_on_exit: bool,
     audit: Box<dyn AuditSink>,
+    /// Parameters of the last authorized connect / retry attempt.
+    last_params: Option<ConnectParams>,
+    /// A connect / retry is running (see [`UiState::Connecting`]).
+    connecting: bool,
+    /// Grows on every session / block change.
+    revision: u64,
+    /// Why the block is installed without a session, when known.
+    block_reason: Option<BlockReason>,
+    /// The audit log directory, when logging is enabled.
+    log_dir: Option<String>,
 }
 
 impl<G, S> std::fmt::Debug for ServiceCore<G, S> {
@@ -207,6 +278,10 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::Connect { .. } => Some(AuditOp::Connect),
         Request::Disconnect => Some(AuditOp::Disconnect),
         Request::Unlock { .. } => Some(AuditOp::Unlock),
+        Request::Retry => Some(AuditOp::Retry),
+        Request::ImportLanding { .. } => Some(AuditOp::ImportLanding),
+        Request::Check => Some(AuditOp::Check),
+        Request::OpenLogDir => Some(AuditOp::OpenLogDir),
         Request::Hello { .. } | Request::Status => None,
     }
 }
@@ -225,6 +300,11 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
         ) => AuditOutcome::Unlocked {
             filters_deleted: *filters_deleted,
         },
+        (Some(Response::Imported { landing }), _) => AuditOutcome::Imported {
+            connect_ready: landing.connect_ready,
+        },
+        (Some(Response::Check { .. }), _) => AuditOutcome::Checked,
+        (Some(Response::LogDir { .. }), _) => AuditOutcome::LogDirReturned,
         (_, Some(e)) => AuditOutcome::Error { code: e.code },
         _ => AuditOutcome::Error {
             code: ErrorCode::Failed,
@@ -241,6 +321,54 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             state: SessionState::Idle,
             unlock_on_exit: false,
             audit: Box::new(NullSink),
+            last_params: None,
+            connecting: false,
+            revision: 0,
+            block_reason: None,
+            log_dir: None,
+        }
+    }
+
+    /// Sets the audit log directory returned by `open_log_dir`.
+    pub fn with_log_dir(mut self, dir: Option<String>) -> Self {
+        self.log_dir = dir;
+        self
+    }
+
+    /// The status / UI revision counter.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Connect / retry shared path: `params` already validated.
+    fn start_session(
+        &mut self,
+        params: ConnectParams,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<(), ProtocolError> {
+        self.last_params = Some(params.clone());
+        self.connecting = true;
+        let r = self.session.connect(&params, caller);
+        self.connecting = false;
+        self.bump();
+        match r {
+            Ok(()) => {
+                self.state = SessionState::Connected;
+                self.unlock_on_exit = params.unlock_on_exit;
+                self.block_reason = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.block_reason = Some(BlockReason::ConnectFailed);
+                Err(match e {
+                    SessionError::Unsupported(m) => ProtocolError::new(ErrorCode::Unsupported, m),
+                    SessionError::Failed(m) => ProtocolError::new(ErrorCode::Failed, m),
+                })
+            }
         }
     }
 
@@ -342,12 +470,20 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Ok(g) => (Some(g), None),
                     Err(e) => (None, Some(e)),
                 };
+                let ui = derive_ui_state(
+                    self.connecting,
+                    self.state,
+                    guard.as_ref().ok_or(()),
+                    self.block_reason,
+                );
                 ok(Response::Status {
                     status: StatusReport {
                         session: self.state,
                         guard,
                         guard_error,
                         audit_degraded: self.audit.degraded(),
+                        ui,
+                        revision: self.revision,
                     },
                 })
             }
@@ -358,20 +494,91 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         "a session is already running".into(),
                     );
                 }
+                if params.imported_landing == !params.exit_file.is_empty() {
+                    return err(
+                        ErrorCode::BadRequest,
+                        "give exactly one of exit_file or imported_landing".into(),
+                    );
+                }
                 let op = Op::Connect {
                     unlock_on_exit: params.unlock_on_exit,
                 };
                 if let Err(e) = authorize(op, conn.caller()) {
                     return err(e.code, e.message);
                 }
-                match self.session.connect(&params, conn.caller()) {
-                    Ok(()) => {
-                        self.state = SessionState::Connected;
-                        self.unlock_on_exit = params.unlock_on_exit;
-                        ok(Response::Connected)
-                    }
+                match self.start_session(params, conn.caller()) {
+                    Ok(()) => ok(Response::Connected),
+                    Err(e) => err(e.code, e.message),
+                }
+            }
+            Request::Retry => {
+                if self.state == SessionState::Connected {
+                    return err(
+                        ErrorCode::AlreadyConnected,
+                        "a session is already running".into(),
+                    );
+                }
+                let Some(params) = self.last_params.clone() else {
+                    return err(
+                        ErrorCode::NothingToRetry,
+                        "no earlier connect to retry".into(),
+                    );
+                };
+                let op = Op::Retry {
+                    unlock_on_exit: params.unlock_on_exit,
+                };
+                if let Err(e) = authorize(op, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                match self.start_session(params, conn.caller()) {
+                    Ok(()) => ok(Response::Connected),
+                    Err(e) => err(e.code, e.message),
+                }
+            }
+            Request::ImportLanding { path } => {
+                if let Err(e) = authorize(Op::ImportLanding, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                match self.session.import_landing(&path, conn.caller()) {
+                    Ok(landing) => ok(Response::Imported { landing }),
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
+            }
+            Request::Check => {
+                if let Err(e) = authorize(Op::Check, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                let g = self.guard.status();
+                let connected = self.state == SessionState::Connected;
+                ok(Response::Check {
+                    report: CheckReport {
+                        service: if self.audit.degraded() {
+                            ServiceCheck::AuditDegraded
+                        } else {
+                            ServiceCheck::Ok
+                        },
+                        guard: guard_check(g.as_ref().map_err(|_| ())),
+                        session: self.state,
+                        first_hop: self.session.first_hop_check(connected),
+                        egress: if connected {
+                            EgressCheck::NotAvailable
+                        } else {
+                            EgressCheck::NoSession
+                        },
+                    },
+                })
+            }
+            Request::OpenLogDir => {
+                if let Err(e) = authorize(Op::OpenLogDir, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                match &self.log_dir {
+                    Some(path) => ok(Response::LogDir { path: path.clone() }),
+                    None => err(
+                        ErrorCode::Unsupported,
+                        "audit logging is disabled; no log directory".into(),
+                    ),
                 }
             }
             Request::Disconnect => {
@@ -387,12 +594,17 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 match self.session.disconnect() {
                     Ok(()) => {
                         self.state = SessionState::Idle;
+                        self.bump();
+                        self.block_reason = Some(BlockReason::KeptAfterDisconnect);
                         let unlock = std::mem::take(&mut self.unlock_on_exit);
                         if !unlock {
                             return ok(Response::Disconnected { block_kept: true });
                         }
                         match self.guard.unlock() {
-                            Ok(_) => ok(Response::Disconnected { block_kept: false }),
+                            Ok(_) => {
+                                self.block_reason = None;
+                                ok(Response::Disconnected { block_kept: false })
+                            }
                             Err(e) => err(
                                 ErrorCode::Failed,
                                 format!("session stopped, but unlock failed (block kept): {e}"),
@@ -417,10 +629,14 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     );
                 }
                 match self.guard.unlock() {
-                    Ok(u) => ok(Response::Unlocked {
-                        filters_deleted: u.filters_deleted,
-                        was_noop: u.was_noop,
-                    }),
+                    Ok(u) => {
+                        self.block_reason = None;
+                        self.bump();
+                        ok(Response::Unlocked {
+                            filters_deleted: u.filters_deleted,
+                            was_noop: u.was_noop,
+                        })
+                    }
                     Err(e) => err(ErrorCode::Failed, e),
                 }
             }
@@ -463,6 +679,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             }
             self.state = SessionState::Idle;
             self.unlock_on_exit = false;
+            self.bump();
         }
         report
     }
@@ -471,7 +688,6 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
 #[cfg(test)]
 pub(crate) mod fakes {
     use super::*;
-    use crate::protocol::GuardSummary;
 
     #[derive(Debug, Default)]
     pub struct FakeGuard {
@@ -526,6 +742,9 @@ pub(crate) mod fakes {
         pub fail_refresh: bool,
         /// Caller SIDs passed to connect.
         pub callers: Vec<Option<String>>,
+        /// (path, caller SID) passed to import_landing.
+        pub imports: Vec<(String, Option<String>)>,
+        pub fail_import: bool,
     }
 
     impl SessionBackend for FakeSession {
@@ -560,6 +779,32 @@ pub(crate) mod fakes {
             }
             Ok(LanRefresh::Applied { prefixes: 1 })
         }
+
+        fn import_landing(
+            &mut self,
+            path: &str,
+            caller: Option<&CallerIdentity>,
+        ) -> Result<LandingSummary, SessionError> {
+            self.imports
+                .push((path.to_string(), caller.map(|c| c.sid.clone())));
+            if self.fail_import {
+                return Err(SessionError::Failed(
+                    "landing comes only from an exit file".into(),
+                ));
+            }
+            Ok(LandingSummary {
+                protocol: "vless-reality".into(),
+                connect_ready: true,
+            })
+        }
+
+        fn first_hop_check(&mut self, connected: bool) -> FirstHopCheck {
+            if connected {
+                FirstHopCheck::Pinned
+            } else {
+                FirstHopCheck::NoCache
+            }
+        }
     }
 }
 
@@ -592,6 +837,7 @@ mod tests {
             unlock_on_exit,
             clash_bin: None,
             wintun_dll: None,
+            imported_landing: false,
         }
     }
 
@@ -1345,6 +1591,7 @@ mod tests {
             unlock_on_exit: true,
             clash_bin: None,
             wintun_dll: None,
+            imported_landing: false,
         };
         send(&mut core, &mut conn, Request::Connect { params: payload });
         let text: String = sink.records().iter().map(|r| r.to_line()).collect();
@@ -1359,6 +1606,355 @@ mod tests {
             "yaml",
         ] {
             assert!(!text.contains(needle), "{needle} leaked: {text}");
+        }
+    }
+
+    fn status_of(core: &mut Core, conn: &mut Connection) -> StatusReport {
+        match send(core, conn, Request::Status).line.result {
+            Some(Response::Status { status }) => status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn connect(core: &mut Core, conn: &mut Connection, unlock_on_exit: bool) -> Reply {
+        send(
+            core,
+            conn,
+            Request::Connect {
+                params: params(unlock_on_exit),
+            },
+        )
+    }
+
+    #[test]
+    fn ui_state_derivation_covers_all_four_states() {
+        let blocking = GuardSummary {
+            provider_present: true,
+            sublayer_present: true,
+            permit_filters: 3,
+            block_filters: 2,
+        };
+        let clean = GuardSummary::default();
+        let idle = SessionState::Idle;
+        let up = SessionState::Connected;
+        assert_eq!(
+            derive_ui_state(true, idle, Ok(&clean), None),
+            UiState::Connecting
+        );
+        assert_eq!(
+            derive_ui_state(false, up, Ok(&blocking), None),
+            UiState::Protected
+        );
+        assert_eq!(
+            derive_ui_state(false, up, Ok(&clean), None),
+            UiState::Unprotected
+        );
+        assert_eq!(
+            derive_ui_state(false, idle, Ok(&clean), Some(BlockReason::ConnectFailed)),
+            UiState::Unprotected
+        );
+        assert_eq!(
+            derive_ui_state(false, idle, Ok(&blocking), None),
+            UiState::Blocked {
+                reason: BlockReason::FoundAtStartup
+            }
+        );
+        assert_eq!(
+            derive_ui_state(
+                false,
+                idle,
+                Ok(&blocking),
+                Some(BlockReason::KeptAfterDisconnect)
+            ),
+            UiState::Blocked {
+                reason: BlockReason::KeptAfterDisconnect
+            }
+        );
+        assert_eq!(
+            derive_ui_state(false, up, Err(()), None),
+            UiState::Blocked {
+                reason: BlockReason::GuardUnreadable
+            }
+        );
+    }
+
+    #[test]
+    fn status_tracks_ui_state_and_revision_through_a_session() {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        let s0 = status_of(&mut core, &mut conn);
+        assert_eq!(
+            s0.ui,
+            UiState::Blocked {
+                reason: BlockReason::FoundAtStartup
+            }
+        );
+        assert!(connect(&mut core, &mut conn, false).line.result.is_some());
+        let s1 = status_of(&mut core, &mut conn);
+        assert_eq!(s1.ui, UiState::Protected);
+        assert!(s1.revision > s0.revision);
+        // Polling without a change keeps the revision.
+        assert_eq!(status_of(&mut core, &mut conn).revision, s1.revision);
+        send(&mut core, &mut conn, Request::Disconnect);
+        let s2 = status_of(&mut core, &mut conn);
+        assert_eq!(
+            s2.ui,
+            UiState::Blocked {
+                reason: BlockReason::KeptAfterDisconnect
+            }
+        );
+        assert!(s2.revision > s1.revision);
+        send(&mut core, &mut conn, unlock());
+        let s3 = status_of(&mut core, &mut conn);
+        assert_eq!(s3.ui, UiState::Unprotected);
+        assert!(s3.revision > s2.revision);
+    }
+
+    #[test]
+    fn failed_connect_reports_blocked_connect_failed() {
+        let mut core = core_with_block();
+        core.session.fail_connect = true;
+        let mut conn = hello(&mut core);
+        assert_eq!(
+            code(&connect(&mut core, &mut conn, false)),
+            ErrorCode::Failed
+        );
+        assert_eq!(
+            status_of(&mut core, &mut conn).ui,
+            UiState::Blocked {
+                reason: BlockReason::ConnectFailed
+            }
+        );
+        assert_eq!(core.guard().unlock_calls, 0);
+    }
+
+    #[test]
+    fn unreadable_guard_is_blocked_not_unprotected() {
+        let mut core = core_with_block();
+        core.guard.fail_status = true;
+        let mut conn = hello(&mut core);
+        assert_eq!(
+            status_of(&mut core, &mut conn).ui,
+            UiState::Blocked {
+                reason: BlockReason::GuardUnreadable
+            }
+        );
+    }
+
+    #[test]
+    fn connect_needs_exactly_one_landing_source() {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        let mut both = params(false);
+        both.imported_landing = true;
+        let mut neither = params(false);
+        neither.exit_file.clear();
+        for p in [both, neither] {
+            let r = send(&mut core, &mut conn, Request::Connect { params: p });
+            assert_eq!(code(&r), ErrorCode::BadRequest);
+        }
+        assert!(core.session().connects.is_empty());
+        let mut imported = params(false);
+        imported.exit_file.clear();
+        imported.imported_landing = true;
+        let r = send(&mut core, &mut conn, Request::Connect { params: imported });
+        assert!(r.line.result.is_some(), "{r:?}");
+    }
+
+    #[test]
+    fn retry_reuses_last_params_as_the_retrying_caller() {
+        let mut core = core_with_block();
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        assert_eq!(
+            code(&send(&mut core, &mut user, Request::Retry)),
+            ErrorCode::NothingToRetry
+        );
+        core.session.fail_connect = true;
+        assert_eq!(
+            code(&connect(&mut core, &mut user, false)),
+            ErrorCode::Failed
+        );
+        core.session.fail_connect = false;
+        let mut other = hello_as(&mut core, Some(filtered_admin()));
+        let r = send(&mut core, &mut other, Request::Retry);
+        assert_eq!(r.line.result, Some(Response::Connected), "{r:?}");
+        assert_eq!(core.session().connects.len(), 2);
+        assert_eq!(core.session().connects[0], core.session().connects[1]);
+        assert_eq!(
+            core.session().callers,
+            vec![Some(standard_user().sid), Some(filtered_admin().sid)]
+        );
+        assert_eq!(
+            code(&send(&mut core, &mut other, Request::Retry)),
+            ErrorCode::AlreadyConnected
+        );
+    }
+
+    #[test]
+    fn retry_with_unlock_on_exit_needs_elevated_admin() {
+        let mut core = core_with_block();
+        let mut admin = hello(&mut core);
+        core.session.fail_connect = true;
+        assert_eq!(
+            code(&connect(&mut core, &mut admin, true)),
+            ErrorCode::Failed
+        );
+        core.session.fail_connect = false;
+        for c in [None, Some(standard_user()), Some(filtered_admin())] {
+            let mut conn = hello_as(&mut core, c);
+            assert_eq!(
+                code(&send(&mut core, &mut conn, Request::Retry)),
+                ErrorCode::ForbiddenNotElevatedAdmin
+            );
+        }
+        assert_eq!(core.session().connects.len(), 1);
+        let r = send(&mut core, &mut admin, Request::Retry);
+        assert_eq!(r.line.result, Some(Response::Connected));
+    }
+
+    #[test]
+    fn unauthorized_connect_is_not_retryable() {
+        let mut core = core_with_block();
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        assert_eq!(
+            code(&connect(&mut core, &mut user, true)),
+            ErrorCode::ForbiddenNotElevatedAdmin
+        );
+        assert_eq!(
+            code(&send(&mut core, &mut user, Request::Retry)),
+            ErrorCode::NothingToRetry
+        );
+    }
+
+    #[test]
+    fn import_check_and_log_dir_are_open_to_the_interactive_user() {
+        let mut core = core_with_block().with_log_dir(Some(r"C:\ProgramData\Nextfo\logs".into()));
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        let r = send(
+            &mut core,
+            &mut user,
+            Request::ImportLanding {
+                path: r"C:\Users\u\exit.yaml".into(),
+            },
+        );
+        assert!(
+            matches!(r.line.result, Some(Response::Imported { .. })),
+            "{r:?}"
+        );
+        assert_eq!(
+            core.session().imports,
+            vec![(
+                r"C:\Users\u\exit.yaml".to_string(),
+                Some(standard_user().sid)
+            )]
+        );
+        let r = send(&mut core, &mut user, Request::Check);
+        assert_eq!(
+            r.line.result,
+            Some(Response::Check {
+                report: CheckReport {
+                    service: ServiceCheck::Ok,
+                    guard: GuardCheck::Blocking,
+                    session: SessionState::Idle,
+                    first_hop: FirstHopCheck::NoCache,
+                    egress: EgressCheck::NoSession,
+                }
+            })
+        );
+        let r = send(&mut core, &mut user, Request::OpenLogDir);
+        assert_eq!(
+            r.line.result,
+            Some(Response::LogDir {
+                path: r"C:\ProgramData\Nextfo\logs".into()
+            })
+        );
+        assert_eq!(core.guard().unlock_calls, 0);
+    }
+
+    #[test]
+    fn check_while_connected_and_with_unreadable_guard() {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        connect(&mut core, &mut conn, false);
+        core.guard.fail_status = true;
+        match send(&mut core, &mut conn, Request::Check).line.result {
+            Some(Response::Check { report }) => {
+                assert_eq!(report.guard, GuardCheck::Unreadable);
+                assert_eq!(report.session, SessionState::Connected);
+                assert_eq!(report.first_hop, FirstHopCheck::Pinned);
+                assert_eq!(report.egress, EgressCheck::NotAvailable);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn guard_check_distinguishes_partial() {
+        let partial = GuardSummary {
+            provider_present: true,
+            sublayer_present: false,
+            permit_filters: 0,
+            block_filters: 0,
+        };
+        assert_eq!(guard_check(Ok(&partial)), GuardCheck::Partial);
+        assert_eq!(guard_check(Ok(&GuardSummary::default())), GuardCheck::Clean);
+    }
+
+    #[test]
+    fn log_dir_without_logging_is_unsupported() {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        assert_eq!(
+            code(&send(&mut core, &mut conn, Request::OpenLogDir)),
+            ErrorCode::Unsupported
+        );
+    }
+
+    #[test]
+    fn v2_commands_are_audited_with_enums_only() {
+        let sink = MemorySink::default();
+        let probe = sink.clone();
+        let mut core = core_with_block()
+            .with_audit(sink)
+            .with_log_dir(Some(r"C:\ProgramData\Nextfo\logs".into()));
+        core.session.fail_import = true;
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        send(
+            &mut core,
+            &mut user,
+            Request::ImportLanding {
+                path: r"C:\Users\u\exit.yaml".into(),
+            },
+        );
+        send(&mut core, &mut user, Request::Check);
+        send(&mut core, &mut user, Request::OpenLogDir);
+        send(&mut core, &mut user, Request::Retry);
+        let recs = probe.records();
+        let ops: Vec<_> = recs.iter().map(|r| (r.op, r.outcome)).collect();
+        assert_eq!(
+            ops,
+            vec![
+                (
+                    AuditOp::ImportLanding,
+                    AuditOutcome::Error {
+                        code: ErrorCode::Failed
+                    }
+                ),
+                (AuditOp::Check, AuditOutcome::Checked),
+                (AuditOp::OpenLogDir, AuditOutcome::LogDirReturned),
+                (
+                    AuditOp::Retry,
+                    AuditOutcome::Error {
+                        code: ErrorCode::NothingToRetry
+                    }
+                ),
+            ]
+        );
+        for r in recs.iter() {
+            let line = serde_json::to_string(r).unwrap();
+            assert!(!contains_ip_like(&line), "{line}");
+            assert!(!line.contains("yaml"), "{line}");
+            assert!(!line.contains("ProgramData"), "{line}");
         }
     }
 }

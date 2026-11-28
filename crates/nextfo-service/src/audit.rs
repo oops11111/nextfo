@@ -41,6 +41,14 @@ pub enum AuditOp {
     Disconnect,
     /// `unlock`.
     Unlock,
+    /// `retry` (v2).
+    Retry,
+    /// `import_landing` (v2).
+    ImportLanding,
+    /// `check` (v2).
+    Check,
+    /// `open_log_dir` (v2).
+    OpenLogDir,
 }
 
 /// Outcome of an audited request.
@@ -59,6 +67,15 @@ pub enum AuditOutcome {
         /// Filters deleted.
         filters_deleted: usize,
     },
+    /// A landing was imported (no name, server or secrets).
+    Imported {
+        /// The landing can be used for connect.
+        connect_ready: bool,
+    },
+    /// `check` answered (the report itself is not logged).
+    Checked,
+    /// The log directory path was returned.
+    LogDirReturned,
     /// Rejected or failed; only the error code is kept.
     Error {
         /// The code returned to the client.
