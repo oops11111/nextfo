@@ -210,6 +210,15 @@ impl<R> std::fmt::Debug for StartFailure<R> {
 
 /// Host operations (real: `windows::session_host::WindowsHost`).
 pub trait SessionHost {
+    /// Passive read of this explicitly borrowed owner. Default is unavailable.
+    fn passive_running(
+        &mut self,
+        _running: &mut Self::Running,
+        _owner: &crate::diagnostics::OwnerKey,
+        _context: &crate::diagnostics::ObservationContext,
+    ) -> Option<crate::diagnostics::RunningObservation> {
+        None
+    }
     /// A pinned, verified binary.
     type Pin;
     /// A running session.
@@ -349,6 +358,9 @@ pub fn wintun_next_to(clash_bin: &str) -> Option<String> {
 
 /// The service's session backend.
 pub struct ServiceSession<H: SessionHost> {
+    observation_context: Option<crate::diagnostics::ObservationContext>,
+    owner: Option<crate::diagnostics::OwnerKey>,
+    setup_context: Option<crate::diagnostics::ObservationContext>,
     host: H,
     running: Option<(H::Running, Vec<String>)>,
     cleanup_pending: bool,
@@ -360,6 +372,9 @@ impl<H: SessionHost> ServiceSession<H> {
     /// A backend over `host`, no session.
     pub fn new(host: H) -> Self {
         Self {
+            observation_context: None,
+            owner: None,
+            setup_context: None,
             host,
             running: None,
             cleanup_pending: false,
@@ -494,6 +509,80 @@ impl<H: SessionHost> ServiceSession<H> {
 }
 
 impl<H: SessionHost> SessionBackend for ServiceSession<H> {
+    fn set_observation_context(&mut self, context: crate::diagnostics::ObservationContext) {
+        self.observation_context = Some(context);
+    }
+    fn passive_observation(&mut self) -> crate::diagnostics::BackendObservation {
+        use crate::diagnostics as d;
+        let Some(context) = self.observation_context.clone() else {
+            return Default::default();
+        };
+        let Some((running, _)) = self.running.as_mut() else {
+            return d::BackendObservation {
+                context: Some(context.clone()),
+                stamp: context.stamp,
+                process: d::ProcessObservation::NotStarted,
+                tun: d::TunEvidence::NotStarted,
+                dns: d::DnsEvidence::NotApplied,
+                invalidated: false,
+            };
+        };
+        let Some(owner) = self.owner.clone() else {
+            return Default::default();
+        };
+        let Some(observed) = self.host.passive_running(running, &owner, &context) else {
+            return Default::default();
+        };
+        // Validate BEFORE changing active/probe/cleanup. A stale producer has no authority.
+        if !observed.owner.same(&owner)
+            || !observed.context.same(&context)
+            || !self.owner.as_ref().is_some_and(|k| k.same(&owner))
+            || !self
+                .observation_context
+                .as_ref()
+                .is_some_and(|c| c.same(&context))
+        {
+            return Default::default();
+        }
+        let invalidated =
+            !self.cleanup_pending && observed.process != d::ProcessObservation::Running;
+        if invalidated {
+            self.cleanup_pending = true;
+            self.probe_target = None;
+        }
+        let same_setup = self
+            .setup_context
+            .as_ref()
+            .is_some_and(|c| c.same(&context));
+        let (tun, dns) = if self.cleanup_pending {
+            (
+                if observed.tun_cleanup {
+                    d::TunEvidence::RestorePending
+                } else {
+                    d::TunEvidence::Unknown
+                },
+                if observed.dns_cleanup {
+                    d::DnsEvidence::RestorePending
+                } else if observed.dns == d::DnsEvidence::NotApplied {
+                    d::DnsEvidence::NotApplied
+                } else {
+                    d::DnsEvidence::Unknown
+                },
+            )
+        } else if same_setup {
+            (observed.tun, observed.dns)
+        } else {
+            (d::TunEvidence::Unknown, d::DnsEvidence::Unknown)
+        };
+        d::BackendObservation {
+            context: Some(context.clone()),
+            stamp: context.stamp,
+            process: observed.process,
+            tun,
+            dns,
+            invalidated,
+        }
+    }
     fn connect(
         &mut self,
         params: &ConnectParams,
@@ -510,6 +599,8 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         let plan = self.plan(params, caller)?;
         let secrets = node_strings(&plan.landing, plan.front.as_ref());
         let target = (plan.check_url.clone(), plan.landing.server.clone());
+        self.owner = Some(crate::diagnostics::OwnerKey::default());
+        self.setup_context = self.observation_context.clone();
         match self.host.start(plan) {
             Ok(r) => {
                 self.running = Some((r, secrets));
@@ -521,6 +612,9 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 if let Some(owner) = cleanup {
                     self.running = Some((owner, secrets));
                     self.cleanup_pending = true;
+                } else {
+                    self.owner = None;
+                    self.setup_context = None;
                 }
                 self.probe_target = None;
                 Err(failed(format!(
@@ -543,6 +637,8 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             ))
         })?;
         self.running.take();
+        self.owner = None;
+        self.setup_context = None;
         self.cleanup_pending = false;
         Ok(())
     }
@@ -727,6 +823,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("service_session_diagnostics_tests.rs");
     use crate::authz::fakes::{elevated_admin, standard_user};
     use std::collections::BTreeMap;
 
@@ -758,6 +855,10 @@ mod tests {
         probe_deadlines: Vec<std::time::Instant>,
         resolved: usize,
         cancel_after_http: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        observed: Option<crate::diagnostics::RunningObservation>,
+        child_observation: Option<crate::diagnostics::ProcessObservation>,
+        recorded: (bool, bool),
+        dirty: (bool, bool),
     }
 
     struct Pin(std::rc::Rc<std::cell::Cell<usize>>);
@@ -772,6 +873,33 @@ mod tests {
     }
 
     impl SessionHost for FakeHost {
+        fn passive_running(
+            &mut self,
+            _: &mut Running,
+            owner: &crate::diagnostics::OwnerKey,
+            context: &crate::diagnostics::ObservationContext,
+        ) -> Option<crate::diagnostics::RunningObservation> {
+            use crate::diagnostics as d;
+            self.observed.clone().or_else(|| {
+                self.child_observation.map(|process| d::RunningObservation {
+                    owner: owner.clone(),
+                    context: context.clone(),
+                    process,
+                    tun: if self.recorded.0 {
+                        d::TunEvidence::RecordedReady
+                    } else {
+                        d::TunEvidence::RecordedIncomplete
+                    },
+                    dns: if self.recorded.1 {
+                        d::DnsEvidence::RecordedApplied
+                    } else {
+                        d::DnsEvidence::NotApplied
+                    },
+                    tun_cleanup: self.dirty.0,
+                    dns_cleanup: self.dirty.1,
+                })
+            })
+        }
         type Pin = Pin;
         type Running = Running;
         fn read_client_file(

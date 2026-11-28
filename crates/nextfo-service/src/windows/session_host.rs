@@ -134,6 +134,38 @@ fn outcome_text(o: &Outcome) -> String {
 }
 
 impl SessionHost for WindowsHost {
+    fn passive_running(
+        &mut self,
+        running: &mut Running,
+        owner: &crate::diagnostics::OwnerKey,
+        context: &crate::diagnostics::ObservationContext,
+    ) -> Option<crate::diagnostics::RunningObservation> {
+        use crate::diagnostics as d;
+        use nextfo_dataplane::clashrs_sidecar::ChildObservation as C;
+        let facts = running.steps.passive_observation();
+        Some(d::RunningObservation {
+            owner: owner.clone(),
+            context: context.clone(),
+            tun_cleanup: facts.tun_cleanup,
+            dns_cleanup: facts.dns_cleanup,
+            process: match facts.child {
+                C::NotStarted => d::ProcessObservation::NotStarted,
+                C::Running => d::ProcessObservation::Running,
+                C::Exited => d::ProcessObservation::Exited,
+                C::Unknown => d::ProcessObservation::Unknown,
+            },
+            tun: if facts.tun_ready && running.session.is_some() {
+                d::TunEvidence::RecordedReady
+            } else {
+                d::TunEvidence::RecordedIncomplete
+            },
+            dns: if facts.dns_applied {
+                d::DnsEvidence::RecordedApplied
+            } else {
+                d::DnsEvidence::NotApplied
+            },
+        })
+    }
     type Pin = PinnedFile;
     type Running = Running;
 

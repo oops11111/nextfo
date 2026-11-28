@@ -1,5 +1,61 @@
 //! Payload-free passive diagnostic types. Recorded setup is never live health.
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Internal identity only. Never serialized, and equality is allocation identity.
+#[derive(Clone)]
+pub struct OwnerKey(Arc<()>);
+impl Default for OwnerKey {
+    fn default() -> Self {
+        Self(Arc::new(()))
+    }
+}
+impl OwnerKey {
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl std::fmt::Debug for OwnerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnerKey(<opaque>)")
+    }
+}
+impl PartialEq for OwnerKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.same(other)
+    }
+}
+impl Eq for OwnerKey {}
+
+/// A fresh internal epoch exists even when the public random identity is absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationContext {
+    epoch: OwnerKey,
+    pub stamp: Option<SnapshotStamp>,
+}
+impl ObservationContext {
+    pub fn new(stamp: Option<SnapshotStamp>) -> Self {
+        Self {
+            epoch: OwnerKey::default(),
+            stamp,
+        }
+    }
+    pub fn same(&self, other: &Self) -> bool {
+        self.epoch.same(&other.epoch) && self.stamp == other.stamp
+    }
+}
+
+/// Host capture of one explicitly borrowed owner; no setup or cleanup actions.
+#[derive(Debug, Clone)]
+pub struct RunningObservation {
+    pub tun_cleanup: bool,
+    pub dns_cleanup: bool,
+    pub owner: OwnerKey,
+    pub context: ObservationContext,
+    pub process: ProcessObservation,
+    pub tun: TunEvidence,
+    pub dns: DnsEvidence,
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -116,6 +172,7 @@ pub struct DiagnosticFailure {
 /// fetch, connect, restore, refresh WFP or infer current DNS from a cached flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendObservation {
+    pub context: Option<ObservationContext>,
     pub stamp: Option<SnapshotStamp>,
     pub process: ProcessObservation,
     pub tun: TunEvidence,
@@ -127,6 +184,7 @@ pub struct BackendObservation {
 impl Default for BackendObservation {
     fn default() -> Self {
         Self {
+            context: None,
             stamp: None,
             process: ProcessObservation::Unknown,
             tun: TunEvidence::Unknown,

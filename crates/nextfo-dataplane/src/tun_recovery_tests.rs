@@ -208,9 +208,11 @@ fn failed_dns_write_still_restores_the_original_snapshot() {
     assert!(!error.contains("synthetic-private-input"));
     assert!(runner.0.lock().unwrap().dns_modified);
     assert!(guard.dns_changed && !guard.dns_applied);
+    assert_eq!(guard.pending_steps(), (false, true));
     guard.restore().unwrap();
     assert!(!runner.0.lock().unwrap().dns_modified);
     assert!(guard.restored && !guard.dns_changed);
+    assert_eq!(guard.pending_steps(), (false, false));
 }
 
 #[test]
@@ -220,6 +222,7 @@ fn partial_restore_keeps_only_failed_steps_and_retries_them() {
     guard.apply_physical_dns_hijack_target().unwrap();
     add(&mut guard, route(9, 12)).unwrap();
     add(&mut guard, route(10, 12)).unwrap();
+    assert_eq!(guard.pending_steps(), (true, true));
     {
         let mut table = runner.0.lock().unwrap();
         table.fail_dns_restore = true;

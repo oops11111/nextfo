@@ -20,6 +20,26 @@ const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const TUN_READY_TIMEOUT: Duration = Duration::from_secs(45);
 const CONFIG_FILE: &str = "config.yaml";
 
+/// A passive child observation; never terminates, restores or opens sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildObservation {
+    NotStarted,
+    Running,
+    Exited,
+    Unknown,
+}
+
+fn observe_child(
+    result: Option<std::io::Result<Option<std::process::ExitStatus>>>,
+) -> ChildObservation {
+    match result {
+        None => ChildObservation::NotStarted,
+        Some(Ok(None)) => ChildObservation::Running,
+        Some(Ok(Some(_))) => ChildObservation::Exited,
+        Some(Err(_)) => ChildObservation::Unknown,
+    }
+}
+
 /// A [`Dataplane`] that runs a caller-supplied clash-rs binary as a child process.
 pub struct ClashRsSidecar {
     bin: PathBuf,
@@ -32,6 +52,9 @@ pub struct ClashRsSidecar {
 }
 
 impl ClashRsSidecar {
+    pub fn passive_child(&mut self) -> ChildObservation {
+        observe_child(self.child.as_mut().map(Child::try_wait))
+    }
     /// Creates a sidecar that will invoke `bin` on [`Dataplane::start`].
     ///
     /// `bin` is not opened until `start` needs to spawn it, so unit tests can
@@ -618,6 +641,45 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+    }
+
+    #[test]
+    fn passive_inspection_error_is_unknown_without_raw_error_or_health_claim() {
+        let observed = observe_child(Some(Err(std::io::Error::other("SENSITIVE_PROCESS_DETAIL"))));
+        assert_eq!(observed, ChildObservation::Unknown);
+        assert!(!format!("{observed:?}").contains("SENSITIVE"));
+        assert_eq!(observe_child(None), ChildObservation::NotStarted);
+        assert_eq!(observe_child(Some(Ok(None))), ChildObservation::Running);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit synthetic child only; no sidecar or network"]
+    fn native_passive_child_observes_exit_without_dropping_owner() {
+        use std::os::windows::process::CommandExt;
+        let mut sidecar = ClashRsSidecar::new("unused");
+        assert_eq!(sidecar.passive_child(), ChildObservation::NotStarted);
+        sidecar.child = Some(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "clashrs_sidecar::tests::synthetic_wait_child",
+                    "--ignored",
+                ])
+                .env("NEXTFO_SIDECAR_WAIT_FIXTURE", "1")
+                .creation_flags(0x08000000)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        assert_eq!(sidecar.passive_child(), ChildObservation::Running);
+        sidecar.child.as_mut().unwrap().kill().unwrap();
+        sidecar.child.as_mut().unwrap().wait().unwrap();
+        for _ in 0..2 {
+            assert_eq!(sidecar.passive_child(), ChildObservation::Exited);
+        }
+        assert!(sidecar.child.is_some() && sidecar.has_cleanup_resources());
     }
 
     #[cfg(windows)]

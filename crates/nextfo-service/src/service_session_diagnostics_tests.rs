@@ -1,0 +1,147 @@
+// Included in service_session::tests: only fake host calls, no system operations.
+use crate::diagnostics as d;
+
+fn observation_context(identity: bool) -> d::ObservationContext {
+    d::ObservationContext::new(identity.then(|| d::SnapshotStamp {
+        instance: d::InstanceId::from_bytes([1; 16]), generation: 1,
+    }))
+}
+fn diagnostic_session(identity: bool) -> ServiceSession<FakeHost> {
+    let user = standard_user();
+    let mut s = ServiceSession::new(host_for(&user.sid));
+    s.set_observation_context(observation_context(identity));
+    s.host.child_observation = Some(d::ProcessObservation::Running);
+    s.connect(&params(), Some(&user)).unwrap();
+    s
+}
+
+#[test]
+fn passive_recorded_setup_is_partial_until_both_steps_completed_and_never_does_work() {
+    for (tun, dns) in [(false, false), (true, false), (true, true)] {
+        let mut s = diagnostic_session(true);
+        s.host.recorded = (tun, dns);
+        let log = s.host.log.clone();
+        for _ in 0..3 {
+            let o = s.passive_observation();
+            assert_eq!(o.process, d::ProcessObservation::Running);
+            assert_eq!(o.tun, if tun { d::TunEvidence::RecordedReady } else { d::TunEvidence::RecordedIncomplete });
+            assert_eq!(o.dns, if dns { d::DnsEvidence::RecordedApplied } else { d::DnsEvidence::NotApplied });
+            assert!(!o.invalidated);
+        }
+        assert_eq!(s.host.log, log);
+        assert!(s.host.fetched.is_empty());
+        assert_eq!(s.host.resolved, 0);
+        assert_eq!(s.host.live_pins.get(), 2);
+    }
+}
+
+#[test]
+fn stale_epoch_or_foreign_owner_cannot_clear_active_probe_or_claim_cleanup() {
+    for foreign_owner in [false, true] {
+        let mut s = diagnostic_session(false); // None == None must not grant authority.
+        let owner = if foreign_owner { d::OwnerKey::default() } else { s.owner.clone().unwrap() };
+        let context = if foreign_owner { s.observation_context.clone().unwrap() } else { observation_context(false) };
+        s.host.observed = Some(d::RunningObservation { owner, context, process: d::ProcessObservation::Exited,
+            tun: d::TunEvidence::RecordedReady, dns: d::DnsEvidence::RecordedApplied, tun_cleanup: true, dns_cleanup: true });
+        let before = s.probe_target.clone();
+        for _ in 0..2 {
+            assert!(s.passive_observation().context.is_none());
+            assert!(s.is_running());
+            assert!(!s.cleanup_pending());
+            assert_eq!(s.probe_target, before);
+        }
+        assert!(!s.host.log.iter().any(|l| l == "stop" || l == "refresh"));
+    }
+}
+
+#[test]
+fn current_exit_and_inspection_error_without_public_identity_invalidate_once_retain_owner() {
+    for process in [d::ProcessObservation::Exited, d::ProcessObservation::Unknown, d::ProcessObservation::NotStarted] {
+        let mut s = diagnostic_session(false);
+        s.host.child_observation = Some(process);
+        let context = s.observation_context.clone().unwrap();
+        let first = s.passive_observation();
+        assert!(first.invalidated);
+        assert!(first.context.unwrap().same(&context));
+        assert!(!s.is_running());
+        assert!(s.cleanup_pending() && s.running.is_some());
+        assert!(s.probe_target.is_none());
+        assert!(!s.passive_observation().invalidated);
+        assert_eq!(s.egress_probe(), (EgressCheck::NoSession, None));
+        assert!(s.host.fetched.is_empty());
+        assert_eq!(s.host.live_pins.get(), 2);
+        assert!(!s.host.log.iter().any(|l| l == "stop"));
+        s.disconnect().unwrap();
+        assert_eq!(s.host.live_pins.get(), 0);
+        assert_eq!(s.host.log.iter().filter(|l| *l == "stop").count(), 1);
+    }
+}
+
+#[test]
+fn failed_start_profile_only_or_routes_only_does_not_invent_dns_recovery() {
+    for dirty in [(false, false), (true, false), (true, true)] {
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        h.start_error = Some("fixture start failure".into());
+        h.retain_failed_start = true;
+        h.child_observation = Some(d::ProcessObservation::NotStarted);
+        h.dirty = dirty;
+        let mut s = ServiceSession::new(h);
+        s.set_observation_context(observation_context(true));
+        assert!(s.connect(&params(), Some(&user)).is_err());
+        // End-of-attempt advances context; retained owner can be freshly read.
+        let next = observation_context(true);
+        s.set_observation_context(next.clone());
+        let log = s.host.log.clone();
+        let o = s.passive_observation();
+        assert!(o.context.unwrap().same(&next));
+        assert!(!o.invalidated);
+        assert_eq!(o.tun, if dirty.0 { d::TunEvidence::RestorePending } else { d::TunEvidence::Unknown });
+        assert_eq!(o.dns, if dirty.1 { d::DnsEvidence::RestorePending } else { d::DnsEvidence::NotApplied });
+        assert_eq!(s.host.log, log);
+        assert!(s.running.is_some());
+    }
+}
+
+#[test]
+fn new_capture_context_does_not_relabel_old_recorded_ready() {
+    let mut s = diagnostic_session(true);
+    s.host.recorded = (true, true);
+    assert_eq!(s.passive_observation().tun, d::TunEvidence::RecordedReady);
+    s.set_observation_context(observation_context(true));
+    let o = s.passive_observation();
+    assert_eq!(o.tun, d::TunEvidence::Unknown);
+    assert_eq!(o.dns, d::DnsEvidence::Unknown);
+    assert!(s.is_running());
+}
+
+#[test]
+fn core_without_public_identity_invalidates_current_owner_and_never_probes_after_exit() {
+    use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+    use crate::protocol::{Request, RequestLine, Response, SessionState, PROTOCOL_VERSION};
+    for identity in [false, true] {
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        host.child_observation = Some(d::ProcessObservation::Exited);
+        let mut core = ServiceCore::new_with_instance(FakeGuard { installed: true, ..Default::default() }, ServiceSession::new(host), identity.then(|| d::InstanceId::from_bytes([3; 16])));
+        let mut conn = Connection::with_caller(Some(user));
+        let mut next = 0;
+        let mut call = |request| { next += 1; core.handle(&mut conn, RequestLine::new(next, request)).line };
+        call(Request::Hello { version: PROTOCOL_VERSION, client: "fixture".into() });
+        call(Request::Connect { params: params() });
+        let Response::Diagnosed { report } = call(Request::Diagnose).result.unwrap() else { panic!() };
+        assert_eq!(report.freshness, if identity { d::Freshness::Stale } else { d::Freshness::IdentityUnavailable });
+        assert_eq!(report.session, d::DiagnosticSession::CleanupPending);
+        assert_eq!(report.last_failure.unwrap().kind, d::FailureKind::Exited);
+        let Response::Status { status: before } = call(Request::Status).result.unwrap() else { panic!() };
+        assert_eq!(before.session, SessionState::Idle);
+        call(Request::Diagnose);
+        let Response::Status { status: after } = call(Request::Status).result.unwrap() else { panic!() };
+        assert_eq!(before.revision, after.revision);
+        let Response::Check { report } = call(Request::Check { egress: true }).result.unwrap() else { panic!() };
+        assert_eq!(report.egress, EgressCheck::NoSession);
+        assert!(core.session().host.fetched.is_empty());
+        assert!(core.session().running.is_some());
+        assert!(!core.session().host.log.iter().any(|s| s == "stop" || s == "refresh"));
+    }
+}
