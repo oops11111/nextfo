@@ -60,7 +60,38 @@
 - 这不是「必须整仓改 GPL」那种不兼容，但也不能算已确认兼容。本仓库默认构建不引入它；审查后也不再以可选 feature 引入 `clash-lib`。`cargo tree -p nextfo-dataplane` 只有 `nextfo-core`、`serde_yaml`、`thiserror`。sidecar 构建图仍包含 `sock2proc`。
 - 建议协调方二选一：(a) 请上游 Watfaq 为 `sock2proc` 补许可证（与 clash-rs 同为 Apache-2.0 即可）；(b) 分发前用补丁替换或移除该依赖。在此之前不要分发含 clash-rs 的二进制。
 
-### 2.4 禁止项核对
+### 2.4 TUN feature 增量审查（2026-11-28）
+
+为修复 sidecar 未编译 TUN 的问题，运行用构建改为显式开启
+`shadowsocks,aws-lc-rs,tun`，仍使用 `--no-default-features`，版本与提交不变。
+前述 475 包统计保留为旧的非 TUN 构建记录，不能作为当前运行用构建命令。
+
+在钉版源码上，分别运行以下命令，将 `{p}` 包标识去重后比较；仅审查 Windows
+normal/build 实际图，不以锁文件中的可选条目判断是否编译：
+
+```text
+cargo tree --locked -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs -e normal,build --prefix none --format "{p} | {l}"
+cargo tree --locked -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format "{p} | {l}"
+```
+
+旧图 475 包，TUN 图 506 包。新增的 31 个包及声明：
+
+| 许可证 | 新增包（版本） |
+|---|---|
+| Apache-2.0 | tun-rs 2.8.16 |
+| 0BSD | managed 0.8.0、smoltcp 0.14.0 |
+| ISC | libloading 0.9.0 |
+| MIT | netconfig-rs 0.1.6、winreg 0.56.0 |
+| (Apache-2.0 OR MIT) AND BSD-3-Clause | encoding_rs 0.8.35 |
+| MIT / Apache-2.0 多选 | async-channel 2.5.0、async-task 4.7.1、bitflags 1.3.2、blocking 1.6.2、concurrent-queue 2.5.0、etherparse 0.21.0、event-listener 5.4.1、event-listener-strategy 0.5.4、futures-lite 2.6.1、getifaddrs 0.6.2、hash32 0.3.1、heapless 0.9.3、parking 2.2.1、piper 0.2.5、watfaq-netstack 0.1.4、windows 0.61.3、windows-collections 0.2.0、windows-core 0.61.2、windows-future 0.2.1、windows-link 0.1.3、windows-numerics 0.2.0、windows-result 0.3.4、windows-strings 0.4.2、windows-threading 0.1.0 |
+
+核对了本地 tun-rs 的 Cargo.toml / LICENSE 与 watfaq-netstack 的 Cargo.toml。
+新增图未发现 GPL / LGPL / AGPL / MPL 或无许可证声明的新增包，允许本次
+feature 增量；仍无 wind-tuic / wind-quic / shadowquic。分发须附带相应声明。
+本审查不豁免 §2.3 的 sock2proc 既有授权缺口，也不审定外置 wintun.dll 的分发授权；
+tun-rs 在运行时动态加载该 DLL，本次不拷贝或分发 DLL。
+
+### 2.5 禁止项核对
 
 - 实际构建图与 `Cargo.lock` 中都 **没有** Go、mihomo、sing-box、golang 相关包。
 - 没有 `windows-wfp`、leaf、shoes、tun2proxy。
@@ -74,13 +105,17 @@
 ```text
 git clone --depth 1 --branch v0.10.12 https://github.com/ibigbug/clash-rs <仓库外目录>
 cd <仓库外目录>
-cargo build -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs
+cargo build -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun
 ```
 
 - clash-rs 的 `rust-toolchain.toml` 钉 `1.99.1`，rustup 自动安装后构建。
 - 不需要 NASM / CMake：`aws-lc-sys 0.47` 在 `x86_64-pc-windows-msvc` 上用自带的预生成产物完成构建。
 - 用时约 7 分钟（`detailed-release`：thin LTO、opt-level 1）；产物 `clash-rs.exe` 约 27 MiB。`clash-rs -V` 输出 `clash-rs 0.10.12`。
 - 二进制不提交进 git，CI 也不下载它。
+- 2026-11-28 的 TUN 构建已成功（3 分 59 秒）；产物留在源码的
+  `target/detailed-release/clash-rs.exe`，29,613,056 字节。对应
+  `bin-clash-rs.json` 的 features 为 `["aws-lc-rs", "shadowsocks", "tun"]`。
+  未运行隧道、未拷入安装目录。上游链接器提示忽略 `/threads:0`，构建退出码 0。
 - 离线校验：`crates/nextfo-dataplane/tests/sidecar_profile_check.rs`（`#[ignore]`）用 fixtures 生成三份配置（单跳 VLESS Reality、单跳 SS、两跳 SS 前置 + Reality 落地），逐份执行 `clash-rs -d <临时目录> -t -c <文件>`（只解析配置，不开端口）。本机结果：**3/3 通过**。运行方式：
 
 ```text

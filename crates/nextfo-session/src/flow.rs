@@ -49,6 +49,10 @@ pub trait TunSteps {
     fn start_tun(&mut self) -> Result<u64, String>;
     /// Points the physical NIC DNS at the hijack target.
     fn finish_setup(&mut self) -> Result<(), String>;
+    /// Checks child liveness; mocks without a child are healthy by default.
+    fn check_dataplane(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Stops clash-rs and restores routes / DNS. Idempotent.
     fn restore(&mut self) -> Result<(), String>;
 }
@@ -325,6 +329,8 @@ pub fn stop(
 
 /// What a blocking waiter can do with the running session.
 pub trait LiveLan {
+    /// Checks the dataplane process; errors end the session with protection kept.
+    fn check_dataplane(&mut self) -> Result<(), String>;
     /// Records a network-change / resume event.
     fn network_event(&mut self, now_ms: u64);
     /// Next time [`poll`](Self::poll) can act.
@@ -334,12 +340,21 @@ pub trait LiveLan {
 }
 
 struct Live<'a> {
+    steps: &'a mut dyn TunSteps,
+    dataplane_failed: &'a mut bool,
     session: &'a mut ActiveSession,
     guard: &'a mut dyn GuardOps,
     detector: &'a mut dyn LanDetector,
 }
 
 impl LiveLan for Live<'_> {
+    fn check_dataplane(&mut self) -> Result<(), String> {
+        let result = self.steps.check_dataplane();
+        if result.is_err() {
+            *self.dataplane_failed = true;
+        }
+        result
+    }
     fn network_event(&mut self, now_ms: u64) {
         self.session.network_event(now_ms);
     }
@@ -377,12 +392,31 @@ pub fn run_guarded(
         Ok(s) => s,
         Err(out) => return out,
     };
-    let waited = wait(&mut Live {
+    let mut dataplane_failed = false;
+    let mut waited = wait(&mut Live {
+        steps,
+        dataplane_failed: &mut dataplane_failed,
         session: &mut session,
         guard,
         detector,
     });
-    stop(session, guard, steps, unlock_on_exit, waited, say, warn)
+    // Ctrl+C may arrive between a liveness poll and the receive completing.
+    // Recheck before treating that stop as permission to unlock.
+    if waited.is_ok() {
+        if let Err(why) = steps.check_dataplane() {
+            dataplane_failed = true;
+            waited = Err(why);
+        }
+    }
+    stop(
+        session,
+        guard,
+        steps,
+        unlock_on_exit && !dataplane_failed,
+        waited,
+        say,
+        warn,
+    )
 }
 
 #[cfg(test)]
@@ -530,6 +564,9 @@ mod tests {
     }
 
     impl TunSteps for FakeSteps {
+        fn check_dataplane(&mut self) -> Result<(), String> {
+            self.step("check_dataplane")
+        }
         fn start_tun(&mut self) -> Result<u64, String> {
             self.step("start_tun")?;
             self.tun_up = true;
@@ -601,7 +638,13 @@ mod tests {
         assert_eq!(g.applied, vec![TunPermit::Pending, TunPermit::Luid(TUN)]);
         assert_eq!(
             s.log(),
-            vec!["start_tun", "finish_setup", "wait", "restore"]
+            vec![
+                "start_tun",
+                "finish_setup",
+                "wait",
+                "check_dataplane",
+                "restore"
+            ]
         );
         assert_eq!(g.cleanups, 0, "default exit keeps the block");
         assert!(g.installed);
@@ -884,6 +927,37 @@ mod tests {
         assert_eq!(g.applied.len(), 2, "no third apply after a failed detect");
         // The normal exit with unlock-on-exit still behaves as before.
         assert_eq!(out, Outcome::StoppedUnlocked);
+    }
+
+    #[test]
+    fn dataplane_exit_restores_state_and_keeps_block_even_with_unlock_on_exit() {
+        let mut guard = FakeGuard::default();
+        let mut steps = FakeSteps {
+            fail: Some("check_dataplane"),
+            ..Default::default()
+        };
+        let mut wait = |live: &mut dyn LiveLan| live.check_dataplane();
+        let (out, _) = run_with(&mut guard, &mut steps, &mut NoDetector, &mut wait, true);
+        assert_eq!(out, Outcome::FailedBlockKept { step: "wait" });
+        assert_eq!(guard.cleanups, 0);
+        assert!(guard.installed);
+        assert!(!steps.tun_up);
+        assert_eq!(steps.log().last(), Some(&"restore"));
+    }
+
+    #[test]
+    fn dataplane_exit_at_user_stop_still_keeps_block() {
+        let mut guard = FakeGuard::default();
+        let mut steps = FakeSteps {
+            fail: Some("check_dataplane"),
+            ..Default::default()
+        };
+        let mut wait = |_live: &mut dyn LiveLan| Ok(());
+        let (out, _) = run_with(&mut guard, &mut steps, &mut NoDetector, &mut wait, true);
+        assert_eq!(out, Outcome::FailedBlockKept { step: "wait" });
+        assert_eq!(guard.cleanups, 0);
+        assert!(guard.installed);
+        assert!(!steps.tun_up);
     }
 
     // ---------- non-blocking use (the service) ----------

@@ -104,6 +104,15 @@ pub enum ConfigGenError {
 /// landing that is not enabled for connect, or an unsupported front node.
 /// Nothing is silently downgraded to a direct connection or a single hop.
 pub fn render_clash_rs_config(chain: &ChainConfig) -> Result<String, ConfigGenError> {
+    render_with_tun_runtime(chain, None)
+}
+
+/// Renders with the preflight-selected outbound interface and DNS listener.
+/// The DNS hijack uses clash-rs's in-process resolver, independently of this listener.
+pub fn render_with_tun_runtime(
+    chain: &ChainConfig,
+    runtime: Option<(&str, u16)>,
+) -> Result<String, ConfigGenError> {
     let port = socks_port(&chain.inbound)?;
     if !chain.landing.enabled_for_connect() {
         return Err(ConfigGenError::LandingNotConnectReady);
@@ -130,7 +139,11 @@ pub fn render_clash_rs_config(chain: &ChainConfig) -> Result<String, ConfigGenEr
     let tun_mode = matches!(chain.inbound, Inbound::Tun { .. });
     if tun_mode {
         insert(&mut root, "tun", Value::Mapping(tun_inbound()));
-        insert(&mut root, "dns", Value::Mapping(tun_dns()));
+        let dns_port = runtime.map_or(17891, |(_, port)| port);
+        if let Some((interface, _)) = runtime {
+            insert(&mut root, "interface", s(interface));
+        }
+        insert(&mut root, "dns", Value::Mapping(tun_dns(dns_port)));
         insert(&mut root, "rules", Value::Sequence(tun_rules()));
     } else {
         insert(
@@ -158,11 +171,11 @@ fn tun_inbound() -> Mapping {
     tun
 }
 
-fn tun_dns() -> Mapping {
+fn tun_dns(port: u16) -> Mapping {
     let mut dns = Mapping::new();
     insert(&mut dns, "enable", Value::Bool(true));
     insert(&mut dns, "ipv6", Value::Bool(false));
-    insert(&mut dns, "listen", s("127.0.0.1:53"));
+    insert(&mut dns, "listen", s(&format!("127.0.0.1:{port}")));
     insert(&mut dns, "enhanced-mode", s("redir-host"));
     insert(&mut dns, "respect-rules", Value::Bool(true));
     insert(
@@ -645,8 +658,13 @@ mod tests {
     fn tun_profile_emits_supported_windows_fields_and_udp_policy() {
         let mut c = chain(exit_fixture("vless-reality-vision.yaml"), None);
         c.inbound = Inbound::tun_default();
-        let text = render_clash_rs_config(&c).unwrap();
+        let text = render_with_tun_runtime(&c, Some(("以太网", 49152))).unwrap();
         let doc = parse(&text);
+        assert_eq!(get(&doc, "interface").as_str(), Some("以太网"));
+        assert_eq!(
+            get(get(&doc, "dns"), "listen").as_str(),
+            Some("127.0.0.1:49152")
+        );
         assert_eq!(get(&doc, "socks-port").as_u64(), Some(17890));
         assert_eq!(get(&doc, "bind-address").as_str(), Some("127.0.0.1"));
         assert_eq!(get(&doc, "ipv6").as_bool(), Some(false));
