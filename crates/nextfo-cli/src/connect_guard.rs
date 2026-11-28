@@ -303,6 +303,9 @@ pub(crate) enum Outcome {
     RestoreFailedBlockKept,
     /// Normal exit, restore ok, --unlock-on-exit cleanup failed.
     UnlockFailed,
+    /// The wait step failed, but `--unlock-on-exit` cleanup then succeeded.
+    /// Exit 1 (the wait failed); the Nextfo block is gone.
+    WaitFailedUnlocked,
 }
 
 impl Outcome {
@@ -401,13 +404,18 @@ pub(crate) fn run_guarded(
     }
     say("stopped; TUN, routes, and DNS restored; temporary clash-rs profile deleted.".into());
 
-    let outcome = if unlock_on_exit {
+    if unlock_on_exit {
         match guard.cleanup() {
             Ok(report) => {
                 say(format!(
                     "--unlock-on-exit: {report}. Protection is OFF: public traffic is no longer blocked."
                 ));
-                Outcome::StoppedUnlocked
+                if waited.is_err() {
+                    say("the wait step failed, but the Nextfo WFP block was unlocked.".into());
+                    Outcome::WaitFailedUnlocked
+                } else {
+                    Outcome::StoppedUnlocked
+                }
             }
             Err(e) => {
                 warn(format!(
@@ -420,12 +428,12 @@ pub(crate) fn run_guarded(
         say(format!(
             "the Nextfo WFP block is KEPT (fail-closed): public traffic stays blocked. Remove it with: {UNLOCK_COMMAND}"
         ));
-        Outcome::StoppedBlockKept
-    };
-    if waited.is_err() && outcome.exit_code() == 0 {
-        return Outcome::FailedBlockKept { step: "wait" };
+        if waited.is_err() {
+            Outcome::FailedBlockKept { step: "wait" }
+        } else {
+            Outcome::StoppedBlockKept
+        }
     }
-    outcome
 }
 
 #[cfg(test)]
@@ -879,15 +887,60 @@ mod tests {
     }
 
     #[test]
-    fn wait_error_still_restores_but_exits_non_zero() {
+    fn wait_error_without_unlock_keeps_block() {
         let mut g = FakeGuard::default();
         let mut s = FakeSteps {
             fail: Some("wait"),
             ..Default::default()
         };
-        let (out, _) = run(&mut g, &mut s, false);
+        let (out, lines) = run(&mut g, &mut s, false);
+        assert_eq!(out, Outcome::FailedBlockKept { step: "wait" });
         assert_eq!(out.exit_code(), 1);
         assert_eq!(s.log, vec!["start_tun", "finish_setup", "wait", "restore"]);
         assert!(g.installed);
+        let text = lines.join("\n");
+        assert!(text.contains("KEPT"), "{text}");
+        assert!(text.contains(UNLOCK_COMMAND), "{text}");
+    }
+
+    #[test]
+    fn wait_error_with_unlock_success_reports_unlocked() {
+        let mut g = FakeGuard::default();
+        let mut s = FakeSteps {
+            fail: Some("wait"),
+            ..Default::default()
+        };
+        let (out, lines) = run(&mut g, &mut s, true);
+        assert_eq!(out, Outcome::WaitFailedUnlocked);
+        assert_eq!(out.exit_code(), 1);
+        assert_eq!(g.cleanups, 1);
+        assert!(!g.installed, "cleanup succeeded; the block must be gone");
+        let text = lines.join("\n");
+        assert!(text.contains("Protection is OFF"), "{text}");
+        assert!(text.contains("block was unlocked"), "{text}");
+        assert!(!text.contains("block is KEPT"), "{text}");
+        assert!(!text.contains("stays blocked"), "{text}");
+    }
+
+    #[test]
+    fn wait_error_with_unlock_failure_keeps_block() {
+        let mut g = FakeGuard {
+            fail_cleanup: true,
+            ..Default::default()
+        };
+        let mut s = FakeSteps {
+            fail: Some("wait"),
+            ..Default::default()
+        };
+        let (out, lines) = run(&mut g, &mut s, true);
+        // Cleanup also failed, so UnlockFailed (the block may still be
+        // installed) rather than WaitFailedUnlocked or a success code.
+        assert_eq!(out, Outcome::UnlockFailed);
+        assert_eq!(out.exit_code(), 1);
+        assert!(g.installed);
+        let text = lines.join("\n");
+        assert!(text.contains("cleanup failed"), "{text}");
+        assert!(text.contains(UNLOCK_COMMAND), "{text}");
+        assert!(!text.contains("Protection is OFF"), "{text}");
     }
 }

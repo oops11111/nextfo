@@ -186,10 +186,16 @@ any TUN / route / DNS / WFP action, on every platform. `--i-understand` or
 
 1. Administrator / foreign-TUN preflight (M3) and physical NIC snapshot.
 2. The first hop's host is resolved **once** with the system resolver (a
-   literal is used as-is). Any resolution failure: nothing starts, exit 1.
-   Note: a block kept from an earlier session also blocks system DNS, so a
-   domain first hop cannot resolve until it is unlocked (the error says
-   so); literal IPs are not affected.
+   literal is used as-is and is not cached). A successful domain resolve is
+   written to `%USERPROFILE%\.nextfo\first-hop-cache.txt`, keyed by
+   hostname (a different landing or front cannot reuse the wrong IP). The
+   file lives only on the machine, never in the repository, and the
+   addresses are never printed. If resolution fails **and** a previously
+   kept Nextfo block is present **and** a cache entry exists for this
+   hostname, that cached address is used and the CLI says so, with the
+   address redacted as `<FIRST-HOP>`. If there is no cache, or no kept
+   block, the existing error is kept: nothing starts, exit 1. Literal IPs
+   are not affected.
 3. LAN auto-detect: the physical NIC's subnets (behind a `LanSource` trait)
    are filtered with the PR-b `--lan` checks (private / CGNAT / link-local
    IPv4, ULA / link-local IPv6, at least /16 or /48). Public or too-broad
@@ -225,8 +231,10 @@ the profile is unchanged.
 | Routes / clash-rs start / LUID lookup | routes / DNS restored, clash-rs stopped; **phase-1 block kept**; unlock command printed. |
 | Phase 2 | `KeptPrevious`: phase-1 block (no TUN permit) stays; routes / DNS restored; unlock command printed. |
 | DNS hijack target | routes / DNS restored; block kept. |
+| Wait (Ctrl+C handler) fails, no `--unlock-on-exit` | routes / DNS restored; **block kept**; exit 1. |
+| Wait fails, `--unlock-on-exit` cleanup succeeds | routes / DNS restored, block unlocked, message says protection is OFF; exit 1 (`WaitFailedUnlocked`). |
 | Restore after Ctrl+C fails | block kept, even with `--unlock-on-exit`. |
-| `--unlock-on-exit` cleanup fails | exit 1, error names `guard unlock`. |
+| `--unlock-on-exit` cleanup fails (including after a wait error) | exit 1, error names `guard unlock`; the block may still be installed. |
 
 No failure path removes the Nextfo filters once phase 1 succeeded;
 `--unlock-on-exit` only applies to a fully successful normal exit.
@@ -271,7 +279,11 @@ No failure path removes the Nextfo filters once phase 1 succeeded;
   never real WFP): flag and confirmation gate, LAN auto-detect filtering,
   single-hop and two-hop policy assembly (two-hop permits only the front),
   host pinning with TLS name kept, the two-phase order, every failure path
-  above, and exit with and without `--unlock-on-exit`. CLI help tests cover
+  above, exit with and without `--unlock-on-exit`, and wait-error outcomes
+  (unlocked vs block kept). First-hop cache tests (fake I/O and a temp
+  directory, never the real home dir or WFP): write on a successful
+  resolve, keyed by hostname, fallback only when a kept block is present,
+  redacted `<FIRST-HOP>` notice, and the no-cache error path. CLI help tests cover
   the gate (exit 2 before the landing file is read) and the new flags. No
   test passes `--guard --i-understand` to `connect` on Windows (elevated
   runners).

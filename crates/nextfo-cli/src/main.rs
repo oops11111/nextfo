@@ -15,6 +15,7 @@
 //! service.
 
 mod connect_guard;
+mod first_hop_cache;
 mod guard_cmd;
 
 #[cfg(windows)]
@@ -328,6 +329,10 @@ fn run_connect_windows_guarded(
         first_hop_input, pin_front, pin_landing, run_guarded, select_lan, RealGuard, StaticLan,
         TunSteps,
     };
+    use first_hop_cache::{
+        resolution_failed_hint, resolve_with_cache, EmptyCache, FileHopCache, HopCache,
+        RealBlockPresence,
+    };
     use nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME;
     use nextfo_dataplane::tun_windows::{
         begin_tun_session, preflight_default_route, resolve_before_tun, tun_adapter_luid,
@@ -342,22 +347,46 @@ fn run_connect_windows_guarded(
         }
     };
 
-    // Resolve once, before the guard is applied; any failure: do not start.
-    let resolve_hint = |e: String| {
-        eprintln!("nextfo-cli: {e}");
-        eprintln!(
-            "nextfo-cli: first-hop resolution failed; nothing was started. If a previous Nextfo block is still installed it also blocks system DNS: check `nextfo-cli guard status`, or use a literal IP."
-        );
-        ExitCode::from(1)
+    // Resolve once, before the guard is applied; any failure: do not start,
+    // unless a kept Nextfo block is present and a per-host cache hit exists.
+    let mut cache: Box<dyn HopCache> = match FileHopCache::from_default_path() {
+        Some(c) => Box::new(c),
+        None => Box::new(EmptyCache),
     };
-    let landing_resolved = match resolve_host_quietly(&file.landing.server, resolve_before_tun) {
-        Ok(v) => v,
-        Err(e) => return resolve_hint(e),
+    let block = RealBlockPresence;
+    let mut resolve = |host: &str| -> Result<Vec<std::net::IpAddr>, String> {
+        resolve_host_quietly(host, resolve_before_tun)
+    };
+    let landing_resolved = match resolve_with_cache(
+        &file.landing.server,
+        &mut resolve,
+        cache.as_mut(),
+        &block,
+        &mut |line| println!("{line}"),
+        &mut |line| eprintln!("nextfo-cli: {line}"),
+    ) {
+        Ok(hop) => hop.addrs,
+        Err(e) => {
+            eprintln!("nextfo-cli: {e}");
+            eprintln!("nextfo-cli: {}", resolution_failed_hint());
+            return ExitCode::from(1);
+        }
     };
     let front_resolved = match &front {
-        Some(node) => match resolve_host_quietly(&node.server, resolve_before_tun) {
-            Ok(v) => v,
-            Err(e) => return resolve_hint(e),
+        Some(node) => match resolve_with_cache(
+            &node.server,
+            &mut resolve,
+            cache.as_mut(),
+            &block,
+            &mut |line| println!("{line}"),
+            &mut |line| eprintln!("nextfo-cli: {line}"),
+        ) {
+            Ok(hop) => hop.addrs,
+            Err(e) => {
+                eprintln!("nextfo-cli: {e}");
+                eprintln!("nextfo-cli: {}", resolution_failed_hint());
+                return ExitCode::from(1);
+            }
         },
         None => Vec::new(),
     };
