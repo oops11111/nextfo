@@ -245,6 +245,69 @@ fn partial_restore_keeps_only_failed_steps_and_retries_them() {
 }
 
 #[test]
+fn fixed_fault_dns_unknown_then_two_failed_recoveries_preserve_only_owned_steps() {
+    let runner = Arc::new(FixtureRunner::default());
+    let mut owner = guard(runner.clone());
+    add(&mut owner, route(9, 12)).unwrap();
+    runner.0.lock().unwrap().fail_dns_after_write = true;
+    assert!(
+        owner.apply_physical_dns_hijack_target().is_err(),
+        "events=RouteCreated,DnsUnknown expected=WriteUnconfirmed actual=Mismatch"
+    );
+    for _ in 0..2 {
+        runner.0.lock().unwrap().fail_dns_restore = true;
+        assert!(
+            owner.restore().is_err(),
+            "events=DnsUnknown,RestoreFail,RestoreFail expected=RecoveryPending actual=Mismatch"
+        );
+        assert!(
+            owner.pending_steps() == (false, true) && owner.has_cleanup_resources(),
+            "events=RestoreFail expected=OnlyDnsRetained actual=Mismatch"
+        );
+        assert!(
+            runner.0.lock().unwrap().rows.is_empty(),
+            "event=RestoreFail expected=CreatedRouteRemoved actual=Mismatch"
+        );
+    }
+    let removes_before = runner
+        .0
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|s| s.contains("Remove-NetRoute"))
+        .count();
+    assert!(
+        removes_before == 1,
+        "events=RestoreFail,RestoreFail expected=SuccessfulRouteStepRunOnce actual=RepeatedRemoval"
+    );
+    assert!(
+        owner.restore().is_ok(),
+        "event=RestoreSuccess expected=Clean actual=Mismatch"
+    );
+    assert!(
+        !owner.has_cleanup_resources() && !runner.0.lock().unwrap().dns_modified,
+        "event=RestoreSuccess expected=NoRetainedSteps actual=Mismatch"
+    );
+    let calls = runner.0.lock().unwrap().calls.len();
+    assert!(
+        owner.restore().is_ok(),
+        "event=RestoreAgain expected=Idempotent actual=Mismatch"
+    );
+    let table = runner.0.lock().unwrap();
+    assert!(
+        table.calls.len() == calls
+            && table
+                .calls
+                .iter()
+                .filter(|s| s.contains("Remove-NetRoute"))
+                .count()
+                == removes_before,
+        "event=RestoreAgain expected=NoRepeatedSuccessfulStep actual=Mismatch"
+    );
+}
+
+#[test]
 fn preexisting_same_prefix_other_interface_and_split_defaults_are_preserved() {
     let runner = Arc::new(FixtureRunner::default());
     let original = vec![
