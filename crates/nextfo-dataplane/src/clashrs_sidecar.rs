@@ -27,6 +27,7 @@ pub struct ClashRsSidecar {
     child: Option<Child>,
     workdir: Option<PathBuf>,
     status: DataplaneStatus,
+    protected_base: Option<PathBuf>,
 }
 
 impl ClashRsSidecar {
@@ -41,6 +42,7 @@ impl ClashRsSidecar {
             child: None,
             workdir: None,
             status: DataplaneStatus::Stopped,
+            protected_base: None,
         }
     }
 
@@ -53,6 +55,17 @@ impl ClashRsSidecar {
     /// copied next to the session `clash-rs` executable for a TUN start.
     pub fn set_wintun_dll(&mut self, path: impl Into<PathBuf>) {
         self.wintun_dll = Some(path.into());
+    }
+
+    /// Creates session directories under `base` instead of
+    /// `%TEMP%\nextfo-smoke`. `base` must already exist with a protected,
+    /// inheritable DACL (the service uses `%ProgramData%\Nextfo\run`,
+    /// SYSTEM / Administrators only), so the per-user `icacls` tightening is
+    /// skipped and everything below inherits the base DACL. Used by the
+    /// service, whose `%TEMP%` may be user-writable and whose `USERNAME`
+    /// is not a usable trustee (M5 PR-d2).
+    pub fn set_protected_base(&mut self, base: impl Into<PathBuf>) {
+        self.protected_base = Some(base.into());
     }
 }
 
@@ -94,16 +107,22 @@ impl Dataplane for ClashRsSidecar {
             )));
         }
 
-        let workdir = fresh_smoke_dir()?;
+        let protected = self.protected_base.is_some();
+        let workdir = fresh_smoke_dir(self.protected_base.as_deref())?;
         let config_path = workdir.join(CONFIG_FILE);
-        if let Err(e) = write_secret_file(&config_path, yaml.as_bytes()) {
+        if let Err(e) = write_secret_file(&config_path, yaml.as_bytes(), protected) {
             let _ = fs::remove_dir_all(&workdir);
             return Err(e);
         }
 
         let log_path = workdir.join("clash-rs.log");
         let exe = if tun_mode {
-            match arrange_tun_binaries(&self.bin, self.wintun_dll.as_deref().unwrap(), &workdir) {
+            match arrange_tun_binaries(
+                &self.bin,
+                self.wintun_dll.as_deref().unwrap(),
+                &workdir,
+                protected,
+            ) {
                 Ok(exe) => exe,
                 Err(e) => {
                     let _ = fs::remove_dir_all(&workdir);
@@ -209,7 +228,7 @@ pub fn write_clash_rs_profile(chain: &ChainConfig, dir: &Path) -> Result<PathBuf
     let yaml =
         render_clash_rs_config(chain).map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
     let path = dir.join(CONFIG_FILE);
-    write_secret_file(&path, yaml.as_bytes())?;
+    write_secret_file(&path, yaml.as_bytes(), false)?;
     Ok(path)
 }
 
@@ -227,6 +246,7 @@ fn arrange_tun_binaries(
     clash_bin: &Path,
     wintun_dll: &Path,
     workdir: &Path,
+    protected: bool,
 ) -> Result<PathBuf, DataplaneError> {
     let exe_name = if cfg!(windows) {
         "clash-rs.exe"
@@ -245,21 +265,28 @@ fn arrange_tun_binaries(
             "failed to copy wintun.dll into the session directory: {e}"
         ))
     })?;
-    tighten_acl(&dest_dll)?;
+    if !protected {
+        tighten_acl(&dest_dll)?;
+    }
     Ok(dest_exe)
 }
 
-fn fresh_smoke_dir() -> Result<PathBuf, DataplaneError> {
+fn fresh_smoke_dir(protected_base: Option<&Path>) -> Result<PathBuf, DataplaneError> {
+    if let Some(base) = protected_base {
+        // The base exists with a protected inheritable DACL; never create
+        // or re-ACL it here.
+        let dir = base.join(session_dir_name());
+        fs::create_dir(&dir).map_err(|e| {
+            DataplaneError::StartFailed(format!("failed to create session directory: {e}"))
+        })?;
+        return Ok(dir);
+    }
     let base = std::env::temp_dir().join("nextfo-smoke");
     fs::create_dir_all(&base).map_err(|e| {
         DataplaneError::StartFailed(format!("failed to create temp directory: {e}"))
     })?;
     tighten_acl(&base)?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = base.join(format!("{}-{nonce}", std::process::id()));
+    let dir = base.join(session_dir_name());
     fs::create_dir(&dir).map_err(|e| {
         DataplaneError::StartFailed(format!("failed to create temp directory: {e}"))
     })?;
@@ -270,11 +297,21 @@ fn fresh_smoke_dir() -> Result<PathBuf, DataplaneError> {
     Ok(dir)
 }
 
-fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), DataplaneError> {
+fn session_dir_name() -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nonce}", std::process::id())
+}
+
+fn write_secret_file(path: &Path, bytes: &[u8], protected: bool) -> Result<(), DataplaneError> {
     fs::write(path, bytes).map_err(|e| {
         DataplaneError::StartFailed(format!("failed to write temporary profile: {e}"))
     })?;
-    tighten_acl(path)?;
+    if !protected {
+        tighten_acl(path)?;
+    }
     Ok(())
 }
 
@@ -355,6 +392,29 @@ fn terminate(mut child: Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_base_session_dir_is_created_below_base_without_acl_changes() {
+        let base =
+            std::env::temp_dir().join(format!("nextfo-protected-base-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let dir = fresh_smoke_dir(Some(&base)).unwrap();
+        assert_eq!(dir.parent(), Some(base.as_path()));
+        assert!(dir.is_dir());
+        // A missing base is an error, never created here.
+        let missing = base.join("missing");
+        assert!(fresh_smoke_dir(Some(&missing)).is_err());
+        assert!(!missing.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn set_protected_base_is_recorded() {
+        let mut s = ClashRsSidecar::new("clash-rs.exe");
+        assert!(s.protected_base.is_none());
+        s.set_protected_base(std::env::temp_dir());
+        assert!(s.protected_base.is_some());
+    }
     use std::net::TcpListener;
 
     use nextfo_core::{LandingConfig, LandingParams, LandingSupport, Secret, SsMethod};

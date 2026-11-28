@@ -81,6 +81,36 @@ cargo test -p nextfo-cli --test leak_live -- --ignored --test-threads=1
 - [ ] `nextfo-cli guard unlock --i-understand` (elevated): block removed,
       baseline behaviour back.
 
+## 5. Service-managed session (M5 PR-d2)
+
+Prerequisite, done by the operator from an elevated prompt (never by an
+agent or a test): copy `clash-rs.exe` and the official `wintun.dll` to
+`C:\Program Files\Nextfo\`, and install / start the service
+(`nextfo-cli service install --i-understand`). A development clash-rs under
+a user profile is refused by the service by design.
+
+```text
+nextfo-cli connect --exit-file <exit.yaml> --tun --guard --i-understand --via-service
+nextfo-cli guard status --via-service
+nextfo-cli service disconnect
+```
+
+- [ ] `connect --via-service` from a standard (non-admin) console with an
+      exit file owned by that user: connected; steps 2 and 3 pass.
+- [ ] Same with an exit file owned by another user: refused, nothing changed,
+      no path or node info in the reply.
+- [ ] `--clash-bin` pointing under the user profile: refused before anything
+      changes.
+- [ ] Network change while connected: the LAN is re-applied (`status` stays
+      connected; the step 2 checks still pass).
+- [ ] `service disconnect`: routes / DNS restored, block **kept**.
+- [ ] Session with `--unlock-on-exit` from a non-elevated console: refused
+      (`forbidden_not_elevated_admin`).
+- [ ] `sc stop NextfoGuard` during a session: routes / DNS restored, block
+      **kept** even for an `--unlock-on-exit` session.
+- [ ] `%ProgramData%\Nextfo\run` is SYSTEM / Administrators only, and no
+      session directory remains after disconnect.
+
 ## Report template
 
 ```text

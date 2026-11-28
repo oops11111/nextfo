@@ -58,6 +58,16 @@ pub struct ConnectParams {
     /// a service stop or crash.
     #[serde(default)]
     pub unlock_on_exit: bool,
+    /// clash-rs binary for the service to run (M5 PR-d2). Accepted only from
+    /// admin-controlled locations (`fs_trust::check_clash_bin`); default
+    /// `%ProgramFiles%\Nextfo\clash-rs.exe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clash_bin: Option<String>,
+    /// wintun.dll for the service (same location rule as `clash_bin`, plus
+    /// the official SHA-256); default `wintun.dll` next to the clash-rs
+    /// binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wintun_dll: Option<String>,
 }
 
 /// Client requests.
@@ -528,6 +538,8 @@ mod tests {
                     front_id: Some("0123456789abcdef0123456789abcdef".into()),
                     front_name: None,
                     unlock_on_exit: true,
+                    clash_bin: None,
+                    wintun_dll: None,
                 },
             },
             Request::Disconnect,

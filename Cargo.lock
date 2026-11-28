@@ -459,8 +459,12 @@ name = "nextfo-service"
 version = "0.1.0"
 dependencies = [
  "nextfo-core",
+ "nextfo-dataplane",
+ "nextfo-exitfile",
  "nextfo-guard",
  "nextfo-netwatch",
+ "nextfo-session",
+ "nextfo-sub",
  "serde",
  "serde_json",
  "windows-service",
@@ -475,6 +479,7 @@ dependencies = [
  "nextfo-dataplane",
  "nextfo-guard",
  "nextfo-netwatch",
+ "nextfo-sub",
 ]
 
 [[package]]

@@ -419,6 +419,58 @@ pub fn check_admin_file(facts: &ObjectFacts) -> Result<(), BinRefusal> {
     Ok(())
 }
 
+/// `FILE_SHARE_READ`.
+pub const FILE_SHARE_READ: u32 = 0x1;
+/// `FILE_SHARE_WRITE`.
+pub const FILE_SHARE_WRITE: u32 = 0x2;
+/// `FILE_SHARE_DELETE`.
+pub const FILE_SHARE_DELETE: u32 = 0x4;
+
+/// Share mode of the handle that pins a verified binary: read only. While
+/// it is open nobody (admin included) can open the file for writing,
+/// deleting or renaming, so the bytes the service copies / executes are the
+/// bytes it verified. Process creation and `LoadLibrary` only need read /
+/// execute sharing, so they still work.
+pub const PIN_SHARE_MODE: u32 = FILE_SHARE_READ;
+
+/// Operations behind [`pin_trusted_binary`] (real: `windows::fs_trust`).
+pub trait PinOps {
+    /// The open, read-share-only handle.
+    type Pin;
+    /// Opens `path` without following links, sharing [`PIN_SHARE_MODE`].
+    fn open_pinned(&mut self, path: &str) -> Result<Self::Pin, BinRefusal>;
+    /// Facts of the pinned object, read through its handle.
+    fn pinned_facts(&mut self, pin: &Self::Pin) -> Result<ObjectFacts, BinRefusal>;
+    /// Facts of a directory component, read without following links.
+    fn dir_facts(&mut self, dir: &str) -> Result<ObjectFacts, BinRefusal>;
+}
+
+/// clash-bin TOCTOU fix (PR #16 review): **pin first, then verify**. The
+/// binary is opened with [`PIN_SHARE_MODE`] before any fact is read, the
+/// binary's own facts come from that handle (not from the path again), the
+/// directories must pass [`check_clash_bin`] (admin-only, so nobody else can
+/// rename them), and the pin is returned to be held until the session has
+/// copied / started the binary. On any refusal the pin is dropped.
+pub fn pin_trusted_binary<O: PinOps>(
+    ops: &mut O,
+    path: &str,
+    roots: &TrustRoots,
+) -> Result<O::Pin, BinRefusal> {
+    check_path_text(path).map_err(BinRefusal::Path)?;
+    if !location_trusted(path, roots) {
+        return Err(BinRefusal::NotInTrustedLocation);
+    }
+    let pin = ops.open_pinned(path)?;
+    let prefixes = component_prefixes(path);
+    let mut facts = Vec::with_capacity(prefixes.len());
+    for dir in &prefixes[..prefixes.len() - 1] {
+        facts.push(ops.dir_facts(dir)?);
+    }
+    facts.push(ops.pinned_facts(&pin)?);
+    check_clash_bin(path, &facts, roots)?;
+    Ok(pin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +874,115 @@ mod tests {
         let mut link = ok;
         link.is_reparse_point = true;
         assert_eq!(check_admin_file(&link), Err(BinRefusal::ReparsePoint));
+    }
+
+    // ---------- pin-then-verify (TOCTOU) ----------
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct FakePin {
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Drop for FakePin {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push("unpin".into());
+        }
+    }
+
+    struct FakePinOps {
+        log: Rc<RefCell<Vec<String>>>,
+        dirs: Vec<ObjectFacts>,
+        file: ObjectFacts,
+        /// What a path lookup of the file would say (an attacker's swap).
+        swapped_file_by_path: ObjectFacts,
+    }
+
+    impl PinOps for FakePinOps {
+        type Pin = FakePin;
+        fn open_pinned(&mut self, path: &str) -> Result<FakePin, BinRefusal> {
+            self.log.borrow_mut().push(format!("pin {path}"));
+            Ok(FakePin {
+                log: Rc::clone(&self.log),
+            })
+        }
+        fn pinned_facts(&mut self, _pin: &FakePin) -> Result<ObjectFacts, BinRefusal> {
+            self.log.borrow_mut().push("facts pinned".into());
+            Ok(self.file.clone())
+        }
+        fn dir_facts(&mut self, dir: &str) -> Result<ObjectFacts, BinRefusal> {
+            self.log.borrow_mut().push(format!("facts {dir}"));
+            if dir == BIN {
+                // Never asked: the binary's facts come from the pin.
+                return Ok(self.swapped_file_by_path.clone());
+            }
+            let i = component_prefixes(BIN)
+                .iter()
+                .position(|p| p == dir)
+                .unwrap();
+            Ok(self.dirs[i].clone())
+        }
+    }
+
+    fn pin_ops() -> FakePinOps {
+        let mut c = stock();
+        let file = c.pop().unwrap();
+        let mut swapped = file.clone();
+        swapped.owner_sid = USER.into();
+        FakePinOps {
+            log: Rc::new(RefCell::new(Vec::new())),
+            dirs: c,
+            file,
+            swapped_file_by_path: swapped,
+        }
+    }
+
+    #[test]
+    fn pin_share_mode_is_read_only() {
+        assert_eq!(PIN_SHARE_MODE & FILE_SHARE_WRITE, 0);
+        assert_eq!(PIN_SHARE_MODE & FILE_SHARE_DELETE, 0);
+        assert_eq!(PIN_SHARE_MODE, FILE_SHARE_READ);
+    }
+
+    #[test]
+    fn binary_is_pinned_before_any_fact_and_its_facts_come_from_the_pin() {
+        let mut ops = pin_ops();
+        let log = Rc::clone(&ops.log);
+        let pin = pin_trusted_binary(&mut ops, BIN, &roots()).expect("trusted");
+        let got = log.borrow().clone();
+        assert_eq!(got[0], format!("pin {BIN}"), "{got:?}");
+        assert_eq!(got.last().unwrap(), "facts pinned", "{got:?}");
+        assert!(!got.contains(&format!("facts {BIN}")), "{got:?}");
+        assert!(!got.contains(&"unpin".to_string()), "held on success");
+        drop(pin);
+        assert_eq!(log.borrow().last().unwrap(), "unpin");
+    }
+
+    #[test]
+    fn refusal_releases_the_pin_and_untrusted_location_never_opens() {
+        let mut ops = pin_ops();
+        ops.file.allow_aces.push((USERS.into(), MODIFY));
+        let log = Rc::clone(&ops.log);
+        assert_eq!(
+            pin_trusted_binary(&mut ops, BIN, &roots()).err(),
+            Some(BinRefusal::WritableByNonAdmin)
+        );
+        assert_eq!(log.borrow().last().unwrap(), "unpin");
+
+        let mut ops = pin_ops();
+        let log = Rc::clone(&ops.log);
+        assert_eq!(
+            pin_trusted_binary(&mut ops, r"C:\Users\me\clash-rs.exe", &roots()).err(),
+            Some(BinRefusal::NotInTrustedLocation)
+        );
+        assert!(log.borrow().is_empty());
+
+        let mut ops = pin_ops();
+        ops.dirs[2].allow_aces.push((USERS.into(), FILE_WRITE_DATA));
+        assert_eq!(
+            pin_trusted_binary(&mut ops, BIN, &roots()).err(),
+            Some(BinRefusal::WritableByNonAdmin)
+        );
     }
 }

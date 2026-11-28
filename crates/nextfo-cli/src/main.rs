@@ -26,11 +26,13 @@ use std::sync::mpsc;
 
 use clap::{Parser, Subcommand};
 use nextfo_core::{LandingParams, ProxyKind, ProxyNode};
-use nextfo_dataplane::clashrs_config::is_allowed_front_ss_cipher;
 use nextfo_dataplane::wintun::{resolve_wintun_path, verify_wintun_dll};
 use nextfo_dataplane::{ChainConfig, ClashRsSidecar, Dataplane, Inbound};
 use nextfo_exitfile::ExitFile;
-use nextfo_sub::{ParseResult, SkippedNode};
+#[cfg(test)]
+use nextfo_session::front::front_skip_reason;
+use nextfo_session::front::{classify_fronts, kind_type_name, select_usable_front};
+use nextfo_sub::SkippedNode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -259,7 +261,7 @@ fn run_connect(
 
     if via_service {
         // Before any file is read: the service opens the files itself.
-        let local_only = clash_bin.is_some() || wintun_dll.is_some() || wintun_sha256.is_some();
+        let local_only = wintun_sha256.is_some();
         let unlock_on_exit = match service_cmd::via_service_gate(&guard_gate, local_only) {
             Ok(u) => u,
             Err(msg) => {
@@ -274,6 +276,8 @@ fn run_connect(
             front_id,
             front_name,
             unlock_on_exit,
+            clash_bin.as_deref(),
+            wintun_dll.as_deref(),
         ) {
             Ok(params) => service_cmd::via_connect(params),
             Err(msg) => {
@@ -603,103 +607,9 @@ fn resolve_front(
             "no usable front hop in the subscription. 链式未测，等待协调方。".into(),
         ));
     }
-    let selected = select_usable_front(&usable, front_id.as_deref(), front_name.as_deref())?;
+    let selected = select_usable_front(&usable, front_id.as_deref(), front_name.as_deref())
+        .map_err(|e| (1, e.to_string()))?;
     Ok(Some(selected))
-}
-
-fn select_usable_front(
-    usable: &[ProxyNode],
-    front_id: Option<&str>,
-    front_name: Option<&str>,
-) -> Result<ProxyNode, (u8, String)> {
-    let by_id = if let Some(id) = front_id {
-        let want = id.trim().to_ascii_lowercase();
-        let matches: Vec<&ProxyNode> = usable.iter().filter(|n| n.id.as_str() == want).collect();
-        if matches.is_empty() {
-            return Err((
-                1,
-                format!(
-                    "no usable front has id {want}. Use --list-fronts. Refusing to start without the requested front."
-                ),
-            ));
-        }
-        Some(matches[0].clone())
-    } else {
-        None
-    };
-    let by_name = if let Some(name) = front_name {
-        let matches: Vec<&ProxyNode> = usable.iter().filter(|n| n.name == name).collect();
-        if matches.is_empty() {
-            return Err((
-                1,
-                format!(
-                    "no usable front has name '{name}'. Use --list-fronts. Refusing to start without the requested front."
-                ),
-            ));
-        }
-        if matches.len() > 1 {
-            let ids: Vec<&str> = matches.iter().map(|n| n.id.as_str()).collect();
-            return Err((
-                1,
-                format!(
-                    "name '{name}' is ambiguous (ids: {}). Use --front-id.",
-                    ids.join(", ")
-                ),
-            ));
-        }
-        Some(matches[0].clone())
-    } else {
-        None
-    };
-    match (by_id, by_name) {
-        (Some(a), Some(b)) if a.id != b.id => Err((
-            1,
-            "--front-id and --front-name refer to different nodes.".into(),
-        )),
-        (Some(a), _) => Ok(a),
-        (None, Some(b)) => Ok(b),
-        (None, None) => unreachable!("caller requires a front selector"),
-    }
-}
-
-fn classify_fronts(parsed: &ParseResult) -> (Vec<ProxyNode>, Vec<SkippedNode>) {
-    let mut usable = Vec::new();
-    let mut skipped = parsed.skipped.clone();
-    for node in &parsed.nodes {
-        match front_skip_reason(&node.kind) {
-            None => usable.push(node.clone()),
-            Some(reason) => skipped.push(SkippedNode {
-                name: Some(node.name.clone()),
-                type_name: kind_type_name(&node.kind).into(),
-                reason,
-            }),
-        }
-    }
-    (usable, skipped)
-}
-
-fn front_skip_reason(kind: &ProxyKind) -> Option<String> {
-    match kind {
-        ProxyKind::Shadowsocks { method, .. } => {
-            if is_allowed_front_ss_cipher(method) {
-                None
-            } else {
-                Some("unsupported shadowsocks cipher as a front hop".into())
-            }
-        }
-        other => other.front_protocol_or_skip().err(),
-    }
-}
-
-fn kind_type_name(kind: &ProxyKind) -> &'static str {
-    match kind {
-        ProxyKind::Shadowsocks { .. } => "ss",
-        ProxyKind::Vmess { .. } => "vmess",
-        ProxyKind::Vless { .. } => "vless",
-        ProxyKind::Trojan { .. } => "trojan",
-        ProxyKind::Hysteria2 { .. } => "hysteria2",
-        ProxyKind::Anytls { .. } => "anytls",
-    }
 }
 
 fn front_protocol(kind: &ProxyKind) -> String {
@@ -923,8 +833,10 @@ Commands:
                    request to the service over the pipe instead of doing it
                    in this process. guard unlock --via-service still needs
                    --i-understand (sent as the explicit confirm field).
-                   Service-managed connect sessions are not in this build
-                   yet; the service answers unsupported.
+                   connect --via-service runs the session inside the
+                   service; its --clash-bin / --wintun-dll must be under
+                   Program Files (default C:\\Program Files\\Nextfo\\) or
+                   registered by an admin in %ProgramData%\\Nextfo\\service.json.
 
 This command does not implement import / up / down or the protection
 state machine.

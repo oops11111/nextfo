@@ -61,8 +61,14 @@ pub enum SessionError {
 /// Connect-session operations. Implementations own TUN / routes / DNS and
 /// apply the guard; they must never remove the WFP block themselves.
 pub trait SessionBackend {
-    /// Starts a guarded session. On error the block (if any) stays.
-    fn connect(&mut self, params: &ConnectParams) -> Result<(), SessionError>;
+    /// Starts a guarded session for `caller` (the pipe client; files named
+    /// in `params` are opened only if the caller may use them). On error the
+    /// block (if any) stays.
+    fn connect(
+        &mut self,
+        params: &ConnectParams,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<(), SessionError>;
     /// Stops the session and restores routes / DNS. Keeps the WFP block.
     fn disconnect(&mut self) -> Result<(), SessionError>;
     /// Network changed (debounced) or the machine resumed: re-detect the
@@ -99,13 +105,18 @@ pub enum NetChangeReport {
     KeptPrevious(String),
 }
 
-/// Session backend for builds where the service does not run sessions yet
-/// (M5 PR-a): `connect` is refused with `unsupported`.
+/// Session backend that refuses `connect` with `unsupported` (M5 PR-a
+/// placeholder; the Windows service uses `ServiceSession` since PR-d2, this
+/// remains for tests and non-Windows builds).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DeferredSession;
 
 impl SessionBackend for DeferredSession {
-    fn connect(&mut self, _params: &ConnectParams) -> Result<(), SessionError> {
+    fn connect(
+        &mut self,
+        _params: &ConnectParams,
+        _caller: Option<&CallerIdentity>,
+    ) -> Result<(), SessionError> {
         Err(SessionError::Unsupported(
             "service-managed connect sessions are not in this build yet; use `nextfo-cli connect --tun --guard --i-understand`".into(),
         ))
@@ -353,7 +364,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(op, conn.caller()) {
                     return err(e.code, e.message);
                 }
-                match self.session.connect(&params) {
+                match self.session.connect(&params, conn.caller()) {
                     Ok(()) => {
                         self.state = SessionState::Connected;
                         self.unlock_on_exit = params.unlock_on_exit;
@@ -513,11 +524,18 @@ pub(crate) mod fakes {
         pub guard_installed_by_connect: bool,
         pub refreshes: usize,
         pub fail_refresh: bool,
+        /// Caller SIDs passed to connect.
+        pub callers: Vec<Option<String>>,
     }
 
     impl SessionBackend for FakeSession {
-        fn connect(&mut self, params: &ConnectParams) -> Result<(), SessionError> {
+        fn connect(
+            &mut self,
+            params: &ConnectParams,
+            caller: Option<&CallerIdentity>,
+        ) -> Result<(), SessionError> {
             self.connects.push(params.clone());
+            self.callers.push(caller.map(|c| c.sid.clone()));
             if self.fail_connect {
                 return Err(SessionError::Failed("sidecar did not start".into()));
             }
@@ -572,6 +590,8 @@ mod tests {
             front_id: None,
             front_name: None,
             unlock_on_exit,
+            clash_bin: None,
+            wintun_dll: None,
         }
     }
 
@@ -606,6 +626,21 @@ mod tests {
         Request::Unlock {
             confirm: UNLOCK_CONFIRM.into(),
         }
+    }
+
+    #[test]
+    fn connect_passes_the_pipe_caller_to_the_session() {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        let r = send(
+            &mut core,
+            &mut conn,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert!(r.line.result.is_some(), "{r:?}");
+        assert_eq!(core.session().callers, vec![Some(elevated_admin().sid)]);
     }
 
     #[test]
@@ -1308,6 +1343,8 @@ mod tests {
             front_id: Some("0123456789abcdef0123456789abcdef".into()),
             front_name: Some("front 203.0.113.23 example.com".into()),
             unlock_on_exit: true,
+            clash_bin: None,
+            wintun_dll: None,
         };
         send(&mut core, &mut conn, Request::Connect { params: payload });
         let text: String = sink.records().iter().map(|r| r.to_line()).collect();
