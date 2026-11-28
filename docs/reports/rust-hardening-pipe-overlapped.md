@@ -1,6 +1,6 @@
 # Rust 核心加固：管道异步存储所有权
 
-日期：2026-11-28。基线：main `aae2369`，分支：`fix/pipe-overlapped-ownership`。状态：本地验证完成，待主代理审查及双平台 CI；A 保持 active。
+日期：2026-11-28。基线：main `aae2369`，分支：`fix/pipe-overlapped-ownership`。状态：主代理审查后已合并 [#36](https://github.com/oops11111/nextfo/pull/36)，最终 head `5909ae8`，main `477672a`；[CI 46155206310](https://github.com/oops11111/nextfo/actions/runs/46155206310) Windows / Ubuntu 均成功；A 保持 active。
 
 前置 [#35](https://github.com/oops11111/nextfo/pull/35) 已主审合并，最终 head `311bd780`，main `aae2369`；[CI 46154287362](https://github.com/oops11111/nextfo/actions/runs/46154287362) Windows / Ubuntu 均成功。
 
