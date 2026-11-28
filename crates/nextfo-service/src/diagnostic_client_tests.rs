@@ -137,3 +137,23 @@ fn late_errors_at_every_stage_are_timeout_not_explicit_unsupported() {
             diagnostic_failure: ReadFailure::Transport(ClientFailure { kind: FailureKind::Timeout, .. }), status: Ok(_), .. }));
     }
 }
+
+#[test]
+fn expired_transport_preserves_known_stage_and_clears_mutation_uncertainty() {
+    for stage in [FailureStage::Open, FailureStage::Write, FailureStage::Read] {
+        let failure = ReadFailure::Transport(ClientFailure { stage, kind: FailureKind::Timeout, outcome_unknown: true });
+        let mut first = Script::response(Err(failure)); first.ms[2] = 2000;
+        let mut f = fixture(vec![first, Script::response(Ok(status()))]);
+        let DiagnosticRead::Fallback { compatibility, diagnostic_failure, .. } = run(&mut f) else { panic!() };
+        assert_eq!(compatibility, Compatibility::Unconfirmed);
+        assert_eq!(diagnostic_failure, timeout(stage));
+    }
+    // Open/hello late transport errors also preserve their original detail.
+    for operation in [0, 1] {
+        let failure = ReadFailure::Transport(ClientFailure { stage: FailureStage::Write, kind: FailureKind::Protocol, outcome_unknown: false });
+        let mut first = Script::response(Ok(status())); first.ms[operation] = 2000;
+        if operation == 0 { first.open = Some(failure); } else { first.hello = Some(failure); }
+        let mut f = fixture(vec![first, Script::response(Ok(status()))]);
+        assert!(matches!(run(&mut f), DiagnosticRead::Fallback { diagnostic_failure: ReadFailure::Transport(ClientFailure { stage: FailureStage::Write, kind: FailureKind::Timeout, outcome_unknown: false }), .. }));
+    }
+}

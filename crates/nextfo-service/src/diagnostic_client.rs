@@ -97,6 +97,24 @@ pub trait PassiveFactory {
     fn open(&mut self, deadline: Instant) -> Result<Self::Connection, ReadFailure>;
 }
 
+fn check_returned<T, C: Clock>(
+    clock: &C,
+    deadline: Instant,
+    result: &Result<T, ReadFailure>,
+    fallback_stage: FailureStage,
+) -> Result<(), ReadFailure> {
+    if clock.now() < deadline {
+        return Ok(());
+    }
+    // A completed transport already knows whether e.g. the write or read
+    // expired. Preserve that evidence; a late reply/rejection has no such stage.
+    let stage = match result {
+        Err(ReadFailure::Transport(f)) => f.stage,
+        _ => fallback_stage,
+    };
+    Err(timeout(stage))
+}
+
 fn exchange<F: PassiveFactory, C: Clock>(
     factory: &mut F,
     clock: &C,
@@ -114,15 +132,15 @@ fn exchange<F: PassiveFactory, C: Clock>(
     };
     check(FailureStage::Open).map_err(|e| (e, false))?;
     let opened = factory.open(deadline);
-    check(FailureStage::Open).map_err(|e| (e, false))?;
+    check_returned(clock, deadline, &opened, FailureStage::Open).map_err(|e| (e, false))?;
     let mut connection = opened.map_err(|e| (e, false))?;
     check(FailureStage::Hello).map_err(|e| (e, false))?;
     let hello = connection.hello(name);
-    check(FailureStage::Hello).map_err(|e| (e, false))?;
+    check_returned(clock, deadline, &hello, FailureStage::Hello).map_err(|e| (e, false))?;
     hello.map_err(|e| (e, false))?;
     check(FailureStage::Write).map_err(|e| (e, false))?;
     let reply = connection.request(request);
-    check(FailureStage::Read).map_err(|e| (e, true))?;
+    check_returned(clock, deadline, &reply, FailureStage::Read).map_err(|e| (e, true))?;
     reply.map_err(|e| (e, true))
     // connection is dropped before the caller can open fallback.
 }

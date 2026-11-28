@@ -25,4 +25,8 @@ CLI 只打印固定枚举和说明，不打印 instance 值、owner、地址、�
 
 ## 下一步与未覆盖
 
+### 主审后追加修复
+
+主审发现 helper 在 request 返回后统一归类 Read Timeout，会覆盖底层真实 Write Timeout 阶段。本分支追加修复（不改写已推送历史）：期限优先判断保留已返回 Transport 的原阶段，kind 归一 Timeout、outcome_unknown=false；迟到 Ok / Rejected 无底层阶段时才使用该步骤的默认阶段。Open / hello 同样处理。新增负例覆盖超期 Write Timeout、其他已知阶段和迟到 open / hello 错误；原 late Unsupported → Timeout / Unconfirmed 测试保留。增量 factory tests 9 passed；完整服务库此前 252 / 17 ignored 的结果不冒称已含新增测试。fmt / workspace clippy / build 增量复核，最终以新 head CI 为合并门槛。
+
 B3 接入共享 helper、次级 UI 诊断和 Unprotected + cleanup pending 的显式恢复入口；fallback 不得当作 fresh detailed health。D 真实设备、旧二进制现场兼容、UI 布局和端口行为仍 pending；本 PR 不把 #41 端口失败的一次重跑非复现解释为根因修复。
