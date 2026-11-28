@@ -583,6 +583,11 @@ impl WindowsTunGuard {
         self.dns_changed || !self.added.is_empty()
     }
 
+    /// Ledger facts only, not current system state.
+    pub fn pending_steps(&self) -> (bool, bool) {
+        (!self.added.is_empty(), self.dns_changed)
+    }
+
     /// Physical NIC discovered at preflight.
     pub fn nic(&self) -> &PhysicalNic {
         &self.nic

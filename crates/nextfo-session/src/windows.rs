@@ -175,6 +175,17 @@ pub struct WindowsTunSteps {
     dataplane: ClashRsSidecar,
     routes: Option<WindowsTunGuard>,
     running: bool,
+    recorded_tun_ready: bool,
+    recorded_dns_applied: bool,
+}
+
+/// Passive facts from the owned process and recovery ledger.
+pub struct PassiveTunObservation {
+    pub child: nextfo_dataplane::clashrs_sidecar::ChildObservation,
+    pub tun_ready: bool,
+    pub dns_applied: bool,
+    pub tun_cleanup: bool,
+    pub dns_cleanup: bool,
 }
 
 impl WindowsTunSteps {
@@ -203,6 +214,8 @@ impl WindowsTunSteps {
                 dataplane,
                 routes: None,
                 running: false,
+                recorded_tun_ready: false,
+                recorded_dns_applied: false,
             },
             prepared.first_hop,
             prepared.lan,
@@ -212,6 +225,23 @@ impl WindowsTunSteps {
 }
 
 impl WindowsTunSteps {
+    /// Recorded completion and dirty ledger only; never live NIC/DNS health.
+    pub fn passive_observation(&mut self) -> PassiveTunObservation {
+        use nextfo_dataplane::clashrs_sidecar::ChildObservation as C;
+        let (routes, dns) = self
+            .routes
+            .as_ref()
+            .map(WindowsTunGuard::pending_steps)
+            .unwrap_or_default();
+        let child = self.dataplane.passive_child();
+        PassiveTunObservation {
+            child,
+            tun_ready: self.recorded_tun_ready,
+            dns_applied: self.recorded_dns_applied,
+            tun_cleanup: routes || matches!(child, C::Running | C::Unknown),
+            dns_cleanup: dns,
+        }
+    }
     /// Puts the clash-rs session directory under `base`, an existing
     /// SYSTEM / Administrators-only directory (the service's
     /// `%ProgramData%\Nextfo\run`), instead of `%TEMP%`.
@@ -250,7 +280,10 @@ impl TunSteps for WindowsTunSteps {
             .start(&self.chain)
             .map_err(|e| e.to_string())?;
         self.running = true;
-        tun_adapter_luid(TUN_ADAPTER_NAME, Duration::from_secs(15)).map_err(|e| e.to_string())
+        let luid = tun_adapter_luid(TUN_ADAPTER_NAME, Duration::from_secs(15))
+            .map_err(|e| e.to_string())?;
+        self.recorded_tun_ready = true;
+        Ok(luid)
     }
 
     fn check_dataplane(&mut self) -> Result<(), String> {
@@ -258,15 +291,21 @@ impl TunSteps for WindowsTunSteps {
     }
 
     fn finish_setup(&mut self) -> Result<(), String> {
-        match self.routes.as_mut() {
+        let result = match self.routes.as_mut() {
             Some(r) => r
                 .apply_physical_dns_hijack_target()
                 .map_err(|e| e.to_string()),
             None => Err("routes were not set up".into()),
+        };
+        if result.is_ok() {
+            self.recorded_dns_applied = true;
         }
+        result
     }
 
     fn restore(&mut self) -> Result<(), String> {
+        self.recorded_tun_ready = false;
+        self.recorded_dns_applied = false;
         let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
         let mut errors = Vec::new();
         // stop is idempotent and must also retry a retained profile from a
@@ -346,5 +385,14 @@ mod tests {
         assert!(matches!(outcome, crate::Outcome::Phase1Failed { .. }));
         assert!(steps.routes.is_none() && steps.nic.is_some());
         assert!(!steps.has_cleanup_resources());
+        let facts = steps.passive_observation();
+        assert_eq!(
+            facts.child,
+            nextfo_dataplane::clashrs_sidecar::ChildObservation::NotStarted
+        );
+        assert!(!facts.tun_ready && !facts.dns_applied && !facts.tun_cleanup && !facts.dns_cleanup);
+        // Missing route owner must not record DNS completion.
+        assert!(steps.finish_setup().is_err());
+        assert!(!steps.passive_observation().dns_applied);
     }
 }

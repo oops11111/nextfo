@@ -7,7 +7,7 @@ fn diagnostic_report(core: &mut Core, conn: &mut Connection) -> d::DiagnosticRep
     report
 }
 fn backend_observation(stamp: Option<d::SnapshotStamp>, invalidated: bool) -> d::BackendObservation {
-    d::BackendObservation { stamp, invalidated, process: d::ProcessObservation::Exited, tun: d::TunEvidence::RecordedReady, dns: d::DnsEvidence::RecordedApplied }
+    d::BackendObservation { context: None, stamp, invalidated, process: d::ProcessObservation::Exited, tun: d::TunEvidence::RecordedReady, dns: d::DnsEvidence::RecordedApplied }
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn failed_start_and_new_attempts_end_old_evidence_without_parsing_errors() {
 fn current_exit_event_invalidates_once_and_discards_cross_generation_snapshot() {
     let mut core = diagnostic_core(1); let mut conn = hello(&mut core);
     send(&mut core, &mut conn, Request::Connect { params: params(false) });
-    core.session.observation = Some(backend_observation(core.diagnostic_stamp(), true));
+    core.session.observation = Some(d::BackendObservation { context: Some(core.observation_context.clone()), ..backend_observation(core.diagnostic_stamp(), true) });
     let report = diagnostic_report(&mut core, &mut conn);
     assert_eq!(report.stamp.unwrap().generation, 2);
     assert_eq!(report.freshness, d::Freshness::Stale);
@@ -114,7 +114,7 @@ fn generation_exhaustion_cannot_wrap_or_prevent_cleanup() {
 #[test]
 fn a_new_generation_does_not_relabel_old_recorded_readiness() {
     let mut core = diagnostic_core(1); let mut conn = hello(&mut core);
-    core.session.observation = Some(backend_observation(core.diagnostic_stamp(), false));
+    core.session.observation = Some(d::BackendObservation { context: Some(core.observation_context.clone()), ..backend_observation(core.diagnostic_stamp(), false) });
     assert_eq!(diagnostic_report(&mut core, &mut conn).freshness, d::Freshness::Current);
     send(&mut core, &mut conn, Request::Connect { params: params(false) });
     let report = diagnostic_report(&mut core, &mut conn);
@@ -122,6 +122,32 @@ fn a_new_generation_does_not_relabel_old_recorded_readiness() {
     assert_eq!(report.tun, d::TunEvidence::Unknown);
     core.on_stop();
     assert_eq!(core.diagnostic_stamp().unwrap().generation, 2);
+}
+
+#[test]
+fn same_public_stamp_wrong_epoch_cannot_invalidate_or_be_restamped_by_fake() {
+    for identity in [false, true] {
+        let mut core = if identity { diagnostic_core(1) } else { core_with_block() };
+        let mut conn = hello(&mut core);
+        send(&mut core, &mut conn, Request::Connect { params: params(false) });
+        let stamp = core.diagnostic_stamp();
+        let revision = core.revision;
+        let context = core.observation_context.clone();
+        core.session.observation = Some(d::BackendObservation {
+            context: Some(d::ObservationContext::new(stamp.clone())),
+            ..backend_observation(stamp.clone(), true)
+        });
+        let report = diagnostic_report(&mut core, &mut conn);
+        assert_eq!(report.freshness, if identity { d::Freshness::Stale } else { d::Freshness::IdentityUnavailable });
+        assert_eq!(core.diagnostic_stamp(), stamp);
+        assert_eq!(core.revision, revision);
+        assert!(core.observation_context.same(&context));
+        assert!(!core.session.cleanup_pending);
+        send(&mut core, &mut conn, Request::Check { egress: true });
+        assert_eq!(core.session.probes, 1);
+        core.session.set_observation_context(d::ObservationContext::new(stamp));
+        assert!(core.session.observation.is_none());
+    }
 }
 
 #[test]

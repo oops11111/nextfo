@@ -95,6 +95,9 @@ pub trait SessionBackend {
     /// Invalidate old observations; stamp only future captures. Never relabel
     /// previously recorded readiness as a fresh observation. No system I/O.
     fn set_diagnostic_generation(&mut self, _stamp: Option<d::SnapshotStamp>) {}
+    fn set_observation_context(&mut self, context: d::ObservationContext) {
+        self.set_diagnostic_generation(context.stamp);
+    }
     /// No fetch, reconnect, restore or WFP changes. Missing sources are unknown.
     fn passive_observation(&mut self) -> d::BackendObservation {
         d::BackendObservation::default()
@@ -322,6 +325,7 @@ pub struct ServiceCore<G, S> {
     /// The audit log directory, when logging is enabled.
     log_dir: Option<String>,
     instance: Option<d::InstanceId>,
+    observation_context: d::ObservationContext,
     generation: u64,
     generation_exhausted: bool,
     diagnostic_failure: Option<d::DiagnosticFailure>,
@@ -402,13 +406,15 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             revision: 0,
             block_reason: None,
             log_dir: None,
+            observation_context: d::ObservationContext::new(None),
             instance,
             generation: 0,
             generation_exhausted: false,
             diagnostic_failure: None,
         };
+        core.observation_context = d::ObservationContext::new(core.diagnostic_stamp());
         core.session
-            .set_diagnostic_generation(core.diagnostic_stamp());
+            .set_observation_context(core.observation_context.clone());
         core
     }
 
@@ -438,14 +444,20 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 kind: d::FailureKind::Exhausted,
             });
         }
+        self.observation_context = d::ObservationContext::new(self.diagnostic_stamp());
         self.session
-            .set_diagnostic_generation(self.diagnostic_stamp());
+            .set_observation_context(self.observation_context.clone());
         !self.generation_exhausted
     }
     fn diagnose(&mut self) -> d::DiagnosticReport {
         let before = self.diagnostic_stamp();
+        let context = self.observation_context.clone();
         let observation = self.session.passive_observation();
-        if observation.invalidated && before.is_some() && observation.stamp == before {
+        let belongs = observation
+            .context
+            .as_ref()
+            .is_some_and(|c| c.same(&context));
+        if observation.invalidated && belongs {
             self.advance_diagnostics();
             if !self.generation_exhausted {
                 self.diagnostic_failure = Some(d::DiagnosticFailure {
@@ -471,9 +483,9 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             d::Freshness::IdentityUnavailable
         } else if before != after {
             d::Freshness::Stale
-        } else if observation.stamp.is_none() {
+        } else if observation.stamp.is_none() && observation.context.is_none() {
             d::Freshness::ObservationUnavailable
-        } else if observation.stamp != after {
+        } else if observation.stamp != after || !belongs {
             d::Freshness::Stale
         } else {
             d::Freshness::Current
@@ -1082,6 +1094,7 @@ pub(crate) mod fakes {
     #[derive(Debug, Default)]
     pub struct FakeSession {
         pub diagnostic_stamp: Option<d::SnapshotStamp>,
+        pub diagnostic_context: Option<d::ObservationContext>,
         pub observation: Option<d::BackendObservation>,
         pub connects: Vec<ConnectParams>,
         pub disconnects: usize,
@@ -1108,6 +1121,17 @@ pub(crate) mod fakes {
     }
 
     impl SessionBackend for FakeSession {
+        fn set_observation_context(&mut self, context: d::ObservationContext) {
+            if !self
+                .diagnostic_context
+                .as_ref()
+                .is_some_and(|c| c.same(&context))
+            {
+                self.observation = None;
+            }
+            self.set_diagnostic_generation(context.stamp.clone());
+            self.diagnostic_context = Some(context);
+        }
         fn set_diagnostic_generation(&mut self, stamp: Option<d::SnapshotStamp>) {
             if self.diagnostic_stamp != stamp {
                 self.observation = None;
@@ -1117,8 +1141,11 @@ pub(crate) mod fakes {
         fn passive_observation(&mut self) -> d::BackendObservation {
             let observation = self.observation.clone().unwrap_or_default();
             if observation.invalidated
-                && self.diagnostic_stamp.is_some()
-                && observation.stamp == self.diagnostic_stamp
+                && observation
+                    .context
+                    .as_ref()
+                    .zip(self.diagnostic_context.as_ref())
+                    .is_some_and(|(a, b)| a.same(b))
             {
                 self.cleanup_pending = true;
                 if let Some(stored) = &mut self.observation {
