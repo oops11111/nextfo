@@ -390,6 +390,7 @@ dependencies = [
  "nextfo-guard",
  "nextfo-netwatch",
  "nextfo-service",
+ "nextfo-session",
  "nextfo-sub",
  "windows-sys",
 ]
@@ -464,6 +465,16 @@ dependencies = [
  "serde_json",
  "windows-service",
  "windows-sys",
+]
+
+[[package]]
+name = "nextfo-session"
+version = "0.1.0"
+dependencies = [
+ "nextfo-core",
+ "nextfo-dataplane",
+ "nextfo-guard",
+ "nextfo-netwatch",
 ]
 
 [[package]]

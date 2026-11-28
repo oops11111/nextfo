@@ -280,7 +280,7 @@ fn token_identity(token: &OwnedToken) -> io::Result<CallerIdentity> {
     })
 }
 
-fn sid_string(sid: *mut core::ffi::c_void) -> io::Result<String> {
+pub(crate) fn sid_string(sid: *mut core::ffi::c_void) -> io::Result<String> {
     let mut out: *mut u16 = std::ptr::null_mut();
     // SAFETY: `sid` points into the TOKEN_USER buffer; `out` is LocalAlloc'd.
     if unsafe { ConvertSidToStringSidW(sid, &mut out) } == 0 {

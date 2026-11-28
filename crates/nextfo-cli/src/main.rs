@@ -17,12 +17,9 @@
 //! `service_cmd`).
 
 mod connect_guard;
-mod first_hop_cache;
 mod guard_cmd;
 mod service_cmd;
 
-#[cfg(windows)]
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -30,8 +27,6 @@ use std::sync::mpsc;
 use clap::{Parser, Subcommand};
 use nextfo_core::{LandingParams, ProxyKind, ProxyNode};
 use nextfo_dataplane::clashrs_config::is_allowed_front_ss_cipher;
-#[cfg(windows)]
-use nextfo_dataplane::route_exceptions::{classify_host, HostLiteral};
 use nextfo_dataplane::wintun::{resolve_wintun_path, verify_wintun_dll};
 use nextfo_dataplane::{ChainConfig, ClashRsSidecar, Dataplane, Inbound};
 use nextfo_exitfile::ExitFile;
@@ -347,8 +342,9 @@ fn run_connect(
     }
 }
 
-/// `connect --tun --guard --i-understand` on Windows: see `connect_guard`
-/// for the order and the failure semantics.
+/// `connect --tun --guard --i-understand` on Windows. The session is the
+/// shared `nextfo-session` implementation (also used by the service): see
+/// `nextfo_session::flow` for the order and the failure semantics.
 #[cfg(windows)]
 fn run_connect_windows_guarded(
     file: ExitFile,
@@ -358,202 +354,48 @@ fn run_connect_windows_guarded(
     listen: String,
     unlock_on_exit: bool,
 ) -> ExitCode {
-    use connect_guard::{
-        first_hop_input, pin_front, pin_landing, run_guarded, select_lan, AdapterLan, RealGuard,
-        StaticLan, TunSteps,
-    };
-    use first_hop_cache::{
-        resolution_failed_hint, resolve_with_cache, EmptyCache, FileHopCache, HopCache,
-        RealBlockPresence,
-    };
-    use nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME;
-    use nextfo_dataplane::tun_windows::{
-        begin_tun_session, preflight_default_route, resolve_before_tun, tun_adapter_luid,
-        PhysicalNic, WindowsTunGuard,
-    };
+    use nextfo_session::first_hop_cache::{EmptyCache, FileHopCache, HopCache, RealBlockPresence};
+    use nextfo_session::windows::{adapter_detector, prepare, RealGuard, WindowsTunSteps};
 
-    let nic = match preflight_default_route() {
-        Ok(nic) => nic,
-        Err(e) => {
-            eprintln!("nextfo-cli: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    // Resolve once, before the guard is applied; any failure: do not start,
-    // unless a kept Nextfo block is present and a per-host cache hit exists.
     let mut cache: Box<dyn HopCache> = match FileHopCache::from_default_path() {
         Some(c) => Box::new(c),
         None => Box::new(EmptyCache),
     };
-    let block = RealBlockPresence;
-    let mut resolve = |host: &str| -> Result<Vec<std::net::IpAddr>, String> {
-        resolve_host_quietly(host, resolve_before_tun)
-    };
-    let landing_resolved = match resolve_with_cache(
-        &file.landing.server,
-        &mut resolve,
+    let prepared = match prepare(
+        &file.landing,
+        front.as_ref(),
+        listen,
         cache.as_mut(),
-        &block,
+        &RealBlockPresence,
         &mut |line| println!("{line}"),
         &mut |line| eprintln!("nextfo-cli: {line}"),
     ) {
-        Ok(hop) => hop.addrs,
+        Ok(p) => p,
         Err(e) => {
             eprintln!("nextfo-cli: {e}");
-            eprintln!("nextfo-cli: {}", resolution_failed_hint());
             return ExitCode::from(1);
         }
     };
-    let front_resolved = match &front {
-        Some(node) => match resolve_with_cache(
-            &node.server,
-            &mut resolve,
-            cache.as_mut(),
-            &block,
-            &mut |line| println!("{line}"),
-            &mut |line| eprintln!("nextfo-cli: {line}"),
-        ) {
-            Ok(hop) => hop.addrs,
-            Err(e) => {
-                eprintln!("nextfo-cli: {e}");
-                eprintln!("nextfo-cli: {}", resolution_failed_hint());
-                return ExitCode::from(1);
-            }
-        },
-        None => Vec::new(),
-    };
-
-    // M5 PR-c: the actual prefixes of the default-route physical adapter
-    // from GetAdaptersAddresses; the preflight snapshot is the fallback.
-    let lan = match nextfo_netwatch::windows::enumerate_adapters() {
-        Ok(adapters) => select_lan(&AdapterLan {
-            adapters,
-            tun_name: nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME.to_string(),
-            only_if_index: Some(nic.index),
-        }),
-        Err(e) => {
-            eprintln!(
-                "nextfo-cli: adapter enumeration failed ({e}); using the preflight NIC subnets"
-            );
-            select_lan(&StaticLan(nic.subnets.clone()))
-        }
-    };
-    println!(
-        "guard: LAN exception from the physical NIC: {} prefix(es) accepted, {} skipped (not private or too broad)",
-        lan.accepted.len(),
-        lan.skipped
+    let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(
+        prepared,
+        file.landing.server.clone(),
+        front.as_ref().map(|f| f.server.clone()),
+        bin,
+        dll,
     );
-    let hop = first_hop_input(
-        &file.landing,
-        &landing_resolved,
-        front.as_ref().map(|f| (f, front_resolved.as_slice())),
-    );
-
-    // clash-rs must not need system DNS for the hops once the guard is on.
-    let mut landing = file.landing.clone();
-    pin_landing(&mut landing, &landing_resolved);
-    let mut pinned_front = front.clone();
-    if let Some(f) = pinned_front.as_mut() {
-        pin_front(f, &front_resolved);
-    }
-    let chain = ChainConfig {
-        landing,
-        front: pinned_front,
-        inbound: Inbound::Tun {
-            control_socks: listen,
-        },
+    let mut detector = adapter_detector(if_index);
+    let mut wait = |live: &mut dyn nextfo_session::LiveLan| -> Result<(), String> {
+        print_connect_banner(&file, front.as_ref());
+        println!(
+            "guard: ON (WFP fail-closed; on exit the block is kept unless --unlock-on-exit; LAN re-applied on network change)"
+        );
+        wait_for_ctrl_c_or_network(live)
     };
-
-    struct Steps<'a> {
-        nic: Option<PhysicalNic>,
-        file: &'a ExitFile,
-        front: Option<&'a ProxyNode>,
-        landing_resolved: &'a [IpAddr],
-        front_resolved: &'a [IpAddr],
-        chain: ChainConfig,
-        dataplane: ClashRsSidecar,
-        routes: Option<WindowsTunGuard>,
-        running: bool,
-    }
-
-    impl TunSteps for Steps<'_> {
-        fn start_tun(&mut self) -> Result<u64, String> {
-            let nic = self
-                .nic
-                .take()
-                .ok_or_else(|| "TUN session already started".to_string())?;
-            let routes = begin_tun_session(
-                nic,
-                &self.file.landing.server,
-                self.landing_resolved,
-                self.front.map(|f| f.server.as_str()),
-                self.front_resolved,
-            )
-            .map_err(|e| e.to_string())?;
-            self.routes = Some(routes);
-            self.dataplane
-                .start(&self.chain)
-                .map_err(|e| e.to_string())?;
-            self.running = true;
-            tun_adapter_luid(TUN_ADAPTER_NAME, std::time::Duration::from_secs(15))
-                .map_err(|e| e.to_string())
-        }
-
-        fn finish_setup(&mut self) -> Result<(), String> {
-            match self.routes.as_mut() {
-                Some(r) => r
-                    .apply_physical_dns_hijack_target()
-                    .map_err(|e| e.to_string()),
-                None => Err("routes were not set up".into()),
-            }
-        }
-
-        fn wait(&mut self) -> Result<(), String> {
-            print_connect_banner(self.file, self.front);
-            println!(
-                "guard: ON (WFP fail-closed; on exit the block is kept unless --unlock-on-exit)"
-            );
-            wait_for_ctrl_c()
-        }
-
-        fn restore(&mut self) -> Result<(), String> {
-            let mut errors = Vec::new();
-            if self.running {
-                self.running = false;
-                if let Err(e) = self.dataplane.stop() {
-                    errors.push(e.to_string());
-                }
-            }
-            if let Some(routes) = self.routes.as_mut() {
-                if let Err(e) = routes.restore() {
-                    errors.push(e.to_string());
-                }
-            }
-            if errors.is_empty() {
-                Ok(())
-            } else {
-                Err(errors.join("; "))
-            }
-        }
-    }
-
-    let mut dataplane = ClashRsSidecar::new(bin);
-    dataplane.set_wintun_dll(dll);
-    let mut steps = Steps {
-        nic: Some(nic),
-        file: &file,
-        front: front.as_ref(),
-        landing_resolved: &landing_resolved,
-        front_resolved: &front_resolved,
-        chain,
-        dataplane,
-        routes: None,
-        running: false,
-    };
-    let outcome = run_guarded(
+    let outcome = nextfo_session::run_guarded(
         &mut RealGuard,
         &mut steps,
+        &mut detector,
+        &mut wait,
         &hop,
         &lan,
         unlock_on_exit,
@@ -561,6 +403,58 @@ fn run_connect_windows_guarded(
         &mut |line| eprintln!("nextfo-cli: {line}"),
     );
     ExitCode::from(outcome.exit_code())
+}
+
+/// Blocks until Ctrl+C. Meanwhile interface / address changes (read-only
+/// `NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange` callbacks) are
+/// debounced and the LAN is re-applied in one transaction (M5 PR-d1; this
+/// resolves the PR-c deferral). If registration fails the session still
+/// runs, without re-detect.
+#[cfg(windows)]
+fn wait_for_ctrl_c_or_network(live: &mut dyn nextfo_session::LiveLan) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    enum Ev {
+        Stop,
+        Net,
+    }
+    let (tx, rx) = mpsc::channel::<Ev>();
+    let ctrl_tx = tx.clone();
+    ctrlc::set_handler(move || {
+        let _ = ctrl_tx.send(Ev::Stop);
+    })
+    .map_err(|e| format!("failed to install Ctrl+C handler: {e}"))?;
+    let net_tx = std::sync::Mutex::new(tx);
+    let _notifier = match nextfo_netwatch::windows::ChangeNotifier::register(Box::new(move || {
+        let _ = net_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send(Ev::Net);
+    })) {
+        Ok(n) => Some(n),
+        Err(e) => {
+            eprintln!("nextfo-cli: network-change notifications unavailable ({e}); the LAN exception will not follow network changes");
+            None
+        }
+    };
+    let start = Instant::now();
+    let now_ms = || start.elapsed().as_millis() as u64;
+    loop {
+        let wait = live
+            .deadline()
+            .map(|d| Duration::from_millis(d.saturating_sub(now_ms())))
+            .unwrap_or(Duration::from_secs(3600));
+        match rx.recv_timeout(wait) {
+            Ok(Ev::Stop) => return Ok(()),
+            Ok(Ev::Net) => live.network_event(now_ms()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("failed to wait for Ctrl+C: channel closed".into())
+            }
+        }
+        if let Some(line) = nextfo_session::describe_reapply(&live.poll(now_ms())) {
+            println!("{line}");
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -571,9 +465,9 @@ fn run_connect_windows(
     dll: PathBuf,
     listen: String,
 ) -> ExitCode {
-    use nextfo_dataplane::tun_windows::{
-        begin_tun_session, preflight_default_route, resolve_before_tun,
-    };
+    use nextfo_dataplane::tun_windows::{begin_tun_session, preflight_default_route};
+    use nextfo_session::windows::resolve_host_quietly;
+    let mut note = |line: String| eprintln!("nextfo-cli: {line}");
 
     let nic = match preflight_default_route() {
         Ok(nic) => nic,
@@ -583,7 +477,7 @@ fn run_connect_windows(
         }
     };
 
-    let landing_resolved = match resolve_host_quietly(&file.landing.server, resolve_before_tun) {
+    let landing_resolved = match resolve_host_quietly(&file.landing.server, &mut note) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("nextfo-cli: {e}");
@@ -591,7 +485,7 @@ fn run_connect_windows(
         }
     };
     let front_resolved = match &front {
-        Some(node) => match resolve_host_quietly(&node.server, resolve_before_tun) {
+        Some(node) => match resolve_host_quietly(&node.server, &mut note) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("nextfo-cli: {e}");
@@ -662,22 +556,6 @@ fn run_connect_windows(
     }
     println!("stopped; TUN, routes, and DNS restored; temporary clash-rs profile deleted.");
     code
-}
-
-#[cfg(windows)]
-fn resolve_host_quietly(
-    host: &str,
-    resolve: fn(&str) -> Result<Vec<IpAddr>, nextfo_dataplane::tun_windows::TunSessionError>,
-) -> Result<Vec<IpAddr>, String> {
-    match classify_host(host) {
-        HostLiteral::Literal(ip) => Ok(vec![ip]),
-        HostLiteral::Domain(_) => {
-            eprintln!(
-                "nextfo-cli: resolving a landing or front host before TUN is up (address not printed)."
-            );
-            resolve(host).map_err(|e| e.to_string())
-        }
-    }
 }
 
 #[cfg(windows)]
