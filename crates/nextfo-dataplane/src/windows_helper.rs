@@ -66,6 +66,11 @@ fn current() -> OperationContext {
         .unwrap_or_else(|| OperationContext::setup(std::sync::Arc::new(|| false)))
 }
 
+/// Reuse the current connection/probe scope; callers must not reset its budget.
+pub fn current_context() -> OperationContext {
+    current()
+}
+
 struct Handle(HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {

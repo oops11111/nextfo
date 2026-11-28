@@ -7,6 +7,8 @@ pub const SETUP_BUDGET: Duration = Duration::from_secs(120);
 /// One recovery attempt; subsequent explicit recovery gets a fresh budget.
 pub const CLEANUP_BUDGET: Duration = Duration::from_secs(30);
 pub const HELPER_BUDGET: Duration = Duration::from_secs(10);
+/// One explicit check shares this budget across HTTP and comparison DNS.
+pub const PROBE_BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct OperationContext {

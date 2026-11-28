@@ -284,11 +284,14 @@ impl SessionHost for WindowsHost {
     }
 
     fn resolve_host(&mut self, host: &str) -> Vec<std::net::IpAddr> {
-        use std::net::ToSocketAddrs;
-        (host, 0)
-            .to_socket_addrs()
-            .map(|it| it.map(|a| a.ip()).collect())
-            .unwrap_or_default()
+        nextfo_dataplane::windows_dns::resolve(host).unwrap_or_default()
+    }
+
+    fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
+        nextfo_core::operation::OperationContext::with_budget(
+            nextfo_core::operation::PROBE_BUDGET,
+            self.cancelled.clone(),
+        )
     }
 
     fn first_hop_cache_present(&mut self) -> Option<bool> {

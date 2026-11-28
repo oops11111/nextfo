@@ -13,6 +13,8 @@ pub mod route_exceptions;
 #[cfg(windows)]
 pub mod tun_windows;
 #[cfg(windows)]
+pub mod windows_dns;
+#[cfg(windows)]
 pub mod windows_helper;
 pub mod wintun;
 

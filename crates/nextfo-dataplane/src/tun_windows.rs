@@ -338,31 +338,7 @@ pub fn is_foreign_tun_adapter(row: &DefaultRouteRow) -> bool {
 ///
 /// The addresses themselves are not formatted into the error string.
 pub fn resolve_before_tun(host: &str) -> Result<Vec<IpAddr>, TunSessionError> {
-    use std::net::ToSocketAddrs;
-    let tagged = if host.contains(':') && !host.starts_with('[') {
-        // Bare IPv6 literal: ToSocketAddrs wants a socket address.
-        format!("[{host}]:0")
-    } else {
-        format!("{host}:0")
-    };
-    match tagged.to_socket_addrs() {
-        Ok(iter) => {
-            let mut addrs: Vec<IpAddr> = iter.map(|s| s.ip()).collect();
-            addrs.sort();
-            addrs.dedup();
-            if addrs.is_empty() {
-                Err(TunSessionError::Command(
-                    "system DNS returned no addresses for a host that must be resolved before TUN is up"
-                        .into(),
-                ))
-            } else {
-                Ok(addrs)
-            }
-        }
-        Err(e) => Err(TunSessionError::Command(format!(
-            "failed to resolve a host before TUN was up: {e}"
-        ))),
-    }
+    crate::windows_dns::resolve(host).map_err(|e| TunSessionError::Command(e.to_string()))
 }
 
 /// Interval between two TUN adapter probes.
