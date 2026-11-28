@@ -1,0 +1,59 @@
+// Runs the production readiness functions with a virtual clock and fake Runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadyEvent { PartialThenReady, PartialOnly, ProbeOverruns, ExitBeforeProbe, ExitAfterProbe, StopBeforeNextProbe, LateLuid }
+struct TimedReadiness<'a> {
+    clock: &'a crate::test_clock::TestClock,
+    outputs: Mutex<VecDeque<Output>>,
+    cost: Duration,
+    calls: Mutex<usize>,
+    deadlines: Mutex<Vec<std::time::Instant>>,
+}
+impl Runner for TimedReadiness<'_> {
+    fn run(&self, _: &str, _: &[&str]) -> std::io::Result<Output> {
+        *self.calls.lock().unwrap() += 1;
+        self.deadlines.lock().unwrap().push(crate::windows_helper::current_context().deadline());
+        self.clock.advance(self.cost);
+        Ok(self.outputs.lock().unwrap().pop_front().unwrap_or_else(|| out(0, &readiness(true, false, true, false), b"")))
+    }
+}
+fn require_ready(event: ReadyEvent, invariant: &'static str, actual: bool) {
+    assert!(actual, "event={event:?} invariant={invariant} expected=Pass actual=Fail");
+}
+#[test]
+fn fixed_fault_readiness_sequences_charge_probe_time_and_never_accept_partial_or_dead_child() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use nextfo_core::operation::OperationContext;
+    for event in [ReadyEvent::PartialThenReady, ReadyEvent::PartialOnly, ReadyEvent::ProbeOverruns, ReadyEvent::ExitBeforeProbe, ReadyEvent::ExitAfterProbe, ReadyEvent::StopBeforeNextProbe] {
+        let clock = crate::test_clock::TestClock::default();
+        let cancelled = Arc::new(AtomicBool::new(false)); let flag = cancelled.clone();
+        let _scope = crate::windows_helper::enter_context(OperationContext::setup(Arc::new(move || flag.load(Ordering::SeqCst))));
+        let first_ready = event == ReadyEvent::ExitAfterProbe;
+        let outputs = [out(0, &readiness(true, first_ready, true, first_ready), b""), out(0, &readiness(true, event != ReadyEvent::PartialOnly, true, event != ReadyEvent::PartialOnly), b"")];
+        let runner = TimedReadiness { clock: &clock, outputs: Mutex::new(outputs.into()), cost: Duration::from_millis(if event == ReadyEvent::ProbeOverruns { 31 } else { 20 }), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+        let start = clock.now(); let mut alive = 0;
+        let result = wait_tun_ready_with(&runner, Duration::from_millis(60), Duration::from_millis(10), &clock, &mut || {
+            alive += 1;
+            if event == ReadyEvent::ExitBeforeProbe || (event == ReadyEvent::ExitAfterProbe && alive == 2) { return Err("fixed child exit".into()); }
+            if event == ReadyEvent::StopBeforeNextProbe && alive == 2 { cancelled.store(true, Ordering::SeqCst); }
+            Ok(())
+        });
+        let calls = *runner.calls.lock().unwrap();
+        require_ready(event, "only-fully-ready-live-child-succeeds", result.is_ok() == (event == ReadyEvent::PartialThenReady));
+        require_ready(event, "expected-probe-admission", calls == match event { ReadyEvent::ExitBeforeProbe => 0, ReadyEvent::ExitAfterProbe | ReadyEvent::StopBeforeNextProbe => 1, _ => 2 });
+        require_ready(event, "stage-deadline-never-renewed", runner.deadlines.lock().unwrap().windows(2).all(|pair| pair[0] == pair[1]));
+        if event == ReadyEvent::PartialThenReady { require_ready(event, "probe-time-included", clock.now().duration_since(start) == Duration::from_millis(50)); }
+        if event == ReadyEvent::PartialOnly { require_ready(event, "absolute-timeout-not-poll-count", clock.now().duration_since(start) == Duration::from_millis(60)); }
+        if event == ReadyEvent::ProbeOverruns { require_ready(event, "late-ready-cannot-succeed", clock.now().duration_since(start) == Duration::from_millis(72)); }
+    }
+}
+#[test]
+fn fixed_fault_luid_late_appearance_counts_helper_cost_inside_the_same_stage() {
+    let clock = crate::test_clock::TestClock::default();
+    let runner = TimedReadiness { clock: &clock, outputs: Mutex::new([out(1, b"", b""), out(1, b"", b""), out(0, b"7", b"")].into()), cost: Duration::from_millis(20), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+    let start = clock.now();
+    let result = tun_adapter_luid_with(&runner, crate::clashrs_config::TUN_ADAPTER_NAME, Duration::from_millis(100), Duration::from_millis(10), &clock);
+    require_ready(ReadyEvent::LateLuid, "late-adapter-is-admitted-before-deadline", result == Ok(7));
+    require_ready(ReadyEvent::LateLuid, "helper-and-pause-time-included", clock.now().duration_since(start) == Duration::from_millis(80));
+    require_ready(ReadyEvent::LateLuid, "exact-helper-count", *runner.calls.lock().unwrap() == 3);
+    require_ready(ReadyEvent::LateLuid, "one-absolute-deadline", runner.deadlines.lock().unwrap().windows(2).all(|pair| pair[0] == pair[1]));
+}

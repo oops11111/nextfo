@@ -311,6 +311,44 @@ mod tests {
     }
 
     #[test]
+    fn fixed_fault_failed_reapply_then_recovery_can_begin_a_new_transaction() {
+        for fault in [
+            Fail::Probe,
+            Fail::Begin,
+            Fail::Cleanup,
+            Fail::Provider,
+            Fail::Filter(0),
+            Fail::Filter(2),
+            Fail::Commit,
+        ] {
+            let mut f = installed();
+            f.fail = Some(fault);
+            let result = apply(&mut f, &new_rules(), None);
+            assert!(
+                result.is_err(),
+                "event={fault:?} expected=Rejected actual=Accepted"
+            );
+            assert!(
+                f.committed == old_state() && f.staged.is_none(),
+                "event={fault:?} expected=OldPolicyAndNoTransaction actual=Mismatch"
+            );
+            f.fail = None;
+            let recovered = apply(&mut f, &new_rules(), None);
+            assert!(
+                recovered.is_ok()
+                    && f.staged.is_none()
+                    && f.committed.filters.len() == new_rules().len(),
+                "event={fault:?} expected=NextTransactionCommitted actual=Mismatch"
+            );
+            let removed = cleanup(&mut f);
+            assert!(
+                removed.is_ok() && f.staged.is_none() && f.committed.is_clean(),
+                "event={fault:?} expected=ExplicitCleanupSucceeded actual=Mismatch"
+            );
+        }
+    }
+
+    #[test]
     fn injected_fault_on_reapply_keeps_previous_policy() {
         for at in [0, 1, new_rules().len()] {
             let mut f = installed();

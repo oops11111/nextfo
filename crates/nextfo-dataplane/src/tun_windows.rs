@@ -1147,6 +1147,7 @@ mod recovery_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("readiness_fault_tests.rs");
     use std::collections::VecDeque;
     use std::os::windows::process::ExitStatusExt;
     use std::process::ExitStatus;

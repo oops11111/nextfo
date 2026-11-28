@@ -824,6 +824,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
 mod tests {
     use super::*;
     include!("service_probe_fault_tests.rs");
+    include!("service_fixed_fault_tests.rs");
     include!("service_session_diagnostics_tests.rs");
     use crate::authz::fakes::{elevated_admin, standard_user};
     use std::collections::BTreeMap;
@@ -858,6 +859,11 @@ mod tests {
         cancel_after_http: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         process_state: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
         state_after_http: Option<u8>,
+        setup_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        stop_during_start: bool,
+        observation_mailbox: Option<
+            std::sync::Arc<std::sync::Mutex<Option<crate::diagnostics::RunningObservation>>>,
+        >,
         observed: Option<crate::diagnostics::RunningObservation>,
         child_observation: Option<crate::diagnostics::ProcessObservation>,
         recorded: (bool, bool),
@@ -883,35 +889,39 @@ mod tests {
             context: &crate::diagnostics::ObservationContext,
         ) -> Option<crate::diagnostics::RunningObservation> {
             use crate::diagnostics as d;
-            self.observed.clone().or_else(|| {
-                self.process_state
-                    .as_ref()
-                    .map(
-                        |state| match state.load(std::sync::atomic::Ordering::SeqCst) {
-                            0 => d::ProcessObservation::Running,
-                            1 => d::ProcessObservation::Exited,
-                            _ => d::ProcessObservation::Unknown,
-                        },
-                    )
-                    .or(self.child_observation)
-                    .map(|process| d::RunningObservation {
-                        owner: owner.clone(),
-                        context: context.clone(),
-                        process,
-                        tun: if self.recorded.0 {
-                            d::TunEvidence::RecordedReady
-                        } else {
-                            d::TunEvidence::RecordedIncomplete
-                        },
-                        dns: if self.recorded.1 {
-                            d::DnsEvidence::RecordedApplied
-                        } else {
-                            d::DnsEvidence::NotApplied
-                        },
-                        tun_cleanup: self.dirty.0,
-                        dns_cleanup: self.dirty.1,
-                    })
-            })
+            self.observation_mailbox
+                .as_ref()
+                .and_then(|slot| slot.lock().unwrap().clone())
+                .or_else(|| self.observed.clone())
+                .or_else(|| {
+                    self.process_state
+                        .as_ref()
+                        .map(
+                            |state| match state.load(std::sync::atomic::Ordering::SeqCst) {
+                                0 => d::ProcessObservation::Running,
+                                1 => d::ProcessObservation::Exited,
+                                _ => d::ProcessObservation::Unknown,
+                            },
+                        )
+                        .or(self.child_observation)
+                        .map(|process| d::RunningObservation {
+                            owner: owner.clone(),
+                            context: context.clone(),
+                            process,
+                            tun: if self.recorded.0 {
+                                d::TunEvidence::RecordedReady
+                            } else {
+                                d::TunEvidence::RecordedIncomplete
+                            },
+                            dns: if self.recorded.1 {
+                                d::DnsEvidence::RecordedApplied
+                            } else {
+                                d::DnsEvidence::NotApplied
+                            },
+                            tun_cleanup: self.dirty.0,
+                            dns_cleanup: self.dirty.1,
+                        })
+                })
         }
         type Pin = Pin;
         type Running = Running;
@@ -950,10 +960,22 @@ mod tests {
                 plan.wintun_dll.clone(),
                 plan.pins.len(),
             ));
-            let result = self
+            let mut result = self
                 .start_results
                 .pop_front()
                 .unwrap_or_else(|| self.start_error.clone().map_or(Ok(()), Err));
+            if let Some(flag) = &self.setup_cancel {
+                let observed = flag.clone();
+                let context = nextfo_core::operation::OperationContext::setup(std::sync::Arc::new(
+                    move || observed.load(std::sync::atomic::Ordering::SeqCst),
+                ));
+                if self.stop_during_start {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if context.remaining().is_err() {
+                    result = Err("fixed setup cancellation".into());
+                }
+            }
             if let Err(message) = result {
                 return Err(if self.retain_failed_start {
                     StartFailure::with_owner(message, Running { _pins: plan.pins })
