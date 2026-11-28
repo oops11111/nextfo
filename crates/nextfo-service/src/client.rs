@@ -225,6 +225,7 @@ mod tests {
                 sub_file: None,
                 front_id: None,
                 front_name: None,
+                front_ref: None,
                 unlock_on_exit: false,
                 clash_bin: None,
                 wintun_dll: None,

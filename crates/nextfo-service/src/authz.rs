@@ -72,6 +72,8 @@ pub enum Op {
     OpenLogDir,
     /// `update_subscription` (PR-e2).
     UpdateSubscription,
+    /// `list_fronts` (M6 PR-c, read-only).
+    ListFronts,
 }
 
 impl Op {
@@ -167,7 +169,7 @@ mod tests {
     use super::fakes::*;
     use super::*;
 
-    const ALL: [Op; 13] = [
+    const ALL: [Op; 14] = [
         Op::Hello,
         Op::Status,
         Op::Connect {
@@ -193,6 +195,7 @@ mod tests {
         Op::Check,
         Op::OpenLogDir,
         Op::UpdateSubscription,
+        Op::ListFronts,
     ];
 
     #[test]
@@ -205,6 +208,7 @@ mod tests {
             Op::Check,
             Op::OpenLogDir,
             Op::UpdateSubscription,
+            Op::ListFronts,
         ] {
             assert!(!op.is_privileged(), "{op:?}");
             assert!(authorize(op, Some(&standard_user())).is_ok(), "{op:?}");

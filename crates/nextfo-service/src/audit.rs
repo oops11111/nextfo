@@ -51,6 +51,8 @@ pub enum AuditOp {
     OpenLogDir,
     /// `update_subscription` (PR-e2). The URL is never recorded.
     UpdateSubscription,
+    /// `list_fronts` (M6 PR-c). Only the count is recorded, never names or ids.
+    ListFronts,
 }
 
 /// Outcome of an audited request.
@@ -78,6 +80,11 @@ pub enum AuditOutcome {
     SubscriptionUpdated {
         /// Usable fronts.
         usable_fronts: usize,
+    },
+    /// `list_fronts` answered (count only; no names or ids).
+    FrontsListed {
+        /// Usable fronts returned.
+        count: usize,
     },
     /// `check` answered (the report itself is not logged).
     Checked,

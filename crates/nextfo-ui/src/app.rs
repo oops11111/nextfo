@@ -16,16 +16,17 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use nextfo_service::protocol::SecretUrl;
 
 use crate::backend::{
-    run_worker, Backend, FirstRunCall, FirstRunReply, Job, PipeBackend, Update, POLL_INTERVAL,
+    run_worker, Backend, DataCall, DataReply, Job, PipeBackend, Update, POLL_INTERVAL,
 };
 use crate::copy::{Key, Lang};
 use crate::elevate::{install_guard, InstallError, ShellRunas};
 use crate::first_run::{self, Accel, Action, Busy, FirstRun, Step};
 use crate::fonts;
 use crate::icons;
+use crate::meta::{self, Meta};
 use crate::model::{
-    palette, ButtonStyle, Command, MainAction, Outcome, OverlayButton, Rgb, SecondaryAction, Shape,
-    TrayEffect, TrayEntry, TrayId, ViewModel,
+    palette, ButtonStyle, Command, FrontsView, MainAction, Outcome, OverlayButton, Rgb,
+    SecondaryAction, Shape, TrayEffect, TrayEntry, TrayId, View, ViewModel, MASKED_SUB_URL,
 };
 
 /// Logical window size (spec: about 380×520, fixed).
@@ -199,6 +200,62 @@ fn pick_exit_file(lang: Lang) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
+/// Unix seconds now.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `YYYY-MM-DD HH:MM` in the computer's local time zone.
+fn local_time(unix: u64) -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+    let (y, mo, d, h, mi) = meta::civil_utc(unix);
+    let utc = SYSTEMTIME {
+        wYear: y.clamp(1601, 30827) as u16,
+        wMonth: mo as u16,
+        wDayOfWeek: 0,
+        wDay: d as u16,
+        wHour: h as u16,
+        wMinute: mi as u16,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: plain C structs; a null zone means the current one.
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0 {
+        return format!("{} UTC", meta::format_civil(y, mo, d, h, mi));
+    }
+    meta::format_civil(
+        i64::from(local.wYear),
+        u32::from(local.wMonth),
+        u32::from(local.wDay),
+        u32::from(local.wHour),
+        u32::from(local.wMinute),
+    )
+}
+
+fn load_meta(path: Option<&Path>) -> Meta {
+    path.and_then(|p| {
+        let len = std::fs::metadata(p).ok()?.len();
+        (len <= 16 * 1024).then(|| std::fs::read_to_string(p).ok())?
+    })
+    .map(|t| Meta::from_text(&t))
+    .unwrap_or_default()
+}
+
+/// Best effort; the meta rows only lose detail when this fails.
+fn save_meta(path: Option<&Path>, meta: &Meta) {
+    if let Some(p) = path {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, meta.to_text());
+    }
+}
+
 /// Remembers that first run was completed (best effort: without the file,
 /// first run simply shows again next time).
 fn write_marker(marker: &Path) {
@@ -220,9 +277,11 @@ struct NextfoApp {
     marker: Option<PathBuf>,
     side_tx: Sender<SideMsg>,
     side_rx: Receiver<SideMsg>,
-    /// Step 4 subscription link while it is typed (masked on screen,
-    /// cleared once sent).
+    /// Step 4 / accel-panel subscription link while it is typed (masked on
+    /// screen, cleared once sent).
     sub_input: String,
+    meta_path: Option<PathBuf>,
+    saved_meta: Meta,
 }
 
 impl NextfoApp {
@@ -273,7 +332,13 @@ impl NextfoApp {
             }
         }));
 
-        let vm = ViewModel::new();
+        let meta_path = meta::meta_path(std::env::var_os("LOCALAPPDATA").as_deref());
+        let saved_meta = load_meta(meta_path.as_deref());
+        let vm = ViewModel::with_meta(saved_meta.clone());
+        // The worker connects with the remembered choice; the list check
+        // below drops it if the stored subscription changed meanwhile.
+        let _ = job_tx.send(Job::SetFront(saved_meta.front_ref.clone()));
+        let _ = job_tx.send(Job::Data(DataCall::ListFronts));
         let entries = vm.tray_entries();
         let shape = vm.tray_shape();
         let tray = TrayIconBuilder::new()
@@ -310,7 +375,37 @@ impl NextfoApp {
             side_tx,
             side_rx,
             sub_input: String::new(),
+            meta_path,
+            saved_meta,
         }
+    }
+
+    fn persist_meta(&mut self) {
+        if self.vm.meta != self.saved_meta {
+            save_meta(self.meta_path.as_deref(), &self.vm.meta);
+            self.saved_meta = self.vm.meta.clone();
+        }
+    }
+
+    fn set_front(&self, front: Option<String>) {
+        let _ = self.jobs.send(Job::SetFront(front));
+    }
+
+    fn list_fronts(&mut self) {
+        self.vm.start_list();
+        let _ = self.jobs.send(Job::Data(DataCall::ListFronts));
+    }
+
+    fn pick_file(&self, ctx: &egui::Context) {
+        let tx = self.side_tx.clone();
+        let wake = ctx.clone();
+        let lang = self.vm.lang;
+        let _ = std::thread::Builder::new()
+            .name("nextfo-ui-pick".into())
+            .spawn(move || {
+                let _ = tx.send(SideMsg::Picked(pick_exit_file(lang)));
+                wake.request_repaint();
+            });
     }
 
     /// Performs what first run asked for.
@@ -330,19 +425,9 @@ impl NextfoApp {
                         wake.request_repaint();
                     });
             }
-            Action::PickExitFile => {
-                let tx = self.side_tx.clone();
-                let wake = ctx.clone();
-                let lang = self.vm.lang;
-                let _ = std::thread::Builder::new()
-                    .name("nextfo-ui-pick".into())
-                    .spawn(move || {
-                        let _ = tx.send(SideMsg::Picked(pick_exit_file(lang)));
-                        wake.request_repaint();
-                    });
-            }
+            Action::PickExitFile => self.pick_file(ctx),
             Action::Import(path) => {
-                let _ = self.jobs.send(Job::FirstRun(FirstRunCall::Import(
+                let _ = self.jobs.send(Job::Data(DataCall::Import(
                     path.to_string_lossy().into_owned(),
                 )));
             }
@@ -350,9 +435,17 @@ impl NextfoApp {
                 self.sub_input.clear();
                 let _ = self
                     .jobs
-                    .send(Job::FirstRun(FirstRunCall::Subscribe(SecretUrl(url))));
+                    .send(Job::Data(DataCall::Subscribe(Some(SecretUrl(url)))));
             }
-            Action::Connect => {
+            Action::ListFronts => {
+                let _ = self.jobs.send(Job::Data(DataCall::ListFronts));
+            }
+            Action::Connect(front) => {
+                // Experimental two-hop only when a node was chosen; the
+                // default is straight to the VPS.
+                self.vm.meta.front_ref = front.clone();
+                self.persist_meta();
+                self.set_front(front);
                 self.send(Command::Connect);
                 if let Some(m) = &self.marker {
                     write_marker(m);
@@ -364,6 +457,14 @@ impl NextfoApp {
 
     fn handle_side(&mut self, ctx: &egui::Context, msg: SideMsg) {
         let Some(fr) = &mut self.first_run else {
+            // The exit panel's 「重新导入文件」.
+            if let SideMsg::Picked(path) = msg {
+                if let Some(path) = self.vm.panel_picked(path) {
+                    let _ = self.jobs.send(Job::Data(DataCall::Import(
+                        path.to_string_lossy().into_owned(),
+                    )));
+                }
+            }
             return;
         };
         let action = match msg {
@@ -382,14 +483,47 @@ impl NextfoApp {
         }
     }
 
-    fn handle_first_run_reply(&mut self, reply: FirstRunReply) {
-        let Some(fr) = &mut self.first_run else {
-            return;
-        };
-        match reply {
-            FirstRunReply::Imported(r) => fr.import_finished(r),
-            FirstRunReply::Subscribed(r) => fr.subscribe_finished(r),
+    fn handle_data_reply(&mut self, ctx: &egui::Context, reply: DataReply) {
+        let t = now();
+        if let Some(fr) = &mut self.first_run {
+            let mut action = None;
+            match reply {
+                DataReply::Imported(r) => {
+                    fr.import_finished(r.clone());
+                    if let (Ok(summary), Some(e)) = (&r, fr.exit()) {
+                        self.vm.record_import(Some(e.file_name.clone()), summary, t);
+                    }
+                }
+                DataReply::Subscribed(r) => {
+                    self.vm.record_subscription(&r, t);
+                    action = fr.subscribe_finished(r);
+                }
+                DataReply::Fronts(r) => {
+                    fr.fronts_finished(r.clone());
+                    if let Some(f) = self.vm.apply_fronts(r) {
+                        self.set_front(f);
+                    }
+                }
+            }
+            if let Some(a) = action {
+                self.perform(ctx, a);
+            }
+        } else {
+            match reply {
+                DataReply::Imported(r) => self.vm.panel_imported(r, t),
+                DataReply::Subscribed(r) => {
+                    if self.vm.panel_subscribed(r, t) {
+                        self.list_fronts();
+                    }
+                }
+                DataReply::Fronts(r) => {
+                    if let Some(f) = self.vm.apply_fronts(r) {
+                        self.set_front(f);
+                    }
+                }
+            }
         }
+        self.persist_meta();
     }
 
     fn send(&mut self, cmd: Command) {
@@ -453,7 +587,11 @@ impl NextfoApp {
                 let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
             }
         }
-        self.vm.apply_outcome(outcome);
+        if self.vm.apply_outcome(outcome, now()) {
+            // A tray update stored a new copy: the opaque ids changed.
+            self.list_fronts();
+        }
+        self.persist_meta();
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -535,10 +673,37 @@ impl NextfoApp {
                     );
                 });
         }
-        if let Some(check) = self.vm.check_line() {
+        if let Some(note) = self.vm.sub_failure_note() {
             ui.add_space(4.0);
-            ui.label(RichText::new(check.key().text(lang)).color(c(palette::INK)));
+            ui.label(
+                RichText::new(format!("⚠ {}", note.text(lang)))
+                    .size(12.0)
+                    .color(c(palette::OCHRE_TEXT)),
+            );
         }
+    }
+
+    /// The exit card: check result and country code only.
+    fn exit_card(&self, ui: &mut egui::Ui) {
+        let Some(card_data) = self.vm.exit_card() else {
+            return;
+        };
+        let lang = self.vm.lang;
+        card(ui, |ui| {
+            kv_row(ui, Key::CardExit.text(lang), card_data.result.text(lang));
+            if let Some(cc) = card_data.country {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} · {}",
+                        Key::CardRegion.text(lang),
+                        cc.as_str(),
+                        Key::CardEstimate.text(lang)
+                    ))
+                    .size(11.0)
+                    .color(c(palette::MUTED)),
+                );
+            }
+        });
     }
 
     fn source_rows(&self, ui: &mut egui::Ui) {
@@ -550,22 +715,64 @@ impl NextfoApp {
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                for (row, source) in [
-                    (Key::RowLanding, Key::RowLandingSource),
-                    (Key::RowAccel, Key::RowAccelSource),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(row.text(lang)).strong());
-                        ui.label(
-                            RichText::new(source.text(lang))
-                                .size(11.0)
-                                .color(c(palette::MUTED)),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(Key::RowEmpty.text(lang));
-                        });
-                    });
-                }
+                let m = &self.vm.meta;
+                // Landing: file name, then protocol · import time.
+                let landing_value = m
+                    .landing_file
+                    .clone()
+                    .unwrap_or_else(|| Key::RowEmpty.text(lang).to_string());
+                let landing_meta = match (&m.landing_protocol, m.landing_imported_at) {
+                    (Some(p), Some(at)) => {
+                        format!("{p} · {} {}", Key::MetaImported.text(lang), local_time(at))
+                    }
+                    (Some(p), None) => p.clone(),
+                    _ => Key::MetaNoFile.text(lang).to_string(),
+                };
+                source_row(
+                    ui,
+                    Key::RowLanding.text(lang),
+                    Key::RowLandingSource.text(lang),
+                    None,
+                    &landing_value,
+                    &landing_meta,
+                );
+                ui.add_space(4.0);
+                // Acceleration: chosen node (or direct), then node count ·
+                // update time. Never an address, key or the link.
+                let accel_value = match self.vm.chosen_front_name() {
+                    Some(name) => name.to_string(),
+                    None => Key::MetaDirect.text(lang).to_string(),
+                };
+                let accel_meta = if m.has_subscription() {
+                    let nodes = m
+                        .sub_usable
+                        .map(|n| format!("{n} {}", Key::MetaNodes.text(lang)))
+                        .unwrap_or_else(|| Key::RowEmpty.text(lang).to_string());
+                    match m.sub_updated_at {
+                        Some(at) => format!(
+                            "{nodes} · {} {}",
+                            Key::MetaUpdated.text(lang),
+                            local_time(at)
+                        ),
+                        None => nodes,
+                    }
+                } else {
+                    Key::MetaNoSub.text(lang).to_string()
+                };
+                let experimental = self
+                    .vm
+                    .meta
+                    .front_ref
+                    .is_some()
+                    .then(|| Key::AccelExperimental.text(lang));
+                source_row(
+                    ui,
+                    Key::RowAccel.text(lang),
+                    Key::RowAccelSource.text(lang),
+                    experimental,
+                    &accel_value,
+                    &accel_meta,
+                );
             });
     }
 
@@ -637,8 +844,177 @@ impl NextfoApp {
         match clicked {
             Some(SecondaryAction::Send(cmd)) => self.send(cmd),
             Some(SecondaryAction::OpenUnlock) => self.vm.open_unlock(),
-            // Panels arrive in PR-b / PR-c; the entries stay disabled.
-            Some(SecondaryAction::ExitFilePanel | SecondaryAction::AccelPanel) | None => {}
+            Some(SecondaryAction::ExitFilePanel) => self.vm.show(View::ExitPanel),
+            Some(SecondaryAction::AccelPanel) => {
+                self.vm.show(View::AccelPanel);
+                self.sub_input.clear();
+                self.list_fronts();
+            }
+            None => {}
+        }
+    }
+
+    fn panel_header(&mut self, ui: &mut egui::Ui, title: Key) {
+        let lang = self.vm.lang;
+        ui.horizontal(|ui| {
+            let back = egui::Button::new(
+                RichText::new(Key::PanelBack.text(lang))
+                    .size(13.0)
+                    .color(c(palette::STEEL_BLUE)),
+            )
+            .frame(false);
+            if ui
+                .add_enabled(self.vm.panel_busy().is_none(), back)
+                .clicked()
+            {
+                self.vm.show(View::Main);
+            }
+            ui.label(
+                RichText::new(title.text(lang))
+                    .size(16.0)
+                    .strong()
+                    .color(c(palette::INK)),
+            );
+        });
+        ui.add_space(8.0);
+    }
+
+    fn panel_status(&self, ui: &mut egui::Ui) {
+        let lang = self.vm.lang;
+        if self.vm.panel_busy().is_some() {
+            ui.label(
+                RichText::new(Key::FrBusy.text(lang))
+                    .size(12.0)
+                    .color(c(palette::MUTED)),
+            );
+        }
+        if let Some(p) = self.vm.panel_problem() {
+            let text = match p.code() {
+                Some(code) => format!("{} ({code})", p.key().text(lang)),
+                None => p.key().text(lang).to_string(),
+            };
+            ui.label(RichText::new(text).size(12.0).color(c(palette::OCHRE_RED)));
+        }
+    }
+
+    /// 「落地（出口）」: file name, protocol, import time, 「重新导入文件」, the
+    /// VPS-operator line. No input box, no subscription, no check address.
+    fn exit_panel(&mut self, ui: &mut egui::Ui) {
+        let lang = self.vm.lang;
+        let t = |k: Key| k.text(lang);
+        self.panel_header(ui, Key::ExitPanelTitle);
+        ui.label(RichText::new(t(Key::ExitPanelBody)).color(c(palette::INK)));
+        ui.add_space(8.0);
+        let m = self.vm.meta.clone();
+        let dash = t(Key::RowEmpty).to_string();
+        card(ui, |ui| {
+            kv_row(
+                ui,
+                t(Key::FrFileName),
+                m.landing_file.as_deref().unwrap_or(&dash),
+            );
+            kv_row(
+                ui,
+                t(Key::FrProtocol),
+                m.landing_protocol.as_deref().unwrap_or(&dash),
+            );
+            let at = m
+                .landing_imported_at
+                .map(local_time)
+                .unwrap_or(dash.clone());
+            kv_row(ui, t(Key::ImportTime), &at);
+        });
+        ui.add_space(10.0);
+        let label = if m.landing_file.is_some() {
+            Key::FrChooseAgain
+        } else {
+            Key::FrChooseFile
+        };
+        let idle = self.vm.panel_busy().is_none() && self.vm.pending().is_none();
+        if outline_button(ui, t(label), idle) && self.vm.panel_pick() {
+            let ctx = ui.ctx().clone();
+            self.pick_file(&ctx);
+        }
+        ui.label(
+            RichText::new(t(Key::ExitPanelNext))
+                .size(11.0)
+                .color(c(palette::MUTED)),
+        );
+        ui.add_space(6.0);
+        self.panel_status(ui);
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(t(Key::FooterProtected))
+                .size(12.0)
+                .color(c(palette::STEEL_BLUE)),
+        );
+    }
+
+    /// 「加速（可选）」: masked link, node count, last update, failure note,
+    /// and the experimental node choice (default: no acceleration).
+    fn accel_panel(&mut self, ui: &mut egui::Ui) {
+        let lang = self.vm.lang;
+        let t = |k: Key| k.text(lang);
+        self.panel_header(ui, Key::AccelPanelTitle);
+        let m = self.vm.meta.clone();
+        let dash = t(Key::RowEmpty).to_string();
+        let idle = self.vm.panel_busy().is_none() && self.vm.pending().is_none();
+        card(ui, |ui| {
+            let saved = if m.has_subscription() {
+                MASKED_SUB_URL
+            } else {
+                t(Key::MetaNoSub)
+            };
+            kv_row(ui, t(Key::AccelSaved), saved);
+            let nodes = m.sub_usable.map(|n| n.to_string()).unwrap_or(dash.clone());
+            kv_row(ui, t(Key::AccelNodes), &nodes);
+            let at = m.sub_updated_at.map(local_time).unwrap_or(dash.clone());
+            kv_row(ui, t(Key::AccelUpdated), &at);
+        });
+        if m.sub_failed {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("⚠ {}", t(Key::SubFailed)))
+                    .size(12.0)
+                    .color(c(palette::OCHRE_TEXT)),
+            );
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(t(Key::AccelInputHint))
+                .size(11.0)
+                .color(c(palette::MUTED)),
+        );
+        let mut update = false;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 96.0).max(120.0);
+            ui.add_enabled(
+                idle,
+                egui::TextEdit::singleline(&mut self.sub_input)
+                    .password(true)
+                    .desired_width(width),
+            );
+            update = ui
+                .add_enabled(idle, egui::Button::new(t(Key::FrUpdateSub)))
+                .clicked();
+        });
+        if update {
+            let input = std::mem::take(&mut self.sub_input);
+            if let Some(url) = self.vm.panel_subscribe(&input) {
+                let _ = self.jobs.send(Job::Data(DataCall::Subscribe(url)));
+            }
+        }
+        self.panel_status(ui);
+        ui.add_space(6.0);
+        let fronts = self.vm.fronts().cloned();
+        let chosen = self.vm.meta.front_ref.clone();
+        let height = (ui.available_height() - 28.0).max(80.0);
+        if let Some(pick) = front_radios(ui, lang, fronts.as_ref(), chosen.as_deref(), idle, height)
+        {
+            if self.vm.select_front(pick) {
+                self.set_front(self.vm.meta.front_ref.clone());
+                self.persist_meta();
+            }
         }
     }
 
@@ -768,6 +1144,99 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
             ui.set_width(ui.available_width());
             add(ui);
         });
+}
+
+/// One main-window source row: name, source tag (and 「实验」), value on
+/// the right, and a small meta line.
+fn source_row(
+    ui: &mut egui::Ui,
+    row: &str,
+    source: &str,
+    tag: Option<&str>,
+    value: &str,
+    meta_line: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(row).strong());
+        ui.label(RichText::new(source).size(11.0).color(c(palette::MUTED)));
+        if let Some(tag) = tag {
+            ui.label(
+                RichText::new(format!("[{tag}]"))
+                    .size(11.0)
+                    .color(c(palette::OCHRE_TEXT)),
+            );
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(value).color(c(palette::INK)));
+        });
+    });
+    ui.label(RichText::new(meta_line).size(11.0).color(c(palette::MUTED)));
+}
+
+/// The node radio list with 「不使用加速（直连 VPS）」 first and the 「实验」
+/// label. Returns the clicked choice (`Some(None)` = no acceleration).
+fn front_radios(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    fronts: Option<&FrontsView>,
+    chosen: Option<&str>,
+    enabled: bool,
+    max_height: f32,
+) -> Option<Option<String>> {
+    let t = |k: Key| k.text(lang);
+    let mut pick = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t(Key::FrPickFront)).strong());
+        ui.label(
+            RichText::new(format!("[{}]", t(Key::AccelExperimental)))
+                .size(11.0)
+                .color(c(palette::OCHRE_TEXT)),
+        );
+    });
+    ui.label(
+        RichText::new(t(Key::AccelChoiceNote))
+            .size(11.0)
+            .color(c(palette::MUTED)),
+    );
+    egui::ScrollArea::vertical()
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                if ui.radio(chosen.is_none(), t(Key::AccelNone)).clicked() {
+                    pick = Some(None);
+                }
+                match fronts {
+                    Some(list) => {
+                        for f in &list.fronts {
+                            let text = format!("{} · {}", f.name, f.protocol);
+                            if ui.radio(chosen == Some(f.id.as_str()), text).clicked() {
+                                pick = Some(Some(f.id.clone()));
+                            }
+                        }
+                        if list.unlisted > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "+{} {}",
+                                    list.unlisted,
+                                    t(Key::AccelUnlisted)
+                                ))
+                                .size(11.0)
+                                .color(c(palette::MUTED)),
+                            );
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new(t(Key::AccelNoList))
+                                .size(11.0)
+                                .color(c(palette::MUTED)),
+                        );
+                    }
+                }
+            });
+        });
+    pick
 }
 
 fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
@@ -946,6 +1415,17 @@ impl NextfoApp {
                                 .color(c(palette::MUTED)),
                         );
                     });
+                    ui.add_space(4.0);
+                    if fr.busy() != Some(Busy::List) {
+                        let height = (ui.available_height() - 110.0).max(60.0);
+                        if let Some(pick) =
+                            front_radios(ui, lang, fr.fronts(), fr.chosen(), idle, height)
+                        {
+                            if let Some(f) = self.first_run.as_mut() {
+                                f.choose_front(pick);
+                            }
+                        }
+                    }
                     ui.add_space(6.0);
                     if wide_button(ui, t(Key::FrContinue), palette::TEAL, idle) {
                         edit = Some(FirstRun::accel_continue);
@@ -963,11 +1443,14 @@ impl NextfoApp {
                         .map(|e| format!("{} · {}", e.file_name, e.protocol))
                         .unwrap_or_else(|| t(Key::RowEmpty).to_string());
                     kv_row(ui, t(Key::RowLanding), &landing);
-                    let accel = match fr.accel() {
-                        Accel::Subscribed { .. } => t(Key::FrAccelSavedShort),
-                        Accel::Skipped | Accel::Undecided => t(Key::FrAccelNone),
+                    let accel = match (fr.accel(), fr.chosen_name()) {
+                        (Accel::Subscribed { .. }, Some(name)) => {
+                            format!("{name} [{}]", t(Key::AccelExperimental))
+                        }
+                        (Accel::Subscribed { .. }, None) => t(Key::FrAccelSavedShort).to_string(),
+                        (Accel::Skipped | Accel::Undecided, _) => t(Key::FrAccelNone).to_string(),
                     };
-                    kv_row(ui, t(Key::RowAccel), accel);
+                    kv_row(ui, t(Key::RowAccel), &accel);
                 });
                 ui.add_space(12.0);
                 if wide_button(ui, t(Key::BtnEnableConnect), palette::TEAL, idle) {
@@ -976,7 +1459,10 @@ impl NextfoApp {
             }
         }
 
-        if matches!(fr.busy(), Some(Busy::Import | Busy::Subscribe | Busy::Pick)) {
+        if matches!(
+            fr.busy(),
+            Some(Busy::Import | Busy::Subscribe | Busy::Pick | Busy::List)
+        ) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(t(Key::FrBusy))
@@ -1014,7 +1500,7 @@ impl eframe::App for NextfoApp {
                     self.vm.apply_status(s);
                 }
                 Update::Outcome(o) => self.handle_outcome(o),
-                Update::FirstRun(r) => self.handle_first_run_reply(r),
+                Update::Data(r) => self.handle_data_reply(ctx, r),
             }
         }
         while let Ok(msg) = self.side_rx.try_recv() {
@@ -1065,11 +1551,26 @@ impl eframe::App for NextfoApp {
                     self.first_run_ui(ui);
                     return;
                 }
-                ui.add_space(12.0);
+                match self.vm.view() {
+                    View::ExitPanel => {
+                        ui.add_space(10.0);
+                        self.exit_panel(ui);
+                        return;
+                    }
+                    View::AccelPanel => {
+                        ui.add_space(10.0);
+                        self.accel_panel(ui);
+                        return;
+                    }
+                    View::Main => {}
+                }
+                ui.add_space(10.0);
                 self.state_block(ui);
-                ui.add_space(12.0);
+                ui.add_space(8.0);
+                self.exit_card(ui);
+                ui.add_space(6.0);
                 self.source_rows(ui);
-                ui.add_space(16.0);
+                ui.add_space(12.0);
                 self.main_button(ui);
                 self.failure_line(ui);
                 ui.add_space(8.0);

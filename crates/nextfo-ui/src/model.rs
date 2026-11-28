@@ -3,9 +3,20 @@
 //! egui / tray code only draws what this module returns, so the behaviour
 //! is unit-tested here with a fake backend.
 
-use nextfo_service::protocol::{BlockReason, EgressCheck, ErrorCode, StatusReport, UiState};
+use std::path::{Path, PathBuf};
+
+use nextfo_service::protocol::{
+    BlockReason, CountryCode, EgressCheck, ErrorCode, FrontEntry, LandingSummary, SecretUrl,
+    StatusReport, UiState,
+};
 
 use crate::copy::{Key, Lang};
+use crate::first_run::{is_exit_file, is_https_url};
+use crate::meta::Meta;
+
+/// How the stored subscription link is shown: the scheme only, the rest
+/// masked (the UI never has the stored URL; subscription links are https).
+pub const MASKED_SUB_URL: &str = "https://•••";
 
 /// The four resident states (spec: 未保护 / 正在连接 / 已保护 / 已阻断).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,8 +395,8 @@ pub fn error_code_name(c: ErrorCode) -> &'static str {
 pub enum Outcome {
     /// Done.
     Done(Command),
-    /// Check finished.
-    Checked(EgressCheck),
+    /// Check finished: the result enum and the geo-database country code.
+    Checked(EgressCheck, Option<CountryCode>),
     /// Log directory path (the client opens it).
     LogDir(String),
     /// Did not happen.
@@ -540,17 +551,105 @@ pub enum TrayEffect {
     ExitUi,
 }
 
+/// `list_fronts` result as the UI keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontsView {
+    /// Usable fronts (name, opaque id, protocol).
+    pub fronts: Vec<FrontEntry>,
+    /// Entries skipped by the service.
+    pub skipped: usize,
+    /// Usable fronts not listed (cap).
+    pub unlisted: usize,
+}
+
+/// Which screen the main window shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// The one-screen main window.
+    Main,
+    /// 「落地（出口）」 panel.
+    ExitPanel,
+    /// 「加速（可选）」 panel.
+    AccelPanel,
+}
+
+/// Panel work in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelBusy {
+    /// File picker open.
+    Pick,
+    /// `import_landing` sent.
+    Import,
+    /// `update_subscription` sent.
+    Subscribe,
+    /// `list_fronts` sent.
+    List,
+}
+
+/// A panel problem (fixed texts only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelProblem {
+    /// Not a `.yaml` / `.yml` / `.json` file.
+    BadFile,
+    /// Not an https link.
+    BadUrl,
+    /// A service call failed.
+    Service(Failure),
+}
+
+impl PanelProblem {
+    /// Fixed text.
+    pub fn key(self) -> Key {
+        match self {
+            PanelProblem::BadFile => Key::FrBadFile,
+            PanelProblem::BadUrl => Key::FrSubBadUrl,
+            PanelProblem::Service(f) => f.key(),
+        }
+    }
+
+    /// Code shown after the text.
+    pub fn code(self) -> Option<&'static str> {
+        match self {
+            PanelProblem::Service(f) => f.code(),
+            _ => None,
+        }
+    }
+}
+
+/// The exit card: the check result and the country code only (no
+/// addresses; see the deviation notes in `docs/policy/m6-ui.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitCard {
+    /// Result text: a check line, 「未检测」 or 「未确认」.
+    pub result: Key,
+    /// Geo-database country code, shown with the estimate note.
+    pub country: Option<CountryCode>,
+}
+
+/// File name (no directory) of a path.
+fn file_name_of(path: &Path) -> Option<String> {
+    path.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
 /// The whole UI state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewModel {
     /// Language.
     pub lang: Lang,
+    /// UI-local metadata (persisted by the app).
+    pub meta: Meta,
     link: Link,
     revision: Option<u64>,
     overlay: Option<UnlockOverlay>,
     pending: Option<Command>,
     last_failure: Option<Failure>,
     check: Option<CheckLine>,
+    country: Option<CountryCode>,
+    view: View,
+    fronts: Option<FrontsView>,
+    panel_busy: Option<PanelBusy>,
+    panel_problem: Option<PanelProblem>,
+    pending_file: Option<String>,
 }
 
 impl Default for ViewModel {
@@ -564,12 +663,27 @@ impl ViewModel {
     pub fn new() -> Self {
         Self {
             lang: Lang::Zh,
+            meta: Meta::default(),
             link: Link::Starting,
             revision: None,
             overlay: None,
             pending: None,
             last_failure: None,
             check: None,
+            country: None,
+            view: View::Main,
+            fronts: None,
+            panel_busy: None,
+            panel_problem: None,
+            pending_file: None,
+        }
+    }
+
+    /// Starting state with remembered metadata.
+    pub fn with_meta(meta: Meta) -> Self {
+        Self {
+            meta,
+            ..Self::new()
         }
     }
 
@@ -597,6 +711,7 @@ impl ViewModel {
                     self.revision = Some(status.revision);
                     if Resident::from(status.ui) != Resident::Protected {
                         self.check = None;
+                        self.country = None;
                     }
                     if matches!(status.ui, UiState::Unprotected) {
                         // Nothing left to unlock.
@@ -615,21 +730,274 @@ impl ViewModel {
         }
     }
 
-    /// Applies a command outcome.
-    pub fn apply_outcome(&mut self, outcome: Outcome) {
+    /// Applies a command outcome (`now`: Unix seconds). Returns true when
+    /// the front list should be read again (a subscription update from the
+    /// tray changed the stored copy, so every opaque id changed).
+    pub fn apply_outcome(&mut self, outcome: Outcome, now: u64) -> bool {
         self.pending = None;
         match outcome {
             Outcome::Done(Command::Unlock) => {
                 self.overlay = None;
                 self.last_failure = None;
             }
+            Outcome::Done(Command::UpdateSubscription) => {
+                self.last_failure = None;
+                self.meta.sub_updated_at = Some(now);
+                self.meta.sub_failed = false;
+                return true;
+            }
             Outcome::Done(_) | Outcome::LogDir(_) => self.last_failure = None,
-            Outcome::Checked(e) => {
+            Outcome::Checked(e, country) => {
                 self.last_failure = None;
                 self.check = Some(CheckLine::from_egress(e));
+                self.country = country;
+            }
+            Outcome::Failed(Command::UpdateSubscription, f) => {
+                self.meta.sub_failed = true;
+                self.last_failure = Some(f);
             }
             Outcome::Failed(_, f) => self.last_failure = Some(f),
         }
+        false
+    }
+
+    /// Which screen is shown.
+    pub fn view(&self) -> View {
+        self.view
+    }
+
+    /// Opens a panel (or goes back with [`View::Main`]). The unlock overlay
+    /// and running panel work keep the current screen.
+    pub fn show(&mut self, view: View) {
+        if self.panel_busy.is_none() {
+            self.panel_problem = None;
+            self.view = view;
+        }
+    }
+
+    /// Panel work in flight.
+    pub fn panel_busy(&self) -> Option<PanelBusy> {
+        self.panel_busy
+    }
+
+    /// Last panel problem.
+    pub fn panel_problem(&self) -> Option<PanelProblem> {
+        self.panel_problem
+    }
+
+    fn panel_idle(&self) -> bool {
+        self.panel_busy.is_none() && self.pending.is_none() && self.resident().is_some()
+    }
+
+    /// 「重新导入文件」 in the exit panel: true when the picker should open.
+    pub fn panel_pick(&mut self) -> bool {
+        if self.view != View::ExitPanel || !self.panel_idle() {
+            return false;
+        }
+        self.panel_busy = Some(PanelBusy::Pick);
+        self.panel_problem = None;
+        true
+    }
+
+    /// The picker closed; returns the path to import.
+    pub fn panel_picked(&mut self, path: Option<PathBuf>) -> Option<PathBuf> {
+        if self.panel_busy != Some(PanelBusy::Pick) {
+            return None;
+        }
+        self.panel_busy = None;
+        let path = path?;
+        if !is_exit_file(&path) {
+            self.panel_problem = Some(PanelProblem::BadFile);
+            return None;
+        }
+        self.pending_file = file_name_of(&path);
+        self.panel_busy = Some(PanelBusy::Import);
+        Some(path)
+    }
+
+    /// Reply to the panel's `import_landing`.
+    pub fn panel_imported(&mut self, result: Result<LandingSummary, Failure>, now: u64) {
+        if self.panel_busy != Some(PanelBusy::Import) {
+            return;
+        }
+        self.panel_busy = None;
+        let name = self.pending_file.take();
+        match result {
+            Ok(summary) => {
+                self.panel_problem = None;
+                self.record_import(name, &summary, now);
+            }
+            Err(f) => self.panel_problem = Some(PanelProblem::Service(f)),
+        }
+    }
+
+    /// Records a successful import (first run or panel).
+    pub fn record_import(&mut self, file_name: Option<String>, s: &LandingSummary, now: u64) {
+        self.meta.landing_file = file_name;
+        self.meta.landing_protocol = Some(s.protocol.clone());
+        self.meta.landing_imported_at = Some(now);
+    }
+
+    /// 「更新订阅」 in the accel panel. An empty box updates from the stored
+    /// link; otherwise the link must be https. Returns the call argument.
+    pub fn panel_subscribe(&mut self, input: &str) -> Option<Option<SecretUrl>> {
+        if self.view != View::AccelPanel || !self.panel_idle() {
+            return None;
+        }
+        let input = input.trim();
+        let url = if input.is_empty() {
+            if !self.meta.has_subscription() {
+                self.panel_problem = Some(PanelProblem::BadUrl);
+                return None;
+            }
+            None
+        } else if is_https_url(input) {
+            Some(SecretUrl(input.to_string()))
+        } else {
+            self.panel_problem = Some(PanelProblem::BadUrl);
+            return None;
+        };
+        self.panel_problem = None;
+        self.panel_busy = Some(PanelBusy::Subscribe);
+        Some(url)
+    }
+
+    /// Records a subscription update result (first run, panel or tray
+    /// reply). On success the app reads the front list again.
+    pub fn record_subscription(&mut self, result: &Result<(usize, usize), Failure>, now: u64) {
+        match result {
+            Ok((usable, _)) => {
+                self.meta.sub_updated_at = Some(now);
+                self.meta.sub_usable = Some(*usable);
+                self.meta.sub_failed = false;
+            }
+            Err(_) => self.meta.sub_failed = true,
+        }
+    }
+
+    /// Reply to the panel's `update_subscription`. True when the front
+    /// list should be read next.
+    pub fn panel_subscribed(&mut self, result: Result<(usize, usize), Failure>, now: u64) -> bool {
+        self.record_subscription(&result, now);
+        if self.panel_busy == Some(PanelBusy::Subscribe) {
+            self.panel_busy = None;
+            self.panel_problem = result.as_ref().err().copied().map(PanelProblem::Service);
+        }
+        result.is_ok()
+    }
+
+    /// `list_fronts` was sent.
+    pub fn start_list(&mut self) {
+        if self.panel_busy.is_none() {
+            self.panel_busy = Some(PanelBusy::List);
+        }
+    }
+
+    /// Reply to `list_fronts`. Returns `Some(new)` when the chosen front had
+    /// to change (it is not in the new list): the app then tells the worker.
+    pub fn apply_fronts(&mut self, result: Result<FrontsView, Failure>) -> Option<Option<String>> {
+        if self.panel_busy == Some(PanelBusy::List) {
+            self.panel_busy = None;
+        }
+        match result {
+            Ok(list) => {
+                self.meta.sub_usable = Some(list.fronts.len() + list.unlisted);
+                let keep = self
+                    .meta
+                    .front_ref
+                    .as_ref()
+                    .is_some_and(|id| list.fronts.iter().any(|f| &f.id == id));
+                self.fronts = Some(list);
+                if self.meta.front_ref.is_some() && !keep {
+                    self.meta.front_ref = None;
+                    return Some(None);
+                }
+                None
+            }
+            // The service has no usable stored copy for this user: nothing
+            // to choose from, so a remembered choice goes back to direct.
+            Err(Failure::Rejected(ErrorCode::Failed)) => {
+                self.fronts = None;
+                self.meta.sub_usable = None;
+                self.meta.front_ref.take().map(|_| None)
+            }
+            // Not reachable / unreadable reply: keep what is known.
+            Err(f) => {
+                if self.view == View::AccelPanel {
+                    self.panel_problem = Some(PanelProblem::Service(f));
+                }
+                None
+            }
+        }
+    }
+
+    /// The listed fronts, when known.
+    pub fn fronts(&self) -> Option<&FrontsView> {
+        self.fronts.as_ref()
+    }
+
+    /// The radio choice: `None` = 「不使用加速（直连 VPS）」. Returns true when
+    /// it changed (the app persists it and tells the worker).
+    pub fn select_front(&mut self, id: Option<String>) -> bool {
+        if self.pending.is_some() || self.panel_busy.is_some() {
+            return false;
+        }
+        let valid = match &id {
+            None => true,
+            Some(id) => self
+                .fronts
+                .as_ref()
+                .is_some_and(|l| l.fronts.iter().any(|f| &f.id == id)),
+        };
+        if !valid || self.meta.front_ref == id {
+            return false;
+        }
+        self.meta.front_ref = id;
+        true
+    }
+
+    /// Name of the chosen front, when it is in the current list.
+    pub fn chosen_front_name(&self) -> Option<&str> {
+        let id = self.meta.front_ref.as_ref()?;
+        self.fronts
+            .as_ref()?
+            .fronts
+            .iter()
+            .find(|f| &f.id == id)
+            .map(|f| f.name.as_str())
+    }
+
+    /// The exit card (when the service answered): protected shows the last
+    /// check (or 「未检测」), blocked 「未确认」 (an old result is not shown
+    /// as current), unprotected 「未检测」.
+    pub fn exit_card(&self) -> Option<ExitCard> {
+        let resident = self.resident()?;
+        Some(match resident {
+            Resident::Protected => match self.check {
+                Some(c) => ExitCard {
+                    result: c.key(),
+                    country: self.country,
+                },
+                None => ExitCard {
+                    result: Key::CardUnchecked,
+                    country: None,
+                },
+            },
+            Resident::Blocked(_) => ExitCard {
+                result: Key::CardUnconfirmed,
+                country: None,
+            },
+            Resident::Unprotected | Resident::Connecting => ExitCard {
+                result: Key::CardUnchecked,
+                country: None,
+            },
+        })
+    }
+
+    /// Note in the blocked window after a failed subscription update.
+    pub fn sub_failure_note(&self) -> Option<Key> {
+        (matches!(self.resident(), Some(Resident::Blocked(_))) && self.meta.sub_failed)
+            .then_some(Key::SubFailedNote)
     }
 
     /// Records that a command was sent (buttons are disabled until its
@@ -747,13 +1115,13 @@ impl ViewModel {
         [
             Secondary {
                 label: Key::ActImportExit,
-                enabled: false,
+                enabled: idle && reachable,
                 danger: false,
                 action: SecondaryAction::ExitFilePanel,
             },
             Secondary {
                 label: Key::ActAccel,
-                enabled: false,
+                enabled: idle && reachable,
                 danger: false,
                 action: SecondaryAction::AccelPanel,
             },
@@ -1084,7 +1452,7 @@ pub(crate) mod tests {
         );
         assert_eq!(vm.confirm_unlock(), Some(Command::Unlock));
         vm.start(Command::Unlock);
-        vm.apply_outcome(Outcome::Done(Command::Unlock));
+        vm.apply_outcome(Outcome::Done(Command::Unlock), 0);
         assert!(vm.overlay().is_none());
 
         // Cancel keeps the block and closes the overlay.
@@ -1215,7 +1583,7 @@ pub(crate) mod tests {
     fn protected_footer_and_check_line_only_when_protected() {
         let mut vm = vm_in(UiState::Protected);
         assert_eq!(vm.footer(), Some(Key::FooterProtected));
-        vm.apply_outcome(Outcome::Checked(EgressCheck::MatchesLanding));
+        vm.apply_outcome(Outcome::Checked(EgressCheck::MatchesLanding, None), 0);
         assert_eq!(vm.check_line(), Some(CheckLine::Passed));
         vm.apply_status(Some(status(blocked(BlockReason::ConnectFailed), 2)));
         assert_eq!(vm.footer(), None);
@@ -1255,10 +1623,10 @@ pub(crate) mod tests {
         vm.start(Command::Retry);
         assert!(!vm.main_enabled());
         assert!(!vm.unlock_available());
-        vm.apply_outcome(Outcome::Failed(
-            Command::Retry,
-            Failure::Rejected(ErrorCode::NothingToRetry),
-        ));
+        vm.apply_outcome(
+            Outcome::Failed(Command::Retry, Failure::Rejected(ErrorCode::NothingToRetry)),
+            0,
+        );
         assert!(vm.main_enabled());
         let f = vm.last_failure().unwrap();
         assert_eq!(f.key(), Key::ErrNothingToRetry);
@@ -1278,5 +1646,191 @@ pub(crate) mod tests {
             let wire = serde_json::to_string(&c).unwrap();
             assert_eq!(wire.trim_matches('"'), error_code_name(c));
         }
+    }
+
+    fn fronts(n: usize) -> FrontsView {
+        FrontsView {
+            fronts: (0..n)
+                .map(|i| FrontEntry {
+                    id: format!("0a1b2c3d4e5f-{i}"),
+                    name: format!("front-{i}"),
+                    protocol: "trojan".into(),
+                })
+                .collect(),
+            skipped: 1,
+            unlisted: 0,
+        }
+    }
+
+    fn abs(name: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\Users\me\{name}"))
+        } else {
+            PathBuf::from(format!("/home/me/{name}"))
+        }
+    }
+
+    #[test]
+    fn panels_open_from_the_secondary_row_when_reachable() {
+        let vm = ViewModel::new();
+        let row = vm.secondary();
+        assert!(!row[0].enabled && !row[1].enabled, "service not reachable");
+        let mut vm = vm_in(UiState::Unprotected);
+        let row = vm.secondary();
+        assert!(row[0].enabled && row[1].enabled);
+        assert_eq!(row[0].action, SecondaryAction::ExitFilePanel);
+        assert_eq!(row[1].action, SecondaryAction::AccelPanel);
+        vm.show(View::ExitPanel);
+        assert_eq!(vm.view(), View::ExitPanel);
+        vm.show(View::Main);
+        assert_eq!(vm.view(), View::Main);
+    }
+
+    #[test]
+    fn exit_panel_reimport_records_name_protocol_and_time() {
+        let mut vm = vm_in(UiState::Protected);
+        assert!(!vm.panel_pick(), "only inside the exit panel");
+        vm.show(View::ExitPanel);
+        assert!(vm.panel_pick());
+        assert!(!vm.panel_pick(), "one at a time");
+        vm.show(View::Main);
+        assert_eq!(vm.view(), View::ExitPanel, "stays while busy");
+        assert_eq!(vm.panel_picked(Some(abs("notes.txt"))), None);
+        assert_eq!(vm.panel_problem(), Some(PanelProblem::BadFile));
+        assert!(vm.panel_pick());
+        assert_eq!(vm.panel_picked(None), None, "cancelled");
+        assert_eq!(vm.panel_busy(), None);
+        assert!(vm.panel_pick());
+        let p = abs("vps-exit.yaml");
+        assert_eq!(vm.panel_picked(Some(p.clone())), Some(p));
+        vm.panel_imported(Err(Failure::Rejected(ErrorCode::Failed)), 10);
+        assert_eq!(vm.panel_problem().unwrap().code(), Some("failed"));
+        assert_eq!(vm.meta.landing_file, None);
+        assert!(vm.panel_pick());
+        vm.panel_picked(Some(abs("vps-exit.yaml")));
+        vm.panel_imported(
+            Ok(LandingSummary {
+                protocol: "vless-reality".into(),
+                connect_ready: true,
+            }),
+            1_795_707_600,
+        );
+        assert_eq!(vm.meta.landing_file.as_deref(), Some("vps-exit.yaml"));
+        assert_eq!(vm.meta.landing_protocol.as_deref(), Some("vless-reality"));
+        assert_eq!(vm.meta.landing_imported_at, Some(1_795_707_600));
+        assert_eq!(vm.panel_problem(), None);
+    }
+
+    #[test]
+    fn accel_panel_updates_from_the_saved_or_a_new_https_link() {
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.show(View::AccelPanel);
+        // Nothing saved yet: an empty box is refused.
+        assert_eq!(vm.panel_subscribe("  "), None);
+        assert_eq!(vm.panel_problem(), Some(PanelProblem::BadUrl));
+        assert_eq!(vm.panel_subscribe("http://example.com/s"), None);
+        let arg = vm
+            .panel_subscribe(" https://example.com/s?token=x ")
+            .unwrap();
+        assert_eq!(arg, Some(SecretUrl("https://example.com/s?token=x".into())));
+        assert!(vm.panel_subscribed(Ok((5, 1)), 100));
+        assert_eq!(vm.meta.sub_usable, Some(5));
+        assert_eq!(vm.meta.sub_updated_at, Some(100));
+        // Saved now: an empty box updates from the stored link.
+        assert_eq!(vm.panel_subscribe(""), Some(None));
+        assert!(!vm.panel_subscribed(Err(Failure::Rejected(ErrorCode::Failed)), 200));
+        assert!(vm.meta.sub_failed);
+        assert_eq!(vm.meta.sub_updated_at, Some(100), "last good time kept");
+        assert_eq!(vm.panel_problem().unwrap().code(), Some("failed"));
+    }
+
+    #[test]
+    fn subscription_failure_shows_in_the_blocked_window() {
+        let mut vm = vm_in(blocked(BlockReason::ConnectFailed));
+        assert_eq!(vm.sub_failure_note(), None);
+        // A tray update while blocked is refused (no way out); it counts.
+        vm.apply_outcome(
+            Outcome::Failed(
+                Command::UpdateSubscription,
+                Failure::Rejected(ErrorCode::BlockedNoSession),
+            ),
+            5,
+        );
+        assert_eq!(vm.sub_failure_note(), Some(Key::SubFailedNote));
+        // Only in the blocked window.
+        vm.apply_status(Some(status(UiState::Protected, 9)));
+        assert_eq!(vm.sub_failure_note(), None);
+        // A later success clears it and asks for a fresh list (new ids).
+        assert!(vm.apply_outcome(Outcome::Done(Command::UpdateSubscription), 6));
+        assert!(!vm.meta.sub_failed);
+        assert_eq!(vm.meta.sub_updated_at, Some(6));
+    }
+
+    #[test]
+    fn front_choice_is_validated_and_dropped_when_the_list_changes() {
+        let mut vm = vm_in(UiState::Unprotected);
+        assert!(
+            !vm.select_front(Some("0a1b2c3d4e5f-1".into())),
+            "no list yet"
+        );
+        assert_eq!(vm.apply_fronts(Ok(fronts(3))), None);
+        assert_eq!(vm.meta.sub_usable, Some(3));
+        assert!(!vm.select_front(None), "already direct");
+        assert!(!vm.select_front(Some("other".into())));
+        assert!(vm.select_front(Some("0a1b2c3d4e5f-2".into())));
+        assert_eq!(vm.chosen_front_name(), Some("front-2"));
+        // Still listed: kept.
+        assert_eq!(vm.apply_fronts(Ok(fronts(3))), None);
+        // Gone from a new list: back to direct, and the worker is told.
+        assert_eq!(vm.apply_fronts(Ok(fronts(2))), Some(None));
+        assert_eq!(vm.meta.front_ref, None);
+        assert!(vm.select_front(Some("0a1b2c3d4e5f-1".into())));
+        // Service unreachable: keep the choice.
+        assert_eq!(vm.apply_fronts(Err(Failure::Unreachable)), None);
+        assert!(vm.meta.front_ref.is_some());
+        // No stored copy for this user: back to direct.
+        assert_eq!(
+            vm.apply_fronts(Err(Failure::Rejected(ErrorCode::Failed))),
+            Some(None)
+        );
+        assert_eq!(vm.fronts(), None);
+        // No choice while a command runs.
+        vm.apply_fronts(Ok(fronts(2)));
+        vm.start(Command::Connect);
+        assert!(!vm.select_front(Some("0a1b2c3d4e5f-0".into())));
+    }
+
+    #[test]
+    fn exit_card_shows_the_result_enum_and_country_code_only() {
+        let mut vm = vm_in(UiState::Unprotected);
+        assert_eq!(vm.exit_card().unwrap().result, Key::CardUnchecked);
+        vm.apply_status(Some(status(UiState::Protected, 2)));
+        assert_eq!(
+            vm.exit_card(),
+            Some(ExitCard {
+                result: Key::CardUnchecked,
+                country: None
+            })
+        );
+        vm.apply_outcome(
+            Outcome::Checked(EgressCheck::MatchesLanding, CountryCode::parse("nl")),
+            0,
+        );
+        let card = vm.exit_card().unwrap();
+        assert_eq!(card.result, Key::CheckPassed);
+        assert_eq!(card.country.unwrap().as_str(), "NL");
+        // Blocked: 「未确认」, the old result is not shown as current.
+        vm.apply_status(Some(status(blocked(BlockReason::ConnectFailed), 3)));
+        assert_eq!(
+            vm.exit_card(),
+            Some(ExitCard {
+                result: Key::CardUnconfirmed,
+                country: None
+            })
+        );
+        vm.apply_status(Some(status(UiState::Protected, 4)));
+        assert_eq!(vm.exit_card().unwrap().result, Key::CardUnchecked);
+        vm.apply_status(None);
+        assert_eq!(vm.exit_card(), None);
     }
 }

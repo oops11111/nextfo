@@ -16,6 +16,9 @@ nextfo-session = { path = "../nextfo-session" }
 nextfo-sub = { path = "../nextfo-sub" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Already in the workspace (nextfo-dataplane); MIT OR Apache-2.0. Used for the
+# opaque `list_fronts` id revision.
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 # windows-service (Mullvad): license "MIT OR Apache-2.0" (crates.io, 0.8.1).

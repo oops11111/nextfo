@@ -567,6 +567,7 @@ pub(crate) fn connect_params(
         sub_file: sub_file.map(absolute).transpose()?,
         front_id,
         front_name,
+        front_ref: None,
         unlock_on_exit,
         // The service accepts these only from admin-controlled locations
         // (Program Files or its admin-owned config); see docs/policy.

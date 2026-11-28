@@ -11,6 +11,8 @@
 //! - [`icons`]: the five state marks drawn in code (16×16 tray icons);
 //! - [`fonts`]: system CJK font lookup (no font files in the repository);
 //! - [`first_run`]: the five first-run steps in their fixed order;
+//! - [`meta`]: what the UI remembers locally for the meta rows and panels
+//!   (file name, times, node count, chosen opaque front id);
 //! - [`elevate`]: step 1's elevated `nextfo-cli.exe service install`
 //!   behind the [`elevate::Elevator`] trait (`ShellExecuteExW` `runas` on
 //!   Windows; tests never elevate);
@@ -30,6 +32,7 @@ pub mod elevate;
 pub mod first_run;
 pub mod fonts;
 pub mod icons;
+pub mod meta;
 pub mod model;
 
 #[cfg(windows)]

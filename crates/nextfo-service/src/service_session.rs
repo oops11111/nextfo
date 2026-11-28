@@ -48,6 +48,15 @@
 //! fixed text: never the URL, the host, or the answer. `connect` with
 //! `stored_subscription` picks the front from that copy.
 //!
+//! `list_fronts` (M6 PR-c) reads the caller's stored copy and returns, per
+//! usable front, only the display name, the protocol and an opaque id
+//! `<revision>-<index>` ([`front_ref`]): `<revision>` is the first 12 hex
+//! digits of SHA-256 over the stored copy, `<index>` the position in the
+//! usable list. The id is stable while the copy is unchanged and is not
+//! computed from any address, port or secret. `connect` with
+//! `stored_subscription` + `front_ref` re-reads the copy and refuses a
+//! reference whose revision no longer matches (fixed text).
+//!
 //! The egress probe (PR-e2) GETs the landing's `check_url` while the session
 //! runs (the core only asks while the session runs behind the block, so the
 //! request can only leave through the tunnel) and compares the answer with
@@ -64,11 +73,12 @@ use nextfo_core::{LandingConfig, ProxyNode};
 use crate::authz::CallerIdentity;
 use std::net::IpAddr;
 
-use crate::core::{LanRefresh, SessionBackend, SessionError, SubscriptionSummary};
+use crate::core::{FrontList, LanRefresh, SessionBackend, SessionError, SubscriptionSummary};
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
 use crate::http::{classify_egress, parse_url, validate_subscription_url, FetchError};
 use crate::protocol::{
-    ConnectParams, CountryCode, EgressCheck, FirstHopCheck, LandingSummary, SecretUrl,
+    ConnectParams, CountryCode, EgressCheck, FirstHopCheck, FrontEntry, LandingSummary, SecretUrl,
+    MAX_FRONTS_LISTED, MAX_FRONT_NAME_CHARS,
 };
 
 /// Items of the per-caller protected config. Landing and subscription are
@@ -230,6 +240,50 @@ fn node_strings(landing: &LandingConfig, front: Option<&ProxyNode>) -> Vec<Strin
     v
 }
 
+/// First 12 hex digits of SHA-256 over a stored subscription copy.
+pub fn subscription_revision(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Opaque front id for `list_fronts`: `<revision>-<index>`.
+pub fn front_ref(revision: &str, index: usize) -> String {
+    format!("{revision}-{index}")
+}
+
+/// Cuts a display name to [`MAX_FRONT_NAME_CHARS`] characters.
+fn short_name(name: &str) -> String {
+    if name.chars().count() <= MAX_FRONT_NAME_CHARS {
+        return name.to_string();
+    }
+    let mut s: String = name.chars().take(MAX_FRONT_NAME_CHARS - 1).collect();
+    s.push('…');
+    s
+}
+
+/// Fixed text for a reference from an older copy or a malformed one.
+const STALE_FRONT_REF: &str =
+    "the front list changed or the front reference is unknown; list the fronts and choose again";
+
+/// Resolves a `front_ref` against the stored copy `bytes`.
+fn resolve_front_ref(bytes: &[u8], wanted: &str) -> Result<ProxyNode, SessionError> {
+    let parsed = fronts_from_bytes(bytes)?;
+    let (usable, _) = nextfo_session::front::classify_fronts(&parsed);
+    let revision = subscription_revision(bytes);
+    let index = wanted
+        .trim()
+        .strip_prefix(revision.as_str())
+        .and_then(|rest| rest.strip_prefix('-'))
+        .filter(|i| !i.is_empty() && i.len() <= 6 && i.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|i| i.parse::<usize>().ok())
+        .ok_or_else(|| failed(STALE_FRONT_REF))?;
+    usable
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| failed(STALE_FRONT_REF))
+}
+
 fn failed(msg: impl Into<String>) -> SessionError {
     SessionError::Failed(msg.into())
 }
@@ -279,11 +333,21 @@ impl<H: SessionHost> ServiceSession<H> {
         params: &ConnectParams,
         caller: Option<&CallerIdentity>,
     ) -> Result<SessionPlan<H::Pin>, SessionError> {
-        let has_selector = params.front_id.is_some() || params.front_name.is_some();
+        let has_selector =
+            params.front_id.is_some() || params.front_name.is_some() || params.front_ref.is_some();
         let has_source = params.sub_file.is_some() || params.stored_subscription;
         if params.sub_file.is_some() && params.stored_subscription {
             return Err(failed(
                 "give at most one of a subscription file or the stored subscription",
+            ));
+        }
+        if params.front_ref.is_some()
+            && (!params.stored_subscription
+                || params.front_id.is_some()
+                || params.front_name.is_some())
+        {
+            return Err(failed(
+                "a front reference needs the stored subscription and no other selector",
             ));
         }
         match (has_source, has_selector) {
@@ -334,6 +398,10 @@ impl<H: SessionHost> ServiceSession<H> {
         };
         let front = match front_bytes {
             None => None,
+            Some(bytes) if params.front_ref.is_some() => Some(resolve_front_ref(
+                &bytes,
+                params.front_ref.as_deref().unwrap_or_default(),
+            )?),
             Some(bytes) => {
                 let parsed = fronts_from_bytes(&bytes)?;
                 let node = nextfo_session::front::pick_front(
@@ -501,6 +569,32 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         Ok(SubscriptionSummary {
             usable_fronts: usable.len(),
             skipped: skipped.len(),
+        })
+    }
+
+    fn list_fronts(&mut self, caller: Option<&CallerIdentity>) -> Result<FrontList, SessionError> {
+        let dir = caller_store(caller)?;
+        let bytes = self
+            .host
+            .store_read(dir, StoreItem::SubscriptionCopy)
+            .map_err(|e| failed(format!("stored subscription unreadable: {e}")))?
+            .ok_or_else(|| failed("no stored subscription for this user; update it first"))?;
+        let parsed = fronts_from_bytes(&bytes)?;
+        let (usable, skipped) = nextfo_session::front::classify_fronts(&parsed);
+        let revision = subscription_revision(&bytes);
+        Ok(FrontList {
+            fronts: usable
+                .iter()
+                .take(MAX_FRONTS_LISTED)
+                .enumerate()
+                .map(|(i, n)| FrontEntry {
+                    id: front_ref(&revision, i),
+                    name: short_name(&n.name),
+                    protocol: nextfo_session::front::kind_type_name(&n.kind).into(),
+                })
+                .collect(),
+            skipped: skipped.len(),
+            unlisted: usable.len().saturating_sub(MAX_FRONTS_LISTED),
         })
     }
 
@@ -679,6 +773,7 @@ mod tests {
             sub_file: None,
             front_id: None,
             front_name: None,
+            front_ref: None,
             unlock_on_exit: false,
             clash_bin: None,
             wintun_dll: None,
@@ -1199,6 +1294,106 @@ mod tests {
         assert!(s.connect(&both, Some(&user)).is_err());
         s.connect(&p, Some(&user)).unwrap();
         assert_eq!(s.host().started[0].1.as_deref(), Some("ss-plain"));
+    }
+
+    #[test]
+    fn long_front_names_are_cut() {
+        assert_eq!(short_name("ss-plain"), "ss-plain");
+        let long = "节".repeat(MAX_FRONT_NAME_CHARS + 5);
+        let cut = short_name(&long);
+        assert_eq!(cut.chars().count(), MAX_FRONT_NAME_CHARS);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn list_fronts_returns_names_protocols_and_opaque_ids_only() {
+        let user = standard_user();
+        let other_url = "https://sub.example.com/other";
+        let mut h = host_for(&user.sid);
+        h.http.insert(SUB_URL.into(), Ok(SUB.as_bytes().to_vec()));
+        h.http.insert(
+            other_url.into(),
+            Ok(format!("{SUB}\n# rev 2\n").into_bytes()),
+        );
+        let mut s = ServiceSession::new(h);
+        let SessionError::Failed(m) = s.list_fronts(Some(&user)).unwrap_err() else {
+            panic!()
+        };
+        assert!(m.contains("update it first"), "{m}");
+        assert!(s.list_fronts(None).is_err());
+        s.update_subscription(Some(&sub_url()), Some(&user))
+            .unwrap();
+        let list = s.list_fronts(Some(&user)).unwrap();
+        assert!(!list.fronts.is_empty());
+        // Stable for the same stored copy.
+        assert_eq!(s.list_fronts(Some(&user)).unwrap(), list);
+        let rev = subscription_revision(SUB.as_bytes());
+        assert_eq!(rev.len(), 12);
+        let parsed = fronts_from_bytes(SUB.as_bytes()).unwrap();
+        let (usable, _) = nextfo_session::front::classify_fronts(&parsed);
+        assert_eq!(usable.len(), list.fronts.len());
+        for (i, (e, n)) in list.fronts.iter().zip(usable.iter()).enumerate() {
+            assert_eq!(e.id, front_ref(&rev, i));
+            assert_eq!(e.name, n.name);
+            assert_eq!(e.protocol, nextfo_session::front::kind_type_name(&n.kind));
+            // No address, port or node id anywhere in the entry.
+            let json = serde_json::to_string(e).unwrap();
+            assert!(!json.contains(&n.server), "{json}");
+            assert!(!json.contains(n.id.as_str()), "{json}");
+        }
+        // Connect by opaque id picks that front.
+        let pick = list
+            .fronts
+            .iter()
+            .position(|e| e.name == "ss-plain")
+            .unwrap();
+        let by_ref = ConnectParams {
+            stored_subscription: true,
+            front_ref: Some(list.fronts[pick].id.clone()),
+            ..params()
+        };
+        // Selector rules: a reference needs the stored source, alone.
+        for bad in [
+            ConnectParams {
+                stored_subscription: false,
+                ..by_ref.clone()
+            },
+            ConnectParams {
+                front_name: Some("ss-plain".into()),
+                ..by_ref.clone()
+            },
+        ] {
+            assert!(s.connect(&bad, Some(&user)).is_err());
+        }
+        // Malformed references get the fixed text.
+        for junk in [
+            "",
+            "zz",
+            &format!("{rev}-"),
+            &format!("{rev}-99999"),
+            &format!("{rev}-x"),
+        ] {
+            let p = ConnectParams {
+                front_ref: Some(junk.to_string()),
+                ..by_ref.clone()
+            };
+            let SessionError::Failed(m) = s.connect(&p, Some(&user)).unwrap_err() else {
+                panic!()
+            };
+            assert_eq!(m, STALE_FRONT_REF);
+        }
+        s.connect(&by_ref, Some(&user)).unwrap();
+        assert_eq!(s.host().started[0].1.as_deref(), Some("ss-plain"));
+        s.disconnect().unwrap();
+        // A new copy changes every id; the old reference is refused.
+        s.update_subscription(Some(&SecretUrl(other_url.into())), Some(&user))
+            .unwrap();
+        let fresh = s.list_fronts(Some(&user)).unwrap();
+        assert_ne!(fresh.fronts[pick].id, list.fronts[pick].id);
+        let SessionError::Failed(m) = s.connect(&by_ref, Some(&user)).unwrap_err() else {
+            panic!()
+        };
+        assert_eq!(m, STALE_FRONT_REF);
     }
 
     #[test]

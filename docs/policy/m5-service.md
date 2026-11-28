@@ -22,6 +22,8 @@ Status:
 - PR-e2: `update_subscription` (WinHTTP via `windows-sys`, no new crate),
   a stored-subscription connect option and the live egress probe for
   `check --egress`; see "Subscription update and egress probe (PR-e2)".
+- M6 PR-c: read-only `list_fronts` and `connect.params.front_ref`, both
+  additive to v2; see "Front list (M6 PR-c)".
 
 **No service has been installed and no pipe server has been run on K93 or in
 CI.** The real install test is `#[ignore]`.
@@ -162,6 +164,8 @@ always upgraded together; the M6 UI must speak v2.
 {"v":2,"id":9,"request":{"type":"update_subscription"}}
 {"v":2,"id":10,"request":{"type":"check","egress":true}}
 {"v":2,"id":11,"request":{"type":"connect","params":{"imported_landing":true,"stored_subscription":true}}}
+{"v":2,"id":12,"request":{"type":"list_fronts"}}
+{"v":2,"id":13,"request":{"type":"connect","params":{"imported_landing":true,"stored_subscription":true,"front_ref":"0a1b2c3d4e5f-3"}}}
 ```
 
 New requests and replies:
@@ -174,6 +178,7 @@ New requests and replies:
 | `open_log_dir` | `log_dir {path}` | The audit log directory; the client opens it. `unsupported` when file logging is disabled. |
 | `update_subscription {url?}` (PR-e2) | `subscription_updated {usable_fronts, skipped}` | Fetches the front subscription (given URL, else the caller's stored one) and stores it per caller. Counts only; see "Subscription update and egress probe (PR-e2)". |
 | `check {egress?}` (PR-e2) | `check {report}` | `egress: true` runs the live egress probe; omitted / false keeps `check` free of network traffic. |
+| `list_fronts` (M6 PR-c) | `fronts {fronts:[{id, name, protocol}], skipped, unlisted?}` | Read-only, local: the usable fronts of the caller's stored subscription copy. Display name, opaque id and protocol only; see "Front list (M6 PR-c)". |
 
 `connect.params` gains `imported_landing` (default false). Exactly one of
 `exit_file` (now optional on the wire) and `imported_landing: true` must be
@@ -277,6 +282,7 @@ interactive user). Each request is then checked against the caller's token:
 | `retry` reusing `unlock_on_exit: true` (v2) | elevated member of BUILTIN\Administrators |
 | `import_landing`, `check`, `open_log_dir` (v2) | every admitted client |
 | `update_subscription` (v2, PR-e2) | every admitted client (own per-SID store only) |
+| `list_fronts` (v2, M6 PR-c) | every admitted client (own per-SID store only) |
 
 All four v2 requests are audited (op `retry` / `import_landing` / `check` /
 `open_log_dir`; outcomes `connected`, `imported` with `connect_ready`,
@@ -662,10 +668,56 @@ unit tests use `FakeHost` (canned bodies, recorded URLs, fake DNS), so CI
 reaches no network. `windows::winhttp` has one `#[ignore]` live test that
 needs `NEXTFO_LIVE_HTTP_URL` and is run by hand only.
 
+## Front list (M6 PR-c)
+
+Additive to v2 like PR-e2 (the UI and the service ship together; a PR-e2
+v2 message still decodes unchanged because `front_ref` and `unlisted` are
+omitted when absent / zero).
+
+- **Request** `list_fronts` (no fields). Open to the interactive user and
+  allowed in every state, including blocked without a session: it reads the
+  caller's own `subscription.yaml` locally and makes no network call and no
+  WFP change. No stored copy (or an unreadable one) is `failed` with a fixed
+  text ("no stored subscription for this user; update it first").
+- **Reply** `fronts`: per usable front (subscription order, after the same
+  `classify_fronts` as `connect`) only `name` (cut to 48 characters),
+  `protocol` (`ss`, `vmess`, `vless`, `trojan`, `hysteria2`, `anytls`) and an
+  opaque `id`; plus `skipped` and `unlisted`. **No server, port, key, UUID,
+  SNI, node id or URL**, and no `check_url` or its host. At most 150 entries
+  are listed (`unlisted` counts the rest) so the reply stays far below the
+  64 KiB line limit.
+- **Opaque id scheme** `<revision>-<index>`: `<revision>` is the first 12
+  hex digits (48 bits) of SHA-256 over the stored `subscription.yaml` bytes;
+  `<index>` is the position in the usable list. It is stable for a given
+  stored copy and changes for every front when the copy changes (a new
+  `update_subscription` answer). It is not computed from any node's address,
+  port or secret, so it reveals none of them; the existing `NodeId` (a hash
+  over the node's identity fields) is never sent to the UI.
+- **Connect by id**: `connect.params.front_ref` (only with
+  `stored_subscription: true`, and not together with `front_id` /
+  `front_name`, else `bad_request`). The service re-reads the stored copy,
+  recomputes the revision and takes the front at `<index>`. A reference from
+  an older copy, a malformed one or an index out of range is refused with a
+  fixed text ("the front list changed or the front reference is unknown;
+  list the fronts and choose again") that echoes nothing.
+- **Audit**: op `list_fronts`, outcome `fronts_listed {count}` or the error
+  code. Names and ids are not written (enums and counts only, as for every
+  other record). `connect` with `front_ref` is audited as before (`connect`
+  outcome only; the reference is not logged).
+- Two-hop stays experimental and off by default in the UI: with no front
+  chosen the UI sends `connect` without `stored_subscription` (straight to
+  the VPS).
+- Tests: `core::tests::list_fronts_is_open_to_the_user_in_any_state_and_audited_by_count`,
+  `core::tests::front_ref_needs_the_stored_subscription_and_no_other_selector`,
+  `service_session::tests::list_fronts_returns_names_protocols_and_opaque_ids_only`
+  (no server / node id in the entries, stable ids, stale and malformed
+  references refused), `service_session::tests::long_front_names_are_cut`,
+  `protocol::tests::fronts_reply_round_trips_and_refuses_extra_fields`.
+
 ## Deferred after PR-e2
 
-- A front-name listing request for the UI (the CLI still takes
-  `--front-name`).
+- The CLI has no `list_fronts` command yet; it still takes `--front-name` /
+  `--front-id` with `--sub-file`. The UI uses `list_fronts` (M6 PR-c).
 - Live subscription / egress tests are manual (checklist section 7).
 
 ## Deferred after PR-d2

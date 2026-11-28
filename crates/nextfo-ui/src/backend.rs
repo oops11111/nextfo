@@ -10,7 +10,7 @@ use nextfo_service::protocol::{
     ConnectParams, LandingSummary, Request, Response, SecretUrl, StatusReport, UNLOCK_CONFIRM,
 };
 
-use crate::model::{Command, Failure, Outcome};
+use crate::model::{Command, Failure, FrontsView, Outcome};
 
 /// How often the worker polls `status` (protocol v2 chose polling; the
 /// `revision` counter tells the UI whether anything changed).
@@ -50,20 +50,24 @@ fn failure_of(e: ClientError) -> Failure {
     }
 }
 
-/// The request for a UI command.
-pub fn request_for(cmd: Command) -> Request {
+/// The request for a UI command. `front` is the opaque `list_fronts` id
+/// the user picked (experimental two-hop); `None` connects straight to the
+/// VPS (the default).
+pub fn request_for(cmd: Command, front: Option<&str>) -> Request {
     match cmd {
-        // The landing comes only from the caller's imported exit file; no
-        // front (acceleration) is chosen here, and the block is kept on exit
-        // (unlock_on_exit would need an elevated Administrator).
+        // The landing comes only from the caller's imported exit file; a
+        // front comes only from the caller's stored subscription, by opaque
+        // id; the block is kept on exit (unlock_on_exit would need an
+        // elevated Administrator).
         Command::Connect => Request::Connect {
             params: ConnectParams {
                 exit_file: String::new(),
                 imported_landing: true,
-                stored_subscription: false,
+                stored_subscription: front.is_some(),
                 sub_file: None,
                 front_id: None,
                 front_name: None,
+                front_ref: front.map(str::to_string),
                 unlock_on_exit: false,
                 clash_bin: None,
                 wintun_dll: None,
@@ -80,10 +84,12 @@ pub fn request_for(cmd: Command) -> Request {
     }
 }
 
-/// Runs one command.
-pub fn run_command(backend: &mut dyn Backend, cmd: Command) -> Outcome {
-    match backend.call(request_for(cmd)) {
-        Ok(Response::Check { report }) if cmd == Command::Check => Outcome::Checked(report.egress),
+/// Runs one command (`front`: see [`request_for`]).
+pub fn run_command(backend: &mut dyn Backend, cmd: Command, front: Option<&str>) -> Outcome {
+    match backend.call(request_for(cmd, front)) {
+        Ok(Response::Check { report }) if cmd == Command::Check => {
+            Outcome::Checked(report.egress, report.egress_country)
+        }
         Ok(Response::LogDir { path }) if cmd == Command::OpenLogDir => Outcome::LogDir(path),
         Ok(resp) if reply_matches(cmd, &resp) => Outcome::Done(cmd),
         Ok(_) => Outcome::Failed(cmd, Failure::Protocol),
@@ -104,44 +110,63 @@ fn reply_matches(cmd: Command, resp: &Response) -> bool {
     )
 }
 
-/// A first-run call that carries data (a path or a URL).
+/// A call that carries data (a path, a URL) or returns data (the front
+/// list); used by first run and the panels.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FirstRunCall {
+pub enum DataCall {
     /// `import_landing` with an absolute path.
     Import(String),
-    /// `update_subscription` with a new URL (secret; masked in `Debug`).
-    Subscribe(SecretUrl),
+    /// `update_subscription` with a new URL (secret; masked in `Debug`), or
+    /// with the stored one (`None`).
+    Subscribe(Option<SecretUrl>),
+    /// `list_fronts` (names, opaque ids and protocols only).
+    ListFronts,
 }
 
-/// Reply to a [`FirstRunCall`].
+/// Reply to a [`DataCall`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FirstRunReply {
+pub enum DataReply {
     /// `import_landing` result.
     Imported(Result<LandingSummary, Failure>),
     /// `update_subscription` result: usable fronts and skipped entries.
     Subscribed(Result<(usize, usize), Failure>),
+    /// `list_fronts` result.
+    Fronts(Result<FrontsView, Failure>),
 }
 
-/// Runs one first-run call.
-pub fn run_first_run_call(backend: &mut dyn Backend, call: FirstRunCall) -> FirstRunReply {
+/// Runs one data call.
+pub fn run_data_call(backend: &mut dyn Backend, call: DataCall) -> DataReply {
     match call {
-        FirstRunCall::Import(path) => {
-            FirstRunReply::Imported(match backend.call(Request::ImportLanding { path }) {
+        DataCall::Import(path) => {
+            DataReply::Imported(match backend.call(Request::ImportLanding { path }) {
                 Ok(Response::Imported { landing }) => Ok(landing),
                 Ok(_) => Err(Failure::Protocol),
                 Err(f) => Err(f),
             })
         }
-        FirstRunCall::Subscribe(url) => FirstRunReply::Subscribed(
-            match backend.call(Request::UpdateSubscription { url: Some(url) }) {
+        DataCall::Subscribe(url) => {
+            DataReply::Subscribed(match backend.call(Request::UpdateSubscription { url }) {
                 Ok(Response::SubscriptionUpdated {
                     usable_fronts,
                     skipped,
                 }) => Ok((usable_fronts, skipped)),
                 Ok(_) => Err(Failure::Protocol),
                 Err(f) => Err(f),
-            },
-        ),
+            })
+        }
+        DataCall::ListFronts => DataReply::Fronts(match backend.call(Request::ListFronts) {
+            Ok(Response::Fronts {
+                fronts,
+                skipped,
+                unlisted,
+            }) => Ok(FrontsView {
+                fronts,
+                skipped,
+                unlisted,
+            }),
+            Ok(_) => Err(Failure::Protocol),
+            Err(f) => Err(f),
+        }),
     }
 }
 
@@ -161,8 +186,8 @@ pub enum Update {
     Status(Option<StatusReport>),
     /// A command outcome.
     Outcome(Outcome),
-    /// A first-run call result.
-    FirstRun(FirstRunReply),
+    /// A data call result.
+    Data(DataReply),
 }
 
 /// Messages from the UI to the worker.
@@ -170,8 +195,11 @@ pub enum Update {
 pub enum Job {
     /// Run a command, then poll.
     Run(Command),
-    /// Run a first-run call, then poll.
-    FirstRun(FirstRunCall),
+    /// Run a data call, then poll.
+    Data(DataCall),
+    /// The front used by later `connect` commands (opaque id; `None` =
+    /// straight to the VPS).
+    SetFront(Option<String>),
     /// Poll now.
     Refresh,
     /// Stop the worker.
@@ -189,6 +217,7 @@ pub fn run_worker(
     wake: &dyn Fn(),
     interval: Duration,
 ) {
+    let mut front: Option<String> = None;
     loop {
         if updates.send(Update::Status(poll_status(backend))).is_err() {
             return;
@@ -196,19 +225,20 @@ pub fn run_worker(
         wake();
         match jobs.recv_timeout(interval) {
             Ok(Job::Run(cmd)) => {
-                let outcome = run_command(backend, cmd);
+                let outcome = run_command(backend, cmd, front.as_deref());
                 if updates.send(Update::Outcome(outcome)).is_err() {
                     return;
                 }
                 wake();
             }
-            Ok(Job::FirstRun(call)) => {
-                let reply = run_first_run_call(backend, call);
-                if updates.send(Update::FirstRun(reply)).is_err() {
+            Ok(Job::Data(call)) => {
+                let reply = run_data_call(backend, call);
+                if updates.send(Update::Data(reply)).is_err() {
                     return;
                 }
                 wake();
             }
+            Ok(Job::SetFront(f)) => front = f,
             Ok(Job::Refresh) | Err(RecvTimeoutError::Timeout) => {}
             Ok(Job::Stop) | Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -262,7 +292,7 @@ mod tests {
 
     #[test]
     fn commands_map_to_protocol_v2_requests() {
-        match request_for(Command::Connect) {
+        match request_for(Command::Connect, None) {
             Request::Connect { params } => {
                 assert!(
                     params.imported_landing,
@@ -275,21 +305,24 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(request_for(Command::Retry), Request::Retry);
-        assert_eq!(request_for(Command::Disconnect), Request::Disconnect);
+        assert_eq!(request_for(Command::Retry, None), Request::Retry);
+        assert_eq!(request_for(Command::Disconnect, None), Request::Disconnect);
         assert_eq!(
-            request_for(Command::Unlock),
+            request_for(Command::Unlock, None),
             Request::Unlock {
                 confirm: UNLOCK_CONFIRM.to_string()
             }
         );
-        assert_eq!(request_for(Command::Check), Request::Check { egress: true });
         assert_eq!(
-            request_for(Command::UpdateSubscription),
+            request_for(Command::Check, None),
+            Request::Check { egress: true }
+        );
+        assert_eq!(
+            request_for(Command::UpdateSubscription, None),
             Request::UpdateSubscription { url: None },
             "the UI never sends a subscription URL here"
         );
-        assert_eq!(request_for(Command::OpenLogDir), Request::OpenLogDir);
+        assert_eq!(request_for(Command::OpenLogDir, None), Request::OpenLogDir);
     }
 
     #[test]
@@ -335,35 +368,35 @@ mod tests {
             path: r"C:\ProgramData\Nextfo\logs".into(),
         }));
         assert_eq!(
-            run_command(&mut fake, Command::Retry),
+            run_command(&mut fake, Command::Retry, None),
             Outcome::Done(Command::Retry)
         );
         assert_eq!(
-            run_command(&mut fake, Command::Disconnect),
+            run_command(&mut fake, Command::Disconnect, None),
             Outcome::Done(Command::Disconnect)
         );
         // A reply of the wrong kind is not taken as success.
         assert_eq!(
-            run_command(&mut fake, Command::Unlock),
+            run_command(&mut fake, Command::Unlock, None),
             Outcome::Failed(Command::Unlock, Failure::Protocol)
         );
         assert_eq!(
-            run_command(&mut fake, Command::Unlock),
+            run_command(&mut fake, Command::Unlock, None),
             Outcome::Failed(
                 Command::Unlock,
                 Failure::Rejected(ErrorCode::ForbiddenNotElevatedAdmin)
             )
         );
         assert_eq!(
-            run_command(&mut fake, Command::Check),
-            Outcome::Checked(EgressCheck::MatchesLanding)
+            run_command(&mut fake, Command::Check, None),
+            Outcome::Checked(EgressCheck::MatchesLanding, None)
         );
         assert_eq!(
-            run_command(&mut fake, Command::OpenLogDir),
+            run_command(&mut fake, Command::OpenLogDir, None),
             Outcome::LogDir(r"C:\ProgramData\Nextfo\logs".into())
         );
         assert_eq!(
-            run_command(&mut fake, Command::Retry),
+            run_command(&mut fake, Command::Retry, None),
             Outcome::Failed(Command::Retry, Failure::Unreachable)
         );
     }
@@ -430,24 +463,24 @@ mod tests {
 
         let path = r"C:\Users\me\exit.yaml".to_string();
         assert_eq!(
-            run_first_run_call(&mut fake, FirstRunCall::Import(path.clone())),
-            FirstRunReply::Imported(Ok(LandingSummary {
+            run_data_call(&mut fake, DataCall::Import(path.clone())),
+            DataReply::Imported(Ok(LandingSummary {
                 protocol: "ss-aead".into(),
                 connect_ready: true
             }))
         );
         let url = SecretUrl("https://example.com/sub?token=x".into());
         assert_eq!(
-            run_first_run_call(&mut fake, FirstRunCall::Subscribe(url.clone())),
-            FirstRunReply::Subscribed(Ok((3, 1)))
+            run_data_call(&mut fake, DataCall::Subscribe(Some(url.clone()))),
+            DataReply::Subscribed(Ok((3, 1)))
         );
         assert_eq!(
-            run_first_run_call(&mut fake, FirstRunCall::Import(path.clone())),
-            FirstRunReply::Imported(Err(Failure::Rejected(ErrorCode::Failed)))
+            run_data_call(&mut fake, DataCall::Import(path.clone())),
+            DataReply::Imported(Err(Failure::Rejected(ErrorCode::Failed)))
         );
         assert_eq!(
-            run_first_run_call(&mut fake, FirstRunCall::Subscribe(url.clone())),
-            FirstRunReply::Subscribed(Err(Failure::Protocol)),
+            run_data_call(&mut fake, DataCall::Subscribe(Some(url.clone()))),
+            DataReply::Subscribed(Err(Failure::Protocol)),
             "a reply of the wrong kind"
         );
         assert_eq!(
@@ -464,9 +497,9 @@ mod tests {
         // The URL never shows up in Debug output (logs, panics).
         let job = format!(
             "{:?}",
-            Job::FirstRun(FirstRunCall::Subscribe(SecretUrl(
+            Job::Data(DataCall::Subscribe(Some(SecretUrl(
                 "https://example.com/sub?token=secret".into()
-            )))
+            ))))
         );
         assert!(
             !job.contains("secret") && !job.contains("example.com"),
@@ -489,15 +522,111 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel();
         let (up_tx, up_rx) = mpsc::channel();
         job_tx
-            .send(Job::FirstRun(FirstRunCall::Import("C:\\x.yaml".into())))
+            .send(Job::Data(DataCall::Import("C:\\x.yaml".into())))
             .unwrap();
         job_tx.send(Job::Stop).unwrap();
         run_worker(&mut fake, &job_rx, &up_tx, &|| {}, Duration::from_millis(1));
         let got: Vec<Update> = up_rx.try_iter().collect();
         assert!(got.iter().any(|u| matches!(
             u,
-            Update::FirstRun(FirstRunReply::Imported(Ok(l))) if l.connect_ready
+            Update::Data(DataReply::Imported(Ok(l))) if l.connect_ready
         )));
+    }
+
+    #[test]
+    fn connect_carries_the_chosen_front_only_by_opaque_id() {
+        match request_for(Command::Connect, Some("0a1b2c3d4e5f-2")) {
+            Request::Connect { params } => {
+                assert!(params.imported_landing && params.stored_subscription);
+                assert_eq!(params.front_ref.as_deref(), Some("0a1b2c3d4e5f-2"));
+                assert!(params.front_id.is_none() && params.front_name.is_none());
+                assert!(params.sub_file.is_none() && !params.unlock_on_exit);
+            }
+            other => panic!("{other:?}"),
+        }
+        // No node chosen: straight to the VPS, no subscription involved.
+        match request_for(Command::Connect, None) {
+            Request::Connect { params } => {
+                assert!(!params.stored_subscription && params.front_ref.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        // Retry reuses what the service stored; the front is not resent.
+        assert_eq!(request_for(Command::Retry, Some("x-0")), Request::Retry);
+    }
+
+    #[test]
+    fn list_fronts_and_stored_update_calls() {
+        use nextfo_service::protocol::FrontEntry;
+        let entry = FrontEntry {
+            id: "0a1b2c3d4e5f-0".into(),
+            name: "front-a".into(),
+            protocol: "ss".into(),
+        };
+        let mut fake = FakeBackend::default();
+        fake.replies.push_back(Ok(Response::Fronts {
+            fronts: vec![entry.clone()],
+            skipped: 2,
+            unlisted: 0,
+        }));
+        fake.replies.push_back(Ok(Response::Connected));
+        fake.replies.push_back(Ok(Response::SubscriptionUpdated {
+            usable_fronts: 1,
+            skipped: 0,
+        }));
+        assert_eq!(
+            run_data_call(&mut fake, DataCall::ListFronts),
+            DataReply::Fronts(Ok(FrontsView {
+                fronts: vec![entry],
+                skipped: 2,
+                unlisted: 0
+            }))
+        );
+        assert_eq!(
+            run_data_call(&mut fake, DataCall::ListFronts),
+            DataReply::Fronts(Err(Failure::Protocol))
+        );
+        assert_eq!(
+            run_data_call(&mut fake, DataCall::Subscribe(None)),
+            DataReply::Subscribed(Ok((1, 0)))
+        );
+        assert_eq!(
+            fake.seen,
+            vec![
+                Request::ListFronts,
+                Request::ListFronts,
+                Request::UpdateSubscription { url: None }
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_uses_the_front_set_before_connect() {
+        let mut fake = FakeBackend {
+            status: Some(status(UiState::Unprotected, 1)),
+            ..Default::default()
+        };
+        fake.replies.push_back(Ok(Response::Connected));
+        fake.replies.push_back(Ok(Response::Connected));
+        let (job_tx, job_rx) = mpsc::channel();
+        let (up_tx, _up_rx) = mpsc::channel();
+        job_tx
+            .send(Job::SetFront(Some("0a1b2c3d4e5f-1".into())))
+            .unwrap();
+        job_tx.send(Job::Run(Command::Connect)).unwrap();
+        job_tx.send(Job::SetFront(None)).unwrap();
+        job_tx.send(Job::Run(Command::Connect)).unwrap();
+        job_tx.send(Job::Stop).unwrap();
+        run_worker(&mut fake, &job_rx, &up_tx, &|| {}, Duration::from_millis(1));
+        let connects: Vec<Option<String>> = fake
+            .seen
+            .iter()
+            .filter_map(|r| match r {
+                Request::Connect { params } => Some(params.front_ref.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(connects, vec![Some("0a1b2c3d4e5f-1".into()), None]);
     }
 
     #[test]
