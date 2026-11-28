@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B 开发 gate 已由主代理验收，D 真实设备项仍 pending；C1 固定矩阵已验收，C2 固定 seed 有限生成 / 重放正在交付，C 整体仍 active。日期：2026-11-29。当前阶段基线：main `dfaf1a1`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B、C 开发 gate 已由主代理验收；D 仅完成安全准备，真实设备项仍 pending，E / F 不越过 D。日期：2026-11-29。当前阶段基线：main `9e05a8a`。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -68,8 +68,8 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | P：计划入库 | accepted | [#28](https://github.com/oops11111/nextfo/pull/28) 已合并为 `4acf0be`；[CI 46144036057](https://github.com/oops11111/nextfo/actions/runs/46144036057) 双绿 |
 | A：管道定位与最小修复 | accepted | 主代理依据 [A 逐项盘点与 100 严格区间](../reports/rust-hardening-a-overlap.md)、[#40](https://github.com/oops11111/nextfo/pull/40) 与 [CI 46159885662](https://github.com/oops11111/nextfo/actions/runs/46159885662) 双绿验收开发 / 隔离 gate；main `dba7050`，D 现场不在此 accepted 范围 |
 | B：安全诊断 | accepted | #41–#45 已合并；主代理据最终 diff / 测试 / 双 CI 验收开发 gate，main `62eb26d`；D 真实项不在此 accepted 范围 |
-| C：故障模拟 | active | C1 已验收，#47 双绿合并为 `dfaf1a1`；C2 16×64 有限生成 / 重放正在交付，见 [固定场景记录](../reports/rust-hardening-c1.md) / [重放记录](../reports/rust-hardening-c2.md) |
-| D：M6 实机补验 | pending | A–C 验收后，取得操作员当场同意并验证恢复任务 |
+| C：故障模拟 | accepted | 主代理验收 C1 + C2 开发 gate；#48 final `b844b8f` / run `46173977021` 双绿合并为 `9e05a8a`；HTTP 生成未命中边界保留，见 [固定场景记录](../reports/rust-hardening-c1.md) / [重放记录](../reports/rust-hardening-c2.md) |
+| D：M6 实机补验 | pending | [安全准备与待填报告](../reports/rust-hardening-d-preparation.md) 已备；仍须操作员当场同意、点击授权并重新实际验证十分钟恢复任务 |
 | E：能力表 | pending | D 验收后实施 |
 | F：连接计划 | pending | E 验收后实施 |
 
@@ -143,7 +143,7 @@ A2b1 已修 DNS 写入结果未知时的恢复标记、成功步骤清除 / 失�
 
 ## C 可重放的故障模拟
 
-执行拆分：C1 已通过 #47（head `93c3e200`，run `46172443216` Windows / Ubuntu 双绿，merge `dfaf1a1`）验收；C2 在同 harness 加固定 16×64 seed 有限生成 / 重放，当前仍待本 PR 审查 / CI。C1 直接服务 Check 的两条固定失败已由 #46（head `e6c0416`、run `46171181445` 双绿）合并为 `46b78ff`，不得以 UI 前后诊断替代服务门槛。指定 stash（三 tracked 路径）已恢复并保留不 drop，平台 / production 入口见 [C1 矩阵](../reports/rust-hardening-c1.md)；C2 生成实测计数与未命中边界见 [C2 重放记录](../reports/rust-hardening-c2.md)。
+执行拆分：C1 已通过 #47（head `93c3e200`，run `46172443216` 双绿，merge `dfaf1a1`）验收；C2 同 harness 固定 16×64 重放通过 #48（final `b844b8f`，run `46173977021` Windows `141068411070` / Ubuntu `141068411106` 双绿，merge `9e05a8a`）验收，主代理接受 C 开发 gate。C1 直接服务 Check 的两条固定失败已由 #46（head `e6c0416`、run `46171181445` 双绿）合并为 `46b78ff`，不得以 UI 前后诊断替代服务门槛。指定 stash（三 tracked 路径）已恢复并保留不 drop，平台 / production 入口见 [C1 矩阵](../reports/rust-hardening-c1.md)；C2 生成实测计数与未命中边界见 [C2 重放记录](../reports/rust-hardening-c2.md)。
 
 **入口：** 扩展现有 `GuardOps`、`TunSteps`、FakeHost、假进程与假网络通知；状态测试优先放在 `nextfo-session` 和 `nextfo-service`。
 
