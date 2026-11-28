@@ -823,6 +823,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("service_probe_fault_tests.rs");
     include!("service_session_diagnostics_tests.rs");
     use crate::authz::fakes::{elevated_admin, standard_user};
     use std::collections::BTreeMap;
@@ -855,6 +856,8 @@ mod tests {
         probe_deadlines: Vec<std::time::Instant>,
         resolved: usize,
         cancel_after_http: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        process_state: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+        state_after_http: Option<u8>,
         observed: Option<crate::diagnostics::RunningObservation>,
         child_observation: Option<crate::diagnostics::ProcessObservation>,
         recorded: (bool, bool),
@@ -881,23 +884,33 @@ mod tests {
         ) -> Option<crate::diagnostics::RunningObservation> {
             use crate::diagnostics as d;
             self.observed.clone().or_else(|| {
-                self.child_observation.map(|process| d::RunningObservation {
-                    owner: owner.clone(),
-                    context: context.clone(),
-                    process,
-                    tun: if self.recorded.0 {
-                        d::TunEvidence::RecordedReady
-                    } else {
-                        d::TunEvidence::RecordedIncomplete
-                    },
-                    dns: if self.recorded.1 {
-                        d::DnsEvidence::RecordedApplied
-                    } else {
-                        d::DnsEvidence::NotApplied
-                    },
-                    tun_cleanup: self.dirty.0,
-                    dns_cleanup: self.dirty.1,
-                })
+                self.process_state
+                    .as_ref()
+                    .map(
+                        |state| match state.load(std::sync::atomic::Ordering::SeqCst) {
+                            0 => d::ProcessObservation::Running,
+                            1 => d::ProcessObservation::Exited,
+                            _ => d::ProcessObservation::Unknown,
+                        },
+                    )
+                    .or(self.child_observation)
+                    .map(|process| d::RunningObservation {
+                        owner: owner.clone(),
+                        context: context.clone(),
+                        process,
+                        tun: if self.recorded.0 {
+                            d::TunEvidence::RecordedReady
+                        } else {
+                            d::TunEvidence::RecordedIncomplete
+                        },
+                        dns: if self.recorded.1 {
+                            d::DnsEvidence::RecordedApplied
+                        } else {
+                            d::DnsEvidence::NotApplied
+                        },
+                        tun_cleanup: self.dirty.0,
+                        dns_cleanup: self.dirty.1,
+                    })
             })
         }
         type Pin = Pin;
@@ -987,6 +1000,11 @@ mod tests {
             }
             if let Some(flag) = &self.cancel_after_http {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if let Some(next) = self.state_after_http {
+                if let Some(state) = &self.process_state {
+                    state.store(next, std::sync::atomic::Ordering::SeqCst);
+                }
             }
             Ok(body)
         }

@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P 和 A 开发 / 隔离 gate 已由主代理验收，D 真实设备项仍 pending；B1a / B1b / B2 / B3a 已合并，B3b 正在交付。日期：2026-11-29。当前阶段基线：main `6a2bd19`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P 和 A 开发 / 隔离 gate 已由主代理验收，D 真实设备项仍 pending；B 开发 gate 已由主代理验收；C1 固定序列发现服务 probe 门槛缺陷，先交独立修复，矩阵合并暂缓。日期：2026-11-29。当前阶段基线：main `62eb26d`。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -67,8 +67,8 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | --- | --- | --- |
 | P：计划入库 | accepted | [#28](https://github.com/oops11111/nextfo/pull/28) 已合并为 `4acf0be`；[CI 46144036057](https://github.com/oops11111/nextfo/actions/runs/46144036057) 双绿 |
 | A：管道定位与最小修复 | accepted | 主代理依据 [A 逐项盘点与 100 严格区间](../reports/rust-hardening-a-overlap.md)、[#40](https://github.com/oops11111/nextfo/pull/40) 与 [CI 46159885662](https://github.com/oops11111/nextfo/actions/runs/46159885662) 双绿验收开发 / 隔离 gate；main `dba7050`，D 现场不在此 accepted 范围 |
-| B：安全诊断 | active | B1a 协议 / 实例 / 代次；B1b 真实被动 getter、B2 CLI、B3 UI 各独立 PR，整体 B 尚未验收 |
-| C：故障模拟 | pending | A、B 验收后实施 |
+| B：安全诊断 | accepted | #41–#45 已合并；主代理据最终 diff / 测试 / 双 CI 验收开发 gate，main `62eb26d`；D 真实项不在此 accepted 范围 |
+| C：故障模拟 | active | C1 固定序列 / C2 seed 重放分开；C1 发现真实 probe liveness 缺陷，先独立修复，见 [门槛修复记录](../reports/rust-hardening-probe-liveness.md) |
 | D：M6 实机补验 | pending | A–C 验收后，取得操作员当场同意并验证恢复任务 |
 | E：能力表 | pending | D 验收后实施 |
 | F：连接计划 | pending | E 验收后实施 |
@@ -137,11 +137,13 @@ A2b1 已修 DNS 写入结果未知时的恢复标记、成功步骤清除 / 失�
 | B1b（已合并 #42） | B1a 已 pin 合并 `6cafe92`；ServiceSession → WindowsHost → WindowsTunSteps → sidecar 真实 passive getter，保留失败 owner | 当前 Child 退出只清旧证据 / 标 pending，绝不 restore / 重连 / 改 WFP；recorded setup 不能当实时健康；无 identity 时另证内部 owner-generation 关联 | 未能验证观测归属则 Unknown；旧事件不得改变新会话 |
 | B2（已合并 #43） | B1a + B1b 双绿；CLI 专用诊断与新连接 fallback | 明确 Unsupported 才称不支持；BadRequest / EOF / 超时等均兼容性未确认；固定文本不暴露 payload | 破坏 v2 兼容、需要控制重放则停 |
 | B3a（已合并 #44） | B1/B2 双绿；后台诊断、UI ticket / stamp 出口关联，见 [B3a 记录](../reports/rust-hardening-b3a.md) | Check 前后完整门槛与相同 stamp；旧 ticket / 未知证据不恢复国家码；恢复仍 status-only；数据工作显式结束为 Unconfirmed | 不改变服务 probe 门槛，不绘制面板 / 清理按钮 |
-| B3b（当前） | B3a `aa99499` 修复后双绿合并 `6a2bd19`；次级诊断面板、Unprotected + fresh pending 显式清理入口 | 四态 / 出口卡不变；独立确认明确可能按原策略解除，fresh-click Diagnose 后只原 Disconnect；无 TTL / 权限豁免 / 自动连接；见 [B3b 记录](../reports/rust-hardening-b3b.md)，布局真机留 D | 改方向、新产品状态或放宽权限则停 |
+| B3b（已合并 #45） | B3a `aa99499` 修复后双绿合并 `6a2bd19`；次级诊断面板、Unprotected + fresh pending 显式清理入口 | 四态 / 出口卡不变；独立确认明确可能按原策略解除，fresh-click Diagnose 后只原 Disconnect；无 TTL / 权限豁免 / 自动连接；见 [B3b 记录](../reports/rust-hardening-b3b.md)，布局真机留 D | 改方向、新产品状态或放宽权限则停 |
 
-每 PR 独立执行 fmt / clippy / 相关测试，主代理审 diff、pin head 且 CI 双绿才合并。B1a 的生产 backend 缺失观测保持 Unknown；B1b 增加内部 epoch / owner 关联的真实被动 getter，见 [B1b 记录](../reports/rust-hardening-b1b.md)。B1a 首轮端口测试失败，同 head 一次 rerun 双绿后合并，未确认根因，D 真实端口项保留；B1b 已 pin 合并 `5dbc8b4`，B2 见 [CLI 诊断记录](../reports/rust-hardening-b2.md)，总预算四秒且最多一次新连接 fallback；B2 已 pin `f983455` 双绿合并 `4c1e1a3`；B3a 已在夹具跨平台修复后双绿合并 `6a2bd19`；B3b 开始，B 整体验收尚未完成。
+每 PR 独立执行 fmt / clippy / 相关测试，主代理审 diff、pin head 且 CI 双绿才合并。B1a 的生产 backend 缺失观测保持 Unknown；B1b 增加内部 epoch / owner 关联的真实被动 getter，见 [B1b 记录](../reports/rust-hardening-b1b.md)。B1a 首轮端口测试失败，同 head 一次 rerun 双绿后合并，未确认根因，D 真实端口项保留；B1b 已 pin 合并 `5dbc8b4`，B2 见 [CLI 诊断记录](../reports/rust-hardening-b2.md)，总预算四秒且最多一次新连接 fallback；B2 已 pin `f983455` 双绿合并 `4c1e1a3`；B3a 已在夹具跨平台修复后双绿合并 `6a2bd19`；B3b head `c19e32b` 经 CI `46169527863` 双绿合并 `62eb26d`；主代理验收 B 开发 gate，D 仍 pending。
 
 ## C 可重放的故障模拟
+
+执行拆分：C1 先固定序列与实际 production 入口矩阵，C2 验收后再加固定 seed 有限生成 / 重放。C1 直接服务 Check 的两条固定失败已保留，先交独立门槛修复；不得把新 UI 前后诊断当服务安全门槛。C1 其余测试按指定 stash OID 保留，不混入修复 PR；详见上面的修复记录。
 
 **入口：** 扩展现有 `GuardOps`、`TunSteps`、FakeHost、假进程与假网络通知；状态测试优先放在 `nextfo-session` 和 `nextfo-service`。
 
