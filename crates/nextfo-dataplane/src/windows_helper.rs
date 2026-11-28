@@ -83,6 +83,9 @@ fn current() -> OperationContext {
 pub fn current_context() -> OperationContext {
     current()
 }
+pub fn scoped_context() -> Option<OperationContext> {
+    CONTEXT.with(|slot| slot.borrow().clone())
+}
 
 struct Handle(HANDLE);
 impl Drop for Handle {

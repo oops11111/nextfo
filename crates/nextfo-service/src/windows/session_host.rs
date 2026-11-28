@@ -104,6 +104,12 @@ impl WindowsHost {
         self
     }
 
+    fn http_context(&self) -> nextfo_core::operation::OperationContext {
+        nextfo_dataplane::windows_helper::scoped_context().unwrap_or_else(|| {
+            nextfo_core::operation::OperationContext::setup(self.cancelled.clone())
+        })
+    }
+
     fn store(&self) -> Result<&ConfigStore, String> {
         self.store
             .as_ref()
@@ -280,7 +286,12 @@ impl SessionHost for WindowsHost {
     }
 
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
-        super::winhttp::get(url, max_bytes)
+        let context = self.http_context();
+        if context.is_cleanup() {
+            return Err(FetchError::Network);
+        }
+        let _scope = nextfo_dataplane::windows_helper::enter_context(context.clone());
+        super::winhttp::get_with_context(url, max_bytes, &context)
     }
 
     fn resolve_host(&mut self, host: &str) -> Vec<std::net::IpAddr> {
@@ -303,6 +314,23 @@ impl SessionHost for WindowsHost {
 #[cfg(test)]
 mod operation_tests {
     use super::*;
+    #[test]
+    fn http_scope_reuses_probe_and_subscription_inherits_stop() {
+        use nextfo_core::operation::{OperationContext, OperationFailure, PROBE_BUDGET};
+        let stop = super::super::pipe::StopSignal::new().unwrap();
+        let host = WindowsHost::new(None).with_stop(stop.clone());
+        {
+            let probe = OperationContext::with_budget(PROBE_BUDGET, std::sync::Arc::new(|| false));
+            let _scope = nextfo_dataplane::windows_helper::enter_context(probe.clone());
+            assert_eq!(host.http_context().deadline(), probe.deadline());
+        }
+        let subscription = host.http_context();
+        assert!(subscription.remaining().unwrap() > std::time::Duration::from_secs(119));
+        stop.request();
+        assert_eq!(subscription.remaining(), Err(OperationFailure::Cancelled));
+        let _scope = nextfo_dataplane::windows_helper::enter_cleanup();
+        assert!(host.http_context().is_cleanup());
+    }
     #[test]
     fn host_stop_signal_cancels_setup_but_not_recovery_budget() {
         let stop = super::super::pipe::StopSignal::new().unwrap();
