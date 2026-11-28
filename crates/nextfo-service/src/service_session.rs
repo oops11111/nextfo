@@ -244,6 +244,13 @@ pub trait SessionHost {
     /// HTTP GET of `url` (no proxy, routing table decides; at most
     /// `max_bytes`; status 200 only). Never opens a WFP permit.
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError>;
+    /// Called only for an explicit check after core protection gates.
+    fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
+        nextfo_core::operation::OperationContext::with_budget(
+            nextfo_core::operation::PROBE_BUDGET,
+            std::sync::Arc::new(|| false),
+        )
+    }
     /// Resolves a landing host name (egress probe comparison). Default:
     /// unknown.
     fn resolve_host(&mut self, _host: &str) -> Vec<IpAddr> {
@@ -678,13 +685,27 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         if parse_url(&url).is_err() {
             return (EgressCheck::Failed, None);
         }
+        let context = self.host.probe_context();
+        #[cfg(windows)]
+        let _operation = nextfo_dataplane::windows_helper::enter_context(context.clone());
+        if context.remaining().is_err() {
+            return (EgressCheck::Failed, None);
+        }
         let Ok(body) = self.host.http_get(&url, crate::http::MAX_PROBE_BYTES) else {
             return (EgressCheck::Failed, None);
         };
+        // b4c cancels in-flight HTTP. Here an over-budget HTTP response must
+        // never get a fresh DNS budget or report current successful evidence.
+        if context.remaining().is_err() {
+            return (EgressCheck::Failed, None);
+        }
         let landing: Vec<IpAddr> = match server.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
             Err(_) => self.host.resolve_host(&server),
         };
+        if context.remaining().is_err() {
+            return (EgressCheck::Failed, None);
+        }
         classify_egress(&body, &landing)
     }
 
@@ -731,6 +752,12 @@ mod tests {
         http: BTreeMap<String, Result<Vec<u8>, FetchError>>,
         fetched: Vec<String>,
         dns: BTreeMap<String, Vec<IpAddr>>,
+        probe_override: Option<nextfo_core::operation::OperationContext>,
+        probe_scopes: usize,
+        #[cfg(windows)]
+        probe_deadlines: Vec<std::time::Instant>,
+        resolved: usize,
+        cancel_after_http: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
     struct Pin(std::rc::Rc<std::cell::Cell<usize>>);
@@ -818,6 +845,9 @@ mod tests {
             Ok(())
         }
         fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
+            #[cfg(windows)]
+            self.probe_deadlines
+                .push(nextfo_dataplane::windows_helper::current_context().deadline());
             self.fetched.push(url.to_string());
             let body = self
                 .http
@@ -827,9 +857,25 @@ mod tests {
             if body.len() > max_bytes {
                 return Err(FetchError::TooLarge);
             }
+            if let Some(flag) = &self.cancel_after_http {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             Ok(body)
         }
+        fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
+            self.probe_scopes += 1;
+            self.probe_override.clone().unwrap_or_else(|| {
+                nextfo_core::operation::OperationContext::with_budget(
+                    nextfo_core::operation::PROBE_BUDGET,
+                    std::sync::Arc::new(|| false),
+                )
+            })
+        }
         fn resolve_host(&mut self, host: &str) -> Vec<IpAddr> {
+            self.resolved += 1;
+            #[cfg(windows)]
+            self.probe_deadlines
+                .push(nextfo_dataplane::windows_helper::current_context().deadline());
             self.dns.get(host).cloned().unwrap_or_default()
         }
         fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
@@ -2056,5 +2102,87 @@ mod tests {
             vec!["2001:db8::10".parse().unwrap()],
         );
         assert_eq!(s.egress_probe(), (EgressCheck::MatchesLanding, None));
+    }
+
+    #[test]
+    fn probe_has_one_fresh_scope_shared_by_http_and_dns() {
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        let domain_exit = EXIT.replace("\"203.0.113.10\"", "\"landing.example.com\"");
+        h.files.insert(
+            EXIT_PATH.into(),
+            (user.sid.clone(), domain_exit.into_bytes()),
+        );
+        h.http
+            .insert(CHECK_URL.into(), Ok(b"2001:db8::10".to_vec()));
+        h.dns.insert(
+            "landing.example.com".into(),
+            vec!["2001:db8::10".parse().unwrap()],
+        );
+        let context = nextfo_core::operation::OperationContext::with_budget(
+            nextfo_core::operation::PROBE_BUDGET,
+            std::sync::Arc::new(|| false),
+        );
+        h.probe_override = Some(context.clone());
+        let mut s = ServiceSession::new(h);
+        assert_eq!(s.egress_probe(), (EgressCheck::NoSession, None));
+        assert_eq!(s.host.probe_scopes, 0);
+        s.connect(&params(), Some(&user)).unwrap();
+        #[cfg(windows)]
+        let _expired_setup = nextfo_dataplane::windows_helper::enter_context(
+            nextfo_core::operation::OperationContext::with_budget(
+                std::time::Duration::ZERO,
+                std::sync::Arc::new(|| false),
+            ),
+        );
+        assert_eq!(s.egress_probe(), (EgressCheck::MatchesLanding, None));
+        assert_eq!(s.host.probe_scopes, 1);
+        assert_eq!(s.host.resolved, 1);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                s.host.probe_deadlines,
+                [context.deadline(), context.deadline()]
+            );
+            assert!(nextfo_dataplane::windows_helper::current_context()
+                .remaining()
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn cancelled_or_over_budget_http_never_starts_fresh_dns_or_reports_success() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        for mode in 0..3 {
+            let before_http = mode == 1;
+            let user = standard_user();
+            let mut h = host_for(&user.sid);
+            let domain_exit = EXIT.replace("\"203.0.113.10\"", "\"landing.example.com\"");
+            h.files.insert(
+                EXIT_PATH.into(),
+                (user.sid.clone(), domain_exit.into_bytes()),
+            );
+            h.http
+                .insert(CHECK_URL.into(), Ok(b"203.0.113.10".to_vec()));
+            let flag = Arc::new(AtomicBool::new(before_http));
+            let check = flag.clone();
+            h.probe_override = Some(nextfo_core::operation::OperationContext::with_budget(
+                if mode == 2 {
+                    std::time::Duration::ZERO
+                } else {
+                    nextfo_core::operation::PROBE_BUDGET
+                },
+                Arc::new(move || check.load(Ordering::SeqCst)),
+            ));
+            h.cancel_after_http = Some(flag);
+            let mut s = ServiceSession::new(h);
+            s.connect(&params(), Some(&user)).unwrap();
+            assert_eq!(s.egress_probe(), (EgressCheck::Failed, None));
+            assert_eq!(s.host.resolved, 0);
+            assert_eq!(s.host.fetched.len(), usize::from(mode == 0));
+        }
     }
 }

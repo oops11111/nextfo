@@ -19,6 +19,7 @@ serde_json = { workspace = true }
 # token inspection and owned system helpers. Feature-only, no new crate.
 windows-sys = { version = "0.61", features = [
     "Win32_Globalization",
+    "Win32_Networking_WinSock",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",

@@ -1,6 +1,6 @@
 # Rust 核心加固 A2b4a：系统 helper 取消与预算
 
-日期：2026-11-28。基线：main `0a4257c`，分支：`fix/helper-cancellation-budget`。状态：本地验证完成，等待主代理审查及双平台 CI；A 保持 active。
+日期：2026-11-28。基线：main `0a4257c`，分支：`fix/helper-cancellation-budget`。状态：主代理审查后已合并 [#34](https://github.com/oops11111/nextfo/pull/34)，最终 head `5e9e0d7`，main `09b01dc`；[CI 46152966725](https://github.com/oops11111/nextfo/actions/runs/46152966725) Windows / Ubuntu 均成功；A 保持 active。
 
 前置 [#33](https://github.com/oops11111/nextfo/pull/33) 已主审合并，最终 head `0d68a9d`，main `0a4257c`；[CI 46151502514](https://github.com/oops11111/nextfo/actions/runs/46151502514) Windows / Ubuntu 均成功。
 

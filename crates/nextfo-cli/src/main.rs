@@ -542,6 +542,9 @@ fn run_connect_windows(
 ) -> ExitCode {
     use nextfo_dataplane::tun_windows::{begin_tun_session, preflight_default_route};
     use nextfo_session::windows::resolve_host_quietly;
+    let setup_scope = nextfo_dataplane::windows_helper::enter_context(
+        nextfo_core::operation::OperationContext::setup(std::sync::Arc::new(|| false)),
+    );
     let mut note = |line: String| eprintln!("nextfo-cli: {line}");
 
     let nic = match preflight_default_route() {
@@ -613,6 +616,7 @@ fn run_connect_windows(
     }
 
     print_connect_banner(&file, front.as_ref());
+    drop(setup_scope);
     let code = match wait_for_ctrl_c_or_dataplane(&mut dataplane) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
