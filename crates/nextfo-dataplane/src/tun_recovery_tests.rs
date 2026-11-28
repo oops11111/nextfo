@@ -249,6 +249,74 @@ fn preexisting_same_prefix_other_interface_and_split_defaults_are_preserved() {
 }
 
 #[test]
+fn landing_and_front_sharing_an_address_reuse_one_created_route() {
+    let runner = Arc::new(FixtureRunner::default());
+    let mut guard = guard(runner.clone());
+    let addresses = [route(9, 12).destination];
+    let exceptions = build_route_exceptions(ExceptionRequest {
+        landing_host: "landing.fixture.invalid",
+        landing_resolved: &addresses,
+        front_host: Some("front.fixture.invalid"),
+        front_resolved: &addresses,
+        lan_subnets: &[],
+    })
+    .unwrap();
+    assert_eq!(
+        exceptions.len(),
+        2,
+        "distinct landing/front roles retain their classifications"
+    );
+    guard.add_exceptions(&exceptions).unwrap();
+    assert_eq!(guard.added.len(), 1);
+    {
+        let table = runner.0.lock().unwrap();
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.calls.len(), 1);
+    }
+    guard.restore().unwrap();
+    let table = runner.0.lock().unwrap();
+    assert!(table.rows.is_empty());
+    assert_eq!(
+        table
+            .calls
+            .iter()
+            .filter(|script| script.contains("New-NetRoute"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        table
+            .calls
+            .iter()
+            .filter(|script| script.contains("Remove-NetRoute"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn duplicate_uncertain_route_is_rejected_without_another_helper_call() {
+    let runner = Arc::new(FixtureRunner::default());
+    runner.0.lock().unwrap().fail_create_after_write = true;
+    let mut guard = guard(runner.clone());
+    let exceptions = [RouteException {
+        addr: route(9, 12).destination,
+        prefix_len: 32,
+        kind: ExceptionKind::Landing,
+    }];
+    assert!(guard.add_exceptions(&exceptions).is_err());
+    let mut duplicate = exceptions[0].clone();
+    duplicate.kind = ExceptionKind::Front;
+    let error = guard.add_exceptions(&[duplicate]).unwrap_err().to_string();
+    assert!(error.contains("pending ownership record"));
+    assert_eq!(guard.added.len(), 1);
+    assert_eq!(guard.added[0].ownership, RouteOwnership::Uncertain);
+    assert_eq!(runner.0.lock().unwrap().calls.len(), 1);
+    runner.0.lock().unwrap().rows.clear();
+    guard.restore().unwrap();
+}
+
+#[test]
 fn unknown_create_result_does_not_become_owned_because_the_route_exists() {
     let runner = Arc::new(FixtureRunner::default());
     runner.0.lock().unwrap().fail_create_after_write = true;

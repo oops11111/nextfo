@@ -24,7 +24,8 @@
 | 检查 | 结果 |
 | --- | --- |
 | fmt / workspace clippy all-targets `-D warnings` | 通过 |
-| `cargo test -p nextfo-dataplane -p nextfo-session --lib` | dataplane 67 通过、3 忽略；session 36 通过 |
+| `cargo test -p nextfo-dataplane -p nextfo-session --lib` | 首轮全库 dataplane 67 通过、3 忽略；session 36 通过 |
+| 主审修正后的 `cargo test -p nextfo-dataplane --lib tun_windows::recovery_tests` | 9 通过、2 个离线入口默认忽略 |
 | 显式 PowerShell Parser | 1 项通过，解析 IPv4 / IPv6 各三种合成 route 脚本，不执行 cmdlet |
 | 显式离线 PowerShell route mocks | 1 项通过，实际执行原生产脚本的六种合成场景 |
 | `cargo build --workspace` | 通过 |
@@ -37,6 +38,8 @@ cargo test -p nextfo-dataplane --lib production_route_scripts_select_only_the_ow
 ```
 
 Rust fake 验证：DNS 写入实际发生但回复失败后的恢复；DNS 和路由部分恢复失败、仅重试失败步骤；预存路由、同 CIDR 异接口和未认领 split 路由保留；创建结果未知时不因存在而删除；元数据冲突保留；预存 IPv6 路由不认领；本地化错误文字及非法 receipt 不产生所有权证明。
+
+主审另发现 landing / front 可共用地址、而角色分类仍产生两条例外的回归。已修为同一完整身份的 confirmed-created 记录幂等复用，保留首次用途标签，只创建和清理一次；uncertain 重复仍拒绝，不再次调用 helper。两项新增回归均经 add_exceptions 真实入口，相关恢复 fake 共九项通过；此修正未修改 PowerShell 脚本，离线脚本结果沿用上表。
 
 离线 PowerShell fixture 先定义同名 Get-NetRoute / New-NetRoute / Remove-NetRoute 函数遮蔽系统 cmdlet，再在独立 runspace 中执行原生产 route_script。runspace 外断言与结束标记确保生产脚本的 exit 不跳过验收。六种场景包括：仅有其他接口 / next hop 时正确创建；精确预存时不重建；只删除本轮对象；metric 冲突、protocol 冲突时不删除；uncertain inspection 只读。Remove mock 强校验合成对象身份，所有场景都确认同 CIDR 异接口和同接口异 next hop 的对象保留。它验证真实 PowerShell Where / pipeline 选择行为，不能替代真实 CIM provider。
 

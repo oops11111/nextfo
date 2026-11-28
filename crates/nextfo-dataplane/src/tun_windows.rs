@@ -690,10 +690,16 @@ impl WindowsTunGuard {
         identity: RouteIdentity,
         purpose: RoutePurpose,
     ) -> Result<(), TunSessionError> {
-        if self.added.iter().any(|route| route.identity == identity) {
-            return Err(TunSessionError::Command(
-                "route setup already has a pending ownership record".into(),
-            ));
+        if let Some(existing) = self.added.iter().find(|route| route.identity == identity) {
+            // Landing and front may share one address while using different
+            // ports. The routing key is identical; reuse confirmed creation
+            // and retain its first purpose label instead of owning it twice.
+            return match existing.ownership {
+                RouteOwnership::Created => Ok(()),
+                RouteOwnership::Uncertain => Err(TunSessionError::Command(
+                    "route setup already has a pending ownership record".into(),
+                )),
+            };
         }
         self.restored = false;
         self.added.push(AddedRoute {
