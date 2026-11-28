@@ -449,8 +449,9 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             .set_observation_context(self.observation_context.clone());
         !self.generation_exhausted
     }
-    fn diagnose(&mut self) -> d::DiagnosticReport {
-        let before = self.diagnostic_stamp();
+    /// Current-owner invalidation shared by passive diagnostics and active
+    /// probe gates. Never restores resources or changes the guard policy.
+    fn observe_owner(&mut self) -> (d::BackendObservation, bool) {
         let context = self.observation_context.clone();
         let observation = self.session.passive_observation();
         let belongs = observation
@@ -472,6 +473,11 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             self.block_reason = Some(BlockReason::ConnectFailed);
             self.bump();
         }
+        (observation, belongs)
+    }
+    fn diagnose(&mut self) -> d::DiagnosticReport {
+        let before = self.diagnostic_stamp();
+        let (observation, belongs) = self.observe_owner();
         let guard = match self.guard.status() {
             Ok(g) if g.is_clean() => d::GuardObservation::Clean,
             Ok(g) if g.block_filters > 0 => d::GuardObservation::Blocking,
@@ -832,13 +838,16 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(Op::Check, conn.caller()) {
                     return err(e.code, e.message);
                 }
+                if egress {
+                    self.observe_owner();
+                }
                 let g = self.guard.status();
                 let connected = self.effective_session() == SessionState::Connected;
                 let blocking = matches!(&g, Ok(s) if s.block_filters > 0);
                 // The probe runs only while the session runs behind the
                 // block: then any public traffic outside the tunnel is
                 // dropped by WFP, so the probe can only leave through it.
-                let (egress_result, egress_country) = if !connected {
+                let (mut egress_result, mut egress_country) = if !connected {
                     (EgressCheck::NoSession, None)
                 } else if !egress {
                     (EgressCheck::NotRequested, None)
@@ -847,6 +856,14 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 } else {
                     self.session.egress_probe()
                 };
+                if egress && connected && blocking {
+                    self.observe_owner();
+                    if self.effective_session() != SessionState::Connected {
+                        egress_result = EgressCheck::NoSession;
+                        egress_country = None;
+                    }
+                }
+                let connected_now = self.effective_session() == SessionState::Connected;
                 ok(Response::Check {
                     report: CheckReport {
                         service: if self.audit.degraded() {
@@ -856,7 +873,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         },
                         guard: guard_check(g.as_ref().map_err(|_| ())),
                         session: self.effective_session(),
-                        first_hop: self.session.first_hop_check(connected),
+                        first_hop: self.session.first_hop_check(connected_now),
                         egress: egress_result,
                         egress_country,
                     },
