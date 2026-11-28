@@ -29,7 +29,7 @@ core.rs 将 Diagnose 中已有的 source-context 验证与失效处理抽为私�
 - service lib 256 passed / 17 ignored；UI lib 94 passed，CLI bins 26 passed；fmt、workspace clippy all-targets `-D warnings`、build 通过。后续 first-hop 参数改用返回时 effective_session，并增量复核相关服务检查；最终以本 PR head 双 CI 为合并门槛。
 - service 全库沿用既有合成临时目录 ACL 的窄 sandbox 放行；新增序列无真实 HTTP / DNS / child / pipe / SCM / WFP / 路由或安装目录操作。旧 v2 DTO 与先校验 source 的负例继续通过。
 
-前后观测不能保证子进程在最后一次观测后绝不退出，也不把多个系统查询称为原子健康快照；真实驱动 / 网络留 D。此修复是服务 Check 门槛，不将 B3b Diagnose → Disconnect 的已知 compare-and-act 边界称为解决。C1 矩阵合并暂缓，C2 不提前加入。
+这是同步 pre / post 检查，不是 HTTP 期间的即时取消或连续进程监控。前后观测不能保证子进程在最后一次观测后绝不退出，也不把多个系统查询称为原子健康快照；真实驱动 / 网络留 D。此修复是服务 Check 门槛，不将 B3b Diagnose → Disconnect 的已知 compare-and-act 边界称为解决。C1 矩阵合并暂缓，C2 不提前加入。
 
 ## C1 工作保留
 
