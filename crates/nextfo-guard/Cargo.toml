@@ -6,6 +6,12 @@ license.workspace = true
 repository.workspace = true
 description = "User-mode WFP guard for Nextfo: fail-closed rules, persistent filters, emergency unlock"
 
+[features]
+default = []
+# Exposes `engine::apply_rules_with_fault` for the ignored real-WFP admin
+# tests. Off by default; never enabled in release builds.
+fault-injection = []
+
 [dependencies]
 
 [target.'cfg(windows)'.dependencies]

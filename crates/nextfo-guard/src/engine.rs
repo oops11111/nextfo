@@ -10,7 +10,10 @@ use std::fmt;
 use crate::policy::{GuardPolicy, PolicyError};
 use crate::rules::{generate_rules, Rule};
 use crate::status::GuardStatus;
-use crate::unlock::{require_acknowledgement, AckRequired, CleanupReport};
+use crate::unlock::{
+    require_acknowledgement, require_apply_acknowledgement, AckRequired, ApplyAckRequired,
+    CleanupReport,
+};
 
 /// Win32 `ERROR_ACCESS_DENIED`.
 pub const ERROR_ACCESS_DENIED: u32 = 5;
@@ -33,6 +36,8 @@ pub enum GuardError {
     WindowsOnly,
     /// The acknowledgement for unlock / cleanup was missing; nothing changed.
     AckRequired,
+    /// The acknowledgement for apply was missing; nothing changed.
+    ApplyAckRequired,
     /// The policy was invalid; nothing changed.
     Policy(PolicyError),
     /// A WFP call failed.
@@ -44,7 +49,14 @@ pub enum GuardError {
     },
     /// Fault injected by an ignored admin test.
     Injected,
-    /// Apply failed; the transaction was aborted and cleanup ran.
+    /// Re-apply failed while a Nextfo policy was already installed. The
+    /// transaction was aborted, so the previous policy is still in force
+    /// (fail-closed). No cleanup ran.
+    KeptPrevious {
+        /// The original failure.
+        cause: Box<GuardError>,
+    },
+    /// First install failed; the transaction was aborted and cleanup ran.
     RolledBack {
         /// The original failure.
         cause: Box<GuardError>,
@@ -58,7 +70,9 @@ impl GuardError {
     pub fn is_access_denied(&self) -> bool {
         match self {
             GuardError::Wfp { code, .. } => *code == ERROR_ACCESS_DENIED || *code == E_ACCESSDENIED,
-            GuardError::RolledBack { cause, .. } => cause.is_access_denied(),
+            GuardError::RolledBack { cause, .. } | GuardError::KeptPrevious { cause } => {
+                cause.is_access_denied()
+            }
             _ => false,
         }
     }
@@ -72,6 +86,7 @@ impl fmt::Display for GuardError {
                 "the WFP guard is Windows only; nothing was changed on this platform"
             ),
             GuardError::AckRequired => write!(f, "{AckRequired}"),
+            GuardError::ApplyAckRequired => write!(f, "{ApplyAckRequired}"),
             GuardError::Policy(e) => write!(f, "invalid guard policy: {e}"),
             GuardError::Wfp { op, code } => {
                 write!(f, "{op} failed with 0x{code:08X}")?;
@@ -84,8 +99,12 @@ impl fmt::Display for GuardError {
                 Ok(())
             }
             GuardError::Injected => write!(f, "injected test fault"),
+            GuardError::KeptPrevious { cause } => write!(
+                f,
+                "re-apply failed ({cause}); transaction aborted; the previous Nextfo policy is still installed and enforced (fail-closed). Fix the cause and re-run apply, or remove it with `nextfo-cli guard unlock --i-understand`"
+            ),
             GuardError::RolledBack { cause, cleanup } => {
-                write!(f, "apply failed ({cause}); transaction aborted")?;
+                write!(f, "first install failed ({cause}); transaction aborted")?;
                 match cleanup {
                     Ok(report) => write!(f, "; cleanup: {report}"),
                     Err(e) => write!(
@@ -103,6 +122,12 @@ impl std::error::Error for GuardError {}
 impl From<PolicyError> for GuardError {
     fn from(e: PolicyError) -> Self {
         GuardError::Policy(e)
+    }
+}
+
+impl From<ApplyAckRequired> for GuardError {
+    fn from(_: ApplyAckRequired) -> Self {
+        GuardError::ApplyAckRequired
     }
 }
 
@@ -139,11 +164,24 @@ pub fn status() -> Result<GuardStatus, GuardError> {
 }
 
 /// Generates rules for `policy` and installs them as persistent filters in
-/// one transaction, replacing any previous Nextfo objects. On any error the
-/// transaction is aborted and [`cleanup`] runs, so no Nextfo filter is left
-/// behind.
+/// one transaction, replacing any previous Nextfo objects.
+///
+/// On failure the transaction is aborted (also when the commit itself
+/// fails). If a Nextfo policy was already installed it stays in force
+/// ([`GuardError::KeptPrevious`]); only a failed first install runs
+/// [`cleanup`] ([`GuardError::RolledBack`]).
 pub fn apply(policy: &GuardPolicy) -> Result<ApplyReport, GuardError> {
     apply_rules(&generate_rules(policy))
+}
+
+/// `guard apply --i-understand`: acknowledgement first (before any WFP
+/// call, on every platform), then [`apply`].
+pub fn apply_acknowledged(
+    policy: &GuardPolicy,
+    i_understand: bool,
+) -> Result<ApplyReport, GuardError> {
+    require_apply_acknowledgement(i_understand)?;
+    apply(policy)
 }
 
 /// Installs an explicit rule list (used by [`apply`] and by ignored admin
@@ -153,7 +191,11 @@ pub fn apply_rules(rules: &[Rule]) -> Result<ApplyReport, GuardError> {
 }
 
 /// Like [`apply_rules`] but fails deliberately before adding the filter at
-/// `fail_before`, to exercise abort + cleanup. For ignored admin tests only.
+/// `fail_before` (`rules.len()` = just before commit), to exercise abort,
+/// keep-previous and cleanup on a real engine. Only built with the
+/// `fault-injection` cargo feature (off by default); for ignored admin
+/// tests only.
+#[cfg(feature = "fault-injection")]
 #[doc(hidden)]
 pub fn apply_rules_with_fault(
     rules: &[Rule],
@@ -195,6 +237,9 @@ mod tests {
         // platform, so this never touches WFP.
         assert_eq!(emergency_unlock(false), Err(GuardError::AckRequired));
         assert_eq!(cleanup_acknowledged(false), Err(GuardError::AckRequired));
+        assert!(GuardError::ApplyAckRequired
+            .to_string()
+            .contains(crate::unlock::APPLY_ACK_LINE));
         let text = GuardError::AckRequired.to_string();
         assert!(text.contains(crate::unlock::ACK_LINE));
     }

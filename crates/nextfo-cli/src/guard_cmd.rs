@@ -1,8 +1,9 @@
 //! `nextfo-cli guard …`: emergency unlock / cleanup first, then status,
 //! plan, and apply for the M4 user-mode WFP guard.
 //!
-//! The acknowledgement for `unlock` / `emergency-unlock` / `cleanup` is
-//! checked before any WFP call on every platform. `apply` is not wired into
+//! The acknowledgement for `unlock` / `emergency-unlock` / `cleanup` /
+//! `apply` is checked before any WFP call (and, for `apply`, before the
+//! landing file is even read) on every platform. `apply` is not wired into
 //! `connect --tun`.
 
 use std::net::IpAddr;
@@ -38,8 +39,15 @@ pub(crate) enum GuardCommand {
     /// Print the fail-closed rule set without touching WFP.
     Plan(GuardInputArgs),
     /// Install the rule set as persistent WFP filters (Administrator).
+    /// Cuts public traffic except the first hop. Requires --i-understand.
     /// Not wired into `connect --tun`.
-    Apply(GuardInputArgs),
+    Apply {
+        /// Acknowledge: 我知道应用后公网将被阻断，只放行第一跳、局域网和隧道
+        #[arg(long)]
+        i_understand: bool,
+        #[command(flatten)]
+        args: GuardInputArgs,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -100,14 +108,14 @@ pub(crate) fn run(cmd: GuardCommand) -> ExitCode {
         GuardCommand::Cleanup { i_understand } => run_cleanup(i_understand),
         GuardCommand::Status => run_status(),
         GuardCommand::Plan(args) => run_plan(args),
-        GuardCommand::Apply(args) => run_apply(args),
+        GuardCommand::Apply { i_understand, args } => run_apply(i_understand, args),
     }
 }
 
 fn report_error(e: &GuardError) -> ExitCode {
     eprintln!("nextfo-cli: {e}");
     match e {
-        GuardError::AckRequired => ExitCode::from(2),
+        GuardError::AckRequired | GuardError::ApplyAckRequired => ExitCode::from(2),
         _ => ExitCode::from(1),
     }
 }
@@ -157,7 +165,11 @@ fn run_plan(args: GuardInputArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_apply(args: GuardInputArgs) -> ExitCode {
+fn run_apply(i_understand: bool, args: GuardInputArgs) -> ExitCode {
+    // Before parsing inputs and before any WFP call, on every platform.
+    if let Err(e) = nextfo_guard::require_apply_acknowledgement(i_understand) {
+        return report_error(&GuardError::from(e));
+    }
     let policy = match policy_from_args(&args) {
         Ok(p) => p,
         Err((code, msg)) => {
@@ -169,7 +181,7 @@ fn run_apply(args: GuardInputArgs) -> ExitCode {
     println!(
         "installing persistent WFP filters (survive exit and reboot). Recover with: nextfo-cli guard unlock --i-understand"
     );
-    match nextfo_guard::apply(&policy) {
+    match nextfo_guard::apply_acknowledged(&policy, i_understand) {
         Ok(report) => {
             println!(
                 "applied {} filter(s); replaced: {}",

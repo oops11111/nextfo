@@ -349,17 +349,46 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
             );
         }
     }
+    // DHCP is restricted to the limited broadcast plus the LAN prefix(es)
+    // (renewals go unicast to a server on the NIC subnet). Several
+    // RemotePrefix conditions on one filter are OR'ed by WFP (same field
+    // key), AND'ed with the port / protocol conditions.
+    let mut dhcp4 = vec![
+        Protocol(Proto::Udp),
+        LocalPort(PortMatch::Single(68)),
+        RemotePort(PortMatch::Single(67)),
+        RemotePrefix(Prefix::host(IpAddr::V4(Ipv4Addr::BROADCAST))),
+    ];
+    dhcp4.extend(
+        policy
+            .lan
+            .iter()
+            .filter(|p| p.is_ipv4())
+            .map(|p| RemotePrefix(*p)),
+    );
     b.push(
         Permit,
         Family::V4,
         Tier::Permit,
         RuleKind::Dhcp,
         "dhcp-68-67",
-        vec![
-            Protocol(Proto::Udp),
-            LocalPort(PortMatch::Single(68)),
-            RemotePort(PortMatch::Single(67)),
-        ],
+        dhcp4,
+    );
+    // DHCPv6: All_DHCP_Relay_Agents_and_Servers (ff02::1:2), link-local
+    // servers, and the IPv6 LAN prefix(es).
+    let mut dhcp6 = vec![
+        Protocol(Proto::Udp),
+        LocalPort(PortMatch::Single(546)),
+        RemotePort(PortMatch::Single(547)),
+        RemotePrefix(prefix("ff02::1:2/128")),
+        RemotePrefix(prefix("fe80::/10")),
+    ];
+    dhcp6.extend(
+        policy
+            .lan
+            .iter()
+            .filter(|p| !p.is_ipv4())
+            .map(|p| RemotePrefix(*p)),
     );
     b.push(
         Permit,
@@ -367,11 +396,7 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
         Tier::Permit,
         RuleKind::Dhcp,
         "dhcpv6-546-547",
-        vec![
-            Protocol(Proto::Udp),
-            LocalPort(PortMatch::Single(546)),
-            RemotePort(PortMatch::Single(547)),
-        ],
+        dhcp6,
     );
 
     // Tier: name resolution off the tunnel is blocked (beats the LAN permit).
@@ -529,6 +554,23 @@ impl Probe {
     }
 }
 
+/// Whether every condition of `rule` matches, with WFP semantics:
+/// conditions on the same field (here: several `RemotePrefix`) are OR'ed,
+/// different fields are AND'ed.
+fn rule_matches(rule: &Rule, p: &Probe) -> bool {
+    let mut any_prefix = false;
+    let mut prefix_hit = false;
+    for c in &rule.conditions {
+        if let Condition::RemotePrefix(prefix) = c {
+            any_prefix = true;
+            prefix_hit |= prefix.contains(p.remote);
+        } else if !condition_matches(c, p) {
+            return false;
+        }
+    }
+    !any_prefix || prefix_hit
+}
+
 fn condition_matches(c: &Condition, p: &Probe) -> bool {
     match c {
         Condition::RemotePrefix(prefix) => prefix.contains(p.remote),
@@ -547,7 +589,7 @@ pub fn evaluate<'a>(rules: &'a [Rule], probe: &Probe) -> Option<&'a Rule> {
     rules
         .iter()
         .filter(|r| r.family == family)
-        .filter(|r| r.conditions.iter().all(|c| condition_matches(c, probe)))
+        .filter(|r| rule_matches(r, probe))
         .max_by(|a, b| a.tier.cmp(&b.tier).then(b.index.cmp(&a.index)))
 }
 
@@ -606,8 +648,8 @@ mod tests {
             "permit v4 w=15 tun tun-interface if=tun",
             "permit v6 w=15 tun tun-interface if=tun",
             "permit v4 w=15 first-hop landing-tcp remote=203.0.113.10/32 rport=443 proto=tcp",
-            "permit v4 w=15 dhcp dhcp-68-67 proto=udp lport=68 rport=67",
-            "permit v6 w=15 dhcp dhcpv6-546-547 proto=udp lport=546 rport=547",
+            "permit v4 w=15 dhcp dhcp-68-67 proto=udp lport=68 rport=67 remote=255.255.255.255/32 remote=192.168.50.0/24",
+            "permit v6 w=15 dhcp dhcpv6-546-547 proto=udp lport=546 rport=547 remote=ff02::1:2/128 remote=fe80::/10",
             "block v4 w=12 name-resolution dns-53 rport=53",
             "block v4 w=12 name-resolution mdns-5353 rport=5353",
             "block v4 w=12 name-resolution llmnr-5355 rport=5355",
@@ -800,6 +842,17 @@ mod tests {
             interface: NIC,
         };
         assert_eq!(decide(&rules, dhcp6), Action::Permit);
+        // Unicast renewal to a server on the LAN subnet.
+        let renew = Probe {
+            remote: ip("192.168.50.1"),
+            ..dhcp
+        };
+        assert_eq!(decide(&rules, renew), Action::Permit);
+        let renew6 = Probe {
+            remote: ip("fe80::1"),
+            ..dhcp6
+        };
+        assert_eq!(decide(&rules, renew6), Action::Permit);
         assert_eq!(
             decide(&rules, Probe::new(LOOPBACK_V4, 17890, Proto::Tcp, 1)),
             Action::Permit
@@ -887,5 +940,69 @@ mod tests {
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].label, "landing-tcp");
         assert_eq!(first[1].label, "landing-udp");
+    }
+
+    /// Review item 5: the DHCP permit is not a public UDP 68 -> 67 hole.
+    #[test]
+    fn dhcp_permit_is_restricted_to_broadcast_and_lan() {
+        let rules = single_hop();
+        let dhcp = rules.iter().find(|r| r.label == "dhcp-68-67").unwrap();
+        assert!(dhcp.conditions.contains(&Condition::RemotePrefix(
+            "255.255.255.255/32".parse().unwrap()
+        )));
+        assert!(dhcp
+            .conditions
+            .contains(&Condition::RemotePrefix("192.168.50.0/24".parse().unwrap())));
+        for public in ["203.0.113.67", "203.0.113.200", "192.168.51.1"] {
+            let probe = Probe {
+                remote: ip(public),
+                remote_port: 67,
+                local_port: 68,
+                proto: Proto::Udp,
+                interface: NIC,
+            };
+            assert_eq!(decide(&rules, probe), Action::Block, "{public}");
+        }
+        let probe6 = Probe {
+            remote: ip("2001:db8::67"),
+            remote_port: 547,
+            local_port: 546,
+            proto: Proto::Udp,
+            interface: NIC,
+        };
+        assert_eq!(decide(&rules, probe6), Action::Block);
+    }
+
+    #[test]
+    fn dhcp_without_lan_is_broadcast_only() {
+        let p = build_policy(&GuardInput {
+            first_hop: FirstHopInput {
+                role: HopRole::Landing,
+                host: "203.0.113.10".into(),
+                resolved: vec![],
+                port: 443,
+                transport: Transport::Tcp,
+            },
+            tun_luid: Some(TUN),
+            lan: vec![],
+            extra_lan: vec![],
+        })
+        .unwrap();
+        let rules = generate_rules(&p);
+        let dhcp = rules.iter().find(|r| r.label == "dhcp-68-67").unwrap();
+        let prefixes: Vec<_> = dhcp
+            .conditions
+            .iter()
+            .filter(|c| matches!(c, Condition::RemotePrefix(_)))
+            .collect();
+        assert_eq!(prefixes.len(), 1);
+        let unicast = Probe {
+            remote: ip("192.168.50.1"),
+            remote_port: 67,
+            local_port: 68,
+            proto: Proto::Udp,
+            interface: NIC,
+        };
+        assert_eq!(decide(&rules, unicast), Action::Block);
     }
 }

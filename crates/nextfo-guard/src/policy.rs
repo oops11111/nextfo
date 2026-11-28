@@ -246,6 +246,9 @@ pub enum PolicyError {
     BadPrefix(String),
     /// A LAN prefix is broader than the current NIC subnet can be.
     LanTooBroad(String),
+    /// A LAN prefix is outside the private / CGNAT / link-local (IPv4) or
+    /// ULA / link-local (IPv6) ranges.
+    LanNotPrivate(String),
     /// Extra LAN prefixes are out of scope.
     ExtraLanNotSupported,
 }
@@ -273,6 +276,11 @@ impl fmt::Display for PolicyError {
                 f,
                 "LAN prefix {p} is too broad: the LAN exception is only the current physical NIC subnet (IPv4 /{MIN_LAN_PREFIX_V4} or longer, IPv6 /{MIN_LAN_PREFIX_V6} or longer)"
             ),
+            PolicyError::LanNotPrivate(p) => write!(
+                f,
+                "LAN prefix {p} is not a local network: --lan accepts only {}; public addresses never get a LAN exception",
+                ALLOWED_LAN_TEXT
+            ),
             PolicyError::ExtraLanNotSupported => {
                 write!(f, "extra LAN prefixes are not supported in this version")
             }
@@ -281,6 +289,27 @@ impl fmt::Display for PolicyError {
 }
 
 impl std::error::Error for PolicyError {}
+
+/// Ranges a `--lan` prefix must fall inside (PR #9 review item 4).
+pub const ALLOWED_LAN_RANGES: [&str; 7] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+const ALLOWED_LAN_TEXT: &str = "IPv4 private 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, CGNAT 100.64.0.0/10, link-local 169.254.0.0/16; IPv6 ULA fc00::/7, link-local fe80::/10";
+
+/// Whether `p` lies entirely inside one of [`ALLOWED_LAN_RANGES`].
+pub fn lan_prefix_allowed(p: &Prefix) -> bool {
+    ALLOWED_LAN_RANGES.iter().any(|r| {
+        let range: Prefix = r.parse().expect("static LAN range");
+        range.is_ipv4() == p.is_ipv4() && p.len() >= range.len() && range.contains(p.addr())
+    })
+}
 
 fn classify(host: &str) -> Option<IpAddr> {
     let trimmed = host.trim();
@@ -338,6 +367,9 @@ pub fn build_policy(input: &GuardInput) -> Result<GuardPolicy, PolicyError> {
     }
     let mut lan = Vec::new();
     for p in &input.lan {
+        if !lan_prefix_allowed(p) {
+            return Err(PolicyError::LanNotPrivate(p.to_string()));
+        }
         let min = if p.is_ipv4() {
             MIN_LAN_PREFIX_V4
         } else {
@@ -469,9 +501,9 @@ mod tests {
         for broad in [
             "10.0.0.0/8",
             "172.16.0.0/12",
-            "0.0.0.0/0",
-            "2001:db8::/32",
+            "100.64.0.0/10",
             "fc00::/7",
+            "fe80::/10",
         ] {
             let mut i = input(hop("203.0.113.10", &[]));
             i.lan = vec![broad.parse().unwrap()];
@@ -486,5 +518,65 @@ mod tests {
             build_policy(&i).unwrap_err(),
             PolicyError::ExtraLanNotSupported
         );
+    }
+
+    #[test]
+    fn lan_accepts_private_cgnat_link_local_ula() {
+        for ok in [
+            "10.1.0.0/16",
+            "10.20.30.0/24",
+            "172.16.0.0/16",
+            "172.31.255.0/24",
+            "192.168.0.0/16",
+            "192.168.50.0/24",
+            "100.64.0.0/16",
+            "100.127.1.0/24",
+            "169.254.0.0/16",
+            "fd12:3456:789a::/48",
+            "fc00:1::/64",
+            "fe80::/64",
+        ] {
+            let mut i = input(hop("203.0.113.10", &[]));
+            i.lan = vec![ok.parse().unwrap()];
+            assert!(build_policy(&i).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn lan_rejects_public_and_special_ranges() {
+        for bad in [
+            "0.0.0.0/0",
+            "203.0.113.0/24",
+            "203.0.113.0/25",
+            "203.0.113.128/25",
+            "172.32.0.0/16",
+            "172.15.0.0/16",
+            "192.169.0.0/16",
+            "100.128.0.0/16",
+            "100.63.0.0/16",
+            "169.255.0.0/16",
+            "127.0.0.0/16",
+            "224.0.0.0/24",
+            "::/0",
+            "2001:db8::/32",
+            "2001:db8:1::/48",
+            "fe00::/64",
+            "fec0::/64",
+            "ff02::/64",
+        ] {
+            let mut i = input(hop("203.0.113.10", &[]));
+            i.lan = vec![bad.parse().unwrap()];
+            let err = build_policy(&i).unwrap_err();
+            assert_eq!(
+                err,
+                PolicyError::LanNotPrivate(bad.parse::<Prefix>().unwrap().to_string()),
+                "{bad}"
+            );
+            let text = err.to_string();
+            assert!(
+                text.contains("100.64.0.0/10") && text.contains("fc00::/7"),
+                "{text}"
+            );
+        }
     }
 }

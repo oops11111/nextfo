@@ -36,6 +36,38 @@ pub fn require_acknowledgement(i_understand: bool) -> Result<(), AckRequired> {
     }
 }
 
+/// The line a user must acknowledge before `guard apply`.
+pub const APPLY_ACK_LINE: &str = "我知道应用后公网将被阻断，只放行第一跳、局域网和隧道";
+
+/// English hint printed next to [`APPLY_ACK_LINE`].
+pub const APPLY_ACK_HINT: &str =
+    "guard apply installs persistent fail-closed WFP filters that survive exit and reboot. Without --tun-luid all public traffic is cut except the first hop. Re-run with --i-understand to apply; recover with `nextfo-cli guard unlock --i-understand` (see docs/m4-wfp-recovery.md).";
+
+/// The acknowledgement for apply was missing; nothing was changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyAckRequired;
+
+impl fmt::Display for ApplyAckRequired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{APPLY_ACK_LINE}\n{APPLY_ACK_HINT}\nNothing was changed."
+        )
+    }
+}
+
+impl std::error::Error for ApplyAckRequired {}
+
+/// Checks the `guard apply --i-understand` acknowledgement. Must run before
+/// any WFP call.
+pub fn require_apply_acknowledgement(i_understand: bool) -> Result<(), ApplyAckRequired> {
+    if i_understand {
+        Ok(())
+    } else {
+        Err(ApplyAckRequired)
+    }
+}
+
 /// A filter as observed in the WFP engine (only the fields cleanup needs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedFilter {

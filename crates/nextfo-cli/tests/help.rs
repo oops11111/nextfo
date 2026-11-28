@@ -265,6 +265,7 @@ fn connect_hy2_exits_nonzero_without_secrets() {
 }
 
 const ACK_LINE: &str = "我知道此时公网不再经 VPS，保护已关闭";
+const APPLY_ACK_LINE: &str = "我知道应用后公网将被阻断，只放行第一跳、局域网和隧道";
 
 #[test]
 fn help_mentions_guard_unlock_and_cleanup() {
@@ -283,6 +284,11 @@ fn help_mentions_guard_unlock_and_cleanup() {
         "help was: {stdout}"
     );
     assert!(stdout.contains("guard status"), "help was: {stdout}");
+    assert!(
+        stdout.contains("guard apply --i-understand"),
+        "help was: {stdout}"
+    );
+    assert!(stdout.contains(APPLY_ACK_LINE), "help was: {stdout}");
     // Unlock is listed before apply.
     let unlock = stdout.find("guard unlock").unwrap();
     let apply = stdout.find("guard apply").unwrap();
@@ -338,6 +344,79 @@ fn guard_emergency_unlock_without_ack_is_rejected() {
 #[test]
 fn guard_cleanup_without_ack_is_rejected() {
     assert_ack_rejected(&["guard", "cleanup"]);
+}
+
+// Never pass --i-understand to `guard apply` in tests: windows-latest
+// runners are elevated and would really install filters.
+fn assert_apply_ack_rejected(args: &[&str]) {
+    let output = bin().args(args).output().expect("run guard apply");
+    assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stderr.contains(APPLY_ACK_LINE), "stderr was: {stderr}");
+    assert!(stderr.contains("--i-understand"), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("Nothing was changed"),
+        "stderr was: {stderr}"
+    );
+    // Rejected before the plan is built or any WFP call.
+    assert!(!stderr.contains("Windows only"), "stderr was: {stderr}");
+    assert!(!stdout.contains("installing"), "stdout was: {stdout}");
+    assert!(!stdout.contains("applied"), "stdout was: {stdout}");
+    assert!(!stdout.contains("first hop:"), "stdout was: {stdout}");
+}
+
+#[test]
+fn guard_apply_without_ack_is_rejected_before_any_wfp_call() {
+    assert_apply_ack_rejected(&[
+        "guard",
+        "apply",
+        "--first-hop-host",
+        "203.0.113.10",
+        "--first-hop-port",
+        "443",
+        "--lan",
+        "192.168.50.0/24",
+    ]);
+    // Even with otherwise invalid input the ack is checked first.
+    assert_apply_ack_rejected(&["guard", "apply"]);
+}
+
+#[test]
+fn guard_apply_help_mentions_ack() {
+    let output = bin()
+        .args(["guard", "apply", "--help"])
+        .output()
+        .expect("guard apply help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--i-understand"), "help was: {stdout}");
+}
+
+#[test]
+fn guard_plan_rejects_public_lan() {
+    for lan in ["203.0.113.0/24", "2001:db8:1::/48", "203.0.113.128/25"] {
+        let output = bin()
+            .args([
+                "guard",
+                "plan",
+                "--first-hop-host",
+                "203.0.113.10",
+                "--first-hop-port",
+                "443",
+                "--lan",
+                lan,
+            ])
+            .output()
+            .expect("guard plan public lan");
+        assert_eq!(output.status.code(), Some(1), "{lan}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("not a local network"),
+            "stderr was: {stderr}"
+        );
+        assert!(stderr.contains("100.64.0.0/10"), "stderr was: {stderr}");
+    }
 }
 
 #[test]
@@ -434,6 +513,7 @@ fn guard_plan_rejects_broad_lan() {
     assert!(stderr.contains("too broad"), "stderr was: {stderr}");
 }
 
+// Non-Windows only: on Windows `apply --i-understand` would really install.
 #[cfg(not(windows))]
 #[test]
 fn guard_engine_commands_are_windows_only_elsewhere() {
@@ -444,6 +524,7 @@ fn guard_engine_commands_are_windows_only_elsewhere() {
         vec![
             "guard",
             "apply",
+            "--i-understand",
             "--first-hop-host",
             "203.0.113.10",
             "--first-hop-port",
