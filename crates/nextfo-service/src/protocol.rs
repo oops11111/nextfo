@@ -12,8 +12,9 @@
 //! {"v":2,"id":5,"request":{"type":"unlock","confirm":"<UNLOCK_CONFIRM>"}}
 //! {"v":2,"id":6,"request":{"type":"retry"}}
 //! {"v":2,"id":7,"request":{"type":"import_landing","path":"C:\\path\\exit.yaml"}}
-//! {"v":2,"id":8,"request":{"type":"check"}}
+//! {"v":2,"id":8,"request":{"type":"check","egress":true}}
 //! {"v":2,"id":9,"request":{"type":"open_log_dir"}}
+//! {"v":2,"id":10,"request":{"type":"update_subscription","url":"https://sub.example.com/<TOKEN>"}}
 //! ```
 //!
 //! **Version 2 (M5 PR-e1)** is a deliberate bump: `status` always carries
@@ -62,6 +63,11 @@ pub struct ConnectParams {
     /// from an exit file; fronts only from a subscription.
     #[serde(default, skip_serializing_if = "is_false")]
     pub imported_landing: bool,
+    /// Take the front from the subscription the caller stored with
+    /// `update_subscription` instead of `sub_file` (at most one of the two;
+    /// a front id / name is still required).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stored_subscription: bool,
     /// Local subscription copy (two-hop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_file: Option<String>,
@@ -123,9 +129,58 @@ pub enum Request {
         path: String,
     },
     /// Read-only health check (v2): enums only, no addresses.
-    Check,
+    Check {
+        /// Also run the egress probe through the session tunnel (PR-e2).
+        #[serde(default, skip_serializing_if = "is_false")]
+        egress: bool,
+    },
     /// The audit log directory path (v2); the client opens it.
     OpenLogDir,
+    /// Fetch the caller's front subscription (PR-e2). With `url`, the URL
+    /// is validated (https only) and, after a successful fetch, stored in
+    /// the caller's protected config; without it the stored URL is used.
+    /// The URL is never echoed, logged or put in an error message.
+    UpdateSubscription {
+        /// New subscription URL (secret; masked in `Debug`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<SecretUrl>,
+    },
+}
+
+/// A URL that carries a secret (subscription token). `Debug` and
+/// [`SecretUrl::masked`] show only the scheme.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretUrl(pub String);
+
+impl SecretUrl {
+    /// The URL itself (only for the fetcher and the protected store).
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// `https://***` (scheme only), for any human-facing text.
+    pub fn masked(&self) -> String {
+        mask_url(&self.0)
+    }
+}
+
+impl std::fmt::Debug for SecretUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.masked())
+    }
+}
+
+/// Scheme plus `***`; nothing of the host, path or query.
+pub fn mask_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, _))
+            if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            format!("{}://***", scheme.to_ascii_lowercase())
+        }
+        _ => "***".into(),
+    }
 }
 
 /// One request line.
@@ -275,6 +330,47 @@ pub struct CheckReport {
     pub first_hop: FirstHopCheck,
     /// Egress probe.
     pub egress: EgressCheck,
+    /// Country of the egress address, when the check URL reports one
+    /// (ISO 3166-1 alpha-2). Never the address itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_country: Option<CountryCode>,
+}
+
+/// Two upper-case ASCII letters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CountryCode([u8; 2]);
+
+impl CountryCode {
+    /// Accepts exactly two ASCII letters (any case).
+    pub fn parse(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        (b.len() == 2 && b.iter().all(u8::is_ascii_alphabetic))
+            .then(|| Self([b[0].to_ascii_uppercase(), b[1].to_ascii_uppercase()]))
+    }
+
+    /// The code, e.g. `JP`.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("??")
+    }
+}
+
+impl std::fmt::Debug for CountryCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for CountryCode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CountryCode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::parse(&s).ok_or_else(|| serde::de::Error::custom("not a country code"))
+    }
 }
 
 /// Service health.
@@ -322,7 +418,25 @@ pub enum FirstHopCheck {
 pub enum EgressCheck {
     /// No session to probe.
     NoSession,
-    /// The probe is not available in this build (M5 PR-e2).
+    /// `check` without `egress: true`.
+    NotRequested,
+    /// A session runs but the Nextfo block is not installed, so the probe
+    /// could leave outside the tunnel; not run.
+    NotProtected,
+    /// The landing's exit file has no `check_url`.
+    NoCheckUrl,
+    /// The egress address is one of the landing's addresses.
+    MatchesLanding,
+    /// The egress address is not one of the landing's addresses.
+    DiffersFromLanding,
+    /// The check URL answered with an address, but the landing's addresses
+    /// are unknown (could not be resolved).
+    Unverified,
+    /// The check URL answered without a recognizable address.
+    Unrecognized,
+    /// The probe request failed (timeout, TLS, HTTP status).
+    Failed,
+    /// The probe is not available in this backend.
     NotAvailable,
 }
 
@@ -385,6 +499,13 @@ pub enum Response {
         /// The audit log directory; the client opens it.
         path: String,
     },
+    /// Reply to `update_subscription` (PR-e2): counts only.
+    SubscriptionUpdated {
+        /// Fronts usable for connect.
+        usable_fronts: usize,
+        /// Entries skipped (unsupported or incomplete).
+        skipped: usize,
+    },
 }
 
 /// Error codes.
@@ -407,6 +528,9 @@ pub enum ErrorCode {
     NotConnected,
     /// `retry` before any `connect` (v2).
     NothingToRetry,
+    /// `update_subscription` while the Nextfo block is installed and no
+    /// session runs: there is no path out, and no permit is opened for it.
+    BlockedNoSession,
     /// `unlock` while a session is running.
     DisconnectFirst,
     /// Not available in this build.
@@ -555,6 +679,10 @@ pub fn decode_request(line: &[u8]) -> Decoded {
         }
     }
     let original = value.clone();
+    let request_type = original
+        .get("request")
+        .and_then(|r| r.get("type"))
+        .and_then(Value::as_str);
     match serde_json::from_value::<RequestLine>(value) {
         // serde's deny_unknown_fields does not cover unit variants of an
         // internally tagged enum, so check that every field we were sent
@@ -570,6 +698,14 @@ pub fn decode_request(line: &[u8]) -> Decoded {
             )
         }
         Ok(req) => Decoded::Request(req),
+        // A serde message may quote a value; for the request that carries a
+        // secret URL, never echo it.
+        Err(_) if request_type == Some("update_subscription") => reject(
+            id,
+            ErrorCode::BadRequest,
+            "bad request: update_subscription takes an optional string `url`",
+            false,
+        ),
         Err(e) => reject(
             id,
             ErrorCode::BadRequest,
@@ -584,8 +720,9 @@ fn no_unknown_fields(sent: &Value, known: &Value) -> bool {
     match (sent, known) {
         (Value::Object(s), Value::Object(k)) => s.iter().all(|(key, sv)| match k.get(key) {
             Some(kv) => no_unknown_fields(sv, kv),
-            // Optional fields sent as null are omitted on re-serialization.
-            None => sv.is_null(),
+            // Optional fields sent as null, and flags sent as false, are
+            // omitted on re-serialization.
+            None => sv.is_null() || sv == &Value::Bool(false),
         }),
         _ => true,
     }
@@ -608,6 +745,7 @@ pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
         "import_landing" => Some(AuditOp::ImportLanding),
         "check" => Some(AuditOp::Check),
         "open_log_dir" => Some(AuditOp::OpenLogDir),
+        "update_subscription" => Some(AuditOp::UpdateSubscription),
         _ => None,
     }
 }
@@ -712,12 +850,13 @@ mod tests {
                 guard: GuardCheck::Blocking,
                 session: SessionState::Connected,
                 first_hop: FirstHopCheck::Pinned,
-                egress: EgressCheck::NotAvailable,
+                egress: EgressCheck::MatchesLanding,
+                egress_country: CountryCode::parse("jp"),
             },
         };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
-            r#"{"type":"check","report":{"service":"ok","guard":"blocking","session":"connected","first_hop":"pinned","egress":"not_available"}}"#
+            r#"{"type":"check","report":{"service":"ok","guard":"blocking","session":"connected","first_hop":"pinned","egress":"matches_landing","egress_country":"JP"}}"#
         );
         let r = Response::Imported {
             landing: LandingSummary {
@@ -749,12 +888,14 @@ mod tests {
                     clash_bin: None,
                     wintun_dll: None,
                     imported_landing: false,
+                    stored_subscription: false,
                 },
             },
             Request::Connect {
                 params: ConnectParams {
                     exit_file: String::new(),
                     imported_landing: true,
+                    stored_subscription: false,
                     sub_file: None,
                     front_id: None,
                     front_name: None,
@@ -771,8 +912,13 @@ mod tests {
             Request::ImportLanding {
                 path: r"C:\nextfo\exit.yaml".into(),
             },
-            Request::Check,
+            Request::Check { egress: false },
+            Request::Check { egress: true },
             Request::OpenLogDir,
+            Request::UpdateSubscription { url: None },
+            Request::UpdateSubscription {
+                url: Some(SecretUrl("https://sub.example.com/s?token=abc".into())),
+            },
         ];
         for (i, r) in all.into_iter().enumerate() {
             let line = encode_request(&req(i as u64, r.clone()));
@@ -954,5 +1100,58 @@ mod tests {
     fn error_display_has_code() {
         let e = ProtocolError::new(ErrorCode::ConfirmRequired, "m");
         assert_eq!(e.to_string(), "confirm_required: m");
+    }
+
+    #[test]
+    fn subscription_urls_are_masked_everywhere() {
+        let u = SecretUrl("https://sub.example.com/api?token=s3cret".into());
+        assert_eq!(u.masked(), "https://***");
+        assert_eq!(format!("{u:?}"), "https://***");
+        let r = Request::UpdateSubscription { url: Some(u) };
+        let dbg = format!("{r:?}");
+        assert!(
+            !dbg.contains("s3cret") && !dbg.contains("example.com"),
+            "{dbg}"
+        );
+        assert_eq!(mask_url("HTTP://x"), "http://***");
+        assert_eq!(mask_url("no scheme s3cret"), "***");
+        assert_eq!(mask_url("ht!tp://s3cret"), "***");
+        // A malformed update_subscription never echoes what was sent.
+        for line in [
+            &br#"{"v":2,"id":1,"request":{"type":"update_subscription","url":["https://s3cret.example.com"]}}"#[..],
+            br#"{"v":2,"id":1,"request":{"type":"update_subscription","url":{"https://s3cret.example.com":1}}}"#,
+        ] {
+            match decode_request(line) {
+                Decoded::Reject { error, .. } => {
+                    assert_eq!(error.code, ErrorCode::BadRequest);
+                    assert!(!error.message.contains("s3cret"), "{}", error.message);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn false_flags_and_check_without_egress_decode() {
+        for line in [
+            &br#"{"v":2,"id":1,"request":{"type":"check"}}"#[..],
+            br#"{"v":2,"id":1,"request":{"type":"check","egress":false}}"#,
+            br#"{"v":2,"id":1,"request":{"type":"connect","params":{"exit_file":"C:\\x.yaml","imported_landing":false,"stored_subscription":false}}}"#,
+        ] {
+            assert!(
+                matches!(decode_request(line), Decoded::Request(_)),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn country_codes_are_two_letters_only() {
+        assert_eq!(CountryCode::parse("de").unwrap().as_str(), "DE");
+        for bad in ["", "D", "DEU", "1A", "203.0.113.9"] {
+            assert!(CountryCode::parse(bad).is_none(), "{bad}");
+        }
+        assert!(serde_json::from_str::<CountryCode>(r#""XYZ""#).is_err());
     }
 }

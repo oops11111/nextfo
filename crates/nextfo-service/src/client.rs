@@ -229,6 +229,7 @@ mod tests {
                 clash_bin: None,
                 wintun_dll: None,
                 imported_landing: false,
+                stored_subscription: false,
             },
         })
         .unwrap();

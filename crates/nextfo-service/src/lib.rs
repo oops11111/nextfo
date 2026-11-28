@@ -35,6 +35,7 @@ pub mod client;
 pub mod config_store;
 pub mod core;
 pub mod fs_trust;
+pub mod http;
 pub mod logdir_policy;
 pub mod pipe_security;
 pub mod protocol;
@@ -46,7 +47,7 @@ pub mod windows;
 
 pub use crate::core::{
     Connection, DeferredSession, GuardBackend, LanRefresh, NetChangeReport, Reply, ServiceCore,
-    SessionBackend, SessionError, StopReport, UnlockSummary,
+    SessionBackend, SessionError, StopReport, SubscriptionSummary, UnlockSummary,
 };
 pub use audit::{
     AuditOp, AuditOutcome, AuditRecord, AuditSink, DisabledSink, MemorySink, NullSink,
@@ -55,9 +56,10 @@ pub use audit::{
 pub use authz::{authorize, CallerIdentity, Op};
 pub use client::{Client, ClientError};
 pub use protocol::{
-    BlockReason, CheckReport, ConnectParams, EgressCheck, ErrorCode, FirstHopCheck, GuardCheck,
-    GuardSummary, LandingSummary, ProtocolError, Request, RequestLine, Response, ResponseLine,
-    ServiceCheck, SessionState, StatusReport, UiState, PIPE_NAME, PROTOCOL_VERSION, UNLOCK_CONFIRM,
+    BlockReason, CheckReport, ConnectParams, CountryCode, EgressCheck, ErrorCode, FirstHopCheck,
+    GuardCheck, GuardSummary, LandingSummary, ProtocolError, Request, RequestLine, Response,
+    ResponseLine, SecretUrl, ServiceCheck, SessionState, StatusReport, UiState, PIPE_NAME,
+    PROTOCOL_VERSION, UNLOCK_CONFIRM,
 };
 pub use service_session::{BinKind, ServiceSession, SessionHost, SessionPlan, StoreItem};
 

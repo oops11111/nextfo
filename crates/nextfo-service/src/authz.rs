@@ -8,7 +8,7 @@
 //! | Operation | Who |
 //! | --- | --- |
 //! | `hello`, `status`, `connect` keeping the block on exit, `disconnect` without unlock effect | any client the DACL admits |
-//! | `retry` of a session that keeps the block, `import_landing`, `check`, `open_log_dir` (v2) | any client the DACL admits (the interactive user) |
+//! | `retry` of a session that keeps the block, `import_landing`, `check`, `open_log_dir`, `update_subscription` (v2) | any client the DACL admits (the interactive user) |
 //! | `unlock`, `connect` with `unlock_on_exit`, `disconnect` that would unlock, `retry` reusing `unlock_on_exit = true` | member of BUILTIN\Administrators **and** elevated |
 //!
 //! A standard user can therefore only start sessions that keep the block
@@ -70,6 +70,8 @@ pub enum Op {
     Check,
     /// `open_log_dir` (v2).
     OpenLogDir,
+    /// `update_subscription` (PR-e2).
+    UpdateSubscription,
 }
 
 impl Op {
@@ -165,7 +167,7 @@ mod tests {
     use super::fakes::*;
     use super::*;
 
-    const ALL: [Op; 12] = [
+    const ALL: [Op; 13] = [
         Op::Hello,
         Op::Status,
         Op::Connect {
@@ -190,6 +192,7 @@ mod tests {
         Op::ImportLanding,
         Op::Check,
         Op::OpenLogDir,
+        Op::UpdateSubscription,
     ];
 
     #[test]
@@ -201,6 +204,7 @@ mod tests {
             Op::ImportLanding,
             Op::Check,
             Op::OpenLogDir,
+            Op::UpdateSubscription,
         ] {
             assert!(!op.is_privileged(), "{op:?}");
             assert!(authorize(op, Some(&standard_user())).is_ok(), "{op:?}");

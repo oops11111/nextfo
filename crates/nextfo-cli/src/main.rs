@@ -87,6 +87,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             exit_file,
             imported_landing,
             sub_file,
+            stored_subscription,
             front_id,
             front_name,
             tun,
@@ -108,7 +109,11 @@ fn dispatch(cli: Cli) -> ExitCode {
                     None => LandingSource::Missing,
                 }
             },
-            sub_file,
+            match (sub_file, stored_subscription) {
+                (Some(p), _) => FrontSource::File(p),
+                (None, true) => FrontSource::Stored,
+                (None, false) => FrontSource::None,
+            },
             front_id,
             front_name,
             tun,
@@ -241,11 +246,21 @@ enum LandingSource {
     Missing,
 }
 
+/// Where `connect` takes the front from.
+enum FrontSource {
+    /// Single hop.
+    None,
+    /// `--sub-file`.
+    File(PathBuf),
+    /// `--stored-subscription` (service only).
+    Stored,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_connect(
     via_service: bool,
     landing: LandingSource,
-    sub_file: Option<PathBuf>,
+    front_source: FrontSource,
     front_id: Option<String>,
     front_name: Option<String>,
     tun: bool,
@@ -272,16 +287,24 @@ fn run_connect(
         eprintln!("nextfo-cli: {msg}");
         return ExitCode::from(2);
     }
-    if (front_id.is_some() || front_name.is_some()) && sub_file.is_none() {
-        eprintln!("nextfo-cli: --front-id / --front-name require --sub-file.");
+    let has_front_source = !matches!(front_source, FrontSource::None);
+    if (front_id.is_some() || front_name.is_some()) && !has_front_source {
+        eprintln!(
+            "nextfo-cli: --front-id / --front-name require --sub-file (or --stored-subscription with --via-service)."
+        );
         return ExitCode::from(2);
     }
-    if sub_file.is_some() && front_id.is_none() && front_name.is_none() {
+    if has_front_source && front_id.is_none() && front_name.is_none() {
         eprintln!(
-            "nextfo-cli: --sub-file was given without --front-id or --front-name. Use smoke --list-fronts to inspect usable fronts. Refusing to start a single-hop or direct session."
+            "nextfo-cli: a subscription was given without --front-id or --front-name. Use smoke --list-fronts to inspect usable fronts. Refusing to start a single-hop or direct session."
         );
         return ExitCode::from(1);
     }
+    let stored_subscription = matches!(front_source, FrontSource::Stored);
+    let sub_file = match front_source {
+        FrontSource::File(p) => Some(p),
+        _ => None,
+    };
 
     if via_service {
         // Before any file is read: the service opens the files itself.
@@ -307,7 +330,10 @@ fn run_connect(
             clash_bin.as_deref(),
             wintun_dll.as_deref(),
         ) {
-            Ok(params) => service_cmd::via_connect(params),
+            Ok(mut params) => {
+                params.stored_subscription = stored_subscription;
+                service_cmd::via_connect(params)
+            }
             Err(msg) => {
                 eprintln!("nextfo-cli: {msg}");
                 ExitCode::from(1)
@@ -319,6 +345,10 @@ fn run_connect(
         eprintln!("nextfo-cli: --imported-landing requires --via-service.");
         return ExitCode::from(2);
     };
+    if stored_subscription {
+        eprintln!("nextfo-cli: --stored-subscription requires --via-service.");
+        return ExitCode::from(2);
+    }
     let file = match nextfo_exitfile::parse_path(&exit_file) {
         Ok(file) => file,
         Err(e) => {
@@ -778,14 +808,16 @@ Usage:
   nextfo-cli guard unlock --i-understand --via-service
   nextfo-cli connect --exit-file <path> --tun --guard --i-understand --via-service
   nextfo-cli connect --imported-landing --tun --guard --i-understand --via-service
+             [--stored-subscription --front-name <name>]
   nextfo-cli service install --i-understand
   nextfo-cli service uninstall --i-understand
   nextfo-cli service status
   nextfo-cli service disconnect
   nextfo-cli service retry
   nextfo-cli service import-landing <path>
-  nextfo-cli service check
+  nextfo-cli service check [--egress]
   nextfo-cli service log-dir [--open]
+  nextfo-cli service update-subscription [--url-stdin]
 
 Options:
   -h, --help       Show this help
@@ -877,7 +909,19 @@ Commands:
                    family. A subscription is refused: the landing comes
                    only from an exit file, fronts only from a subscription.
   service check    Read-only check through the service: service, guard,
-                   session, first hop, egress probe (enums only).
+                   session, first hop (enums only). --egress also probes
+                   the landing's check_url, only through a running session
+                   behind the block; prints match / differs / ... and a
+                   country code, never an address.
+  service update-subscription
+                   The service fetches your front subscription (https) and
+                   stores it with its URL in your protected per-user
+                   config. --url-stdin reads a new URL from stdin (never
+                   pass it as an argument); without it the stored URL is
+                   used. The URL is never printed. Fetched through the
+                   tunnel while a session runs, directly when no Nextfo
+                   block is installed; refused while the block is
+                   installed without a session (no permit is opened).
   service log-dir  Prints the service audit log directory; --open opens it
                    in Explorer (this process opens it, not the service).
   --via-service    On guard status, guard unlock and connect: send the
@@ -952,6 +996,10 @@ enum Command {
         /// Path to a local subscription copy (keep this file outside the repository).
         #[arg(long)]
         sub_file: Option<PathBuf>,
+        /// With --via-service: take the front from the subscription stored
+        /// by `service update-subscription` instead of --sub-file.
+        #[arg(long, requires = "via_service", conflicts_with = "sub_file")]
+        stored_subscription: bool,
         /// NodeId (32-char hex) of a usable front hop.
         #[arg(long)]
         front_id: Option<String>,
