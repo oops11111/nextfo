@@ -1,0 +1,43 @@
+//! Nextfo Guard service (M5).
+//!
+//! Layout:
+//!
+//! - [`protocol`]: versioned JSON-lines protocol spoken on
+//!   `\\.\pipe\NextfoGuard` (Hello / Status / Connect / Disconnect / Unlock).
+//! - [`core`]: the service-side state machine. Guard and session work sit
+//!   behind traits, so it is unit-tested with fakes on every platform.
+//! - [`server`] / [`client`]: line framing over any `Read` / `Write`, shared
+//!   by the Windows pipe glue and the in-memory tests.
+//! - [`pipe_security`]: the pipe DACL (SYSTEM, Administrators, interactive
+//!   user) and the client access mask.
+//! - `windows` (cfg(windows) only): the windows-service entry point and stop
+//!   handler, the named-pipe server, the real guard backend, and SCM
+//!   install / uninstall / status.
+//!
+//! Fail-closed: stopping the service (or the service crashing) never removes
+//! the WFP block. Only an explicit, confirmed `Unlock` request does. See
+//! `docs/policy/m5-service.md`.
+
+pub mod client;
+pub mod core;
+pub mod pipe_security;
+pub mod protocol;
+pub mod server;
+
+#[cfg(windows)]
+pub mod windows;
+
+pub use crate::core::{
+    Connection, DeferredSession, GuardBackend, Reply, ServiceCore, SessionBackend, SessionError,
+    StopReport, UnlockSummary,
+};
+pub use client::{Client, ClientError};
+pub use protocol::{
+    ConnectParams, ErrorCode, GuardSummary, ProtocolError, Request, RequestLine, Response,
+    ResponseLine, SessionState, StatusReport, PIPE_NAME, PROTOCOL_VERSION, UNLOCK_CONFIRM,
+};
+
+/// Windows service short name.
+pub const SERVICE_NAME: &str = "NextfoGuard";
+/// Windows service display name.
+pub const SERVICE_DISPLAY_NAME: &str = "Nextfo Guard";

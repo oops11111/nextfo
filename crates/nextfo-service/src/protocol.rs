@@ -1,0 +1,646 @@
+//! Versioned JSON-lines protocol on `\\.\pipe\NextfoGuard`.
+//!
+//! One JSON object per line, UTF-8, `\n`-terminated (a trailing `\r` is
+//! tolerated). Every line carries `v` (protocol version) and `id` (echoed in
+//! the reply). Requests:
+//!
+//! ```text
+//! {"v":1,"id":1,"request":{"type":"hello","version":1,"client":"nextfo-cli 0.1.0"}}
+//! {"v":1,"id":2,"request":{"type":"status"}}
+//! {"v":1,"id":3,"request":{"type":"connect","params":{"exit_file":"C:\\path\\exit.yaml"}}}
+//! {"v":1,"id":4,"request":{"type":"disconnect"}}
+//! {"v":1,"id":5,"request":{"type":"unlock","confirm":"<UNLOCK_CONFIRM>"}}
+//! ```
+//!
+//! Replies carry either `result` or `error`:
+//!
+//! ```text
+//! {"v":1,"id":2,"result":{"type":"status","status":{...}}}
+//! {"v":1,"id":5,"error":{"code":"confirm_required","message":"..."}}
+//! ```
+//!
+//! `unlock` without a `confirm` field, or with any value other than
+//! [`UNLOCK_CONFIRM`], is rejected with `confirm_required` before it reaches
+//! the core. Unknown fields are rejected. A line longer than
+//! [`MAX_LINE_BYTES`] or a different `v` closes the connection.
+
+use nextfo_guard::GuardStatus;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The service pipe.
+pub const PIPE_NAME: &str = nextfo_core::SUGGESTED_PIPE_NAME;
+/// Current protocol version.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Longest accepted line, excluding the newline.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+/// The exact text `unlock.confirm` must carry (the guard's unlock
+/// acknowledgement).
+pub const UNLOCK_CONFIRM: &str = nextfo_guard::ACK_LINE;
+
+/// Parameters of a service-managed connect session. Paths are absolute paths
+/// on the service host; they are opened by the service, never echoed back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectParams {
+    /// Landing file.
+    pub exit_file: String,
+    /// Local subscription copy (two-hop only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_file: Option<String>,
+    /// NodeId of the front hop (two-hop only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_id: Option<String>,
+    /// Name of the front hop (two-hop only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_name: Option<String>,
+    /// Remove the WFP block after an explicit `disconnect`. Never applies to
+    /// a service stop or crash.
+    #[serde(default)]
+    pub unlock_on_exit: bool,
+}
+
+/// Client requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    /// Must be the first request on a connection.
+    Hello {
+        /// Client protocol version.
+        version: u32,
+        /// Free-form client name, e.g. `nextfo-cli 0.1.0`. No secrets.
+        client: String,
+    },
+    /// Guard and session state.
+    Status,
+    /// Start a guarded session.
+    Connect {
+        /// Session parameters.
+        params: ConnectParams,
+    },
+    /// Stop the session. The WFP block stays unless the session was started
+    /// with `unlock_on_exit`.
+    Disconnect,
+    /// Remove every Nextfo WFP object. Requires `confirm` == [`UNLOCK_CONFIRM`].
+    Unlock {
+        /// Explicit confirmation text.
+        confirm: String,
+    },
+}
+
+/// One request line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestLine {
+    /// Protocol version.
+    pub v: u32,
+    /// Request id, echoed in the reply.
+    pub id: u64,
+    /// The request.
+    pub request: Request,
+}
+
+impl RequestLine {
+    /// Wraps `request` with the current protocol version.
+    pub fn new(id: u64, request: Request) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id,
+            request,
+        }
+    }
+}
+
+/// Session state as seen by the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// No session.
+    Idle,
+    /// A guarded session is running.
+    Connected,
+}
+
+/// Non-sensitive guard view (counts only, no addresses).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GuardSummary {
+    /// Nextfo WFP provider present.
+    pub provider_present: bool,
+    /// Nextfo WFP sublayer present.
+    pub sublayer_present: bool,
+    /// Nextfo permit filters.
+    pub permit_filters: usize,
+    /// Nextfo block filters.
+    pub block_filters: usize,
+}
+
+impl GuardSummary {
+    /// True when no Nextfo WFP object is present.
+    pub fn is_clean(&self) -> bool {
+        !self.provider_present
+            && !self.sublayer_present
+            && self.permit_filters == 0
+            && self.block_filters == 0
+    }
+}
+
+impl From<&GuardStatus> for GuardSummary {
+    fn from(s: &GuardStatus) -> Self {
+        Self {
+            provider_present: s.provider_present,
+            sublayer_present: s.sublayer_present,
+            permit_filters: s.filters.iter().filter(|f| f.action == "permit").count(),
+            block_filters: s.filters.iter().filter(|f| f.action == "block").count(),
+        }
+    }
+}
+
+/// Reply to `status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusReport {
+    /// Session state.
+    pub session: SessionState,
+    /// Guard state, when it could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardSummary>,
+    /// Why the guard state could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_error: Option<String>,
+}
+
+/// Successful replies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Response {
+    /// Reply to `hello`.
+    Hello {
+        /// Server protocol version.
+        version: u32,
+        /// Server name and version.
+        server: String,
+    },
+    /// Reply to `status`.
+    Status {
+        /// The report.
+        status: StatusReport,
+    },
+    /// The session started.
+    Connected,
+    /// The session stopped.
+    Disconnected {
+        /// Whether the WFP block was left in place (fail-closed default).
+        block_kept: bool,
+    },
+    /// The WFP objects were removed.
+    Unlocked {
+        /// Filters deleted.
+        filters_deleted: usize,
+        /// Nothing was installed.
+        was_noop: bool,
+    },
+}
+
+/// Error codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Malformed line or request.
+    BadRequest,
+    /// Line longer than [`MAX_LINE_BYTES`]; the connection is closed.
+    LineTooLong,
+    /// Unsupported protocol version; the connection is closed.
+    VersionMismatch,
+    /// `hello` must come first.
+    HelloRequired,
+    /// `unlock` without the exact confirmation text.
+    ConfirmRequired,
+    /// `connect` while a session is running.
+    AlreadyConnected,
+    /// `disconnect` without a session.
+    NotConnected,
+    /// `unlock` while a session is running.
+    DisconnectFirst,
+    /// Not available in this build.
+    Unsupported,
+    /// The operation failed.
+    Failed,
+}
+
+/// Error body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtocolError {
+    /// Code.
+    pub code: ErrorCode,
+    /// Human-readable message. Never contains secrets.
+    pub message: String,
+}
+
+impl ProtocolError {
+    /// Builds an error.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = serde_json::to_value(self.code)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        write!(f, "{code}: {}", self.message)
+    }
+}
+
+/// One reply line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseLine {
+    /// Protocol version.
+    pub v: u32,
+    /// Id of the request this answers (0 if it could not be read).
+    pub id: u64,
+    /// Success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Response>,
+    /// Failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProtocolError>,
+}
+
+impl ResponseLine {
+    /// A success line.
+    pub fn ok(id: u64, result: Response) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// An error line.
+    pub fn err(id: u64, error: ProtocolError) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Result of decoding one request line on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decoded {
+    /// A valid request.
+    Request(RequestLine),
+    /// Rejected before the core; reply with `error` and close if `close`.
+    Reject {
+        /// Request id, if readable.
+        id: u64,
+        /// Error to send.
+        error: ProtocolError,
+        /// Close the connection after replying.
+        close: bool,
+    },
+}
+
+fn reject(id: u64, code: ErrorCode, msg: impl Into<String>, close: bool) -> Decoded {
+    Decoded::Reject {
+        id,
+        error: ProtocolError::new(code, msg),
+        close,
+    }
+}
+
+/// Checks `unlock.confirm`; shared by the decoder and the core.
+pub fn confirm_ok(confirm: &str) -> bool {
+    confirm == UNLOCK_CONFIRM
+}
+
+/// Message for a missing or wrong confirmation.
+pub const CONFIRM_REQUIRED_MSG: &str =
+    "unlock requires an explicit \"confirm\" field with the unlock acknowledgement text";
+
+/// Decodes one request line (without or with its trailing newline).
+pub fn decode_request(line: &[u8]) -> Decoded {
+    let line = strip_eol(line);
+    if line.len() > MAX_LINE_BYTES {
+        return reject(0, ErrorCode::LineTooLong, "request line too long", true);
+    }
+    let Ok(text) = std::str::from_utf8(line) else {
+        return reject(0, ErrorCode::BadRequest, "request is not UTF-8", false);
+    };
+    let value: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return reject(0, ErrorCode::BadRequest, "request is not JSON", false),
+    };
+    let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+    match value.get("v").and_then(Value::as_u64) {
+        None => return reject(id, ErrorCode::BadRequest, "missing protocol version", false),
+        Some(v) if v != u64::from(PROTOCOL_VERSION) => {
+            return reject(
+                id,
+                ErrorCode::VersionMismatch,
+                format!("unsupported protocol version {v}; server speaks {PROTOCOL_VERSION}"),
+                true,
+            )
+        }
+        Some(_) => {}
+    }
+    let request = value.get("request");
+    if request.and_then(|r| r.get("type")).and_then(Value::as_str) == Some("unlock") {
+        let confirm = request
+            .and_then(|r| r.get("confirm"))
+            .and_then(Value::as_str);
+        if !confirm.is_some_and(confirm_ok) {
+            return reject(id, ErrorCode::ConfirmRequired, CONFIRM_REQUIRED_MSG, false);
+        }
+    }
+    let original = value.clone();
+    match serde_json::from_value::<RequestLine>(value) {
+        // serde's deny_unknown_fields does not cover unit variants of an
+        // internally tagged enum, so check that every field we were sent
+        // survives a round trip.
+        Ok(req)
+            if !no_unknown_fields(&original, &serde_json::to_value(&req).unwrap_or_default()) =>
+        {
+            reject(
+                id,
+                ErrorCode::BadRequest,
+                "bad request: unknown field",
+                false,
+            )
+        }
+        Ok(req) => Decoded::Request(req),
+        Err(e) => reject(
+            id,
+            ErrorCode::BadRequest,
+            format!("bad request: {e}"),
+            false,
+        ),
+    }
+}
+
+/// True when every object key in `sent` also exists in `known` (recursively).
+fn no_unknown_fields(sent: &Value, known: &Value) -> bool {
+    match (sent, known) {
+        (Value::Object(s), Value::Object(k)) => s.iter().all(|(key, sv)| match k.get(key) {
+            Some(kv) => no_unknown_fields(sv, kv),
+            // Optional fields sent as null are omitted on re-serialization.
+            None => sv.is_null(),
+        }),
+        _ => true,
+    }
+}
+
+/// Encodes a request as one line including `\n`.
+pub fn encode_request(req: &RequestLine) -> String {
+    let mut s = serde_json::to_string(req).expect("request serializes");
+    s.push('\n');
+    s
+}
+
+/// Encodes a reply as one line including `\n`.
+pub fn encode_response(resp: &ResponseLine) -> String {
+    let mut s = serde_json::to_string(resp).expect("response serializes");
+    s.push('\n');
+    s
+}
+
+/// Decodes one reply line on the client.
+pub fn decode_response(line: &[u8]) -> Result<ResponseLine, String> {
+    let line = strip_eol(line);
+    if line.len() > MAX_LINE_BYTES {
+        return Err("reply line too long".into());
+    }
+    let resp: ResponseLine =
+        serde_json::from_slice(line).map_err(|e| format!("bad reply from service: {e}"))?;
+    if resp.v != PROTOCOL_VERSION {
+        return Err(format!(
+            "service speaks protocol version {}, client speaks {PROTOCOL_VERSION}",
+            resp.v
+        ));
+    }
+    if resp.result.is_some() == resp.error.is_some() {
+        return Err("reply must carry exactly one of result / error".into());
+    }
+    Ok(resp)
+}
+
+fn strip_eol(mut line: &[u8]) -> &[u8] {
+    if let Some(rest) = line.strip_suffix(b"\n") {
+        line = rest;
+    }
+    if let Some(rest) = line.strip_suffix(b"\r") {
+        line = rest;
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(id: u64, r: Request) -> RequestLine {
+        RequestLine::new(id, r)
+    }
+
+    fn expect_reject(d: Decoded) -> (u64, ErrorCode, bool) {
+        match d {
+            Decoded::Reject { id, error, close } => (id, error.code, close),
+            Decoded::Request(r) => panic!("expected reject, got {r:?}"),
+        }
+    }
+
+    #[test]
+    fn every_request_round_trips() {
+        let all = vec![
+            Request::Hello {
+                version: PROTOCOL_VERSION,
+                client: "test \"client\"\nline2".into(),
+            },
+            Request::Status,
+            Request::Connect {
+                params: ConnectParams {
+                    exit_file: r"C:\nextfo\exit.yaml".into(),
+                    sub_file: Some(r"C:\nextfo\sub.yaml".into()),
+                    front_id: Some("0123456789abcdef0123456789abcdef".into()),
+                    front_name: None,
+                    unlock_on_exit: true,
+                },
+            },
+            Request::Disconnect,
+            Request::Unlock {
+                confirm: UNLOCK_CONFIRM.into(),
+            },
+        ];
+        for (i, r) in all.into_iter().enumerate() {
+            let line = encode_request(&req(i as u64, r.clone()));
+            assert!(line.ends_with('\n'));
+            assert_eq!(line.matches('\n').count(), 1, "one line: {line}");
+            assert_eq!(
+                decode_request(line.as_bytes()),
+                Decoded::Request(req(i as u64, r))
+            );
+        }
+    }
+
+    #[test]
+    fn wire_shape_is_stable() {
+        let line = encode_request(&req(7, Request::Status));
+        assert_eq!(
+            line,
+            "{\"v\":1,\"id\":7,\"request\":{\"type\":\"status\"}}\n"
+        );
+        let line = encode_response(&ResponseLine::ok(
+            7,
+            Response::Disconnected { block_kept: true },
+        ));
+        assert_eq!(
+            line,
+            "{\"v\":1,\"id\":7,\"result\":{\"type\":\"disconnected\",\"block_kept\":true}}\n"
+        );
+    }
+
+    #[test]
+    fn optional_fields_may_be_null_or_omitted() {
+        let d = decode_request(
+            br#"{"v":1,"id":2,"request":{"type":"connect","params":{"exit_file":"C:\\x.yaml","sub_file":null}}}"#,
+        );
+        match d {
+            Decoded::Request(r) => assert!(matches!(r.request, Request::Connect { .. })),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn crlf_is_tolerated() {
+        let d = decode_request(b"{\"v\":1,\"id\":3,\"request\":{\"type\":\"status\"}}\r\n");
+        assert_eq!(d, Decoded::Request(req(3, Request::Status)));
+    }
+
+    #[test]
+    fn unlock_without_confirm_is_rejected() {
+        let d = decode_request(b"{\"v\":1,\"id\":9,\"request\":{\"type\":\"unlock\"}}");
+        assert_eq!(expect_reject(d), (9, ErrorCode::ConfirmRequired, false));
+    }
+
+    #[test]
+    fn unlock_with_wrong_or_non_string_confirm_is_rejected() {
+        for body in [
+            r#"{"v":1,"id":4,"request":{"type":"unlock","confirm":""}}"#,
+            r#"{"v":1,"id":4,"request":{"type":"unlock","confirm":"yes"}}"#,
+            r#"{"v":1,"id":4,"request":{"type":"unlock","confirm":true}}"#,
+            r#"{"v":1,"id":4,"request":{"type":"unlock","confirm":null}}"#,
+        ] {
+            let d = decode_request(body.as_bytes());
+            assert_eq!(
+                expect_reject(d),
+                (4, ErrorCode::ConfirmRequired, false),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_mismatch_closes() {
+        let d = decode_request(br#"{"v":2,"id":1,"request":{"type":"status"}}"#);
+        assert_eq!(expect_reject(d), (1, ErrorCode::VersionMismatch, true));
+    }
+
+    #[test]
+    fn missing_version_is_bad_request() {
+        let d = decode_request(br#"{"id":1,"request":{"type":"status"}}"#);
+        assert_eq!(expect_reject(d), (1, ErrorCode::BadRequest, false));
+    }
+
+    #[test]
+    fn garbage_is_bad_request() {
+        for body in [
+            &b"not json"[..],
+            b"\xff\xfe",
+            br#"{"v":1,"id":1,"request":{"type":"reboot"}}"#,
+            br#"{"v":1,"id":1}"#,
+            br#"{"v":1,"id":1,"request":{"type":"status"},"extra":1}"#,
+            br#"{"v":1,"id":1,"request":{"type":"status","extra":1}}"#,
+            br#"{"v":1,"id":1,"request":{"type":"connect","params":{"exit_file":"a","x":1}}}"#,
+            br#"{"v":1,"id":1,"request":{"type":"connect","params":{}}}"#,
+            br#"{"v":1,"id":1,"request":{"type":"disconnect","force":true}}"#,
+        ] {
+            let (_, code, close) = expect_reject(decode_request(body));
+            assert_eq!(
+                code,
+                ErrorCode::BadRequest,
+                "{:?}",
+                String::from_utf8_lossy(body)
+            );
+            assert!(!close);
+        }
+    }
+
+    #[test]
+    fn overlong_line_closes() {
+        let mut big = br#"{"v":1,"id":1,"request":{"type":"hello","version":1,"client":""#.to_vec();
+        big.extend(std::iter::repeat_n(b'a', MAX_LINE_BYTES));
+        big.extend_from_slice(b"\"}}");
+        let (_, code, close) = expect_reject(decode_request(&big));
+        assert_eq!(code, ErrorCode::LineTooLong);
+        assert!(close);
+    }
+
+    #[test]
+    fn response_decoder_checks_shape() {
+        let ok = encode_response(&ResponseLine::ok(1, Response::Connected));
+        assert_eq!(
+            decode_response(ok.as_bytes()).unwrap().result,
+            Some(Response::Connected)
+        );
+        let err = encode_response(&ResponseLine::err(
+            1,
+            ProtocolError::new(ErrorCode::Failed, "x"),
+        ));
+        assert!(decode_response(err.as_bytes()).unwrap().error.is_some());
+        assert!(decode_response(br#"{"v":1,"id":1}"#).is_err());
+        assert!(decode_response(br#"{"v":2,"id":1,"result":{"type":"connected"}}"#).is_err());
+    }
+
+    #[test]
+    fn guard_summary_counts_only() {
+        let st = GuardStatus {
+            provider_present: true,
+            sublayer_present: true,
+            filters: vec![
+                nextfo_guard::status::StatusFilter {
+                    name: "Nextfo: permit first-hop 203.0.113.10 (v4)".into(),
+                    family: "v4",
+                    action: "permit",
+                },
+                nextfo_guard::status::StatusFilter {
+                    name: "Nextfo: block all (v4)".into(),
+                    family: "v4",
+                    action: "block",
+                },
+            ],
+        };
+        let s = GuardSummary::from(&st);
+        assert_eq!((s.permit_filters, s.block_filters), (1, 1));
+        assert!(!s.is_clean());
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("203.0.113"), "{json}");
+        assert!(GuardSummary::default().is_clean());
+    }
+
+    #[test]
+    fn error_display_has_code() {
+        let e = ProtocolError::new(ErrorCode::ConfirmRequired, "m");
+        assert_eq!(e.to_string(), "confirm_required: m");
+    }
+}
