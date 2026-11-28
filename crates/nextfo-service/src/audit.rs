@@ -1,0 +1,447 @@
+//! Audit log for state-changing pipe requests.
+//!
+//! Every `connect` / `disconnect` / `unlock` that reaches the service
+//! (including ones rejected by the decoder, by authorization, or by the state
+//! machine) produces one [`AuditRecord`]: UTC timestamp, caller SID, op,
+//! outcome. Records are built only from enums, counts, and the sanitized SID;
+//! request payloads (paths, node names, front ids, hosts, addresses) and
+//! error messages are never copied in, so nothing sensitive can reach the log.
+//!
+//! The Windows service writes them with [`RotatingFileSink`] to
+//! `%ProgramData%\Nextfo\logs\audit.log` (JSON lines, size-based rotation).
+//! Tests use [`MemorySink`] or a temp dir.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::authz::sanitize_sid;
+use crate::protocol::ErrorCode;
+
+/// Audited operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOp {
+    /// `connect`.
+    Connect,
+    /// `disconnect`.
+    Disconnect,
+    /// `unlock`.
+    Unlock,
+}
+
+/// Outcome of an audited request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "outcome")]
+pub enum AuditOutcome {
+    /// Session started.
+    Connected,
+    /// Session stopped.
+    Disconnected {
+        /// The WFP block stayed.
+        block_kept: bool,
+    },
+    /// WFP objects removed.
+    Unlocked {
+        /// Filters deleted.
+        filters_deleted: usize,
+    },
+    /// Rejected or failed; only the error code is kept.
+    Error {
+        /// The code returned to the client.
+        code: ErrorCode,
+    },
+}
+
+/// One audit line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    /// UTC, RFC 3339 with milliseconds.
+    pub ts: String,
+    /// Caller SID, or `unknown`.
+    pub sid: String,
+    /// Operation.
+    pub op: AuditOp,
+    /// Outcome.
+    #[serde(flatten)]
+    pub outcome: AuditOutcome,
+}
+
+impl AuditRecord {
+    /// Builds a record stamped now. `sid` is sanitized.
+    pub fn now(sid: Option<&str>, op: AuditOp, outcome: AuditOutcome) -> Self {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self::at(ms, sid, op, outcome)
+    }
+
+    /// Builds a record for a given Unix time in milliseconds.
+    pub fn at(unix_ms: u64, sid: Option<&str>, op: AuditOp, outcome: AuditOutcome) -> Self {
+        Self {
+            ts: rfc3339_utc(unix_ms),
+            sid: sid.map(sanitize_sid).unwrap_or_else(|| "unknown".into()),
+            op,
+            outcome,
+        }
+    }
+
+    /// One JSON line including `\n`.
+    pub fn to_line(&self) -> String {
+        let mut s = serde_json::to_string(self).expect("audit record serializes");
+        s.push('\n');
+        s
+    }
+}
+
+/// Where audit records go. Failures to write must not change the outcome of
+/// the request (the request already happened); sinks swallow them.
+pub trait AuditSink: Send {
+    /// Records one entry.
+    fn record(&mut self, rec: &AuditRecord);
+}
+
+/// Discards records.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NullSink;
+
+impl AuditSink for NullSink {
+    fn record(&mut self, _rec: &AuditRecord) {}
+}
+
+/// Keeps records in memory (tests); clones share the buffer.
+#[derive(Debug, Default, Clone)]
+pub struct MemorySink(pub Arc<Mutex<Vec<AuditRecord>>>);
+
+impl MemorySink {
+    /// A copy of the records so far.
+    pub fn records(&self) -> Vec<AuditRecord> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl AuditSink for MemorySink {
+    fn record(&mut self, rec: &AuditRecord) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(rec.clone());
+    }
+}
+
+/// Default rotation: 5 files of at most 1 MiB.
+pub const DEFAULT_MAX_BYTES: u64 = 1024 * 1024;
+/// Default number of files kept (`audit.log` + `audit.log.1..4`).
+pub const DEFAULT_MAX_FILES: usize = 5;
+/// Active file name.
+pub const AUDIT_FILE: &str = "audit.log";
+/// DACL of `%ProgramData%\Nextfo` and `…\logs`: SYSTEM and Administrators
+/// full control (inherited by files), nobody else.
+pub const LOG_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// JSON-lines file with size-based rotation: before a write would push
+/// `audit.log` past `max_bytes`, `audit.log.{n-2}` → `.{n-1}`, …,
+/// `audit.log` → `audit.log.1`; the oldest is dropped.
+#[derive(Debug)]
+pub struct RotatingFileSink {
+    dir: PathBuf,
+    max_bytes: u64,
+    max_files: usize,
+    write_errors: u64,
+}
+
+impl RotatingFileSink {
+    /// A sink in `dir` (must exist). `max_files` ≥ 1, `max_bytes` ≥ 1.
+    pub fn new(dir: impl Into<PathBuf>, max_bytes: u64, max_files: usize) -> Self {
+        Self {
+            dir: dir.into(),
+            max_bytes: max_bytes.max(1),
+            max_files: max_files.max(1),
+            write_errors: 0,
+        }
+    }
+
+    /// Number of failed writes so far.
+    pub fn write_errors(&self) -> u64 {
+        self.write_errors
+    }
+
+    fn path(&self, index: usize) -> PathBuf {
+        if index == 0 {
+            self.dir.join(AUDIT_FILE)
+        } else {
+            self.dir.join(format!("{AUDIT_FILE}.{index}"))
+        }
+    }
+
+    fn rotate(&self) -> io::Result<()> {
+        let last = self.max_files - 1;
+        if last == 0 {
+            return remove_if_exists(&self.path(0));
+        }
+        remove_if_exists(&self.path(last))?;
+        for i in (0..last).rev() {
+            let from = self.path(i);
+            if from.exists() {
+                fs::rename(&from, self.path(i + 1))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&self, line: &str) -> io::Result<()> {
+        let current = fs::metadata(self.path(0)).map(|m| m.len()).unwrap_or(0);
+        if current > 0 && current + line.len() as u64 > self.max_bytes {
+            self.rotate()?;
+        }
+        let mut f: File = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path(0))?;
+        f.write_all(line.as_bytes())?;
+        f.flush()
+    }
+}
+
+fn remove_if_exists(p: &Path) -> io::Result<()> {
+    match fs::remove_file(p) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+impl AuditSink for RotatingFileSink {
+    fn record(&mut self, rec: &AuditRecord) {
+        if self.write(&rec.to_line()).is_err() {
+            self.write_errors += 1;
+        }
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` for a Unix time in milliseconds.
+pub fn rfc3339_utc(unix_ms: u64) -> String {
+    let secs = unix_ms / 1000;
+    let ms = unix_ms % 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{ms:03}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+// Howard Hinnant's days-to-civil algorithm (public domain).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// True when `text` contains something shaped like an IPv4 address
+/// (four dot-separated digit groups) or an IPv6 address (hex groups with
+/// `::` or at least three `:`). Used by the redaction tests.
+pub fn contains_ip_like(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    // IPv4
+    for start in 0..bytes.len() {
+        if start > 0 && bytes[start - 1].is_ascii_digit() {
+            continue;
+        }
+        let mut i = start;
+        let mut groups = 0;
+        loop {
+            let s = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == s || i - s > 3 {
+                break;
+            }
+            groups += 1;
+            if groups == 4 {
+                return true;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    // IPv6: hex groups separated by ':' with at least two colons in a run.
+    // A run with `::`, or with three or more `:` (so `HH:MM:SS` times do not
+    // count).
+    text.split(|c: char| !(c.is_ascii_hexdigit() || c == ':'))
+        .any(|tok| {
+            (tok.contains("::") || tok.matches(':').count() >= 3)
+                && tok.chars().any(|c| c.is_ascii_hexdigit())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "nextfo-audit-test-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn rec(i: usize) -> AuditRecord {
+        AuditRecord::at(
+            1_700_000_000_000 + i as u64,
+            Some("S-1-5-21-1-2-3-1001"),
+            AuditOp::Unlock,
+            AuditOutcome::Unlocked {
+                filters_deleted: 100 + i,
+            },
+        )
+    }
+
+    #[test]
+    fn log_dir_dacl_is_system_and_admins_only() {
+        let (flags, aces) = crate::pipe_security::parse_dacl(LOG_DIR_SDDL).unwrap();
+        assert_eq!(flags, "P");
+        let trustees: Vec<&str> = aces.iter().map(|a| a.trustee.as_str()).collect();
+        assert_eq!(trustees, ["SY", "BA"]);
+    }
+
+    #[test]
+    fn timestamp_format() {
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(rfc3339_utc(951_782_400_123), "2000-02-29T00:00:00.123Z");
+        assert_eq!(rfc3339_utc(1_795_824_000_000), "2026-11-28T00:00:00.000Z");
+        assert!(!contains_ip_like(&rfc3339_utc(1_795_824_000_999)));
+    }
+
+    #[test]
+    fn record_line_shape() {
+        let r = AuditRecord::at(
+            0,
+            Some("S-1-5-18"),
+            AuditOp::Disconnect,
+            AuditOutcome::Disconnected { block_kept: true },
+        );
+        assert_eq!(
+            r.to_line(),
+            "{\"ts\":\"1970-01-01T00:00:00.000Z\",\"sid\":\"S-1-5-18\",\"op\":\"disconnect\",\"outcome\":\"disconnected\",\"block_kept\":true}\n"
+        );
+        let e = AuditRecord::at(
+            0,
+            None,
+            AuditOp::Unlock,
+            AuditOutcome::Error {
+                code: ErrorCode::ForbiddenNotElevatedAdmin,
+            },
+        );
+        assert!(e.to_line().contains("\"sid\":\"unknown\""));
+        assert!(e.to_line().contains("forbidden_not_elevated_admin"));
+        let back: AuditRecord = serde_json::from_str(e.to_line().trim_end()).unwrap();
+        assert_eq!(back, e);
+    }
+
+    #[test]
+    fn sid_is_sanitized() {
+        let r = AuditRecord::at(
+            0,
+            Some("203.0.113.9"),
+            AuditOp::Connect,
+            AuditOutcome::Connected,
+        );
+        assert_eq!(r.sid, "unknown");
+    }
+
+    #[test]
+    fn rotation_keeps_n_files_of_at_most_m_bytes() {
+        let dir = temp_dir("rot");
+        let line_len = rec(0).to_line().len() as u64;
+        let mut sink = RotatingFileSink::new(&dir, line_len * 3, 3);
+        for i in 0..20 {
+            sink.record(&rec(i));
+        }
+        assert_eq!(sink.write_errors(), 0);
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["audit.log", "audit.log.1", "audit.log.2"]);
+        for n in &names {
+            let len = fs::metadata(dir.join(n)).unwrap().len();
+            assert!(len <= line_len * 3, "{n}: {len}");
+        }
+        // Newest record is in audit.log, older ones shifted out in order.
+        let active = fs::read_to_string(dir.join("audit.log")).unwrap();
+        assert!(active.contains("\"filters_deleted\":119"));
+        let oldest = fs::read_to_string(dir.join("audit.log.2")).unwrap();
+        assert!(oldest.contains("\"filters_deleted\":112"), "{oldest}");
+        assert!(!oldest.contains("\"filters_deleted\":111"), "{oldest}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn single_file_rotation_truncates() {
+        let dir = temp_dir("one");
+        let line_len = rec(0).to_line().len() as u64;
+        let mut sink = RotatingFileSink::new(&dir, line_len, 1);
+        sink.record(&rec(1));
+        sink.record(&rec(2));
+        let text = fs::read_to_string(dir.join(AUDIT_FILE)).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("\"filters_deleted\":102"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_errors_are_counted_not_raised() {
+        let dir = temp_dir("missing").join("does-not-exist");
+        let mut sink = RotatingFileSink::new(&dir, 1024, 2);
+        sink.record(&rec(0));
+        assert_eq!(sink.write_errors(), 1);
+    }
+
+    #[test]
+    fn ip_detector() {
+        for yes in [
+            "203.0.113.7",
+            "x 10.0.0.1:443",
+            "2001:db8::1",
+            "fe80::1%3",
+            "::1",
+        ] {
+            assert!(contains_ip_like(yes), "{yes}");
+        }
+        for no in [
+            "S-1-5-21-1-2-3-1001",
+            "2026-11-28T00:00:00.000Z",
+            "1.2.3",
+            "{\"op\":\"unlock\"}",
+            "C:\\nextfo\\exit.yaml",
+        ] {
+            assert!(!contains_ip_like(no), "{no}");
+        }
+    }
+}

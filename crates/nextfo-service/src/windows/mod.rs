@@ -5,6 +5,7 @@
 //! and install / uninstall are only reached from `nextfo-cli service ...`
 //! (real-install tests are `#[ignore]`).
 
+pub mod logdir;
 pub mod pipe;
 pub mod real;
 pub mod scm;

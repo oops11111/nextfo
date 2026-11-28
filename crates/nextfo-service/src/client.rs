@@ -194,7 +194,7 @@ mod tests {
     fn client(guard: FakeGuard) -> (Client<BufReader<Shared>, Shared>, Shared) {
         let shared = Shared(Rc::new(RefCell::new(Loopback {
             core: ServiceCore::new(guard, FakeSession::default()),
-            conn: Connection::new(),
+            conn: Connection::with_caller(Some(crate::authz::fakes::elevated_admin())),
             pending: Vec::new(),
             out: VecDeque::new(),
             closed: false,

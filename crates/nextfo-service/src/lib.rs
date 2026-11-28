@@ -8,6 +8,10 @@
 //!   behind traits, so it is unit-tested with fakes on every platform.
 //! - [`server`] / [`client`]: line framing over any `Read` / `Write`, shared
 //!   by the Windows pipe glue and the in-memory tests.
+//! - [`authz`]: per-request authorization tiers (unlock needs an elevated
+//!   Administrator) on a platform-independent caller identity.
+//! - [`audit`]: audit records for connect / disconnect / unlock and a
+//!   size-rotated file sink.
 //! - [`pipe_security`]: the pipe DACL (SYSTEM, Administrators, interactive
 //!   user) and the client access mask.
 //! - `windows` (cfg(windows) only): the windows-service entry point and stop
@@ -18,6 +22,8 @@
 //! the WFP block. Only an explicit, confirmed `Unlock` request does. See
 //! `docs/policy/m5-service.md`.
 
+pub mod audit;
+pub mod authz;
 pub mod client;
 pub mod core;
 pub mod pipe_security;
@@ -31,6 +37,10 @@ pub use crate::core::{
     Connection, DeferredSession, GuardBackend, Reply, ServiceCore, SessionBackend, SessionError,
     StopReport, UnlockSummary,
 };
+pub use audit::{
+    AuditOp, AuditOutcome, AuditRecord, AuditSink, MemorySink, NullSink, RotatingFileSink,
+};
+pub use authz::{authorize, CallerIdentity, Op};
 pub use client::{Client, ClientError};
 pub use protocol::{
     ConnectParams, ErrorCode, GuardSummary, ProtocolError, Request, RequestLine, Response,

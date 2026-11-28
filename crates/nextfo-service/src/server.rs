@@ -4,8 +4,11 @@
 use std::io::{self, BufRead, Read, Write};
 use std::sync::Mutex;
 
+use crate::authz::CallerIdentity;
 use crate::core::{Connection, GuardBackend, ServiceCore, SessionBackend};
-use crate::protocol::{decode_request, encode_response, Decoded, ResponseLine, MAX_LINE_BYTES};
+use crate::protocol::{
+    audit_op_of, decode_request, encode_response, Decoded, ResponseLine, MAX_LINE_BYTES,
+};
 
 /// One read from [`read_line_limited`].
 #[derive(Debug, PartialEq, Eq)]
@@ -42,18 +45,25 @@ fn send<W: Write>(writer: &mut W, line: &ResponseLine) -> io::Result<()> {
 /// Serves one client until it disconnects or a reply asks to close. The core
 /// lock is held only while a request is handled, never while waiting for
 /// input, so a service stop can always reach [`ServiceCore::on_stop`].
-pub fn serve_connection<R, W, G, S>(
+///
+/// `resolve_caller` is called once, after the first line has been read (a
+/// named pipe can only be impersonated after data was read from it). If it
+/// returns `None` the caller is treated as unprivileged.
+pub fn serve_connection<R, W, G, S, F>(
     core: &Mutex<ServiceCore<G, S>>,
     mut reader: R,
     mut writer: W,
+    resolve_caller: F,
 ) -> io::Result<()>
 where
     R: BufRead,
     W: Write,
     G: GuardBackend,
     S: SessionBackend,
+    F: FnOnce() -> Option<CallerIdentity>,
 {
     let mut conn = Connection::new();
+    let mut resolve = Some(resolve_caller);
     let mut buf = Vec::new();
     loop {
         match read_line_limited(&mut reader, &mut buf)? {
@@ -67,11 +77,21 @@ where
             }
             LineRead::Line => {}
         }
+        if let Some(f) = resolve.take() {
+            conn.set_caller(f());
+        }
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
         let (line, close) = match decode_request(&buf) {
-            Decoded::Reject { id, error, close } => (ResponseLine::err(id, error), close),
+            Decoded::Reject { id, error, close } => {
+                if let Some(op) = audit_op_of(&buf) {
+                    core.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .audit_rejected(&conn, op, error.code);
+                }
+                (ResponseLine::err(id, error), close)
+            }
             Decoded::Request(req) => {
                 let mut guard = core.lock().unwrap_or_else(|p| p.into_inner());
                 let reply = guard.handle(&mut conn, req);
@@ -88,6 +108,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::{contains_ip_like, AuditOp, AuditOutcome, MemorySink};
+    use crate::authz::fakes::{elevated_admin, standard_user};
     use crate::core::fakes::{FakeGuard, FakeSession};
     use crate::protocol::{
         decode_response, encode_request, ErrorCode, Request, RequestLine, Response,
@@ -106,8 +128,16 @@ mod tests {
     }
 
     fn run(core: &Mutex<ServiceCore<FakeGuard, FakeSession>>, input: &[u8]) -> Vec<ResponseLine> {
+        run_as(core, input, Some(elevated_admin()))
+    }
+
+    fn run_as(
+        core: &Mutex<ServiceCore<FakeGuard, FakeSession>>,
+        input: &[u8],
+        caller: Option<CallerIdentity>,
+    ) -> Vec<ResponseLine> {
         let mut out = Vec::new();
-        serve_connection(core, Cursor::new(input.to_vec()), &mut out).unwrap();
+        serve_connection(core, Cursor::new(input.to_vec()), &mut out, move || caller).unwrap();
         out.split(|b| *b == b'\n')
             .filter(|l| !l.is_empty())
             .map(|l| decode_response(l).unwrap())
@@ -148,6 +178,93 @@ mod tests {
         );
         assert!(matches!(out[3].result, Some(Response::Unlocked { .. })));
         assert_eq!(c.lock().unwrap().guard().unlock_calls, 1);
+    }
+
+    #[test]
+    fn caller_is_resolved_once_after_the_first_read() {
+        let c = core();
+        let mut calls = 0;
+        let mut out = Vec::new();
+        let mut input = hello_line();
+        input += &encode_request(&RequestLine::new(2, Request::Status));
+        serve_connection(&c, Cursor::new(input.into_bytes()), &mut out, || {
+            calls += 1;
+            Some(standard_user())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        // No input at all: never resolved.
+        let mut calls = 0;
+        serve_connection(&c, Cursor::new(Vec::new()), &mut Vec::new(), || {
+            calls += 1;
+            None
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn standard_user_unlock_is_forbidden_over_the_wire_and_audited() {
+        let sink = MemorySink::default();
+        let c = Mutex::new(
+            ServiceCore::new(
+                FakeGuard {
+                    installed: true,
+                    ..Default::default()
+                },
+                FakeSession::default(),
+            )
+            .with_audit(sink.clone()),
+        );
+        let mut input = hello_line();
+        input += &encode_request(&RequestLine::new(
+            2,
+            Request::Unlock {
+                confirm: UNLOCK_CONFIRM.into(),
+            },
+        ));
+        // Rejected by the decoder (no confirm) is audited as well.
+        input += "{\"v\":1,\"id\":3,\"request\":{\"type\":\"unlock\"}}\n";
+        input += "{\"v\":1,\"id\":4,\"request\":{\"type\":\"connect\",\"params\":{\"exit_file\":\"\\\\\\\\203.0.113.5\\\\x.yaml\",\"bogus\":\"2001:db8::5\"}}}\n";
+        let out = run_as(&c, input.as_bytes(), Some(standard_user()));
+        assert_eq!(
+            out[1].error.as_ref().unwrap().code,
+            ErrorCode::ForbiddenNotElevatedAdmin
+        );
+        assert_eq!(
+            out[2].error.as_ref().unwrap().code,
+            ErrorCode::ConfirmRequired
+        );
+        assert_eq!(out[3].error.as_ref().unwrap().code, ErrorCode::BadRequest);
+        assert_eq!(c.lock().unwrap().guard().unlock_calls, 0);
+        let recs = sink.records();
+        let got: Vec<(AuditOp, AuditOutcome)> = recs.iter().map(|r| (r.op, r.outcome)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    AuditOp::Unlock,
+                    AuditOutcome::Error {
+                        code: ErrorCode::ForbiddenNotElevatedAdmin
+                    }
+                ),
+                (
+                    AuditOp::Unlock,
+                    AuditOutcome::Error {
+                        code: ErrorCode::ConfirmRequired
+                    }
+                ),
+                (
+                    AuditOp::Connect,
+                    AuditOutcome::Error {
+                        code: ErrorCode::BadRequest
+                    }
+                ),
+            ]
+        );
+        assert!(recs.iter().all(|r| r.sid == standard_user().sid));
+        let text: String = recs.iter().map(|r| r.to_line()).collect();
+        assert!(!contains_ip_like(&text), "{text}");
     }
 
     #[test]
