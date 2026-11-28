@@ -96,6 +96,38 @@ copy_table! {
     RowAccel => "加速", "Acceleration";
     RowAccelSource => "从订阅获取", "From a subscription";
     RowEmpty => "—", "—";
+    MetaImported => "导入于", "imported";
+    MetaUpdated => "更新于", "updated";
+    MetaNodes => "个节点", "nodes";
+    MetaNoFile => "尚未导入出口文件", "No exit file imported yet";
+    MetaNoSub => "未添加订阅", "No subscription added";
+    MetaDirect => "直连 VPS", "Straight to the VPS";
+
+    // Exit card: the check result and a country code only.
+    CardExit => "出口", "Exit";
+    CardUnchecked => "未检测", "Not checked";
+    CardUnconfirmed => "未确认", "Not confirmed";
+    CardRegion => "国家代码", "Country code";
+    CardEstimate => "这只是估计，不能证明所在国家", "This is only an estimate; it does not prove a country";
+
+    // Panels.
+    PanelBack => "‹ 返回", "‹ Back";
+    ExitPanelTitle => "落地（出口）", "Landing (exit)";
+    ExitPanelBody => "只从本地文件导入。", "Only from a local file.";
+    ImportTime => "导入时间", "Imported at";
+    ExitPanelNext => "新文件从下次连接起使用", "A new file is used from the next connection";
+    AccelPanelTitle => "加速（可选）", "Acceleration (optional)";
+    AccelSaved => "已保存的订阅链接", "Saved subscription link";
+    AccelInputHint => "新的订阅链接（https；留空则用已保存的链接更新）", "New subscription link (https; leave empty to update from the saved link)";
+    AccelNodes => "节点数", "Nodes";
+    AccelUpdated => "最近更新", "Last update";
+    SubFailed => "最近一次更新失败。继续用上次节点，不会改走直连", "The last update failed. The previous nodes stay in use; no fallback to a direct connection";
+    SubFailedNote => "加速订阅更新失败：继续用上次节点，不会改走直连", "Subscription update failed: the previous nodes stay in use; no fallback to a direct connection";
+    AccelNone => "不使用加速（直连 VPS）", "No acceleration (straight to the VPS)";
+    AccelExperimental => "实验", "Experimental";
+    AccelChoiceNote => "选择节点是实验功能，默认不使用；从下次连接起生效", "Choosing a node is experimental and off by default; it applies from the next connection";
+    AccelUnlisted => "个节点未列出", "more nodes not listed";
+    AccelNoList => "还没有可选的节点；先更新订阅", "No nodes to choose yet; update the subscription first";
 
     // Secondary actions (last row).
     ActImportExit => "导入出口文件", "Import exit file";
@@ -193,8 +225,9 @@ copy_table! {
     FrSubBadUrl => "订阅链接须以 https 开头，且不含空格", "The subscription link must start with https and contain no spaces";
     FrSubUsable => "可用节点", "Usable nodes";
     FrSubSkipped => "已跳过", "Skipped";
-    FrSubSaved => "订阅已保存；本次连接直连 VPS", "Subscription saved; this connection goes straight to your VPS";
+    FrSubSaved => "订阅已保存；不选节点则直连 VPS", "Subscription saved; without a chosen node you connect straight to your VPS";
     FrSkipAccel => "跳过，直接连 VPS", "Skip, connect straight to the VPS";
+    FrPickFront => "选择节点", "Choose a node";
 
     // Step 5: summary, then the fixed main button.
     FrReadyTitle => "准备就绪", "Ready";
@@ -349,6 +382,37 @@ mod tests {
         for k in [Key::FrExitTitle, Key::FrExitBody] {
             assert!(!k.zh().contains("订阅"), "{k:?}");
         }
+    }
+
+    #[test]
+    fn panel_and_meta_fixed_texts() {
+        assert_eq!(Key::AccelNone.zh(), "不使用加速（直连 VPS）");
+        assert_eq!(Key::AccelExperimental.zh(), "实验");
+        assert_eq!(Key::AccelExperimental.en(), "Experimental");
+        assert_eq!(Key::FrChooseAgain.zh(), "重新导入文件");
+        assert_eq!(Key::RowLandingSource.zh(), "从文件导入");
+        assert_eq!(Key::RowAccelSource.zh(), "从订阅获取");
+        assert_eq!(Key::CardUnchecked.zh(), "未检测");
+        assert_eq!(Key::CardUnconfirmed.zh(), "未确认");
+        assert_eq!(Key::CardEstimate.zh(), "这只是估计，不能证明所在国家");
+        // Both subscription-failure texts say there is no fallback to direct.
+        for k in [Key::SubFailed, Key::SubFailedNote] {
+            assert!(k.zh().contains("不会改走直连"), "{k:?}");
+            assert!(k.zh().contains("继续用上次节点"), "{k:?}");
+            assert!(
+                k.en().contains("no fallback to a direct connection"),
+                "{k:?}"
+            );
+        }
+        // The exit panel never mentions a subscription or a check address.
+        for k in [Key::ExitPanelTitle, Key::ExitPanelBody, Key::ExitPanelNext] {
+            assert!(
+                !k.zh().contains("订阅") && !k.zh().contains("检查地址"),
+                "{k:?}"
+            );
+        }
+        // The masked link shows the scheme only.
+        assert_eq!(crate::model::MASKED_SUB_URL, "https://•••");
     }
 
     #[test]

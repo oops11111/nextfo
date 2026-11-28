@@ -7,6 +7,9 @@
 //! 2. Promises and non-promises: 「我已了解，继续」.
 //! 3. Import the exit from a file (file picker, no input box).
 //! 4. Optional acceleration subscription: 「更新订阅」 or 「跳过，直接连 VPS」.
+//!    After an update the usable nodes are listed (`list_fronts`: names,
+//!    opaque ids, protocols); choosing one is experimental and off by
+//!    default (「不使用加速（直连 VPS）」 stays selected).
 //! 5. Ready: summary and 「先启用保护，再连接」.
 //!
 //! There is no way back or forward other than completing the current step.
@@ -20,7 +23,7 @@ use nextfo_service::protocol::LandingSummary;
 
 use crate::copy::Key;
 use crate::elevate::InstallError;
-use crate::model::Failure;
+use crate::model::{Failure, FrontsView};
 
 /// The five steps, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -96,8 +99,11 @@ pub enum Action {
     /// Send `update_subscription` with this URL (step 4). The URL is a
     /// secret: it is never shown again or logged.
     Subscribe(String),
-    /// Send `connect` (step 5); first run is then complete.
-    Connect,
+    /// Send `list_fronts` (step 4, after a successful update).
+    ListFronts,
+    /// Send `connect` (step 5) with the chosen opaque front id (`None` =
+    /// straight to the VPS); first run is then complete.
+    Connect(Option<String>),
 }
 
 /// The imported exit file, as far as the UI may show it.
@@ -174,6 +180,8 @@ pub enum Busy {
     Import,
     /// `update_subscription` sent.
     Subscribe,
+    /// `list_fronts` sent.
+    List,
 }
 
 /// First-run state.
@@ -185,6 +193,8 @@ pub struct FirstRun {
     pending_file: Option<String>,
     exit: Option<ImportedExit>,
     accel: Accel,
+    fronts: Option<FrontsView>,
+    chosen: Option<String>,
     problem: Option<Problem>,
     done: bool,
 }
@@ -205,6 +215,8 @@ impl FirstRun {
             pending_file: None,
             exit: None,
             accel: Accel::Undecided,
+            fronts: None,
+            chosen: None,
             problem: None,
             done: false,
         }
@@ -233,6 +245,27 @@ impl FirstRun {
     /// Step 4 result.
     pub fn accel(&self) -> Accel {
         self.accel
+    }
+
+    /// Step 4 node list, once read.
+    pub fn fronts(&self) -> Option<&FrontsView> {
+        self.fronts.as_ref()
+    }
+
+    /// Chosen opaque front id (`None` = straight to the VPS).
+    pub fn chosen(&self) -> Option<&str> {
+        self.chosen.as_deref()
+    }
+
+    /// Name of the chosen node.
+    pub fn chosen_name(&self) -> Option<&str> {
+        let id = self.chosen.as_ref()?;
+        self.fronts
+            .as_ref()?
+            .fronts
+            .iter()
+            .find(|f| &f.id == id)
+            .map(|f| f.name.as_str())
     }
 
     /// True once 「先启用保护，再连接」 was pressed.
@@ -369,18 +402,61 @@ impl FirstRun {
         Some(Action::Subscribe(url.to_string()))
     }
 
-    /// Reply to `update_subscription`.
-    pub fn subscribe_finished(&mut self, result: Result<(usize, usize), Failure>) {
+    /// Reply to `update_subscription`; on success the node list is read
+    /// next (the returned action).
+    pub fn subscribe_finished(
+        &mut self,
+        result: Result<(usize, usize), Failure>,
+    ) -> Option<Action> {
         if self.busy != Some(Busy::Subscribe) {
-            return;
+            return None;
         }
         self.busy = None;
         match result {
             Ok((usable, skipped)) => {
                 self.problem = None;
                 self.accel = Accel::Subscribed { usable, skipped };
+                // A new copy means new ids: the old choice is gone.
+                self.fronts = None;
+                self.chosen = None;
+                self.busy = Some(Busy::List);
+                Some(Action::ListFronts)
             }
+            Err(f) => {
+                self.problem = Some(Problem::Service(f));
+                None
+            }
+        }
+    }
+
+    /// Reply to `list_fronts`. Without a list the user can still continue
+    /// (straight to the VPS).
+    pub fn fronts_finished(&mut self, result: Result<FrontsView, Failure>) {
+        if self.busy != Some(Busy::List) {
+            return;
+        }
+        self.busy = None;
+        match result {
+            Ok(list) => self.fronts = Some(list),
             Err(f) => self.problem = Some(Problem::Service(f)),
+        }
+    }
+
+    /// Radio choice in step 4 (`None` = 「不使用加速（直连 VPS）」). Only ids
+    /// from the list are accepted.
+    pub fn choose_front(&mut self, id: Option<String>) {
+        if self.step != Step::Accel || self.busy.is_some() {
+            return;
+        }
+        let ok = match &id {
+            None => true,
+            Some(id) => self
+                .fronts
+                .as_ref()
+                .is_some_and(|l| l.fronts.iter().any(|f| &f.id == id)),
+        };
+        if ok {
+            self.chosen = id;
         }
     }
 
@@ -388,6 +464,7 @@ impl FirstRun {
     pub fn skip_accel(&mut self) {
         if self.step == Step::Accel && self.busy.is_none() {
             self.accel = Accel::Skipped;
+            self.chosen = None;
             self.problem = None;
             self.step = Step::Ready;
         }
@@ -410,7 +487,7 @@ impl FirstRun {
             return None;
         }
         self.done = true;
-        Some(Action::Connect)
+        Some(Action::Connect(self.chosen.clone()))
     }
 }
 
@@ -663,7 +740,7 @@ mod tests {
         assert_eq!(fr.problem().unwrap().key(), Key::ErrUnreachable);
         assert_eq!(fr.accel(), Accel::Undecided);
         fr.subscribe("https://example.com/sub");
-        fr.subscribe_finished(Ok((24, 2)));
+        assert_eq!(fr.subscribe_finished(Ok((24, 2))), Some(Action::ListFronts));
         assert_eq!(
             fr.accel(),
             Accel::Subscribed {
@@ -672,14 +749,73 @@ mod tests {
             }
         );
         fr.accel_continue();
+        assert_eq!(fr.step(), Step::Accel, "waits for the node list");
+        fr.fronts_finished(Err(Failure::Unreachable));
+        assert_eq!(fr.fronts(), None);
+        // Without a list the user can still continue, straight to the VPS.
+        fr.accel_continue();
         assert_eq!(fr.step(), Step::Ready);
+        assert_eq!(fr.connect(), Some(Action::Connect(None)));
+    }
+
+    fn fronts(n: usize) -> FrontsView {
+        FrontsView {
+            fronts: (0..n)
+                .map(|i| nextfo_service::protocol::FrontEntry {
+                    id: format!("0a1b2c3d4e5f-{i}"),
+                    name: format!("front-{i}"),
+                    protocol: "ss".into(),
+                })
+                .collect(),
+            skipped: 0,
+            unlisted: 0,
+        }
+    }
+
+    #[test]
+    fn node_choice_is_experimental_and_off_by_default() {
+        let mut fr = at(Step::Accel);
+        fr.subscribe("https://example.com/sub");
+        fr.subscribe_finished(Ok((3, 0)));
+        fr.choose_front(Some("0a1b2c3d4e5f-1".into()));
+        assert_eq!(fr.chosen(), None, "no choice while the list is read");
+        fr.fronts_finished(Ok(fronts(3)));
+        assert_eq!(fr.chosen(), None, "default: no acceleration");
+        fr.choose_front(Some("unknown".into()));
+        assert_eq!(fr.chosen(), None, "only listed ids");
+        fr.choose_front(Some("0a1b2c3d4e5f-1".into()));
+        assert_eq!(fr.chosen_name(), Some("front-1"));
+        fr.choose_front(None);
+        assert_eq!(fr.chosen(), None);
+        fr.choose_front(Some("0a1b2c3d4e5f-2".into()));
+        // A second update replaces the list and drops the choice.
+        fr.subscribe("https://example.com/sub2");
+        fr.subscribe_finished(Ok((2, 0)));
+        assert_eq!(fr.chosen(), None);
+        fr.fronts_finished(Ok(fronts(2)));
+        fr.choose_front(Some("0a1b2c3d4e5f-0".into()));
+        fr.accel_continue();
+        assert_eq!(fr.step(), Step::Ready);
+        assert_eq!(
+            fr.connect(),
+            Some(Action::Connect(Some("0a1b2c3d4e5f-0".into())))
+        );
+
+        // Skipping always means straight to the VPS.
+        let mut fr = at(Step::Accel);
+        fr.subscribe("https://example.com/sub");
+        fr.subscribe_finished(Ok((3, 0)));
+        fr.fronts_finished(Ok(fronts(3)));
+        fr.choose_front(Some("0a1b2c3d4e5f-1".into()));
+        fr.skip_accel();
+        assert_eq!(fr.connect(), Some(Action::Connect(None)));
     }
 
     #[test]
     fn ready_connects_once() {
         let mut fr = at(Step::Ready);
         assert!(!fr.is_done());
-        assert_eq!(fr.connect(), Some(Action::Connect));
+        assert_eq!(fr.connect(), Some(Action::Connect(None)));
         assert!(fr.is_done());
         assert_eq!(fr.connect(), None);
     }

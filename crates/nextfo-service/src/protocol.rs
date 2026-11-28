@@ -15,6 +15,7 @@
 //! {"v":2,"id":8,"request":{"type":"check","egress":true}}
 //! {"v":2,"id":9,"request":{"type":"open_log_dir"}}
 //! {"v":2,"id":10,"request":{"type":"update_subscription","url":"https://sub.example.com/<TOKEN>"}}
+//! {"v":2,"id":11,"request":{"type":"list_fronts"}}
 //! ```
 //!
 //! **Version 2 (M5 PR-e1)** is a deliberate bump: `status` always carries
@@ -77,6 +78,11 @@ pub struct ConnectParams {
     /// Name of the front hop (two-hop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub front_name: Option<String>,
+    /// Opaque front id from `list_fronts` (M6 PR-c, additive). Only with
+    /// `stored_subscription`, and not together with `front_id` /
+    /// `front_name`. See [`FrontEntry::id`] for the scheme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_ref: Option<String>,
     /// Remove the WFP block after an explicit `disconnect`. Never applies to
     /// a service stop or crash.
     #[serde(default)]
@@ -145,6 +151,37 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<SecretUrl>,
     },
+    /// Read-only list of the usable fronts in the caller's stored
+    /// subscription copy (M6 PR-c, additive to v2). Each entry has only a
+    /// display name, an opaque id and the protocol; never an address, port,
+    /// key or the subscription URL. Open to the interactive user.
+    ListFronts,
+}
+
+/// At most this many fronts are listed, so the reply stays well below
+/// [`MAX_LINE_BYTES`].
+pub const MAX_FRONTS_LISTED: usize = 150;
+/// Front names longer than this many characters are cut (with `…`).
+pub const MAX_FRONT_NAME_CHARS: usize = 48;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One usable front from `list_fronts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrontEntry {
+    /// Opaque id: `<revision>-<index>`, where `<revision>` is the first 12
+    /// hex digits of SHA-256 over the stored subscription copy and `<index>`
+    /// is the position in the usable-front list. Stable for a given stored
+    /// copy; it changes when the copy changes. It is not computed from the
+    /// node's address, port or secret, so it reveals none of them.
+    pub id: String,
+    /// Display name from the subscription.
+    pub name: String,
+    /// Protocol (`ss`, `vmess`, `vless`, `trojan`, `hysteria2`, `anytls`).
+    pub protocol: String,
 }
 
 /// A URL that carries a secret (subscription token). `Debug` and
@@ -506,6 +543,16 @@ pub enum Response {
         /// Entries skipped (unsupported or incomplete).
         skipped: usize,
     },
+    /// Reply to `list_fronts` (M6 PR-c).
+    Fronts {
+        /// Usable fronts, in subscription order (at most [`MAX_FRONTS_LISTED`]).
+        fronts: Vec<FrontEntry>,
+        /// Entries skipped (unsupported or incomplete).
+        skipped: usize,
+        /// Usable fronts beyond [`MAX_FRONTS_LISTED`] that were not listed.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        unlisted: usize,
+    },
 }
 
 /// Error codes.
@@ -746,6 +793,7 @@ pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
         "check" => Some(AuditOp::Check),
         "open_log_dir" => Some(AuditOp::OpenLogDir),
         "update_subscription" => Some(AuditOp::UpdateSubscription),
+        "list_fronts" => Some(AuditOp::ListFronts),
         _ => None,
     }
 }
@@ -884,6 +932,7 @@ mod tests {
                     sub_file: Some(r"C:\nextfo\sub.yaml".into()),
                     front_id: Some("0123456789abcdef0123456789abcdef".into()),
                     front_name: None,
+                    front_ref: None,
                     unlock_on_exit: true,
                     clash_bin: None,
                     wintun_dll: None,
@@ -899,6 +948,7 @@ mod tests {
                     sub_file: None,
                     front_id: None,
                     front_name: None,
+                    front_ref: None,
                     unlock_on_exit: false,
                     clash_bin: None,
                     wintun_dll: None,
@@ -919,6 +969,7 @@ mod tests {
             Request::UpdateSubscription {
                 url: Some(SecretUrl("https://sub.example.com/s?token=abc".into())),
             },
+            Request::ListFronts,
         ];
         for (i, r) in all.into_iter().enumerate() {
             let line = encode_request(&req(i as u64, r.clone()));
@@ -1068,6 +1119,38 @@ mod tests {
         assert!(decode_response(err.as_bytes()).unwrap().error.is_some());
         assert!(decode_response(br#"{"v":2,"id":1}"#).is_err());
         assert!(decode_response(br#"{"v":1,"id":1,"result":{"type":"connected"}}"#).is_err());
+    }
+
+    #[test]
+    fn fronts_reply_round_trips_and_refuses_extra_fields() {
+        let full = Response::Fronts {
+            fronts: (0..MAX_FRONTS_LISTED)
+                .map(|i| FrontEntry {
+                    id: format!("0a1b2c3d4e5f-{i}"),
+                    name: "名".repeat(MAX_FRONT_NAME_CHARS),
+                    protocol: "hysteria2".into(),
+                })
+                .collect(),
+            skipped: 3,
+            unlisted: 7,
+        };
+        let line = encode_response(&ResponseLine::ok(4, full.clone()));
+        assert!(line.len() < MAX_LINE_BYTES, "{}", line.len());
+        assert_eq!(decode_response(line.as_bytes()).unwrap().result, Some(full));
+        // `unlisted` is omitted when zero; an address field is refused.
+        let small = encode_response(&ResponseLine::ok(
+            5,
+            Response::Fronts {
+                fronts: vec![],
+                skipped: 0,
+                unlisted: 0,
+            },
+        ));
+        assert!(!small.contains("unlisted"), "{small}");
+        assert!(decode_response(
+            br#"{"v":2,"id":1,"result":{"type":"fronts","skipped":0,"fronts":[{"id":"a-0","name":"n","protocol":"ss","server":"example.com"}]}}"#
+        )
+        .is_err());
     }
 
     #[test]

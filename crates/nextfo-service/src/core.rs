@@ -37,9 +37,9 @@ use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, CallerIdentity, Op};
 use crate::protocol::{
     confirm_ok, BlockReason, CheckReport, ConnectParams, CountryCode, EgressCheck, ErrorCode,
-    FirstHopCheck, GuardCheck, GuardSummary, LandingSummary, ProtocolError, Request, RequestLine,
-    Response, ResponseLine, SecretUrl, ServiceCheck, SessionState, StatusReport, UiState,
-    CONFIRM_REQUIRED_MSG, PROTOCOL_VERSION,
+    FirstHopCheck, FrontEntry, GuardCheck, GuardSummary, LandingSummary, ProtocolError, Request,
+    RequestLine, Response, ResponseLine, SecretUrl, ServiceCheck, SessionState, StatusReport,
+    UiState, CONFIRM_REQUIRED_MSG, PROTOCOL_VERSION,
 };
 
 /// Counts from a subscription update.
@@ -49,6 +49,17 @@ pub struct SubscriptionSummary {
     pub usable_fronts: usize,
     /// Skipped entries.
     pub skipped: usize,
+}
+
+/// Result of `list_fronts`: display names, opaque ids and protocols only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontList {
+    /// Usable fronts, in subscription order (capped).
+    pub fronts: Vec<FrontEntry>,
+    /// Skipped entries.
+    pub skipped: usize,
+    /// Usable fronts not listed because of the cap.
+    pub unlisted: usize,
 }
 
 /// Result of a guard unlock.
@@ -132,6 +143,14 @@ pub trait SessionBackend {
     /// the session runs behind the Nextfo block. Default: not available.
     fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
         (EgressCheck::NotAvailable, None)
+    }
+    /// Lists the usable fronts of the caller's stored subscription copy
+    /// (read-only, local; no network). Entries carry no address, port,
+    /// secret or URL. Default: unsupported.
+    fn list_fronts(&mut self, _caller: Option<&CallerIdentity>) -> Result<FrontList, SessionError> {
+        Err(SessionError::Unsupported(
+            "front listing is not available in this build".into(),
+        ))
     }
 }
 
@@ -310,6 +329,7 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::Check { .. } => Some(AuditOp::Check),
         Request::OpenLogDir => Some(AuditOp::OpenLogDir),
         Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
+        Request::ListFronts => Some(AuditOp::ListFronts),
         Request::Hello { .. } | Request::Status => None,
     }
 }
@@ -338,6 +358,9 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
             }
         }
         (Some(Response::LogDir { .. }), _) => AuditOutcome::LogDirReturned,
+        (Some(Response::Fronts { fronts, .. }), _) => AuditOutcome::FrontsListed {
+            count: fronts.len(),
+        },
         (_, Some(e)) => AuditOutcome::Error { code: e.code },
         _ => AuditOutcome::Error {
             code: ErrorCode::Failed,
@@ -539,6 +562,17 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         "give at most one of sub_file or stored_subscription".into(),
                     );
                 }
+                if params.front_ref.is_some()
+                    && (!params.stored_subscription
+                        || params.front_id.is_some()
+                        || params.front_name.is_some())
+                {
+                    return err(
+                        ErrorCode::BadRequest,
+                        "front_ref needs stored_subscription and excludes front_id / front_name"
+                            .into(),
+                    );
+                }
                 let op = Op::Connect {
                     unlock_on_exit: params.unlock_on_exit,
                 };
@@ -646,6 +680,22 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Ok(s) => ok(Response::SubscriptionUpdated {
                         usable_fronts: s.usable_fronts,
                         skipped: s.skipped,
+                    }),
+                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
+                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
+            }
+            Request::ListFronts => {
+                if let Err(e) = authorize(Op::ListFronts, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                // Local read of the caller's stored copy; allowed in every
+                // state (no network, no WFP change).
+                match self.session.list_fronts(conn.caller()) {
+                    Ok(l) => ok(Response::Fronts {
+                        fronts: l.fronts,
+                        skipped: l.skipped,
+                        unlisted: l.unlisted,
                     }),
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
@@ -830,6 +880,8 @@ pub(crate) mod fakes {
         /// URLs (exposed, test only) passed to update_subscription.
         pub sub_updates: Vec<Option<String>>,
         pub fail_update: bool,
+        pub lists: usize,
+        pub fail_list: bool,
         pub probes: usize,
     }
 
@@ -911,6 +963,34 @@ pub(crate) mod fakes {
             self.probes += 1;
             (EgressCheck::MatchesLanding, CountryCode::parse("NL"))
         }
+
+        fn list_fronts(
+            &mut self,
+            _caller: Option<&CallerIdentity>,
+        ) -> Result<FrontList, SessionError> {
+            self.lists += 1;
+            if self.fail_list {
+                return Err(SessionError::Failed(
+                    "no stored subscription for this user; update it first".into(),
+                ));
+            }
+            Ok(FrontList {
+                fronts: vec![
+                    crate::protocol::FrontEntry {
+                        id: "0a1b2c3d4e5f-0".into(),
+                        name: "front-a".into(),
+                        protocol: "ss".into(),
+                    },
+                    crate::protocol::FrontEntry {
+                        id: "0a1b2c3d4e5f-1".into(),
+                        name: "front-b".into(),
+                        protocol: "trojan".into(),
+                    },
+                ],
+                skipped: 1,
+                unlisted: 0,
+            })
+        }
     }
 }
 
@@ -940,6 +1020,7 @@ mod tests {
             sub_file: None,
             front_id: None,
             front_name: None,
+            front_ref: None,
             unlock_on_exit,
             clash_bin: None,
             wintun_dll: None,
@@ -1695,6 +1776,7 @@ mod tests {
             sub_file: Some(r"\\2001:db8::7\sub\nodes.yaml".into()),
             front_id: Some("0123456789abcdef0123456789abcdef".into()),
             front_name: Some("front 203.0.113.23 example.com".into()),
+            front_ref: None,
             unlock_on_exit: true,
             clash_bin: None,
             wintun_dll: None,
@@ -2149,6 +2231,87 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn list_fronts_is_open_to_the_user_in_any_state_and_audited_by_count() {
+        let sink = MemorySink::default();
+        let probe = sink.clone();
+        // Blocked with no session: still a local read.
+        let mut core = core_with_block().with_audit(sink);
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        let reply = send(&mut core, &mut user, Request::ListFronts).line;
+        let Some(Response::Fronts {
+            fronts, skipped, ..
+        }) = reply.result
+        else {
+            panic!("{reply:?}")
+        };
+        assert_eq!((fronts.len(), skipped), (2, 1));
+        core.session.fail_list = true;
+        let reply = send(&mut core, &mut user, Request::ListFronts).line;
+        assert_eq!(reply.error.unwrap().code, ErrorCode::Failed);
+        assert_eq!(core.session().lists, 2);
+        assert_eq!(core.guard().unlock_calls, 0);
+        let recs = probe.records();
+        assert_eq!(
+            recs.iter().map(|r| (r.op, r.outcome)).collect::<Vec<_>>(),
+            vec![
+                (AuditOp::ListFronts, AuditOutcome::FrontsListed { count: 2 }),
+                (
+                    AuditOp::ListFronts,
+                    AuditOutcome::Error {
+                        code: ErrorCode::Failed
+                    }
+                ),
+            ]
+        );
+        // Neither names nor ids reach the audit log.
+        for r in recs.iter() {
+            let line = r.to_line();
+            assert!(
+                !line.contains("front-a") && !line.contains("0a1b2c3d4e5f"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn front_ref_needs_the_stored_subscription_and_no_other_selector() {
+        let mut core = ServiceCore::new(FakeGuard::default(), FakeSession::default());
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        let base = ConnectParams {
+            exit_file: String::new(),
+            imported_landing: true,
+            stored_subscription: true,
+            sub_file: None,
+            front_id: None,
+            front_name: None,
+            front_ref: Some("0a1b2c3d4e5f-0".into()),
+            unlock_on_exit: false,
+            clash_bin: None,
+            wintun_dll: None,
+        };
+        for bad in [
+            ConnectParams {
+                stored_subscription: false,
+                ..base.clone()
+            },
+            ConnectParams {
+                front_id: Some("0123456789abcdef0123456789abcdef".into()),
+                ..base.clone()
+            },
+            ConnectParams {
+                front_name: Some("front-a".into()),
+                ..base.clone()
+            },
+        ] {
+            let reply = send(&mut core, &mut user, Request::Connect { params: bad }).line;
+            assert_eq!(reply.error.unwrap().code, ErrorCode::BadRequest);
+        }
+        assert!(core.session().connects.is_empty());
+        let reply = send(&mut core, &mut user, Request::Connect { params: base }).line;
+        assert_eq!(reply.result, Some(Response::Connected));
     }
 
     #[test]
