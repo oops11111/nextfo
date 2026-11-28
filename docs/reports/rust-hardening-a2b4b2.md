@@ -1,6 +1,6 @@
 # Rust 核心加固 A2b4b2：就绪探测与 sidecar 恢复期限
 
-日期：2026-11-28。基线：main `477672a`，分支：`fix/readiness-cleanup-deadlines`。状态：本地验证完成，待主代理审查及双平台 CI；A 保持 active。
+日期：2026-11-28。基线：main `477672a`，分支：`fix/readiness-cleanup-deadlines`。状态：主代理审查后已合并 [#37](https://github.com/oops11111/nextfo/pull/37)，最终 head `bbe5d3f`，main `88889ea`；[CI 46156604208](https://github.com/oops11111/nextfo/actions/runs/46156604208) Windows / Ubuntu 均成功；A 保持 active。
 
 前置 [#36](https://github.com/oops11111/nextfo/pull/36) 已主审合并，最终 head `5909ae8`，main `477672a`；[CI 46155206310](https://github.com/oops11111/nextfo/actions/runs/46155206310) Windows / Ubuntu 均成功。
 

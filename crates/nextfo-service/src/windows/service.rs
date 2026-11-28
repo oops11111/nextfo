@@ -2,7 +2,8 @@
 //! resume handling.
 //!
 //! Stop / shutdown: stop accepting clients, run [`ServiceCore::on_stop`]
-//! (stops a session, never unlocks), report `Stopped`. A crash runs nothing
+//! (stops a session, never unlocks), destroy the final core owner, then report
+//! `Stopped`. A crash runs nothing
 //! and the persistent WFP filters stay: fail-closed either way.
 //!
 //! Network change / sleep-wake (M5 PR-c): `NotifyIpInterfaceChange` and
@@ -216,6 +217,39 @@ impl Drop for JoinOnStop {
     }
 }
 
+/// Only the final owner may finish shutdown. Keep the caller's pending
+/// reporter alive while cleanup, extra-owner release and destructors run.
+/// The callback is the publication gate: it cannot run before actual Drop.
+fn finalize_core_owner<T, R>(
+    owner: Arc<Mutex<T>>,
+    cleanup: impl FnOnce(&mut T) -> bool,
+    mut wait_for_other_owners: impl FnMut(),
+    after_drop: impl FnOnce(bool) -> R,
+) -> R {
+    let cleanup_failed = {
+        let mut core = owner.lock().unwrap_or_else(|poison| poison.into_inner());
+        cleanup(&mut core)
+    };
+    let mut owner = owner;
+    let core = loop {
+        match Arc::try_unwrap(owner) {
+            Ok(core) => {
+                break core
+                    .into_inner()
+                    .unwrap_or_else(|poison| poison.into_inner())
+            }
+            Err(shared) => {
+                owner = shared;
+                // No fabricated progress or detached owner. A future extra
+                // owner which never releases leaves StopPending observable.
+                wait_for_other_owners();
+            }
+        }
+    };
+    drop(core);
+    after_drop(cleanup_failed)
+}
+
 fn run_service() -> windows_service::Result<()> {
     let stop = StopSignal::new().map_err(windows_service::Error::Winapi)?;
     let updates = Arc::new(StatusUpdates {
@@ -345,8 +379,15 @@ fn run_service() -> windows_service::Result<()> {
     updates.advance(2);
 
     // Fail-closed: stop the session, keep the WFP block.
-    let report = core.lock().unwrap_or_else(|p| p.into_inner()).on_stop();
-    updates.advance(3);
+    let cleanup_failed = finalize_core_owner(
+        core,
+        |core| core.on_stop().disconnect_error.is_some(),
+        || std::thread::sleep(Duration::from_millis(10)),
+        |failed| {
+            updates.advance(3);
+            failed
+        },
+    );
     // Stop the observer before publishing Stopped. A worker or cleanup
     // which has not finished leaves StopPending at its last checkpoint.
     drop(reporter);
@@ -356,9 +397,7 @@ fn run_service() -> windows_service::Result<()> {
 
     let complete = completed_status(
         updates.checkpoint.load(Ordering::SeqCst),
-        !worker_joined
-            || report.disconnect_error.is_some()
-            || updates.failed.load(Ordering::SeqCst),
+        !worker_joined || cleanup_failed || updates.failed.load(Ordering::SeqCst),
     )
     .ok_or_else(|| {
         windows_service::Error::Winapi(std::io::Error::other("service cleanup is incomplete"))
@@ -371,6 +410,108 @@ fn run_service() -> windows_service::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_waits_for_the_real_core_destructor() {
+        struct BlockingDrop {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                self.entered.send(()).unwrap();
+                self.release.recv().unwrap();
+            }
+        }
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let (published_tx, published) = mpsc::channel();
+        let owner = Arc::new(Mutex::new(BlockingDrop {
+            entered: entered_tx,
+            release: release_rx,
+        }));
+        let worker = std::thread::spawn(move || {
+            finalize_core_owner(
+                owner,
+                |_| true,
+                || panic!("unexpected extra owner"),
+                |failed| {
+                    published_tx.send(failed).unwrap();
+                },
+            )
+        });
+        let entered = entered.recv_timeout(Duration::from_secs(5));
+        let before_release = published.try_recv();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(entered.is_ok());
+        assert!(matches!(before_release, Err(mpsc::TryRecvError::Empty)));
+        assert!(
+            published.recv().unwrap(),
+            "cleanup failure survives final destruction"
+        );
+    }
+
+    #[test]
+    fn extra_arc_owner_prevents_destruction_and_publication() {
+        struct DropMarker(Arc<AtomicBool>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let owner = Arc::new(Mutex::new(DropMarker(destroyed.clone())));
+        let mut extra = Some(owner.clone());
+        let mut waited = 0;
+        finalize_core_owner(
+            owner,
+            |_| false,
+            || {
+                waited += 1;
+                assert!(!destroyed.load(Ordering::SeqCst));
+                drop(extra.take());
+            },
+            |failed| {
+                assert!(destroyed.load(Ordering::SeqCst));
+                assert!(!failed);
+            },
+        );
+        assert_eq!(waited, 1);
+    }
+
+    #[test]
+    fn poisoned_core_still_cleans_and_drops_before_publication() {
+        struct DropMarker(Arc<AtomicBool>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let owner = Arc::new(Mutex::new(DropMarker(destroyed.clone())));
+        let poisoning = owner.clone();
+        assert!(std::thread::spawn(move || {
+            let _held = poisoning.lock().unwrap();
+            panic!("synthetic poisoned mutex");
+        })
+        .join()
+        .is_err());
+        let mut cleaned = false;
+        finalize_core_owner(
+            owner,
+            |_| {
+                cleaned = true;
+                false
+            },
+            || panic!("unexpected extra owner"),
+            |failed| {
+                assert!(destroyed.load(Ordering::SeqCst));
+                assert!(!failed);
+            },
+        );
+        assert!(cleaned);
+    }
 
     #[test]
     fn pending_status_exposes_phase_without_fabricated_progress_or_running_controls() {
@@ -389,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn stopped_is_unavailable_until_worker_join_and_cleanup_return() {
+    fn stopped_is_unavailable_until_worker_join_cleanup_and_final_drop_return() {
         for checkpoint in [0, 1, 2] {
             assert!(completed_status(checkpoint, false).is_none());
             assert!(completed_status(checkpoint, true).is_none());
