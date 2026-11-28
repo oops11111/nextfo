@@ -209,6 +209,39 @@ pub fn resolve_before_tun(host: &str) -> Result<Vec<IpAddr>, TunSessionError> {
     }
 }
 
+/// After clash-rs reported the TUN ready: the LUID of the Nextfo TUN
+/// adapter (`name`, see `clashrs_config::TUN_ADAPTER_NAME`), polled for up
+/// to `timeout`. Used for the WFP guard's TUN permit. Read-only.
+pub fn tun_adapter_luid(name: &str, timeout: std::time::Duration) -> Result<u64, TunSessionError> {
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(TunSessionError::Command("invalid TUN adapter name".into()));
+    }
+    let script = format!(
+        "$a = Get-NetAdapter -Name '{name}' -IncludeHidden -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+         if ($a) {{ [string]$a.NetLuid }}"
+    );
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let text = powershell(&script)?;
+        if let Some(luid) = parse_luid(&text) {
+            return Ok(luid);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(TunSessionError::Command(
+                "the Nextfo TUN adapter did not appear; cannot add the WFP TUN permit".into(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+fn parse_luid(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok().filter(|v| *v != 0)
+}
+
 /// Snapshots DNS, adds landing/front/LAN bypass routes and IPv6 unreachability.
 pub fn begin_tun_session(
     nic: PhysicalNic,
@@ -705,6 +738,17 @@ fn netsh(args: &[&str]) -> Result<bool, TunSessionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn luid_parse_rejects_empty_and_zero() {
+        assert_eq!(
+            parse_luid(" 1689399632855040\r\n"),
+            Some(1_689_399_632_855_040)
+        );
+        assert_eq!(parse_luid(""), None);
+        assert_eq!(parse_luid("0"), None);
+        assert_eq!(parse_luid("not-a-number"), None);
+    }
 
     #[test]
     fn foreign_tun_detection_uses_description_not_physical_nic() {

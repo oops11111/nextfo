@@ -52,6 +52,9 @@ pub const LANDING_PROXY_NAME: &str = "nextfo-landing";
 pub const FRONT_PROXY_NAME: &str = "nextfo-front";
 /// clash-rs TUN device-id used in generated profiles (`dev://` form).
 pub const TUN_DEVICE_ID: &str = "dev://nextfo";
+/// Windows adapter name clash-rs creates for [`TUN_DEVICE_ID`] (used to
+/// look up the TUN LUID for the WFP guard).
+pub const TUN_ADAPTER_NAME: &str = "nextfo";
 /// IPv4 gateway/prefix assigned to the TUN adapter.
 pub const TUN_GATEWAY: &str = "198.18.0.1/24";
 /// MTU written for the TUN adapter (v0.10.12 Windows default is 65535).
@@ -631,6 +634,11 @@ mod tests {
                 "unsupported or no-op tun field emitted: {banned}"
             );
         }
+    }
+
+    #[test]
+    fn tun_adapter_name_matches_device_id() {
+        assert_eq!(TUN_DEVICE_ID, format!("dev://{TUN_ADAPTER_NAME}"));
     }
 
     #[test]
