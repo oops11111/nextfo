@@ -173,6 +173,41 @@ pub struct SessionPlan<P> {
     pub check_url: Option<String>,
 }
 
+/// A startup failure may still own partial runtime resources. The message
+/// is redacted by ServiceSession; Debug never expands it or the owner.
+pub struct StartFailure<R> {
+    /// Failure detail, not safe for direct logging.
+    pub message: String,
+    /// Resources whose cleanup has not been confirmed.
+    pub cleanup: Option<R>,
+}
+
+impl<R> StartFailure<R> {
+    /// Failure before resources were created, or after confirmed cleanup.
+    pub fn without_owner(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            cleanup: None,
+        }
+    }
+
+    /// Failure retaining the original owner, never reconstructed from text.
+    pub fn with_owner(message: impl Into<String>, owner: R) -> Self {
+        Self {
+            message: message.into(),
+            cleanup: Some(owner),
+        }
+    }
+}
+
+impl<R> std::fmt::Debug for StartFailure<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartFailure")
+            .field("cleanup_owner", &self.cleanup.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Host operations (real: `windows::session_host::WindowsHost`).
 pub trait SessionHost {
     /// A pinned, verified binary.
@@ -191,8 +226,11 @@ pub trait SessionHost {
     fn pin_binary(&mut self, path: &str, kind: BinKind) -> Result<Self::Pin, String>;
     /// Starts the guarded session (phase 1 → TUN → phase 2 → DNS). On error
     /// TUN / routes / DNS recovery is attempted and any block stays. Error
-    /// return does not prove recovery succeeded or retain a failed start.
-    fn start(&mut self, plan: SessionPlan<Self::Pin>) -> Result<Self::Running, String>;
+    /// return carries the original owner whenever recovery remains pending.
+    fn start(
+        &mut self,
+        plan: SessionPlan<Self::Pin>,
+    ) -> Result<Self::Running, StartFailure<Self::Running>>;
     /// Re-detects the LAN and re-applies in one transaction.
     fn refresh(&mut self, running: &mut Self::Running) -> Result<LanRefresh, String>;
     /// Restores TUN / routes / DNS. Never unlocks. On failure the caller
@@ -471,10 +509,17 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 self.probe_target = Some(target);
                 Ok(())
             }
-            Err(e) => Err(failed(format!(
-                "session start failed: {}; recovery was attempted but is not confirmed; any Nextfo block stays",
-                redact(&e, &secrets)
-            ))),
+            Err(StartFailure { message, cleanup }) => {
+                let detail = redact(&message, &secrets);
+                if let Some(owner) = cleanup {
+                    self.running = Some((owner, secrets));
+                    self.cleanup_pending = true;
+                }
+                self.probe_target = None;
+                Err(failed(format!(
+                    "session start failed: {detail}; any Nextfo block stays"
+                )))
+            }
         }
     }
 
@@ -674,6 +719,8 @@ mod tests {
         log: Vec<String>,
         refuse_bin: Option<BinKind>,
         start_error: Option<String>,
+        start_results: std::collections::VecDeque<Result<(), String>>,
+        retain_failed_start: bool,
         stop_error: Option<String>,
         stop_results: std::collections::VecDeque<Result<(), String>>,
         refresh_result: Option<Result<LanRefresh, String>>,
@@ -726,7 +773,7 @@ mod tests {
             self.live_pins.set(self.live_pins.get() + 1);
             Ok(Pin(std::rc::Rc::clone(&self.live_pins)))
         }
-        fn start(&mut self, plan: SessionPlan<Pin>) -> Result<Running, String> {
+        fn start(&mut self, plan: SessionPlan<Pin>) -> Result<Running, StartFailure<Running>> {
             self.log.push("start".into());
             self.started.push((
                 plan.landing.name.clone(),
@@ -735,8 +782,16 @@ mod tests {
                 plan.wintun_dll.clone(),
                 plan.pins.len(),
             ));
-            if let Some(e) = &self.start_error {
-                return Err(e.clone());
+            let result = self
+                .start_results
+                .pop_front()
+                .unwrap_or_else(|| self.start_error.clone().map_or(Ok(()), Err));
+            if let Err(message) = result {
+                return Err(if self.retain_failed_start {
+                    StartFailure::with_owner(message, Running { _pins: plan.pins })
+                } else {
+                    StartFailure::without_owner(message)
+                });
             }
             Ok(Running { _pins: plan.pins })
         }
@@ -1162,6 +1217,361 @@ mod tests {
         };
         assert!(!m.contains("192.168"), "{m}");
         assert!(!s.is_running());
+    }
+
+    #[test]
+    fn start_failure_debug_hides_non_debug_owner_and_raw_message() {
+        struct Opaque {
+            _secret: &'static str,
+        }
+        let failure = StartFailure::with_owner(
+            "synthetic-private-message",
+            Opaque {
+                _secret: "synthetic-private-owner",
+            },
+        );
+        let debug = format!("{failure:?}");
+        assert!(debug.contains("cleanup_owner: true"));
+        assert!(!debug.contains("synthetic-private"));
+    }
+
+    #[test]
+    fn prepare_failure_without_owner_does_not_block_a_later_connect() {
+        use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+        use crate::protocol::{Request, RequestLine, Response, UiState, PROTOCOL_VERSION};
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        host.start_results = [
+            Err("prepare fixture failed before side effects".into()),
+            Ok(()),
+        ]
+        .into();
+        let mut core = ServiceCore::new(FakeGuard::default(), ServiceSession::new(host));
+        let mut conn = Connection::with_caller(Some(user));
+        core.handle(
+            &mut conn,
+            RequestLine::new(
+                1,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "fixture".into(),
+                },
+            ),
+        );
+        assert!(core
+            .handle(
+                &mut conn,
+                RequestLine::new(2, Request::Connect { params: params() })
+            )
+            .line
+            .error
+            .is_some());
+        assert!(!core.session().cleanup_pending());
+        assert_eq!(core.session().host().live_pins.get(), 0);
+        let Some(Response::Status { status }) = core
+            .handle(&mut conn, RequestLine::new(3, Request::Status))
+            .line
+            .result
+        else {
+            panic!()
+        };
+        assert_eq!(status.ui, UiState::Unprotected);
+        assert_eq!(
+            core.handle(
+                &mut conn,
+                RequestLine::new(4, Request::Connect { params: params() })
+            )
+            .line
+            .result,
+            Some(Response::Connected)
+        );
+        assert_eq!(core.session().host().started.len(), 2);
+        assert!(!core.session().host().log.iter().any(|line| line == "stop"));
+        core.on_stop();
+    }
+
+    #[test]
+    fn partial_start_owner_survives_disconnect_then_retry_before_another_start() {
+        use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+        use crate::protocol::{
+            BlockReason, ErrorCode, Request, RequestLine, Response, UiState, PROTOCOL_VERSION,
+        };
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        host.retain_failed_start = true;
+        host.start_results = [Err("partial startup failed".into()), Ok(())].into();
+        host.stop_results = [Err("cleanup remains pending".into()), Ok(())].into();
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            ServiceSession::new(host),
+        );
+        let mut conn = Connection::with_caller(Some(user));
+        let mut next = 0;
+        let mut call = |core: &mut ServiceCore<FakeGuard, ServiceSession<FakeHost>>, request| {
+            next += 1;
+            core.handle(&mut conn, RequestLine::new(next, request)).line
+        };
+        call(
+            &mut core,
+            Request::Hello {
+                version: PROTOCOL_VERSION,
+                client: "fixture".into(),
+            },
+        );
+        assert_eq!(
+            call(&mut core, Request::Connect { params: params() })
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::Failed
+        );
+        assert!(core.session().cleanup_pending());
+        assert_eq!(core.session().host().live_pins.get(), 2);
+        let Response::Status { status } = call(&mut core, Request::Status).result.unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            status.ui,
+            UiState::Blocked {
+                reason: BlockReason::ConnectFailed
+            }
+        );
+        assert_eq!(
+            call(&mut core, Request::Connect { params: params() })
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::Failed
+        );
+        assert_eq!(
+            call(&mut core, Request::Disconnect).error.unwrap().code,
+            ErrorCode::Failed
+        );
+        assert_eq!(core.session().host().started.len(), 1);
+        let Response::Check { report } = call(&mut core, Request::Check { egress: true })
+            .result
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(report.egress, EgressCheck::NoSession);
+        assert!(core.session().host().fetched.is_empty());
+        assert_eq!(
+            call(&mut core, Request::Retry).result,
+            Some(Response::Connected)
+        );
+        assert_eq!(core.session().host().started.len(), 2);
+        assert_eq!(
+            core.session()
+                .host()
+                .log
+                .iter()
+                .filter(|line| line.as_str() == "stop")
+                .count(),
+            2
+        );
+        assert_eq!(core.guard().unlock_calls, 0);
+        core.on_stop();
+        assert_eq!(core.session().host().live_pins.get(), 0);
+    }
+
+    #[test]
+    fn failed_start_retry_authorization_precedes_cleanup_even_when_public_state_is_idle() {
+        use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+        use crate::protocol::{ErrorCode, Request, RequestLine, Response, PROTOCOL_VERSION};
+        let admin = elevated_admin();
+        let mut host = host_for(&admin.sid);
+        host.retain_failed_start = true;
+        host.start_results = [Err("partial startup failed".into()), Ok(())].into();
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            ServiceSession::new(host),
+        );
+        let mut elevated = Connection::with_caller(Some(admin));
+        core.handle(
+            &mut elevated,
+            RequestLine::new(
+                1,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "fixture".into(),
+                },
+            ),
+        );
+        let mut parameters = params();
+        parameters.unlock_on_exit = true;
+        assert!(core
+            .handle(
+                &mut elevated,
+                RequestLine::new(2, Request::Connect { params: parameters })
+            )
+            .line
+            .error
+            .is_some());
+        let mut user = Connection::with_caller(Some(standard_user()));
+        core.handle(
+            &mut user,
+            RequestLine::new(
+                1,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "fixture".into(),
+                },
+            ),
+        );
+        assert_eq!(
+            core.handle(&mut user, RequestLine::new(2, Request::Retry))
+                .line
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::ForbiddenNotElevatedAdmin
+        );
+        assert!(!core.session().host().log.iter().any(|line| line == "stop"));
+        assert_eq!(core.session().host().live_pins.get(), 2);
+        assert_eq!(
+            core.handle(&mut elevated, RequestLine::new(3, Request::Retry))
+                .line
+                .result,
+            Some(Response::Connected)
+        );
+        assert_eq!(core.guard().unlock_calls, 0);
+        core.on_stop();
+    }
+
+    #[test]
+    fn failed_start_unlock_is_honest_and_explicit_disconnect_still_recovers() {
+        use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+        use crate::protocol::{
+            Request, RequestLine, Response, UiState, PROTOCOL_VERSION, UNLOCK_CONFIRM,
+        };
+        let admin = elevated_admin();
+        let mut host = host_for(&admin.sid);
+        host.retain_failed_start = true;
+        host.start_error = Some("partial startup failed".into());
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            ServiceSession::new(host),
+        );
+        let mut conn = Connection::with_caller(Some(admin));
+        core.handle(
+            &mut conn,
+            RequestLine::new(
+                1,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "fixture".into(),
+                },
+            ),
+        );
+        assert!(core
+            .handle(
+                &mut conn,
+                RequestLine::new(2, Request::Connect { params: params() })
+            )
+            .line
+            .error
+            .is_some());
+        assert!(core
+            .handle(
+                &mut conn,
+                RequestLine::new(
+                    3,
+                    Request::Unlock {
+                        confirm: UNLOCK_CONFIRM.into()
+                    }
+                )
+            )
+            .line
+            .error
+            .is_none());
+        let Response::Status { status } = core
+            .handle(&mut conn, RequestLine::new(4, Request::Status))
+            .line
+            .result
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(status.ui, UiState::Unprotected);
+        assert!(core.session().cleanup_pending());
+        assert!(core
+            .handle(
+                &mut conn,
+                RequestLine::new(5, Request::Connect { params: params() })
+            )
+            .line
+            .error
+            .is_some());
+        assert!(core
+            .handle(&mut conn, RequestLine::new(6, Request::Disconnect))
+            .line
+            .error
+            .is_none());
+        assert!(!core.session().cleanup_pending());
+        assert_eq!(core.session().host().started.len(), 1);
+        assert_eq!(core.session().host().live_pins.get(), 0);
+        assert_eq!(core.guard().unlock_calls, 1);
+    }
+
+    #[test]
+    fn failed_start_owner_is_retried_by_stop_while_core_was_already_idle() {
+        use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+        use crate::protocol::{Request, RequestLine, PROTOCOL_VERSION};
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        host.retain_failed_start = true;
+        host.start_error = Some("partial startup failed".into());
+        host.stop_results = [Err("cleanup still pending".into()), Ok(())].into();
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            ServiceSession::new(host),
+        );
+        let mut conn = Connection::with_caller(Some(user));
+        core.handle(
+            &mut conn,
+            RequestLine::new(
+                1,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "fixture".into(),
+                },
+            ),
+        );
+        assert!(core
+            .handle(
+                &mut conn,
+                RequestLine::new(2, Request::Connect { params: params() })
+            )
+            .line
+            .error
+            .is_some());
+        assert!(core.on_stop().disconnect_error.is_some());
+        assert_eq!(core.session().host().live_pins.get(), 2);
+        assert!(core.on_stop().disconnect_error.is_none());
+        assert_eq!(core.session().host().live_pins.get(), 0);
+        assert_eq!(
+            core.session()
+                .host()
+                .log
+                .iter()
+                .filter(|line| line.as_str() == "stop")
+                .count(),
+            2
+        );
+        assert_eq!(core.guard().unlock_calls, 0);
     }
 
     #[test]

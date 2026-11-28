@@ -1,6 +1,6 @@
 # Rust 核心加固 A2b2：失败清理 owner 留存
 
-日期：2026-11-28。基线：main `3d6e69e`，分支：`fix/session-retained-cleanup`。状态：本地验证完成，等待主代理审查和 CI；A 保持 active。
+日期：2026-11-28。基线：main `3d6e69e`，分支：`fix/session-retained-cleanup`。状态：主代理审查后已合并 [#32](https://github.com/oops11111/nextfo/pull/32)，最终 head `8aca54b`，main `556094a`；[CI 46149911840](https://github.com/oops11111/nextfo/actions/runs/46149911840) Windows / Ubuntu 均成功；A 保持 active。
 
 前置 A2b1 已经主代理审查并合并 [#31](https://github.com/oops11111/nextfo/pull/31)，最终 head `818142f`，main `3d6e69e`；[CI 46148732611](https://github.com/oops11111/nextfo/actions/runs/46148732611) Windows / Ubuntu 均成功。
 

@@ -26,7 +26,7 @@ use crate::config_store::ConfigStore;
 use crate::core::LanRefresh;
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
 use crate::http::FetchError;
-use crate::service_session::{BinKind, SessionHost, SessionPlan, StoreItem};
+use crate::service_session::{BinKind, SessionHost, SessionPlan, StartFailure, StoreItem};
 
 /// clash-rs control SOCKS listener inside a service session.
 pub const SERVICE_CONTROL_SOCKS: &str = "127.0.0.1:17890";
@@ -156,11 +156,12 @@ impl SessionHost for WindowsHost {
         Ok(pin)
     }
 
-    fn start(&mut self, plan: SessionPlan<PinnedFile>) -> Result<Running, String> {
-        let run_dir = self
-            .run_dir
-            .clone()
-            .ok_or("the service work directory could not be secured; connect refused")?;
+    fn start(&mut self, plan: SessionPlan<PinnedFile>) -> Result<Running, StartFailure<Running>> {
+        let run_dir = self.run_dir.clone().ok_or_else(|| {
+            StartFailure::without_owner(
+                "the service work directory could not be secured; connect refused",
+            )
+        })?;
         let mut cache = FileHopCache::new(run_dir.join("first-hop-cache.txt"));
         let mut quiet = |_line: String| {};
         let prepared = prepare(
@@ -171,7 +172,8 @@ impl SessionHost for WindowsHost {
             &RealBlockPresence,
             &mut quiet,
             &mut |_w: String| {},
-        )?;
+        )
+        .map_err(StartFailure::without_owner)?;
         let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(
             prepared,
             plan.landing.server.clone(),
@@ -180,26 +182,40 @@ impl SessionHost for WindowsHost {
             PathBuf::from(&plan.wintun_dll),
         );
         steps.set_protected_base(run_dir);
+        // Own steps and pins before flow.start can produce any side effect.
+        let mut running = Running {
+            session: None,
+            steps,
+            detector: adapter_detector(if_index),
+            _pins: plan.pins,
+        };
         let mut warns: Vec<String> = Vec::new();
-        let session = nextfo_session::start(
+        let result = nextfo_session::start(
             &mut RealGuard,
-            &mut steps,
+            &mut running.steps,
             &hop,
             &lan,
             Debouncer::default(),
             &mut quiet,
             &mut |w| warns.push(w),
-        )
-        .map_err(|o| match warns.first() {
-            Some(first) => format!("{}: {first}", outcome_text(&o)),
-            None => outcome_text(&o),
-        })?;
-        Ok(Running {
-            session: Some(session),
-            steps,
-            detector: adapter_detector(if_index),
-            _pins: plan.pins,
-        })
+        );
+        match result {
+            Ok(session) => {
+                running.session = Some(session);
+                Ok(running)
+            }
+            Err(outcome) => {
+                let message = match warns.first() {
+                    Some(first) => format!("{}: {first}", outcome_text(&outcome)),
+                    None => outcome_text(&outcome),
+                };
+                if running.steps.has_cleanup_resources() {
+                    Err(StartFailure::with_owner(message, running))
+                } else {
+                    Err(StartFailure::without_owner(message))
+                }
+            }
+        }
     }
 
     fn refresh(&mut self, running: &mut Running) -> Result<LanRefresh, String> {
