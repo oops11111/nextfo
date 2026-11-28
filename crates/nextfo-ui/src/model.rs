@@ -293,6 +293,7 @@ pub struct Secondary {
 /// What a secondary action does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecondaryAction {
+    Diagnostics,
     /// Exit-file panel (PR-b).
     ExitFilePanel,
     /// Acceleration panel (PR-c).
@@ -427,6 +428,27 @@ pub enum Outcome {
 pub struct UnlockOverlay {
     acknowledged: bool,
     initial_focus_pending: bool,
+}
+
+/// Separate consent for Disconnect's inherited unlock-on-exit policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupConfirmation {
+    acknowledged: bool,
+    focus_cancel: bool,
+}
+impl CleanupConfirmation {
+    pub fn acknowledged_mut(&mut self) -> &mut bool {
+        &mut self.acknowledged
+    }
+    pub fn confirm_enabled(&self) -> bool {
+        self.acknowledged
+    }
+    pub fn default_focus(&self) -> OverlayButton {
+        OverlayButton::Cancel
+    }
+    pub fn take_initial_focus(&mut self) -> bool {
+        std::mem::take(&mut self.focus_cancel)
+    }
 }
 
 /// Overlay buttons.
@@ -584,6 +606,7 @@ pub struct FrontsView {
 /// Which screen the main window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    Diagnostics,
     /// The one-screen main window.
     Main,
     /// 「落地（出口）」 panel.
@@ -653,6 +676,9 @@ fn file_name_of(path: &Path) -> Option<String> {
 /// The whole UI state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewModel {
+    cleanup_confirmation: Option<CleanupConfirmation>,
+    cleanup_may_be_pending: bool,
+    diagnostic_ticket: Option<u64>,
     ticket: u64,
     ticket_exhausted: bool,
     diagnostic: Option<nextfo_service::diagnostic_client::DiagnosticRead>,
@@ -692,6 +718,8 @@ impl ViewModel {
         !self.ticket_exhausted && self.ticket == ticket
     }
     fn clear_evidence(&mut self) {
+        self.cleanup_confirmation = None;
+        self.diagnostic_ticket = None;
         self.diagnostic = None;
         self.evidence_stamp = None;
         self.check_stamp = None;
@@ -700,6 +728,65 @@ impl ViewModel {
     }
     pub fn diagnostic(&self) -> Option<&nextfo_service::diagnostic_client::DiagnosticRead> {
         self.diagnostic.as_ref()
+    }
+    pub fn diagnostic_current(&self) -> bool {
+        self.diagnostic_ticket == Some(self.ticket) && !self.ticket_exhausted
+    }
+    pub fn cleanup_may_be_pending(&self) -> bool {
+        self.cleanup_may_be_pending
+    }
+    pub fn first_run_connect_enabled(&self) -> bool {
+        self.pending.is_none()
+            && !self.cleanup_may_be_pending
+            && self.overlay.is_none()
+            && self.cleanup_confirmation.is_none()
+    }
+    pub fn cleanup_ready(&self) -> bool {
+        self.pending.is_none()
+            && self.overlay.is_none()
+            && self.diagnostic_current()
+            && self
+                .diagnostic
+                .as_ref()
+                .is_some_and(crate::backend::cleanup_pending_confirmed)
+    }
+    pub fn open_cleanup_confirmation(&mut self) {
+        if self.cleanup_ready() && self.cleanup_confirmation.is_none() {
+            self.cleanup_confirmation = Some(CleanupConfirmation {
+                acknowledged: false,
+                focus_cancel: true,
+            });
+        }
+    }
+    pub fn cleanup_confirmation(&self) -> Option<&CleanupConfirmation> {
+        self.cleanup_confirmation.as_ref()
+    }
+    pub fn cleanup_confirmation_mut(&mut self) -> Option<&mut CleanupConfirmation> {
+        self.cleanup_confirmation.as_mut()
+    }
+    pub fn cancel_cleanup(&mut self) {
+        self.cleanup_confirmation = None;
+    }
+    pub fn confirm_cleanup(
+        &mut self,
+        first_run: Option<&mut crate::first_run::FirstRun>,
+    ) -> Option<u64> {
+        if !self
+            .cleanup_confirmation
+            .as_ref()
+            .is_some_and(CleanupConfirmation::confirm_enabled)
+        {
+            return None;
+        }
+        let ticket = self.start_cleanup(first_run)?;
+        self.cleanup_confirmation = None;
+        Some(ticket)
+    }
+    fn start_cleanup(&mut self, first_run: Option<&mut crate::first_run::FirstRun>) -> Option<u64> {
+        if !self.cleanup_ready() {
+            return None;
+        }
+        self.start_with_first_run(Command::Disconnect, first_run)
     }
     pub fn apply_diagnostic(
         &mut self,
@@ -710,6 +797,18 @@ impl ViewModel {
             return;
         }
         let stamp = crate::backend::eligible_stamp(&read);
+        if !crate::backend::cleanup_pending_confirmed(&read) {
+            self.cleanup_confirmation = None;
+        }
+        if let nextfo_service::diagnostic_client::DiagnosticRead::Detailed(r) = &read {
+            if r.cleanup_pending {
+                self.cleanup_may_be_pending = true;
+            } else if crate::backend::cleanup_metadata_current(&read)
+                && r.session != nextfo_service::diagnostics::DiagnosticSession::CleanupPending
+            {
+                self.cleanup_may_be_pending = false;
+            }
+        }
         if stamp.is_none()
             || self
                 .check_stamp
@@ -721,6 +820,7 @@ impl ViewModel {
             self.check_stamp = None;
         }
         self.evidence_stamp = stamp;
+        self.diagnostic_ticket = Some(ticket);
         self.diagnostic = Some(read);
     }
     pub fn apply_ticketed_outcome(&mut self, ticket: u64, outcome: Outcome, now: u64) -> bool {
@@ -733,6 +833,9 @@ impl ViewModel {
     pub fn new() -> Self {
         Self {
             lang: Lang::Zh,
+            cleanup_confirmation: None,
+            cleanup_may_be_pending: false,
+            diagnostic_ticket: None,
             ticket: 0,
             ticket_exhausted: false,
             diagnostic: None,
@@ -857,6 +960,11 @@ impl ViewModel {
                 self.overlay = None;
                 self.last_failure = None;
             }
+            Outcome::Done(Command::Disconnect) => {
+                self.cleanup_may_be_pending = false;
+                self.clear_evidence();
+                self.last_failure = None;
+            }
             Outcome::Done(Command::UpdateSubscription) => {
                 self.last_failure = None;
                 self.meta.sub_updated_at = Some(now);
@@ -865,7 +973,7 @@ impl ViewModel {
             }
             Outcome::Done(_) | Outcome::LogDir(_) => self.last_failure = None,
             Outcome::Checked(e, country, stamp) => {
-                if self.evidence_stamp.as_ref() != Some(&stamp) {
+                if self.evidence_stamp.as_ref() != Some(&stamp) || !self.diagnostic_current() {
                     self.clear_evidence();
                     self.last_failure = Some(Failure::StateUnconfirmed);
                     return false;
@@ -881,6 +989,12 @@ impl ViewModel {
                 self.last_failure = Some(f);
             }
             Outcome::Failed(cmd, f) => {
+                if matches!(
+                    cmd,
+                    Command::Connect | Command::Retry | Command::Disconnect | Command::Unlock
+                ) {
+                    self.diagnostic_ticket = None;
+                }
                 if cmd == Command::Check {
                     self.check = None;
                     self.country = None;
@@ -1165,6 +1279,9 @@ impl ViewModel {
             return None;
         };
         self.ticket = next;
+        self.cleanup_confirmation = None;
+        self.diagnostic = None;
+        self.diagnostic_ticket = None;
         if self.panel_busy.take().is_some() {
             self.pending_file = None;
             self.panel_problem = Some(PanelProblem::Service(Failure::Unconfirmed));
@@ -1220,7 +1337,7 @@ impl ViewModel {
     /// shape, the triangle while the overlay is open, and the hollow circle
     /// while the service is not reachable.
     pub fn tray_shape(&self) -> Shape {
-        if self.overlay.is_some() {
+        if self.overlay.is_some() || self.cleanup_confirmation.is_some() {
             return Shape::WarningTriangle;
         }
         self.resident()
@@ -1262,7 +1379,7 @@ impl ViewModel {
             return MainButton {
                 label: Key::BtnRefresh,
                 style: ButtonStyle::Outline,
-                hint: None,
+                hint: self.cleanup_may_be_pending.then_some(Key::DiagPendingHint),
                 action: MainAction::Refresh,
             };
         }
@@ -1276,7 +1393,7 @@ impl ViewModel {
             Some(Resident::Unprotected) => MainButton {
                 label: Key::BtnEnableConnect,
                 style: ButtonStyle::Solid(palette::TEAL),
-                hint: None,
+                hint: self.cleanup_may_be_pending.then_some(Key::DiagPendingHint),
                 action: MainAction::Send(Command::Connect),
             },
             Some(Resident::Connecting) | Some(Resident::Protected) => MainButton {
@@ -1306,11 +1423,15 @@ impl ViewModel {
 
     /// Whether the main button can be clicked now.
     pub fn main_enabled(&self) -> bool {
-        self.pending.is_none() && self.overlay.is_none()
+        self.pending.is_none()
+            && self.overlay.is_none()
+            && self.cleanup_confirmation.is_none()
+            && !(self.cleanup_may_be_pending
+                && self.main_button().action == MainAction::Send(Command::Connect))
     }
 
     /// The last row.
-    pub fn secondary(&self) -> [Secondary; 5] {
+    pub fn secondary(&self) -> [Secondary; 6] {
         let resident = self.resident();
         let idle = self.pending.is_none();
         let reachable = resident.is_some();
@@ -1345,12 +1466,19 @@ impl ViewModel {
                 danger: true,
                 action: SecondaryAction::OpenUnlock,
             },
+            Secondary {
+                label: Key::ActDiagnostics,
+                enabled: self.overlay.is_none() && self.panel_busy.is_none(),
+                danger: false,
+                action: SecondaryAction::Diagnostics,
+            },
         ]
     }
 
     /// Emergency unlock is offered only when something can be unlocked.
     pub fn unlock_available(&self) -> bool {
         self.pending.is_none()
+            && self.cleanup_confirmation.is_none()
             && (matches!(
                 self.resident(),
                 Some(Resident::Connecting | Resident::Protected | Resident::Blocked(_))
@@ -1411,7 +1539,9 @@ impl ViewModel {
             out.push(TrayEntry::Item {
                 id: TrayId::Primary,
                 label,
-                enabled: idle,
+                enabled: idle
+                    && self.main_enabled()
+                    && !(resident == Some(Resident::Unprotected) && self.cleanup_may_be_pending),
             });
             if let Some(sub) = sub {
                 out.push(TrayEntry::Subtitle(sub));
@@ -1480,6 +1610,7 @@ impl ViewModel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    include!("cleanup_model_tests.rs");
     include!("model_diagnostic_tests.rs");
     use nextfo_service::protocol::SessionState;
 
@@ -2079,6 +2210,7 @@ pub(crate) mod tests {
         vm.apply_outcome(Outcome::Failed(Command::Disconnect, Failure::Unknown), 0);
         vm.recovery_finished();
         vm.start(Command::Check);
+        vm.apply_diagnostic(vm.ticket(), diagnostic(1, 1));
         vm.apply_outcome(
             Outcome::Checked(EgressCheck::MatchesLanding, None, stamp(1, 1)),
             0,

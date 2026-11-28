@@ -44,6 +44,14 @@ pub fn eligible_stamp(read: &DiagnosticRead) -> Option<SnapshotStamp> {
         _ => None,
     }
 }
+pub fn cleanup_metadata_current(read: &DiagnosticRead) -> bool {
+    matches!(read, DiagnosticRead::Detailed(r) if
+        (r.freshness == Freshness::Current && r.stamp.is_some()) || r.freshness == Freshness::IdentityUnavailable)
+}
+pub fn cleanup_pending_confirmed(read: &DiagnosticRead) -> bool {
+    cleanup_metadata_current(read)
+        && matches!(read, DiagnosticRead::Detailed(r) if r.cleanup_pending && r.session == DiagnosticSession::CleanupPending)
+}
 
 fn unavailable_diagnostic() -> DiagnosticRead {
     DiagnosticRead::Fallback {
@@ -293,6 +301,8 @@ pub enum Update {
 /// Messages from the UI to the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
+    /// Explicit recovery: fresh passive preflight, then the original Disconnect once.
+    Cleanup,
     /// Run a command, then poll.
     Run(Command),
     /// Run a data call, then poll.
@@ -352,6 +362,24 @@ pub fn run_worker(
             }
             ticket = incoming;
             match job {
+                Job::Cleanup => {
+                    let read = backend.diagnose();
+                    let pending = cleanup_pending_confirmed(&read);
+                    if !publish(ticket, Update::Diagnostic(read)) {
+                        return;
+                    }
+                    let outcome = if pending {
+                        run_command(backend, Command::Disconnect, None)
+                    } else {
+                        Outcome::Failed(Command::Disconnect, Failure::StateUnconfirmed)
+                    };
+                    if matches!(outcome, Outcome::Failed(_, Failure::Unknown)) {
+                        recovery = Some((std::time::Instant::now(), 0));
+                    }
+                    if !publish(ticket, Update::Outcome(outcome)) {
+                        return;
+                    }
+                }
                 Job::Run(cmd) => {
                     let mut listening = true;
                     let outcome =
@@ -498,6 +526,7 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    include!("cleanup_backend_tests.rs");
     include!("backend_diagnostic_tests.rs");
     fn tag(value: Job) -> Ticketed<Job> {
         Ticketed { ticket: 0, value }

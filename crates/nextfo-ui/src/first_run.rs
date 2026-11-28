@@ -876,6 +876,36 @@ mod tests {
         assert!(fr.is_done());
         assert_eq!(fr.connect(), None);
     }
+    #[test]
+    fn known_cleanup_pending_can_open_diagnostics_and_return_to_same_ready_step() {
+        use crate::model::{Command, Outcome, View, ViewModel};
+        let mut fr = at(Step::Ready);
+        let mut vm = ViewModel::new();
+        vm.apply_status(Some(crate::model::tests::status(
+            nextfo_service::protocol::UiState::Unprotected,
+            1,
+        )));
+        vm.apply_diagnostic(vm.ticket(), crate::model::tests::pending_diagnostic(true));
+        assert!(!vm.first_run_connect_enabled());
+        vm.show(View::Diagnostics);
+        assert_eq!(fr.step(), Step::Ready);
+        assert!(!fr.is_done());
+        vm.open_cleanup_confirmation();
+        *vm.cleanup_confirmation_mut().unwrap().acknowledged_mut() = true;
+        let ticket = vm.confirm_cleanup(Some(&mut fr)).unwrap();
+        assert_eq!(fr.step(), Step::Ready);
+        assert!(!fr.is_done());
+        vm.apply_ticketed_outcome(ticket, Outcome::Done(Command::Disconnect), 0);
+        vm.show(View::Main);
+        assert_eq!(fr.step(), Step::Ready);
+        assert!(vm.first_run_connect_enabled());
+        assert_eq!(
+            fr.connect(),
+            Some(Action::Connect(None)),
+            "only the user's later Connect completes the original flow"
+        );
+        assert!(fr.is_done());
+    }
 
     #[test]
     fn late_replies_are_ignored() {
