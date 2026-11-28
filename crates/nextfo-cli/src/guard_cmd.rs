@@ -3,15 +3,15 @@
 //!
 //! The acknowledgement for `unlock` / `emergency-unlock` / `cleanup` /
 //! `apply` is checked before any WFP call (and, for `apply`, before the
-//! landing file is even read) on every platform. `apply` is not wired into
-//! `connect --tun`.
+//! landing file is even read) on every platform. `connect --tun --guard`
+//! (see `connect_guard`) drives the same engine during a TUN session.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::connect_guard::{front_transport, landing_transport};
 use clap::{Args, Subcommand, ValueEnum};
-use nextfo_core::{LandingParams, ProxyKind};
 use nextfo_guard::{
     audit_lines, build_policy, generate_rules, FirstHopInput, GuardError, GuardInput, GuardPolicy,
     HopRole, Prefix, Redaction, Transport, TunPermit,
@@ -40,7 +40,7 @@ pub(crate) enum GuardCommand {
     Plan(GuardInputArgs),
     /// Install the rule set as persistent WFP filters (Administrator).
     /// Cuts public traffic except the first hop. Requires --i-understand.
-    /// Not wired into `connect --tun`.
+    /// For a TUN session use `connect --tun --guard` instead.
     Apply {
         /// Acknowledge: 我知道应用后公网将被阻断，只放行第一跳、局域网和隧道
         #[arg(long)]
@@ -213,20 +213,6 @@ fn print_plan(policy: &GuardPolicy) {
     }
     for line in audit_lines(&generate_rules(policy), Redaction::FirstHop) {
         println!("  {line}");
-    }
-}
-
-fn landing_transport(params: &LandingParams) -> Transport {
-    match params {
-        LandingParams::Hysteria2 { .. } => Transport::Udp,
-        LandingParams::VlessReality { .. } | LandingParams::SsAead { .. } => Transport::Tcp,
-    }
-}
-
-fn front_transport(kind: &ProxyKind) -> Transport {
-    match kind {
-        ProxyKind::Hysteria2 { .. } => Transport::Udp,
-        _ => Transport::Tcp,
     }
 }
 

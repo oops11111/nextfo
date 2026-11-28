@@ -1,6 +1,7 @@
 # M4 WFP guard policy (user mode)
 
-This is the product policy for M4 PR-a (`nextfo-guard`, `nextfo-cli guard …`).
+This is the product policy for M4 (`nextfo-guard`, `nextfo-cli guard …`, and
+since M4 PR-c `nextfo-cli connect --tun --guard`).
 It complements `docs/policy/m3-dns-ipv6-udp.md`. Placeholders: `<EGRESS>`,
 `<VPS>`, `<FRONT>`, `<ss-port>`; fixtures use only `example.com`,
 `203.0.113.0/24`, and `2001:db8::/32`.
@@ -165,7 +166,85 @@ nextfo-cli guard apply --i-understand <same as plan>  # Administrator; not run o
 - On non-Windows, `status` / `unlock --i-understand` / `cleanup
   --i-understand` / `apply --i-understand` exit 1 with a "Windows only"
   error. `plan` works everywhere.
-- `apply` is not wired into `connect --tun` in this PR.
+- `guard apply` stays a standalone command; a TUN session uses
+  `connect --tun --guard` (next section).
+
+## connect --tun --guard (M4 PR-c)
+
+```text
+nextfo-cli connect --exit-file <path> --tun --guard --i-understand [--unlock-on-exit]
+                   [--sub-file <path> --front-id <hex>] [other connect options]
+```
+
+Default **off**. `--guard` needs `--i-understand`; without it connect prints
+「我知道开启后公网只能经隧道；退出后默认保持阻断，需要手动解锁」, exits 2, and
+changes nothing. The check runs before the landing file is read and before
+any TUN / route / DNS / WFP action, on every platform. `--i-understand` or
+`--unlock-on-exit` without `--guard` is also exit 2.
+
+### Order
+
+1. Administrator / foreign-TUN preflight (M3) and physical NIC snapshot.
+2. The first hop's host is resolved **once** with the system resolver (a
+   literal is used as-is). Any resolution failure: nothing starts, exit 1.
+   Note: a block kept from an earlier session also blocks system DNS, so a
+   domain first hop cannot resolve until it is unlocked (the error says
+   so); literal IPs are not affected.
+3. LAN auto-detect: the physical NIC's subnets (behind a `LanSource` trait)
+   are filtered with the PR-b `--lan` checks (private / CGNAT / link-local
+   IPv4, ULA / link-local IPv6, at least /16 or /48). Public or too-broad
+   subnets are skipped, never widened. Only counts are printed.
+4. **Phase 1 (before any TUN / route / DNS change):** policy = first hop's
+   exact IPs / port / protocol + accepted LAN prefixes + DHCP, **no TUN
+   permit**. Single-hop permits the landing; two-hop permits **only the
+   front**, never the landing. Applied in one WFP transaction. Public
+   traffic is blocked from here on.
+5. M3 bypass routes, clash-rs TUN start, then the TUN adapter LUID is read
+   (`Get-NetAdapter -Name nextfo`, up to 15 s).
+6. **Phase 2:** the same policy plus the TUN permit (by LUID), one
+   transaction that atomically replaces phase 1.
+7. Physical NIC DNS → hijack target; wait for Ctrl+C.
+8. Stop clash-rs, restore routes and DNS (M3).
+9. Exit behaviour (below).
+
+With the guard on, the clash-rs profile uses the pre-resolved address for
+a domain landing / front (first IPv4, else first address) so clash-rs never
+needs system DNS for the hops (DNS off the tunnel is blocked). TLS names
+keep the original domain: an empty VLESS `server-name`, VLESS ws `Host`
+header, or Hysteria2 / AnyTLS `sni` is set to the domain. Without `--guard`
+the profile is unchanged.
+
+### Failure semantics (always fail-closed, always exit 1)
+
+| Failing step | What happens |
+| --- | --- |
+| Gate (no `--i-understand`) | exit 2, nothing changed. |
+| Preflight / resolution | exit 1, nothing changed. |
+| Phase 1, no earlier Nextfo policy | PR-b `RolledBack`: aborted + cleanup, no Nextfo filter left; TUN / routes / DNS never touched. |
+| Phase 1, earlier Nextfo policy present | PR-b `KeptPrevious`: the earlier block stays enforced; TUN never started; unlock command printed. |
+| Routes / clash-rs start / LUID lookup | routes / DNS restored, clash-rs stopped; **phase-1 block kept**; unlock command printed. |
+| Phase 2 | `KeptPrevious`: phase-1 block (no TUN permit) stays; routes / DNS restored; unlock command printed. |
+| DNS hijack target | routes / DNS restored; block kept. |
+| Restore after Ctrl+C fails | block kept, even with `--unlock-on-exit`. |
+| `--unlock-on-exit` cleanup fails | exit 1, error names `guard unlock`. |
+
+No failure path removes the Nextfo filters once phase 1 succeeded;
+`--unlock-on-exit` only applies to a fully successful normal exit.
+
+### Exit: keep the block (default) vs `--unlock-on-exit`
+
+- **Default — keep.** On Ctrl+C, TUN / routes / DNS are restored but the
+  WFP block stays: public traffic remains blocked (first hop, LAN, DHCP
+  still allowed) until `nextfo-cli guard unlock --i-understand` is run
+  (printed on exit). Trade-off: nothing leaks after the session, at the cost
+  of no Internet until an explicit unlock (or the next `connect --guard`,
+  which replaces it). This matches the M4 rule that a crash, an exit, or a
+  reboot stays fail-closed.
+- **`--unlock-on-exit` — remove.** Cleanup runs only after routes and DNS
+  were restored successfully; the PC is back to normal networking. Trade-off:
+  convenient, but the moment the session ends traffic goes direct again, so
+  anything still running (or started right after) is no longer protected.
+  A crash or a kill (no normal exit) still leaves the block in place.
 
 ## Tests
 
@@ -188,10 +267,19 @@ nextfo-cli guard apply --i-understand <same as plan>  # Administrator; not run o
   ```text
   cargo test -p nextfo-guard --features fault-injection --test wfp_admin -- --ignored --test-threads=1
   ```
+- `connect --tun --guard` (CLI unit tests, fake guard / LAN / TUN steps,
+  never real WFP): flag and confirmation gate, LAN auto-detect filtering,
+  single-hop and two-hop policy assembly (two-hop permits only the front),
+  host pinning with TLS name kept, the two-phase order, every failure path
+  above, and exit with and without `--unlock-on-exit`. CLI help tests cover
+  the gate (exit 2 before the landing file is read) and the new flags. No
+  test passes `--guard --i-understand` to `connect` on Windows (elevated
+  runners).
 - `engine::apply_rules_with_fault` exists only with the `fault-injection`
   cargo feature (off by default, never in release builds).
 
 ## Not in this PR
 
-Windows service / named pipe (M5), UI (M6), wiring into `connect --tun`,
-sleep/wake and NIC-change live coverage, any live apply on K93.
+Windows service / named pipe (M5), UI (M6), sleep/wake and NIC-change live
+coverage (re-detecting the LAN and re-applying), any live apply or live
+`connect --tun --guard` on K93.

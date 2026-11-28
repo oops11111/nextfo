@@ -78,6 +78,15 @@ nextfo-cli guard cleanup --i-understand
 Persistent Nextfo filters are still enforced in Safe Mode with Networking,
 so cleanup is needed there too. Reboot normally afterwards.
 
+### After `connect --tun --guard`
+
+By default `connect --tun --guard` **keeps** the WFP block when it exits
+(normal exit, failure, or crash), so public traffic stays blocked after the
+session; this is intended. Run `nextfo-cli guard unlock --i-understand`
+(printed on exit) to restore normal networking, or use `--unlock-on-exit`
+next time. A kept block also blocks system DNS, so a later `connect` with a
+domain landing cannot resolve it until unlocked.
+
 ## 2. Inspect without the CLI
 
 From an elevated prompt (writes XML files into the current directory):

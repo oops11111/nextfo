@@ -242,6 +242,110 @@ fn connect_without_tun_is_usage_error() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+const CONNECT_GUARD_ACK_LINE: &str = "我知道开启后公网只能经隧道；退出后默认保持阻断，需要手动解锁";
+
+// The guard gate runs before the landing file is read and before any TUN /
+// route / DNS / WFP action, on every platform. A missing file proves the
+// rejection happens first. Never pass `--guard --i-understand` to connect on
+// Windows in tests: windows-latest runners are elevated.
+#[test]
+fn connect_guard_without_ack_is_rejected_before_anything() {
+    let output = bin()
+        .args([
+            "connect",
+            "--exit-file",
+            "does-not-exist/landing.yaml",
+            "--tun",
+            "--guard",
+        ])
+        .output()
+        .expect("connect --guard without ack");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stderr.contains(CONNECT_GUARD_ACK_LINE),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("--i-understand"), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("Nothing was changed"),
+        "stderr was: {stderr}"
+    );
+    assert!(!stderr.contains("landing file"), "stderr was: {stderr}");
+    assert!(!stdout.contains("guard phase"), "stdout was: {stdout}");
+}
+
+#[test]
+fn connect_guard_flags_without_guard_are_rejected() {
+    for extra in ["--i-understand", "--unlock-on-exit"] {
+        let output = bin()
+            .args([
+                "connect",
+                "--exit-file",
+                "does-not-exist/landing.yaml",
+                "--tun",
+                extra,
+            ])
+            .output()
+            .expect("connect stray guard flag");
+        assert_eq!(output.status.code(), Some(2), "{extra}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("only apply with --guard"),
+            "stderr was: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn connect_help_lists_guard_flags() {
+    let output = bin()
+        .args(["connect", "--help"])
+        .output()
+        .expect("connect help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for flag in ["--guard", "--i-understand", "--unlock-on-exit"] {
+        assert!(stdout.contains(flag), "connect help was: {stdout}");
+    }
+}
+
+#[test]
+fn help_mentions_connect_guard() {
+    let output = bin().arg("--help").output().expect("help");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("connect --exit-file <path> --tun --guard --i-understand"),
+        "help was: {stdout}"
+    );
+    assert!(stdout.contains("--unlock-on-exit"), "help was: {stdout}");
+    assert!(
+        stdout.contains(CONNECT_GUARD_ACK_LINE),
+        "help was: {stdout}"
+    );
+    assert!(stdout.contains("KEPT"), "help was: {stdout}");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn connect_guard_with_ack_is_windows_only_elsewhere() {
+    let output = bin()
+        .arg("connect")
+        .arg("--exit-file")
+        .arg(fixtures().join("exit/ss-aead-no-checkurl.yaml"))
+        .args(["--tun", "--guard", "--i-understand"])
+        .output()
+        .expect("connect --guard on non-Windows");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains(CONNECT_GUARD_ACK_LINE),
+        "stderr was: {stderr}"
+    );
+    assert!(!stderr.contains("guard phase"), "stderr was: {stderr}");
+}
+
 #[test]
 fn connect_hy2_exits_nonzero_without_secrets() {
     let file = fixtures().join("exit/hysteria2.yaml");

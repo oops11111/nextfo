@@ -8,10 +8,13 @@
 //! `--front-id` or `--front-name`. `guard` manages the M4 user-mode WFP
 //! guard: `guard unlock` / `guard cleanup` (emergency recovery, built first)
 //! remove only Nextfo WFP objects; `guard plan` prints the fail-closed rule
-//! set; `guard apply` installs it (Administrator; not wired into `connect`).
+//! set; `guard apply` installs it (Administrator). `connect --tun --guard
+//! --i-understand` applies the guard before TUN starts and adds the TUN
+//! permit once the adapter is up (see `connect_guard`).
 //! This command does not drive the protection state machine or the IPC
 //! service.
 
+mod connect_guard;
 mod guard_cmd;
 
 #[cfg(windows)]
@@ -89,6 +92,9 @@ fn dispatch(cli: Cli) -> ExitCode {
             clash_bin,
             wintun_dll,
             wintun_sha256,
+            guard,
+            i_understand,
+            unlock_on_exit,
         }) => run_connect(
             exit_file,
             sub_file,
@@ -99,6 +105,11 @@ fn dispatch(cli: Cli) -> ExitCode {
             clash_bin,
             wintun_dll,
             wintun_sha256,
+            connect_guard::GuardFlags {
+                guard,
+                i_understand,
+                unlock_on_exit,
+            },
         ),
         Some(Command::Guard { action }) => guard_cmd::run(action),
     }
@@ -219,9 +230,17 @@ fn run_connect(
     clash_bin: Option<PathBuf>,
     wintun_dll: Option<PathBuf>,
     wintun_sha256: Option<String>,
+    guard_flags: connect_guard::GuardFlags,
 ) -> ExitCode {
     if !tun {
         eprintln!("nextfo-cli: connect requires --tun. See --help.");
+        return ExitCode::from(2);
+    }
+    // Before any file is read and before any TUN / route / DNS / WFP
+    // action, on every platform.
+    let guard_gate = connect_guard::gate(guard_flags);
+    if let connect_guard::Gate::Refuse(msg) = &guard_gate {
+        eprintln!("nextfo-cli: {msg}");
         return ExitCode::from(2);
     }
     if (front_id.is_some() || front_name.is_some()) && sub_file.is_none() {
@@ -278,15 +297,194 @@ fn run_connect(
 
     #[cfg(not(windows))]
     {
-        let _ = (file, front, bin, dll, listen);
+        let _ = (file, front, bin, dll, listen, guard_gate);
         eprintln!("nextfo-cli: TUN inbound is only supported on Windows.");
         ExitCode::from(1)
     }
 
     #[cfg(windows)]
     {
-        run_connect_windows(file, front, bin, dll, listen)
+        match guard_gate {
+            connect_guard::Gate::On { unlock_on_exit } => {
+                run_connect_windows_guarded(file, front, bin, dll, listen, unlock_on_exit)
+            }
+            _ => run_connect_windows(file, front, bin, dll, listen),
+        }
     }
+}
+
+/// `connect --tun --guard --i-understand` on Windows: see `connect_guard`
+/// for the order and the failure semantics.
+#[cfg(windows)]
+fn run_connect_windows_guarded(
+    file: ExitFile,
+    front: Option<ProxyNode>,
+    bin: PathBuf,
+    dll: PathBuf,
+    listen: String,
+    unlock_on_exit: bool,
+) -> ExitCode {
+    use connect_guard::{
+        first_hop_input, pin_front, pin_landing, run_guarded, select_lan, RealGuard, StaticLan,
+        TunSteps,
+    };
+    use nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME;
+    use nextfo_dataplane::tun_windows::{
+        begin_tun_session, preflight_default_route, resolve_before_tun, tun_adapter_luid,
+        PhysicalNic, WindowsTunGuard,
+    };
+
+    let nic = match preflight_default_route() {
+        Ok(nic) => nic,
+        Err(e) => {
+            eprintln!("nextfo-cli: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    // Resolve once, before the guard is applied; any failure: do not start.
+    let resolve_hint = |e: String| {
+        eprintln!("nextfo-cli: {e}");
+        eprintln!(
+            "nextfo-cli: first-hop resolution failed; nothing was started. If a previous Nextfo block is still installed it also blocks system DNS: check `nextfo-cli guard status`, or use a literal IP."
+        );
+        ExitCode::from(1)
+    };
+    let landing_resolved = match resolve_host_quietly(&file.landing.server, resolve_before_tun) {
+        Ok(v) => v,
+        Err(e) => return resolve_hint(e),
+    };
+    let front_resolved = match &front {
+        Some(node) => match resolve_host_quietly(&node.server, resolve_before_tun) {
+            Ok(v) => v,
+            Err(e) => return resolve_hint(e),
+        },
+        None => Vec::new(),
+    };
+
+    let lan = select_lan(&StaticLan(nic.subnets.clone()));
+    println!(
+        "guard: LAN exception from the physical NIC: {} prefix(es) accepted, {} skipped (not private or too broad)",
+        lan.accepted.len(),
+        lan.skipped
+    );
+    let hop = first_hop_input(
+        &file.landing,
+        &landing_resolved,
+        front.as_ref().map(|f| (f, front_resolved.as_slice())),
+    );
+
+    // clash-rs must not need system DNS for the hops once the guard is on.
+    let mut landing = file.landing.clone();
+    pin_landing(&mut landing, &landing_resolved);
+    let mut pinned_front = front.clone();
+    if let Some(f) = pinned_front.as_mut() {
+        pin_front(f, &front_resolved);
+    }
+    let chain = ChainConfig {
+        landing,
+        front: pinned_front,
+        inbound: Inbound::Tun {
+            control_socks: listen,
+        },
+    };
+
+    struct Steps<'a> {
+        nic: Option<PhysicalNic>,
+        file: &'a ExitFile,
+        front: Option<&'a ProxyNode>,
+        landing_resolved: &'a [IpAddr],
+        front_resolved: &'a [IpAddr],
+        chain: ChainConfig,
+        dataplane: ClashRsSidecar,
+        routes: Option<WindowsTunGuard>,
+        running: bool,
+    }
+
+    impl TunSteps for Steps<'_> {
+        fn start_tun(&mut self) -> Result<u64, String> {
+            let nic = self
+                .nic
+                .take()
+                .ok_or_else(|| "TUN session already started".to_string())?;
+            let routes = begin_tun_session(
+                nic,
+                &self.file.landing.server,
+                self.landing_resolved,
+                self.front.map(|f| f.server.as_str()),
+                self.front_resolved,
+            )
+            .map_err(|e| e.to_string())?;
+            self.routes = Some(routes);
+            self.dataplane
+                .start(&self.chain)
+                .map_err(|e| e.to_string())?;
+            self.running = true;
+            tun_adapter_luid(TUN_ADAPTER_NAME, std::time::Duration::from_secs(15))
+                .map_err(|e| e.to_string())
+        }
+
+        fn finish_setup(&mut self) -> Result<(), String> {
+            match self.routes.as_mut() {
+                Some(r) => r
+                    .apply_physical_dns_hijack_target()
+                    .map_err(|e| e.to_string()),
+                None => Err("routes were not set up".into()),
+            }
+        }
+
+        fn wait(&mut self) -> Result<(), String> {
+            print_connect_banner(self.file, self.front);
+            println!(
+                "guard: ON (WFP fail-closed; on exit the block is kept unless --unlock-on-exit)"
+            );
+            wait_for_ctrl_c()
+        }
+
+        fn restore(&mut self) -> Result<(), String> {
+            let mut errors = Vec::new();
+            if self.running {
+                self.running = false;
+                if let Err(e) = self.dataplane.stop() {
+                    errors.push(e.to_string());
+                }
+            }
+            if let Some(routes) = self.routes.as_mut() {
+                if let Err(e) = routes.restore() {
+                    errors.push(e.to_string());
+                }
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            }
+        }
+    }
+
+    let mut dataplane = ClashRsSidecar::new(bin);
+    dataplane.set_wintun_dll(dll);
+    let mut steps = Steps {
+        nic: Some(nic),
+        file: &file,
+        front: front.as_ref(),
+        landing_resolved: &landing_resolved,
+        front_resolved: &front_resolved,
+        chain,
+        dataplane,
+        routes: None,
+        running: false,
+    };
+    let outcome = run_guarded(
+        &mut RealGuard,
+        &mut steps,
+        &hop,
+        &lan,
+        unlock_on_exit,
+        &mut |line| println!("{line}"),
+        &mut |line| eprintln!("nextfo-cli: {line}"),
+    );
+    ExitCode::from(outcome.exit_code())
 }
 
 #[cfg(windows)]
@@ -670,6 +868,8 @@ Usage:
              [--wintun-dll <path>] [--listen 127.0.0.1:17890]
   nextfo-cli connect --exit-file <path> --tun --sub-file <path> --front-id <hex>
              [--front-name <name>] [--clash-bin <path>] [--wintun-dll <path>]
+  nextfo-cli connect --exit-file <path> --tun --guard --i-understand
+             [--unlock-on-exit] [same options as connect]
   nextfo-cli guard unlock --i-understand
   nextfo-cli guard emergency-unlock --i-understand
   nextfo-cli guard cleanup --i-understand
@@ -706,6 +906,19 @@ Commands:
                    DNS are restored. If another TUN/VPN already owns the
                    default route, connect refuses and does not modify
                    Clash Verge.
+  connect --guard  Adds the M4 WFP guard to connect --tun (default off;
+                   Administrator). Requires --i-understand; without it,
+                   prints 「我知道开启后公网只能经隧道；退出后默认保持阻断，需要手动解锁」,
+                   exits 2, and changes nothing. Before TUN starts it
+                   blocks everything except the first hop (front in
+                   two-hop, never the landing), the physical NIC's
+                   private LAN subnet, and DHCP; once the TUN is up it
+                   adds the TUN permit. Domains are resolved once before
+                   the guard; failure means nothing starts. On Ctrl+C the
+                   block is KEPT (fail-closed) and the unlock command is
+                   printed; --unlock-on-exit removes it after routes and
+                   DNS are restored. Any failure keeps the block and exits
+                   non-zero.
   guard unlock     Emergency unlock (alias: emergency-unlock). Removes every
                    Nextfo WFP provider / sublayer / filter and turns
                    protection off. Requires --i-understand; without it,
@@ -731,7 +944,8 @@ Commands:
                    is aborted; an already installed Nextfo policy is kept
                    (fail-closed), only a failed first install runs cleanup.
                    --lan accepts only private / CGNAT / link-local IPv4 and
-                   ULA / link-local IPv6 subnets. Not wired into connect.
+                   ULA / link-local IPv6 subnets. connect --guard uses
+                   the same engine.
 
 This command does not implement import / up / down or the protection
 state machine.
@@ -812,6 +1026,17 @@ enum Command {
         /// Expected SHA-256 of wintun.dll (default: official 0.14.1 amd64).
         #[arg(long)]
         wintun_sha256: Option<String>,
+        /// Also install the M4 WFP guard (fail-closed): before TUN starts,
+        /// then with the TUN permit. Default off. Requires --i-understand.
+        #[arg(long)]
+        guard: bool,
+        /// Acknowledge (with --guard): 我知道开启后公网只能经隧道；退出后默认保持阻断，需要手动解锁
+        #[arg(long)]
+        i_understand: bool,
+        /// With --guard: remove the WFP block on a normal exit, after routes
+        /// and DNS were restored. Default: keep the block (fail-closed).
+        #[arg(long)]
+        unlock_on_exit: bool,
     },
     /// WFP guard: emergency unlock / cleanup, status, plan, apply.
     Guard {
