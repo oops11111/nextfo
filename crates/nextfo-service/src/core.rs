@@ -35,6 +35,7 @@
 
 use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, CallerIdentity, Op};
+use crate::diagnostics as d;
 use crate::protocol::{
     confirm_ok, BlockReason, CheckReport, ConnectParams, CountryCode, EgressCheck, ErrorCode,
     FirstHopCheck, FrontEntry, GuardCheck, GuardSummary, LandingSummary, ProtocolError, Request,
@@ -91,6 +92,13 @@ pub enum SessionError {
 /// Connect-session operations. Implementations own TUN / routes / DNS and
 /// apply the guard; they must never remove the WFP block themselves.
 pub trait SessionBackend {
+    /// Invalidate old observations; stamp only future captures. Never relabel
+    /// previously recorded readiness as a fresh observation. No system I/O.
+    fn set_diagnostic_generation(&mut self, _stamp: Option<d::SnapshotStamp>) {}
+    /// No fetch, reconnect, restore or WFP changes. Missing sources are unknown.
+    fn passive_observation(&mut self) -> d::BackendObservation {
+        d::BackendObservation::default()
+    }
     /// Starts a guarded session for `caller` (the pipe client; files named
     /// in `params` are opened only if the caller may use them). On error the
     /// block (if any) stays.
@@ -313,6 +321,10 @@ pub struct ServiceCore<G, S> {
     block_reason: Option<BlockReason>,
     /// The audit log directory, when logging is enabled.
     log_dir: Option<String>,
+    instance: Option<d::InstanceId>,
+    generation: u64,
+    generation_exhausted: bool,
+    diagnostic_failure: Option<d::DiagnosticFailure>,
 }
 
 impl<G, S> std::fmt::Debug for ServiceCore<G, S> {
@@ -335,7 +347,7 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::OpenLogDir => Some(AuditOp::OpenLogDir),
         Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
         Request::ListFronts => Some(AuditOp::ListFronts),
-        Request::Hello { .. } | Request::Status => None,
+        Request::Hello { .. } | Request::Status | Request::Diagnose => None,
     }
 }
 
@@ -376,7 +388,10 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
 impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
     /// A core with no session and no audit sink.
     pub fn new(guard: G, session: S) -> Self {
-        Self {
+        Self::new_with_instance(guard, session, None)
+    }
+    pub fn new_with_instance(guard: G, session: S, instance: Option<d::InstanceId>) -> Self {
+        let mut core = Self {
             guard,
             session,
             state: SessionState::Idle,
@@ -387,6 +402,119 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             revision: 0,
             block_reason: None,
             log_dir: None,
+            instance,
+            generation: 0,
+            generation_exhausted: false,
+            diagnostic_failure: None,
+        };
+        core.session
+            .set_diagnostic_generation(core.diagnostic_stamp());
+        core
+    }
+
+    fn diagnostic_stamp(&self) -> Option<d::SnapshotStamp> {
+        self.instance.clone().map(|instance| d::SnapshotStamp {
+            instance,
+            generation: self.generation,
+        })
+    }
+    fn note_diagnostic_failure(&mut self, stage: d::FailureStage, kind: d::FailureKind) {
+        if !self.generation_exhausted {
+            self.diagnostic_failure = Some(d::DiagnosticFailure { stage, kind });
+        }
+    }
+    fn advance_diagnostics(&mut self) -> bool {
+        if let Some(next) = self
+            .generation
+            .checked_add(1)
+            .filter(|_| !self.generation_exhausted)
+        {
+            self.generation = next;
+        } else {
+            self.generation_exhausted = true;
+            self.instance = None;
+            self.diagnostic_failure = Some(d::DiagnosticFailure {
+                stage: d::FailureStage::Generation,
+                kind: d::FailureKind::Exhausted,
+            });
+        }
+        self.session
+            .set_diagnostic_generation(self.diagnostic_stamp());
+        !self.generation_exhausted
+    }
+    fn diagnose(&mut self) -> d::DiagnosticReport {
+        let before = self.diagnostic_stamp();
+        let observation = self.session.passive_observation();
+        if observation.invalidated && before.is_some() && observation.stamp == before {
+            self.advance_diagnostics();
+            if !self.generation_exhausted {
+                self.diagnostic_failure = Some(d::DiagnosticFailure {
+                    stage: d::FailureStage::DataPlane,
+                    kind: if observation.process == d::ProcessObservation::Exited {
+                        d::FailureKind::Exited
+                    } else {
+                        d::FailureKind::Unknown
+                    },
+                });
+            }
+            self.block_reason = Some(BlockReason::ConnectFailed);
+            self.bump();
+        }
+        let guard = match self.guard.status() {
+            Ok(g) if g.is_clean() => d::GuardObservation::Clean,
+            Ok(g) if g.block_filters > 0 => d::GuardObservation::Blocking,
+            Ok(_) => d::GuardObservation::ObjectsPresent,
+            Err(_) => d::GuardObservation::Unreadable,
+        };
+        let after = self.diagnostic_stamp();
+        let freshness = if after.is_none() {
+            d::Freshness::IdentityUnavailable
+        } else if before != after {
+            d::Freshness::Stale
+        } else if observation.stamp.is_none() {
+            d::Freshness::ObservationUnavailable
+        } else if observation.stamp != after {
+            d::Freshness::Stale
+        } else {
+            d::Freshness::Current
+        };
+        let current = freshness == d::Freshness::Current;
+        let pending = self.session.cleanup_pending();
+        d::DiagnosticReport {
+            service: if self.audit.degraded() {
+                ServiceCheck::AuditDegraded
+            } else {
+                ServiceCheck::Ok
+            },
+            stamp: after,
+            freshness,
+            guard,
+            session: if pending {
+                d::DiagnosticSession::CleanupPending
+            } else if self.connecting {
+                d::DiagnosticSession::Connecting
+            } else if self.state == SessionState::Connected {
+                d::DiagnosticSession::Active
+            } else {
+                d::DiagnosticSession::Idle
+            },
+            cleanup_pending: pending,
+            process: if current {
+                observation.process
+            } else {
+                d::ProcessObservation::Unknown
+            },
+            tun: if current {
+                observation.tun
+            } else {
+                d::TunEvidence::Unknown
+            },
+            dns: if current {
+                observation.dns
+            } else {
+                d::DnsEvidence::Unknown
+            },
+            last_failure: self.diagnostic_failure,
         }
     }
 
@@ -419,6 +547,13 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         params: ConnectParams,
         caller: Option<&CallerIdentity>,
     ) -> Result<(), ProtocolError> {
+        if !self.advance_diagnostics() {
+            return Err(ProtocolError::new(
+                ErrorCode::Failed,
+                "session generation exhausted; cleanup and restart required",
+            ));
+        }
+        self.diagnostic_failure = None;
         self.last_params = Some(params.clone());
         self.connecting = true;
         let r = self.session.connect(&params, caller);
@@ -432,6 +567,16 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 Ok(())
             }
             Err(e) => {
+                self.advance_diagnostics();
+                if !self.generation_exhausted {
+                    self.diagnostic_failure = Some(d::DiagnosticFailure {
+                        stage: d::FailureStage::Connect,
+                        kind: match &e {
+                            SessionError::Unsupported(_) => d::FailureKind::Unsupported,
+                            _ => d::FailureKind::Failed,
+                        },
+                    });
+                }
                 self.block_reason = Some(BlockReason::ConnectFailed);
                 Err(match e {
                     SessionError::Unsupported(m) => ProtocolError::new(ErrorCode::Unsupported, m),
@@ -560,6 +705,14 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     },
                 })
             }
+            Request::Diagnose => {
+                if let Err(e) = authorize(Op::Diagnose, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                ok(Response::Diagnosed {
+                    report: self.diagnose(),
+                })
+            }
             Request::Connect { params } => {
                 if self.session.cleanup_pending() {
                     return err(
@@ -630,6 +783,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     // Explicit Retry is fully authorized before touching
                     // retained resources. Backend cleanup never unlocks,
                     // including a previous unlock_on_exit session.
+                    self.advance_diagnostics();
                     match self.session.disconnect() {
                         Ok(()) => {
                             self.state = SessionState::Idle;
@@ -637,6 +791,10 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                             self.bump();
                         }
                         Err(SessionError::Failed(m) | SessionError::Unsupported(m)) => {
+                            self.note_diagnostic_failure(
+                                d::FailureStage::Restore,
+                                d::FailureKind::Failed,
+                            );
                             self.block_reason = Some(BlockReason::ConnectFailed);
                             self.bump();
                             return err(ErrorCode::Failed, m);
@@ -764,6 +922,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     return err(e.code, e.message);
                 }
                 let cleanup_was_pending = self.session.cleanup_pending();
+                self.advance_diagnostics();
                 match self.session.disconnect() {
                     Ok(()) => {
                         self.state = SessionState::Idle;
@@ -785,6 +944,13 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         }
                     }
                     Err(error) => {
+                        self.note_diagnostic_failure(
+                            d::FailureStage::Restore,
+                            match &error {
+                                SessionError::Unsupported(_) => d::FailureKind::Unsupported,
+                                _ => d::FailureKind::Failed,
+                            },
+                        );
                         if !cleanup_was_pending && self.session.cleanup_pending() {
                             self.block_reason = Some(BlockReason::ConnectFailed);
                             self.bump();
@@ -852,10 +1018,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             block_kept: true,
         };
         if self.state == SessionState::Connected || self.session.cleanup_pending() {
+            self.advance_diagnostics();
             report.session_stopped = true;
             if let Err(SessionError::Failed(m) | SessionError::Unsupported(m)) =
                 self.session.disconnect()
             {
+                self.note_diagnostic_failure(d::FailureStage::Restore, d::FailureKind::Failed);
                 report.disconnect_error = Some(m);
             }
             self.state = SessionState::Idle;
@@ -913,6 +1081,8 @@ pub(crate) mod fakes {
 
     #[derive(Debug, Default)]
     pub struct FakeSession {
+        pub diagnostic_stamp: Option<d::SnapshotStamp>,
+        pub observation: Option<d::BackendObservation>,
         pub connects: Vec<ConnectParams>,
         pub disconnects: usize,
         pub fail_connect: bool,
@@ -938,6 +1108,25 @@ pub(crate) mod fakes {
     }
 
     impl SessionBackend for FakeSession {
+        fn set_diagnostic_generation(&mut self, stamp: Option<d::SnapshotStamp>) {
+            if self.diagnostic_stamp != stamp {
+                self.observation = None;
+            }
+            self.diagnostic_stamp = stamp;
+        }
+        fn passive_observation(&mut self) -> d::BackendObservation {
+            let observation = self.observation.clone().unwrap_or_default();
+            if observation.invalidated
+                && self.diagnostic_stamp.is_some()
+                && observation.stamp == self.diagnostic_stamp
+            {
+                self.cleanup_pending = true;
+                if let Some(stored) = &mut self.observation {
+                    stored.invalidated = false;
+                }
+            }
+            observation
+        }
         fn connect(
             &mut self,
             params: &ConnectParams,
@@ -1061,6 +1250,7 @@ mod tests {
     use crate::audit::{contains_ip_like, MemorySink};
     use crate::authz::fakes::{elevated_admin, filtered_admin, standard_user};
     use crate::protocol::{GuardSummary, UNLOCK_CONFIRM};
+    include!("core_diagnostics_tests.rs");
 
     type Core = ServiceCore<FakeGuard, FakeSession>;
 

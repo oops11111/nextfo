@@ -112,6 +112,8 @@ pub enum Request {
     },
     /// Guard and session state.
     Status,
+    /// Optional additive v2 passive diagnostics; no network or system changes.
+    Diagnose,
     /// Start a guarded session.
     Connect {
         /// Session parameters.
@@ -495,6 +497,10 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    /// Dedicated payload; legacy status/check shapes are unchanged.
+    Diagnosed {
+        report: crate::diagnostics::DiagnosticReport,
+    },
     /// Reply to `hello`.
     Hello {
         /// Server protocol version.
@@ -747,6 +753,12 @@ pub fn decode_request(line: &[u8]) -> Decoded {
         Ok(req) => Decoded::Request(req),
         // A serde message may quote a value; for the request that carries a
         // secret URL, never echo it.
+        Err(_) if request_type == Some("diagnose") => reject(
+            id,
+            ErrorCode::BadRequest,
+            "bad request: diagnose takes no fields",
+            false,
+        ),
         Err(_) if request_type == Some("update_subscription") => reject(
             id,
             ErrorCode::BadRequest,

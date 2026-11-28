@@ -6,6 +6,7 @@
 //! (real-install tests are `#[ignore]`).
 
 pub mod fs_trust;
+mod instance;
 pub mod logdir;
 pub mod pipe;
 pub mod pipe_client;

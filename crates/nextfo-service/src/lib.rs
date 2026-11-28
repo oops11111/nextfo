@@ -34,6 +34,9 @@ pub mod authz;
 pub mod client;
 pub mod config_store;
 pub mod core;
+pub mod diagnostics;
+#[cfg(test)]
+mod diagnostics_compat_tests;
 pub mod fs_trust;
 pub mod http;
 pub mod logdir_policy;

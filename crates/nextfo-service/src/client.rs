@@ -65,6 +65,7 @@ pub fn mutates(request: &Request) -> bool {
         request,
         Request::Hello { .. }
             | Request::Status
+            | Request::Diagnose
             | Request::Check { .. }
             | Request::OpenLogDir
             | Request::ListFronts
@@ -90,6 +91,7 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
         (request, response),
         (Request::Hello { .. }, Response::Hello { .. })
             | (Request::Status, Response::Status { .. })
+            | (Request::Diagnose, Response::Diagnosed { .. })
             | (
                 Request::Connect { .. } | Request::Retry,
                 Response::Connected
