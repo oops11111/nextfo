@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A1、A2a、A2b1、A2b2、A2b3、A2b4a 已合并，A2b4b1 正在交付；A 阶段尚未完成。日期：2026-11-28。初始基线：main `c4984e1`，A1 基线：`4acf0be`，A2a 基线：`074e9ab`，A2b1 基线：`0a8b652`，A2b2 基线：`3d6e69e`，A2b3 基线：`556094a`，A2b4a 基线：`0a4257c`，A2b4b1 基线：`09b01dc`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A1、A2a、A2b1、A2b2、A2b3、A2b4a、A2b4b1 已合并，管道异步存储修复正在交付；A 阶段尚未完成。日期：2026-11-28。初始基线：main `c4984e1`，A1 基线：`4acf0be`，A2a 基线：`074e9ab`，A2b1 基线：`0a8b652`，A2b2 基线：`3d6e69e`，A2b3 基线：`556094a`，A2b4a 基线：`0a4257c`，A2b4b1 基线：`09b01dc`，管道存储修复基线：`aae2369`。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -66,7 +66,7 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | 阶段 | 状态 | 下一步 |
 | --- | --- | --- |
 | P：计划入库 | accepted | [#28](https://github.com/oops11111/nextfo/pull/28) 已合并为 `4acf0be`；[CI 46144036057](https://github.com/oops11111/nextfo/actions/runs/46144036057) 双绿 |
-| A：管道定位与最小修复 | active | A1 [#29](https://github.com/oops11111/nextfo/pull/29)、A2a [#30](https://github.com/oops11111/nextfo/pull/30)、A2b1 [#31](https://github.com/oops11111/nextfo/pull/31) 已合并；#31 main 为 `3d6e69e`，[CI 46148732611](https://github.com/oops11111/nextfo/actions/runs/46148732611) 双绿；A2b2 [#32](https://github.com/oops11111/nextfo/pull/32) 已合并 main `556094a`，[CI 46149911840](https://github.com/oops11111/nextfo/actions/runs/46149911840) 双绿；A2b3 [#33](https://github.com/oops11111/nextfo/pull/33) 已合并 main `0a4257c`，[CI 46151502514](https://github.com/oops11111/nextfo/actions/runs/46151502514) 双绿；A2b4a [#34](https://github.com/oops11111/nextfo/pull/34) 已合并 main `09b01dc`，[CI 46152966725](https://github.com/oops11111/nextfo/actions/runs/46152966725) 双绿；A2b4b1 正在交付可取消解析 / probe scope，readiness / sidecar wait / HTTP 取消仍待修复 |
+| A：管道定位与最小修复 | active | A1 [#29](https://github.com/oops11111/nextfo/pull/29)、A2a [#30](https://github.com/oops11111/nextfo/pull/30)、A2b1 [#31](https://github.com/oops11111/nextfo/pull/31) 已合并；#31 main 为 `3d6e69e`，[CI 46148732611](https://github.com/oops11111/nextfo/actions/runs/46148732611) 双绿；A2b2 [#32](https://github.com/oops11111/nextfo/pull/32) 已合并 main `556094a`，[CI 46149911840](https://github.com/oops11111/nextfo/actions/runs/46149911840) 双绿；A2b3 [#33](https://github.com/oops11111/nextfo/pull/33) 已合并 main `0a4257c`，[CI 46151502514](https://github.com/oops11111/nextfo/actions/runs/46151502514) 双绿；A2b4a [#34](https://github.com/oops11111/nextfo/pull/34) 已合并 main `09b01dc`，[CI 46152966725](https://github.com/oops11111/nextfo/actions/runs/46152966725) 双绿；A2b4b1 [#35](https://github.com/oops11111/nextfo/pull/35) 已合并 main `aae2369`，[CI 46154287362](https://github.com/oops11111/nextfo/actions/runs/46154287362) 双绿；管道存储修复正在交付，readiness / sidecar wait / HTTP 取消仍待修复 |
 | B：安全诊断 | pending | A 验收后实施 |
 | C：故障模拟 | pending | A、B 验收后实施 |
 | D：M6 实机补验 | pending | A–C 验收后，取得操作员当场同意并验证恢复任务 |
@@ -81,7 +81,7 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 
 本阶段继续拆小：A1 只改客户端传输、错误分类及 CLI / UI 消费，已合并；A2a 处理服务端管道停止取消、真实 join 和隔离并发基线；A2b 处理已确认的长业务 / helper 等待边界，必要的执行模型调整单独论证，不默认重构串行核心。A2a 不宣称长业务已取消或整个停止有硬期限。隔离验收不替代 D；A 未全部验收前不开始 B。证据见 [A1 客户端记录](../reports/rust-hardening-a1.md) 和 [A2a 管道停止记录](../reports/rust-hardening-a2a.md)。
 
-A2b1 已修 DNS 写入结果未知时的恢复标记、成功步骤清除 / 失败步骤保留及精确路由所有权，见 [A2b1 恢复记录](../reports/rust-hardening-a2b1.md)。A2b2 留存已建立会话在失败清理后的 Running / steps / pins，通过原有显式 Retry 授权后先真实清理、成功才重新连接；状态展示仍为无可用会话及既有阻断原因，不增加 v2 字段，见 [A2b2 记录](../reports/rust-hardening-a2b2.md)。A2b3 将 start 失败的局部 owner 在副作用前登记并通过有类型错误留存，见 [A2b3 记录](../reports/rust-hardening-a2b3.md)。留存范围限本服务实例，不引入持久恢复 journal；有界 helper、子进程树回收、可取消解析和 HTTP 总预算继续按依赖拆 PR，保留串行核心。helper 超时不能先于安全补偿上线。A2b4a 接入 helper 单次 / aggregate 预算及 Stop 取消、独立恢复预算，见 [A2b4a 记录](../reports/rust-hardening-a2b4a.md)；异常 OS 无法确认子树退出时保留原栈并等待，不谎报已停止。A2b4b1 实现可取消 WinSock 解析、两种 CLI 启动 scope 及共同 probe scope，见 [A2b4b1 记录](../reports/rust-hardening-a2b4b1.md)。A2b4b2 继续 readiness / sidecar wait，A2b4c 处理 WinHTTP 取消和整体预算。另排窄 PR 复核既有 pipe OVERLAPPED 的 raw-borrow / 外部写入别名边界；不将 DNS fake 测试当成这些模块的安全证明。
+A2b1 已修 DNS 写入结果未知时的恢复标记、成功步骤清除 / 失败步骤保留及精确路由所有权，见 [A2b1 恢复记录](../reports/rust-hardening-a2b1.md)。A2b2 留存已建立会话在失败清理后的 Running / steps / pins，通过原有显式 Retry 授权后先真实清理、成功才重新连接；状态展示仍为无可用会话及既有阻断原因，不增加 v2 字段，见 [A2b2 记录](../reports/rust-hardening-a2b2.md)。A2b3 将 start 失败的局部 owner 在副作用前登记并通过有类型错误留存，见 [A2b3 记录](../reports/rust-hardening-a2b3.md)。留存范围限本服务实例，不引入持久恢复 journal；有界 helper、子进程树回收、可取消解析和 HTTP 总预算继续按依赖拆 PR，保留串行核心。helper 超时不能先于安全补偿上线。A2b4a 接入 helper 单次 / aggregate 预算及 Stop 取消、独立恢复预算，见 [A2b4a 记录](../reports/rust-hardening-a2b4a.md)；异常 OS 无法确认子树退出时保留原栈并等待，不谎报已停止。A2b4b1 实现可取消 WinSock 解析、两种 CLI 启动 scope 及共同 probe scope，见 [A2b4b1 记录](../reports/rust-hardening-a2b4b1.md)。A2b4b2 继续 readiness / sidecar wait，A2b4c 处理 WinHTTP 取消和整体预算。管道 OVERLAPPED raw-owned 存储及异步字节数契约单独修复，见 [管道存储记录](../reports/rust-hardening-pipe-overlapped.md)；不将 DNS fake 测试当成这些模块的安全证明。
 
 先在 fake transport 中复现连接、hello、请求写入、回复读取、EOF 和超时；原生管道验证使用独立测试入口，默认测试不接触已安装服务。实机只读检查覆盖 UI 轮询与 CLI 同时发起状态请求的情形。
 

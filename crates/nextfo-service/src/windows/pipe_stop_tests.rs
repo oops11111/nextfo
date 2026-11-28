@@ -190,11 +190,14 @@ fn isolated_server_stop_between_check_and_io_issue_is_not_lost() {
             server.accept().unwrap();
             accepted.send(()).unwrap();
             let mut bytes = vec![b'x'; if write { 256 * 1024 } else { 16 }];
-            server
-                .io()
-                .transfer_after_check(bytes.as_mut_ptr(), bytes.len(), write, || {
-                    server.stop.request()
-                })
+            server.io().transfer_after_check(
+                if write {
+                    Buffer::Write(&bytes)
+                } else {
+                    Buffer::Read(&mut bytes)
+                },
+                || server.stop.request(),
+            )
         });
         let _client = open(&name);
         ready.recv_timeout(Duration::from_secs(1)).unwrap();

@@ -6,8 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, LocalFree, ERROR_BROKEN_PIPE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -18,16 +17,16 @@ use windows_sys::Win32::Security::{
     SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
-use super::pipe_stop::Operation;
+use super::pipe_operation::{Buffer, Operation};
 pub use super::pipe_stop::StopSignal;
 use crate::authz::CallerIdentity;
 use crate::pipe_security::{MAX_INSTANCES, PIPE_SDDL};
@@ -136,27 +135,10 @@ impl PipeServer {
     }
 
     fn accept_after_check(&self, before_issue: impl FnOnce()) -> io::Result<()> {
-        self.stop.check()?;
-        let mut operation = Operation::new()?;
-        before_issue();
-        // SAFETY: valid pipe handle and stable OVERLAPPED. Every pending
-        // operation is completed/drained before `operation` is dropped.
-        let ok = unsafe { ConnectNamedPipe(self.handle, &mut operation.overlapped) };
-        if ok == 0 {
-            // SAFETY: trivially safe.
-            let err = unsafe { GetLastError() };
-            if err != ERROR_PIPE_CONNECTED {
-                operation.complete(
-                    self.handle,
-                    &self.stop,
-                    None,
-                    io::Error::from_raw_os_error(err as i32),
-                )?;
-            }
-        }
-        self.stop.check()
+        // SAFETY: self owns the pipe and outlives the synchronous facade/drain.
+        let handle = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.handle) };
+        Operation::connect(handle, &self.stop, before_issue)
     }
-
     /// Reads the connected client's identity: `ImpersonateNamedPipeClient`,
     /// `OpenThreadToken` (TOKEN_QUERY, as self), then `RevertToSelf` before
     /// anything else (also on every error path, via a guard). The token is
@@ -238,71 +220,37 @@ pub struct PipeIo<'a> {
 }
 
 impl PipeIo<'_> {
-    fn transfer(&self, data: *mut u8, length: usize, write: bool) -> io::Result<usize> {
-        self.transfer_after_check(data, length, write, || {})
-    }
-
     fn transfer_after_check(
         &self,
-        data: *mut u8,
-        length: usize,
-        write: bool,
+        buffer: Buffer<'_>,
         before_issue: impl FnOnce(),
     ) -> io::Result<usize> {
-        self.server.stop.check()?;
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let mut operation = Operation::new()?;
-        let mut count = 0;
-        let length = length.min(u32::MAX as usize) as u32;
-        before_issue();
-        // SAFETY: buffer, event and OVERLAPPED remain alive through the
-        // call and completion/cancellation drain. WriteFile is const input.
-        let ok = unsafe {
-            if write {
-                WriteFile(
-                    self.server.handle,
-                    data,
-                    length,
-                    &mut count,
-                    &mut operation.overlapped,
-                )
+        // SAFETY: server borrow keeps its unique handle alive through drain.
+        let handle =
+            unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.server.handle) };
+        let read = matches!(buffer, Buffer::Read(_));
+        Operation::transfer(
+            handle,
+            buffer,
+            Some(&self.server.stop),
+            self.deadline,
+            before_issue,
+        )
+        .or_else(|error| {
+            if read && error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                Ok(0)
             } else {
-                ReadFile(
-                    self.server.handle,
-                    data,
-                    length,
-                    &mut count,
-                    &mut operation.overlapped,
-                )
+                Err(error)
             }
-        };
-        if ok == 0 {
-            match operation.complete(
-                self.server.handle,
-                &self.server.stop,
-                self.deadline,
-                io::Error::last_os_error(),
-            ) {
-                Ok(n) => count = n,
-                Err(e) if !write && e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => {
-                    return Ok(0)
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        self.server.stop.check()?;
-        Ok(count as usize)
+        })
     }
 }
-
 impl Read for PipeIo<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.transfer(bytes.as_mut_ptr(), bytes.len(), false)
+        self.transfer_after_check(Buffer::Read(bytes), || {})
     }
 }
 
@@ -311,7 +259,7 @@ impl Write for PipeIo<'_> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.transfer(bytes.as_ptr().cast_mut(), bytes.len(), true)
+        self.transfer_after_check(Buffer::Write(bytes), || {})
     }
     fn flush(&mut self) -> io::Result<()> {
         self.server.stop.check()
