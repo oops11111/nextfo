@@ -6,7 +6,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use nextfo_service::client::ClientError;
-use nextfo_service::protocol::{ConnectParams, Request, Response, StatusReport, UNLOCK_CONFIRM};
+use nextfo_service::protocol::{
+    ConnectParams, LandingSummary, Request, Response, SecretUrl, StatusReport, UNLOCK_CONFIRM,
+};
 
 use crate::model::{Command, Failure, Outcome};
 
@@ -102,6 +104,47 @@ fn reply_matches(cmd: Command, resp: &Response) -> bool {
     )
 }
 
+/// A first-run call that carries data (a path or a URL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstRunCall {
+    /// `import_landing` with an absolute path.
+    Import(String),
+    /// `update_subscription` with a new URL (secret; masked in `Debug`).
+    Subscribe(SecretUrl),
+}
+
+/// Reply to a [`FirstRunCall`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstRunReply {
+    /// `import_landing` result.
+    Imported(Result<LandingSummary, Failure>),
+    /// `update_subscription` result: usable fronts and skipped entries.
+    Subscribed(Result<(usize, usize), Failure>),
+}
+
+/// Runs one first-run call.
+pub fn run_first_run_call(backend: &mut dyn Backend, call: FirstRunCall) -> FirstRunReply {
+    match call {
+        FirstRunCall::Import(path) => {
+            FirstRunReply::Imported(match backend.call(Request::ImportLanding { path }) {
+                Ok(Response::Imported { landing }) => Ok(landing),
+                Ok(_) => Err(Failure::Protocol),
+                Err(f) => Err(f),
+            })
+        }
+        FirstRunCall::Subscribe(url) => FirstRunReply::Subscribed(
+            match backend.call(Request::UpdateSubscription { url: Some(url) }) {
+                Ok(Response::SubscriptionUpdated {
+                    usable_fronts,
+                    skipped,
+                }) => Ok((usable_fronts, skipped)),
+                Ok(_) => Err(Failure::Protocol),
+                Err(f) => Err(f),
+            },
+        ),
+    }
+}
+
 /// Polls `status` once. `None` when the service is not reachable or the
 /// reply is not a status.
 pub fn poll_status(backend: &mut dyn Backend) -> Option<StatusReport> {
@@ -118,13 +161,17 @@ pub enum Update {
     Status(Option<StatusReport>),
     /// A command outcome.
     Outcome(Outcome),
+    /// A first-run call result.
+    FirstRun(FirstRunReply),
 }
 
 /// Messages from the UI to the worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
     /// Run a command, then poll.
     Run(Command),
+    /// Run a first-run call, then poll.
+    FirstRun(FirstRunCall),
     /// Poll now.
     Refresh,
     /// Stop the worker.
@@ -151,6 +198,13 @@ pub fn run_worker(
             Ok(Job::Run(cmd)) => {
                 let outcome = run_command(backend, cmd);
                 if updates.send(Update::Outcome(outcome)).is_err() {
+                    return;
+                }
+                wake();
+            }
+            Ok(Job::FirstRun(call)) => {
+                let reply = run_first_run_call(backend, call);
+                if updates.send(Update::FirstRun(reply)).is_err() {
                     return;
                 }
                 wake();
@@ -355,6 +409,95 @@ mod tests {
                 Request::Status
             ]
         );
+    }
+
+    #[test]
+    fn first_run_calls_carry_the_path_and_url() {
+        let mut fake = FakeBackend::default();
+        fake.replies.push_back(Ok(Response::Imported {
+            landing: LandingSummary {
+                protocol: "ss-aead".into(),
+                connect_ready: true,
+            },
+        }));
+        fake.replies.push_back(Ok(Response::SubscriptionUpdated {
+            usable_fronts: 3,
+            skipped: 1,
+        }));
+        fake.replies
+            .push_back(Err(Failure::Rejected(ErrorCode::Failed)));
+        fake.replies.push_back(Ok(Response::Connected));
+
+        let path = r"C:\Users\me\exit.yaml".to_string();
+        assert_eq!(
+            run_first_run_call(&mut fake, FirstRunCall::Import(path.clone())),
+            FirstRunReply::Imported(Ok(LandingSummary {
+                protocol: "ss-aead".into(),
+                connect_ready: true
+            }))
+        );
+        let url = SecretUrl("https://example.com/sub?token=x".into());
+        assert_eq!(
+            run_first_run_call(&mut fake, FirstRunCall::Subscribe(url.clone())),
+            FirstRunReply::Subscribed(Ok((3, 1)))
+        );
+        assert_eq!(
+            run_first_run_call(&mut fake, FirstRunCall::Import(path.clone())),
+            FirstRunReply::Imported(Err(Failure::Rejected(ErrorCode::Failed)))
+        );
+        assert_eq!(
+            run_first_run_call(&mut fake, FirstRunCall::Subscribe(url.clone())),
+            FirstRunReply::Subscribed(Err(Failure::Protocol)),
+            "a reply of the wrong kind"
+        );
+        assert_eq!(
+            fake.seen,
+            vec![
+                Request::ImportLanding { path: path.clone() },
+                Request::UpdateSubscription {
+                    url: Some(url.clone())
+                },
+                Request::ImportLanding { path },
+                Request::UpdateSubscription { url: Some(url) },
+            ]
+        );
+        // The URL never shows up in Debug output (logs, panics).
+        let job = format!(
+            "{:?}",
+            Job::FirstRun(FirstRunCall::Subscribe(SecretUrl(
+                "https://example.com/sub?token=secret".into()
+            )))
+        );
+        assert!(
+            !job.contains("secret") && !job.contains("example.com"),
+            "{job}"
+        );
+    }
+
+    #[test]
+    fn worker_runs_first_run_calls() {
+        let mut fake = FakeBackend {
+            status: Some(status(UiState::Unprotected, 1)),
+            ..Default::default()
+        };
+        fake.replies.push_back(Ok(Response::Imported {
+            landing: LandingSummary {
+                protocol: "vless-reality".into(),
+                connect_ready: true,
+            },
+        }));
+        let (job_tx, job_rx) = mpsc::channel();
+        let (up_tx, up_rx) = mpsc::channel();
+        job_tx
+            .send(Job::FirstRun(FirstRunCall::Import("C:\\x.yaml".into())))
+            .unwrap();
+        job_tx.send(Job::Stop).unwrap();
+        run_worker(&mut fake, &job_rx, &up_tx, &|| {}, Duration::from_millis(1));
+        let got: Vec<Update> = up_rx.try_iter().collect();
+        assert!(got.iter().any(|u| matches!(
+            u,
+            Update::FirstRun(FirstRunReply::Imported(Ok(l))) if l.connect_ready
+        )));
     }
 
     #[test]

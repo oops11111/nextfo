@@ -1,4 +1,4 @@
-//! 跨步 / Nextfo desktop UI (M6 PR-a skeleton): an eframe / egui window of
+//! 跨步 / Nextfo desktop UI (M6): an eframe / egui window of
 //! about 380×520 logical pixels plus a tray icon, Chinese by default with
 //! an EN toggle.
 //!
@@ -10,6 +10,10 @@
 //!   polling worker (fake backend in tests);
 //! - [`icons`]: the five state marks drawn in code (16×16 tray icons);
 //! - [`fonts`]: system CJK font lookup (no font files in the repository);
+//! - [`first_run`]: the five first-run steps in their fixed order;
+//! - [`elevate`]: step 1's elevated `nextfo-cli.exe service install`
+//!   behind the [`elevate::Elevator`] trait (`ShellExecuteExW` `runas` on
+//!   Windows; tests never elevate);
 //! - `app` (Windows only): the egui window and the tray.
 //!
 //! Closing the window hides it to the tray; the tray 「退出」 closes only the
@@ -22,6 +26,8 @@
 
 pub mod backend;
 pub mod copy;
+pub mod elevate;
+pub mod first_run;
 pub mod fonts;
 pub mod icons;
 pub mod model;
