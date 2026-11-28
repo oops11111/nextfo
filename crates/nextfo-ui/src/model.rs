@@ -352,6 +352,8 @@ pub enum Failure {
     Unknown,
     /// Finite recheck ended without settling the mutation's result.
     Unconfirmed,
+    /// Passive evidence cannot authorize/confirm the active check.
+    StateUnconfirmed,
     /// Refused with a code.
     Rejected(ErrorCode),
     /// Unreadable reply.
@@ -367,6 +369,7 @@ impl Failure {
             Failure::Timeout => Key::ErrTimeout,
             Failure::Unknown => Key::ErrUnknown,
             Failure::Unconfirmed => Key::ErrUnconfirmed,
+            Failure::StateUnconfirmed => Key::ErrStateUnconfirmed,
             Failure::Rejected(ErrorCode::ForbiddenNotElevatedAdmin) => Key::ErrNeedsAdmin,
             Failure::Rejected(ErrorCode::NothingToRetry) => Key::ErrNothingToRetry,
             Failure::Rejected(_) | Failure::Protocol => Key::ErrRejected,
@@ -408,7 +411,11 @@ pub enum Outcome {
     /// Done.
     Done(Command),
     /// Check finished: the result enum and the geo-database country code.
-    Checked(EgressCheck, Option<CountryCode>),
+    Checked(
+        EgressCheck,
+        Option<CountryCode>,
+        nextfo_service::diagnostics::SnapshotStamp,
+    ),
     /// Log directory path (the client opens it).
     LogDir(String),
     /// Did not happen.
@@ -646,6 +653,11 @@ fn file_name_of(path: &Path) -> Option<String> {
 /// The whole UI state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewModel {
+    ticket: u64,
+    ticket_exhausted: bool,
+    diagnostic: Option<nextfo_service::diagnostic_client::DiagnosticRead>,
+    evidence_stamp: Option<nextfo_service::diagnostics::SnapshotStamp>,
+    check_stamp: Option<nextfo_service::diagnostics::SnapshotStamp>,
     /// Language.
     pub lang: Lang,
     /// UI-local metadata (persisted by the app).
@@ -673,10 +685,59 @@ impl Default for ViewModel {
 }
 
 impl ViewModel {
+    pub fn ticket(&self) -> u64 {
+        self.ticket
+    }
+    pub fn accepts_ticket(&self, ticket: u64) -> bool {
+        !self.ticket_exhausted && self.ticket == ticket
+    }
+    fn clear_evidence(&mut self) {
+        self.diagnostic = None;
+        self.evidence_stamp = None;
+        self.check_stamp = None;
+        self.check = None;
+        self.country = None;
+    }
+    pub fn diagnostic(&self) -> Option<&nextfo_service::diagnostic_client::DiagnosticRead> {
+        self.diagnostic.as_ref()
+    }
+    pub fn apply_diagnostic(
+        &mut self,
+        ticket: u64,
+        read: nextfo_service::diagnostic_client::DiagnosticRead,
+    ) {
+        if !self.accepts_ticket(ticket) {
+            return;
+        }
+        let stamp = crate::backend::eligible_stamp(&read);
+        if stamp.is_none()
+            || self
+                .check_stamp
+                .as_ref()
+                .is_some_and(|s| Some(s) != stamp.as_ref())
+        {
+            self.check = None;
+            self.country = None;
+            self.check_stamp = None;
+        }
+        self.evidence_stamp = stamp;
+        self.diagnostic = Some(read);
+    }
+    pub fn apply_ticketed_outcome(&mut self, ticket: u64, outcome: Outcome, now: u64) -> bool {
+        if !self.accepts_ticket(ticket) {
+            return false;
+        }
+        self.apply_outcome(outcome, now)
+    }
     /// Starting state (Chinese, no reply yet).
     pub fn new() -> Self {
         Self {
             lang: Lang::Zh,
+            ticket: 0,
+            ticket_exhausted: false,
+            diagnostic: None,
+            evidence_stamp: None,
+            check_stamp: None,
             meta: Meta::default(),
             link: Link::Starting,
             revision: None,
@@ -721,6 +782,13 @@ impl ViewModel {
     pub fn apply_status(&mut self, poll: Option<StatusReport>) -> bool {
         match poll {
             Some(status) => {
+                let status = crate::backend::sanitize_status(status);
+                if status.ui != UiState::Protected {
+                    self.check = None;
+                    self.country = None;
+                    self.check_stamp = None;
+                    self.evidence_stamp = None;
+                }
                 self.may_need_unlock = !matches!(status.ui, UiState::Unprotected);
                 let changed =
                     self.revision != Some(status.revision) || !matches!(self.link, Link::Status(_));
@@ -739,6 +807,7 @@ impl ViewModel {
                 changed
             }
             None => {
+                self.clear_evidence();
                 let changed = !matches!(self.link, Link::Unreachable);
                 self.link = Link::Unreachable;
                 self.revision = None;
@@ -795,7 +864,14 @@ impl ViewModel {
                 return true;
             }
             Outcome::Done(_) | Outcome::LogDir(_) => self.last_failure = None,
-            Outcome::Checked(e, country) => {
+            Outcome::Checked(e, country, stamp) => {
+                if self.evidence_stamp.as_ref() != Some(&stamp) {
+                    self.clear_evidence();
+                    self.last_failure = Some(Failure::StateUnconfirmed);
+                    return false;
+                }
+                self.evidence_stamp = Some(stamp.clone());
+                self.check_stamp = Some(stamp);
                 self.last_failure = None;
                 self.check = Some(CheckLine::from_egress(e));
                 self.country = country;
@@ -805,6 +881,15 @@ impl ViewModel {
                 self.last_failure = Some(f);
             }
             Outcome::Failed(cmd, f) => {
+                if cmd == Command::Check {
+                    self.check = None;
+                    self.country = None;
+                    self.check_stamp = None;
+                    self.evidence_stamp = None;
+                    if f != Failure::StateUnconfirmed {
+                        self.diagnostic = None;
+                    }
+                }
                 if f == Failure::Unknown
                     && matches!(
                         cmd,
@@ -1066,13 +1151,30 @@ impl ViewModel {
     /// Records that a command was sent (buttons are disabled until its
     /// outcome arrives).
     pub fn start(&mut self, cmd: Command) {
+        let _ = self.start_ticketed(cmd);
+    }
+    pub fn start_ticketed(&mut self, cmd: Command) -> Option<u64> {
+        let Some(next) = self
+            .ticket
+            .checked_add(1)
+            .filter(|_| !self.ticket_exhausted)
+        else {
+            self.ticket_exhausted = true;
+            self.clear_evidence();
+            self.last_failure = Some(Failure::Unconfirmed);
+            return None;
+        };
+        self.ticket = next;
+        if self.panel_busy.take().is_some() {
+            self.pending_file = None;
+            self.panel_problem = Some(PanelProblem::Service(Failure::Unconfirmed));
+        }
         self.pending = Some(cmd);
         if matches!(
             cmd,
             Command::Connect | Command::Retry | Command::Disconnect | Command::Unlock
         ) {
-            self.check = None;
-            self.country = None;
+            self.clear_evidence();
         }
         if !matches!(cmd, Command::Check | Command::OpenLogDir)
             || !matches!(
@@ -1082,6 +1184,18 @@ impl ViewModel {
         {
             self.last_failure = None;
         }
+        Some(self.ticket)
+    }
+    pub fn start_with_first_run(
+        &mut self,
+        cmd: Command,
+        first_run: Option<&mut crate::first_run::FirstRun>,
+    ) -> Option<u64> {
+        let ticket = self.start_ticketed(cmd)?;
+        if let Some(first_run) = first_run {
+            first_run.abandon_data_work();
+        }
+        Some(ticket)
     }
 
     /// Command in flight.
@@ -1366,8 +1480,33 @@ impl ViewModel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    include!("model_diagnostic_tests.rs");
     use nextfo_service::protocol::SessionState;
 
+    pub(crate) fn stamp(seed: u8, generation: u64) -> nextfo_service::diagnostics::SnapshotStamp {
+        nextfo_service::diagnostics::SnapshotStamp {
+            instance: nextfo_service::diagnostics::InstanceId::from_bytes([seed; 16]),
+            generation,
+        }
+    }
+    pub(crate) fn diagnostic(
+        seed: u8,
+        generation: u64,
+    ) -> nextfo_service::diagnostic_client::DiagnosticRead {
+        use nextfo_service::diagnostics as d;
+        nextfo_service::diagnostic_client::DiagnosticRead::Detailed(d::DiagnosticReport {
+            service: nextfo_service::protocol::ServiceCheck::Ok,
+            stamp: Some(stamp(seed, generation)),
+            freshness: d::Freshness::Current,
+            guard: d::GuardObservation::Blocking,
+            session: d::DiagnosticSession::Active,
+            cleanup_pending: false,
+            process: d::ProcessObservation::Running,
+            tun: d::TunEvidence::RecordedReady,
+            dns: d::DnsEvidence::RecordedApplied,
+            last_failure: None,
+        })
+    }
     pub(crate) fn status(ui: UiState, revision: u64) -> StatusReport {
         StatusReport {
             session: match ui {
@@ -1385,6 +1524,7 @@ pub(crate) mod tests {
     fn vm_in(ui: UiState) -> ViewModel {
         let mut vm = ViewModel::new();
         vm.apply_status(Some(status(ui, 1)));
+        vm.apply_diagnostic(vm.ticket(), diagnostic(1, 1));
         vm
     }
 
@@ -1671,7 +1811,10 @@ pub(crate) mod tests {
     fn protected_footer_and_check_line_only_when_protected() {
         let mut vm = vm_in(UiState::Protected);
         assert_eq!(vm.footer(), Some(Key::FooterProtected));
-        vm.apply_outcome(Outcome::Checked(EgressCheck::MatchesLanding, None), 0);
+        vm.apply_outcome(
+            Outcome::Checked(EgressCheck::MatchesLanding, None, stamp(1, 1)),
+            0,
+        );
         assert_eq!(vm.check_line(), Some(CheckLine::Passed));
         vm.apply_status(Some(status(blocked(BlockReason::ConnectFailed), 2)));
         assert_eq!(vm.footer(), None);
@@ -1892,7 +2035,11 @@ pub(crate) mod tests {
     fn failed_poll_invalidates_egress_even_if_same_status_returns() {
         let mut vm = vm_in(UiState::Protected);
         vm.apply_outcome(
-            Outcome::Checked(EgressCheck::MatchesLanding, CountryCode::parse("NL")),
+            Outcome::Checked(
+                EgressCheck::MatchesLanding,
+                CountryCode::parse("NL"),
+                stamp(1, 1),
+            ),
             0,
         );
         assert_eq!(vm.exit_card().unwrap().result, Key::CheckPassed);
@@ -1913,7 +2060,11 @@ pub(crate) mod tests {
         for command in [Command::Connect, Command::Retry] {
             let mut vm = vm_in(UiState::Protected);
             vm.apply_outcome(
-                Outcome::Checked(EgressCheck::MatchesLanding, CountryCode::parse("NL")),
+                Outcome::Checked(
+                    EgressCheck::MatchesLanding,
+                    CountryCode::parse("NL"),
+                    stamp(1, 1),
+                ),
                 0,
             );
             vm.start(command);
@@ -1928,7 +2079,10 @@ pub(crate) mod tests {
         vm.apply_outcome(Outcome::Failed(Command::Disconnect, Failure::Unknown), 0);
         vm.recovery_finished();
         vm.start(Command::Check);
-        vm.apply_outcome(Outcome::Checked(EgressCheck::MatchesLanding, None), 0);
+        vm.apply_outcome(
+            Outcome::Checked(EgressCheck::MatchesLanding, None, stamp(1, 1)),
+            0,
+        );
         assert_eq!(vm.last_failure(), Some(Failure::Unconfirmed));
     }
 
@@ -1937,6 +2091,7 @@ pub(crate) mod tests {
         let mut vm = vm_in(UiState::Unprotected);
         assert_eq!(vm.exit_card().unwrap().result, Key::CardUnchecked);
         vm.apply_status(Some(status(UiState::Protected, 2)));
+        vm.apply_diagnostic(vm.ticket(), diagnostic(1, 1));
         assert_eq!(
             vm.exit_card(),
             Some(ExitCard {
@@ -1945,7 +2100,11 @@ pub(crate) mod tests {
             })
         );
         vm.apply_outcome(
-            Outcome::Checked(EgressCheck::MatchesLanding, CountryCode::parse("nl")),
+            Outcome::Checked(
+                EgressCheck::MatchesLanding,
+                CountryCode::parse("nl"),
+                stamp(1, 1),
+            ),
             0,
         );
         let card = vm.exit_card().unwrap();

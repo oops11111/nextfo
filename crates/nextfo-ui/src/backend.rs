@@ -11,6 +11,49 @@ use nextfo_service::protocol::{
 };
 
 use crate::model::{Command, Failure, FrontsView, Outcome};
+use nextfo_service::diagnostic_client::{Compatibility, DiagnosticRead, ReadFailure};
+use nextfo_service::diagnostics::{
+    DiagnosticReport, DiagnosticSession, Freshness, GuardObservation, ProcessObservation,
+    SnapshotStamp,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ticketed<T> {
+    pub ticket: u64,
+    pub value: T,
+}
+
+pub fn sanitize_status(mut status: StatusReport) -> StatusReport {
+    if status.guard_error.is_some() {
+        status.guard_error = Some("guard state unavailable".into());
+    }
+    status
+}
+
+pub fn eligible_stamp(read: &DiagnosticRead) -> Option<SnapshotStamp> {
+    match read {
+        DiagnosticRead::Detailed(DiagnosticReport {
+            freshness: Freshness::Current,
+            session: DiagnosticSession::Active,
+            guard: GuardObservation::Blocking,
+            process: ProcessObservation::Running,
+            cleanup_pending: false,
+            stamp,
+            ..
+        }) => stamp.clone(),
+        _ => None,
+    }
+}
+
+fn unavailable_diagnostic() -> DiagnosticRead {
+    DiagnosticRead::Fallback {
+        compatibility: Compatibility::Unconfirmed,
+        diagnostic_failure: ReadFailure::Rejected(nextfo_service::protocol::ErrorCode::Unsupported),
+        status: Err(ReadFailure::Rejected(
+            nextfo_service::protocol::ErrorCode::Unsupported,
+        )),
+    }
+}
 
 /// How often the worker polls `status` (protocol v2 chose polling; the
 /// `revision` counter tells the UI whether anything changed).
@@ -18,6 +61,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// One request / reply exchange with the service.
 pub trait Backend {
+    fn diagnose(&mut self) -> DiagnosticRead {
+        unavailable_diagnostic()
+    }
     /// Sends `request`, returns the reply.
     fn call(&mut self, request: Request) -> Result<Response, Failure>;
     /// Short read with a remaining recovery budget. Fakes complete inline.
@@ -33,6 +79,9 @@ pub trait Backend {
 pub struct PipeBackend;
 
 impl Backend for PipeBackend {
+    fn diagnose(&mut self) -> DiagnosticRead {
+        nextfo_service::diagnostic_client::diagnose(&client_name())
+    }
     fn call(&mut self, request: Request) -> Result<Response, Failure> {
         nextfo_service::client::call_pipe(request, &client_name()).map_err(failure_of)
     }
@@ -96,9 +145,42 @@ pub fn request_for(cmd: Command, front: Option<&str>) -> Request {
 
 /// Runs one command (`front`: see [`request_for`]).
 pub fn run_command(backend: &mut dyn Backend, cmd: Command, front: Option<&str>) -> Outcome {
+    run_command_observed(backend, cmd, front, &mut |_| true)
+}
+fn run_command_observed(
+    backend: &mut dyn Backend,
+    cmd: Command,
+    front: Option<&str>,
+    observed: &mut dyn FnMut(DiagnosticRead) -> bool,
+) -> Outcome {
+    let before = if cmd == Command::Check {
+        let read = backend.diagnose();
+        let stamp = eligible_stamp(&read);
+        if !observed(read) {
+            return Outcome::Failed(cmd, Failure::StateUnconfirmed);
+        }
+        let Some(stamp) = stamp else {
+            return Outcome::Failed(cmd, Failure::StateUnconfirmed);
+        };
+        Some(stamp)
+    } else {
+        None
+    };
     match backend.call(request_for(cmd, front)) {
         Ok(Response::Check { report }) if cmd == Command::Check => {
-            Outcome::Checked(report.egress, report.egress_country)
+            let after = backend.diagnose();
+            let stamp = eligible_stamp(&after);
+            if !observed(after) {
+                return Outcome::Failed(cmd, Failure::StateUnconfirmed);
+            }
+            if stamp != before {
+                return Outcome::Failed(cmd, Failure::StateUnconfirmed);
+            }
+            Outcome::Checked(
+                report.egress,
+                report.egress_country,
+                before.expect("check preflight"),
+            )
         }
         Ok(Response::LogDir { path }) if cmd == Command::OpenLogDir => Outcome::LogDir(path),
         Ok(resp) if reply_matches(cmd, &resp) => Outcome::Done(cmd),
@@ -188,7 +270,7 @@ pub fn poll_status(backend: &mut dyn Backend) -> Result<StatusReport, Failure> {
 
 fn poll_with_budget(backend: &mut dyn Backend, budget: Duration) -> Result<StatusReport, Failure> {
     match backend.status(budget) {
-        Ok(Response::Status { status }) => Ok(status),
+        Ok(Response::Status { status }) => Ok(sanitize_status(status)),
         Ok(_) => Err(Failure::Protocol),
         Err(f) => Err(f),
     }
@@ -197,6 +279,7 @@ fn poll_with_budget(backend: &mut dyn Backend, budget: Duration) -> Result<Statu
 /// Messages from the worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
+    Diagnostic(DiagnosticRead),
     /// A poll result.
     Status(Result<StatusReport, Failure>),
     /// The finite status recheck ended; this does not settle the command.
@@ -229,15 +312,98 @@ pub enum Job {
 /// either channel closes.
 pub fn run_worker(
     backend: &mut dyn Backend,
-    jobs: &Receiver<Job>,
-    updates: &Sender<Update>,
+    jobs: &Receiver<Ticketed<Job>>,
+    updates: &Sender<Ticketed<Update>>,
     wake: &dyn Fn(),
     interval: Duration,
 ) {
+    use std::sync::mpsc::TryRecvError;
     let mut front: Option<String> = None;
     let mut backoff = PollBackoff::default();
     let mut recovery: Option<(std::time::Instant, u8)> = None;
+    let mut ticket = 0;
+    let mut queued = None;
+    let publish = |ticket, value| {
+        let sent = updates.send(Ticketed { ticket, value }).is_ok();
+        if sent {
+            wake();
+        }
+        sent
+    };
     loop {
+        let next = match queued.take() {
+            Some(job) => Some(job),
+            None => match jobs.try_recv() {
+                Ok(job) => Some(job),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => return,
+            },
+        };
+        if let Some(Ticketed {
+            ticket: incoming,
+            value: job,
+        }) = next
+        {
+            if matches!(job, Job::Stop) {
+                return;
+            }
+            if incoming < ticket {
+                continue;
+            }
+            ticket = incoming;
+            match job {
+                Job::Run(cmd) => {
+                    let mut listening = true;
+                    let outcome =
+                        run_command_observed(backend, cmd, front.as_deref(), &mut |read| {
+                            listening = publish(ticket, Update::Diagnostic(read));
+                            listening
+                        });
+                    if !listening {
+                        return;
+                    }
+                    if matches!(outcome, Outcome::Failed(_, Failure::Unknown)) {
+                        recovery = Some((std::time::Instant::now(), 0));
+                    }
+                    if !publish(ticket, Update::Outcome(outcome)) {
+                        return;
+                    }
+                }
+                Job::Data(call) => {
+                    let reply = run_data_call(backend, call);
+                    if matches!(
+                        &reply,
+                        DataReply::Imported(Err(Failure::Unknown))
+                            | DataReply::Subscribed(Err(Failure::Unknown))
+                    ) {
+                        recovery = Some((std::time::Instant::now(), 0));
+                    }
+                    if !publish(ticket, Update::Data(reply)) {
+                        return;
+                    }
+                }
+                Job::SetFront(f) => front = f,
+                Job::Refresh => {}
+                Job::Stop => unreachable!(),
+            }
+            continue;
+        }
+        if recovery.is_none() {
+            let read = backend.diagnose();
+            if !publish(ticket, Update::Diagnostic(read)) {
+                return;
+            }
+            // A stop/control queued during the bounded diagnostic read wins
+            // over adding another status read. Already-issued I/O is not cancelled.
+            match jobs.try_recv() {
+                Ok(job) => {
+                    queued = Some(job);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         let budget = recovery
             .as_ref()
             .map(|(start, _)| Duration::from_secs(6).saturating_sub(start.elapsed()))
@@ -249,51 +415,26 @@ pub fn run_worker(
         };
         let wait = backoff.observe(&status, interval);
         let answered = status.is_ok();
-        if updates.send(Update::Status(status)).is_err() {
+        if !publish(ticket, Update::Status(status)) {
             return;
         }
         if let Some((started, attempts)) = &mut recovery {
             *attempts += 1;
             if answered || *attempts >= 3 || started.elapsed() >= Duration::from_secs(6) {
                 recovery = None;
-                if updates.send(Update::RecoveryFinished).is_err() {
+                if !publish(ticket, Update::RecoveryFinished) {
                     return;
                 }
             }
         }
-        wake();
         match jobs.recv_timeout(if recovery.is_some() {
             Duration::ZERO
         } else {
             wait
         }) {
-            Ok(Job::Run(cmd)) => {
-                let outcome = run_command(backend, cmd, front.as_deref());
-                if matches!(outcome, Outcome::Failed(_, Failure::Unknown)) {
-                    recovery = Some((std::time::Instant::now(), 0));
-                }
-                if updates.send(Update::Outcome(outcome)).is_err() {
-                    return;
-                }
-                wake();
-            }
-            Ok(Job::Data(call)) => {
-                let reply = run_data_call(backend, call);
-                if matches!(
-                    &reply,
-                    DataReply::Imported(Err(Failure::Unknown))
-                        | DataReply::Subscribed(Err(Failure::Unknown))
-                ) {
-                    recovery = Some((std::time::Instant::now(), 0));
-                }
-                if updates.send(Update::Data(reply)).is_err() {
-                    return;
-                }
-                wake();
-            }
-            Ok(Job::SetFront(f)) => front = f,
-            Ok(Job::Refresh) | Err(RecvTimeoutError::Timeout) => {}
-            Ok(Job::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(job) => queued = Some(job),
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -329,11 +470,17 @@ pub(crate) mod fake {
     #[derive(Debug, Default)]
     pub(crate) struct FakeBackend {
         pub(crate) status: Option<StatusReport>,
+        pub(crate) diagnostics: VecDeque<DiagnosticRead>,
         pub(crate) replies: VecDeque<Result<Response, Failure>>,
         pub(crate) seen: Vec<Request>,
     }
 
     impl Backend for FakeBackend {
+        fn diagnose(&mut self) -> DiagnosticRead {
+            self.diagnostics
+                .pop_front()
+                .unwrap_or_else(unavailable_diagnostic)
+        }
         fn call(&mut self, request: Request) -> Result<Response, Failure> {
             self.seen.push(request.clone());
             if matches!(request, Request::Status) {
@@ -351,6 +498,10 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    include!("backend_diagnostic_tests.rs");
+    fn tag(value: Job) -> Ticketed<Job> {
+        Ticketed { ticket: 0, value }
+    }
     use std::sync::mpsc;
 
     use nextfo_service::protocol::{
@@ -440,6 +591,10 @@ mod tests {
         fake.replies.push_back(Ok(Response::LogDir {
             path: r"C:\ProgramData\Nextfo\logs".into(),
         }));
+        fake.diagnostics.extend([
+            crate::model::tests::diagnostic(1, 1),
+            crate::model::tests::diagnostic(1, 1),
+        ]);
         assert_eq!(
             run_command(&mut fake, Command::Retry, None),
             Outcome::Done(Command::Retry)
@@ -462,7 +617,11 @@ mod tests {
         );
         assert_eq!(
             run_command(&mut fake, Command::Check, None),
-            Outcome::Checked(EgressCheck::MatchesLanding, None)
+            Outcome::Checked(
+                EgressCheck::MatchesLanding,
+                None,
+                crate::model::tests::stamp(1, 1)
+            )
         );
         assert_eq!(
             run_command(&mut fake, Command::OpenLogDir, None),
@@ -484,9 +643,9 @@ mod tests {
             .push_back(Ok(Response::Disconnected { block_kept: true }));
         let (job_tx, job_rx) = mpsc::channel();
         let (up_tx, up_rx) = mpsc::channel();
-        job_tx.send(Job::Run(Command::Disconnect)).unwrap();
-        job_tx.send(Job::Refresh).unwrap();
-        job_tx.send(Job::Stop).unwrap();
+        job_tx.send(tag(Job::Run(Command::Disconnect))).unwrap();
+        job_tx.send(tag(Job::Refresh)).unwrap();
+        job_tx.send(tag(Job::Stop)).unwrap();
         let wakes = std::cell::Cell::new(0);
         run_worker(
             &mut fake,
@@ -495,26 +654,13 @@ mod tests {
             &|| wakes.set(wakes.get() + 1),
             Duration::from_millis(1),
         );
-        let got: Vec<Update> = up_rx.try_iter().collect();
+        let got: Vec<Update> = up_rx.try_iter().map(|u| u.value).collect();
         assert_eq!(
             got,
-            vec![
-                Update::Status(Ok(status(UiState::Protected, 1))),
-                Update::Outcome(Outcome::Done(Command::Disconnect)),
-                Update::Status(Ok(status(UiState::Protected, 1))),
-                Update::Status(Ok(status(UiState::Protected, 1))),
-            ]
+            vec![Update::Outcome(Outcome::Done(Command::Disconnect))]
         );
-        assert_eq!(wakes.get(), 4);
-        assert_eq!(
-            fake.seen,
-            vec![
-                Request::Status,
-                Request::Disconnect,
-                Request::Status,
-                Request::Status
-            ]
-        );
+        assert_eq!(wakes.get(), 1);
+        assert_eq!(fake.seen, [Request::Disconnect]);
     }
 
     #[test]
@@ -595,11 +741,11 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel();
         let (up_tx, up_rx) = mpsc::channel();
         job_tx
-            .send(Job::Data(DataCall::Import("C:\\x.yaml".into())))
+            .send(tag(Job::Data(DataCall::Import("C:\\x.yaml".into()))))
             .unwrap();
-        job_tx.send(Job::Stop).unwrap();
+        job_tx.send(tag(Job::Stop)).unwrap();
         run_worker(&mut fake, &job_rx, &up_tx, &|| {}, Duration::from_millis(1));
-        let got: Vec<Update> = up_rx.try_iter().collect();
+        let got: Vec<Update> = up_rx.try_iter().map(|u| u.value).collect();
         assert!(got.iter().any(|u| matches!(
             u,
             Update::Data(DataReply::Imported(Ok(l))) if l.connect_ready
@@ -684,12 +830,12 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel();
         let (up_tx, _up_rx) = mpsc::channel();
         job_tx
-            .send(Job::SetFront(Some("0a1b2c3d4e5f-1".into())))
+            .send(tag(Job::SetFront(Some("0a1b2c3d4e5f-1".into()))))
             .unwrap();
-        job_tx.send(Job::Run(Command::Connect)).unwrap();
-        job_tx.send(Job::SetFront(None)).unwrap();
-        job_tx.send(Job::Run(Command::Connect)).unwrap();
-        job_tx.send(Job::Stop).unwrap();
+        job_tx.send(tag(Job::Run(Command::Connect))).unwrap();
+        job_tx.send(tag(Job::SetFront(None))).unwrap();
+        job_tx.send(tag(Job::Run(Command::Connect))).unwrap();
+        job_tx.send(tag(Job::Stop)).unwrap();
         run_worker(&mut fake, &job_rx, &up_tx, &|| {}, Duration::from_millis(1));
         let connects: Vec<Option<String>> = fake
             .seen
@@ -731,17 +877,20 @@ mod tests {
         struct Lost {
             seen: Vec<Request>,
             polls: usize,
-            jobs: std::sync::mpsc::Sender<Job>,
+            jobs: std::sync::mpsc::Sender<Ticketed<Job>>,
         }
         impl Backend for Lost {
+            fn diagnose(&mut self) -> DiagnosticRead {
+                panic!("finite unknown recovery must be status only")
+            }
             fn call(&mut self, request: Request) -> Result<Response, Failure> {
                 self.seen.push(request.clone());
                 if matches!(request, Request::Disconnect) {
                     return Err(Failure::Unknown);
                 }
                 self.polls += 1;
-                if self.polls == 4 {
-                    self.jobs.send(Job::Stop).unwrap();
+                if self.polls == 3 {
+                    self.jobs.send(tag(Job::Stop)).unwrap();
                 }
                 Err(Failure::Busy)
             }
@@ -753,7 +902,7 @@ mod tests {
             polls: 0,
             jobs: job_tx.clone(),
         };
-        job_tx.send(Job::Run(Command::Disconnect)).unwrap();
+        job_tx.send(tag(Job::Run(Command::Disconnect))).unwrap();
         run_worker(
             &mut backend,
             &job_rx,
@@ -770,10 +919,10 @@ mod tests {
             1
         );
         assert_eq!(
-            backend.polls, 4,
-            "one initial poll and three bounded recovery reads"
+            backend.polls, 3,
+            "queued command precedes reads, then three bounded recovery reads"
         );
-        let updates: Vec<_> = up_rx.try_iter().collect();
+        let updates: Vec<_> = up_rx.try_iter().map(|u| u.value).collect();
         assert_eq!(
             updates
                 .iter()
@@ -807,12 +956,12 @@ mod tests {
     #[test]
     fn worker_ends_when_the_ui_goes_away() {
         let mut fake = FakeBackend::default();
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (job_tx, job_rx) = mpsc::channel::<Ticketed<Job>>();
         let (up_tx, up_rx) = mpsc::channel();
         drop(job_tx);
         run_worker(&mut fake, &job_rx, &up_tx, &|| {}, Duration::from_millis(1));
-        assert_eq!(up_rx.try_iter().count(), 1);
-        let (_job_tx, job_rx) = mpsc::channel::<Job>();
+        assert_eq!(up_rx.try_iter().count(), 0);
+        let (_job_tx, job_rx) = mpsc::channel::<Ticketed<Job>>();
         let (up_tx, up_rx) = mpsc::channel();
         drop(up_rx);
         run_worker(&mut fake, &job_rx, &up_tx, &|| {}, Duration::from_millis(1));

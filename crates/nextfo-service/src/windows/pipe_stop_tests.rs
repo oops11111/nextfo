@@ -362,8 +362,9 @@ fn analyze_overlap(left: &[Sample], right: &[Sample]) -> Overlap {
 }
 
 impl Stats {
-    fn read(&mut self, round: usize, name: &str, role: &str) {
+    fn read(&mut self, round: usize, name: &str, role: &str, request: Request) {
         use crate::client::{ClientError, ClientFailure, FailureKind, FailureStage, LOCAL_BUDGET};
+        let diagnose = matches!(request, Request::Diagnose);
         let start = Instant::now();
         let result = super::super::pipe_client::connect_named(name, LOCAL_BUDGET)
             .map_err(|error| {
@@ -371,11 +372,12 @@ impl Stats {
             })
             .and_then(|mut client| {
                 client.hello(role)?;
-                client.call(Request::Status)
+                client.call(request)
             });
         let end = Instant::now();
         let outcome = match result {
-            Ok(Response::Status { .. }) => SampleOutcome::Ok,
+            Ok(Response::Status { .. }) if !diagnose => SampleOutcome::Ok,
+            Ok(Response::Diagnosed { .. }) if diagnose => SampleOutcome::Ok,
             Err(ClientError::Failed(f)) if f.outcome_unknown => SampleOutcome::Unknown,
             Err(ClientError::Failed(f)) => match f.kind {
                 FailureKind::Busy => SampleOutcome::Busy,
@@ -453,7 +455,7 @@ fn isolated_server_two_cli_and_one_second_ui_polling_baseline() {
                     }
                     // Timing begins inside read, after this round's barrier;
                     // waiting to offer demand is never counted as request I/O.
-                    stats.read(round_id, &name, "test-cli");
+                    stats.read(round_id, &name, "test-cli", Request::Status);
                     round.wait();
                     attempts.fetch_sub(1, Ordering::SeqCst);
                     round.wait();
@@ -466,16 +468,28 @@ fn isolated_server_two_cli_and_one_second_ui_polling_baseline() {
         .collect();
     let (finish, finished) = mpsc::channel();
     let ui = std::thread::spawn(move || {
-        let mut stats = Stats::default();
+        let mut diagnose = Stats::default();
+        let mut status = Stats::default();
+        let mut cycles = Vec::new();
         loop {
-            stats.read(stats.samples.len(), &name, "test-ui");
+            let start = Instant::now();
+            let round = cycles.len();
+            diagnose.read(round, &name, "test-ui", Request::Diagnose);
+            status.read(round, &name, "test-ui", Request::Status);
+            cycles.push(start.elapsed().as_micros());
             match finished.recv_timeout(Duration::from_secs(1)) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 _ => break,
             }
         }
-        assert!(stats.ok >= 9);
-        stats.report("ui-poll-fixture", None);
+        assert!(cycles.len() >= 9);
+        assert_eq!(diagnose.samples.len(), cycles.len());
+        assert_eq!(status.samples.len(), cycles.len());
+        diagnose.report("ui-diagnose-fixture", Some(cycles.len()));
+        status.report("ui-status-fixture", Some(cycles.len()));
+        cycles.sort_unstable();
+        println!("ui_cycles={} ui_diagnose_requests={} ui_status_requests={} cycle_p50_us={} cycle_p95_us={} cycle_max_us={}",
+            cycles.len(), diagnose.samples.len(), status.samples.len(), cycles[cycles.len()/2], cycles[(cycles.len()*95/100).min(cycles.len()-1)], cycles.last().unwrap());
     });
     let clients: Vec<_> = clients
         .into_iter()
