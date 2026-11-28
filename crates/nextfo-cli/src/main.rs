@@ -5,8 +5,14 @@
 //! required) with the M3 DNS / IPv6 / UDP policy. An optional subscription
 //! file selects a usable front hop (plugin-free Shadowsocks AEAD/TCP, complete
 //! VLESS, Hysteria2, or AnyTLS). Two-hop still requires an explicit
-//! `--front-id` or `--front-name`. This command does not drive the protection
-//! state machine or the IPC service.
+//! `--front-id` or `--front-name`. `guard` manages the M4 user-mode WFP
+//! guard: `guard unlock` / `guard cleanup` (emergency recovery, built first)
+//! remove only Nextfo WFP objects; `guard plan` prints the fail-closed rule
+//! set; `guard apply` installs it (Administrator; not wired into `connect`).
+//! This command does not drive the protection state machine or the IPC
+//! service.
+
+mod guard_cmd;
 
 #[cfg(windows)]
 use std::net::IpAddr;
@@ -94,6 +100,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             wintun_dll,
             wintun_sha256,
         ),
+        Some(Command::Guard { action }) => guard_cmd::run(action),
     }
 }
 
@@ -663,6 +670,14 @@ Usage:
              [--wintun-dll <path>] [--listen 127.0.0.1:17890]
   nextfo-cli connect --exit-file <path> --tun --sub-file <path> --front-id <hex>
              [--front-name <name>] [--clash-bin <path>] [--wintun-dll <path>]
+  nextfo-cli guard unlock --i-understand
+  nextfo-cli guard emergency-unlock --i-understand
+  nextfo-cli guard cleanup --i-understand
+  nextfo-cli guard status
+  nextfo-cli guard plan (--exit-file <path> | --first-hop-host <host>
+             --first-hop-port <port>) [--first-hop-ip <ip>]... [--lan <cidr>]...
+             [--tun-luid <luid>]
+  nextfo-cli guard apply <same options as plan>
 
 Options:
   -h, --help       Show this help
@@ -691,6 +706,26 @@ Commands:
                    DNS are restored. If another TUN/VPN already owns the
                    default route, connect refuses and does not modify
                    Clash Verge.
+  guard unlock     Emergency unlock (alias: emergency-unlock). Removes every
+                   Nextfo WFP provider / sublayer / filter and turns
+                   protection off. Requires --i-understand; without it,
+                   prints 「我知道此时公网不再经 VPS，保护已关闭」, exits
+                   non-zero, and changes nothing. Works without the
+                   service, the UI, a state file, or a running dataplane.
+  guard cleanup    Same deletion for recovery after a failed apply, a
+                   reboot with leftover filters, or lost state. Idempotent.
+                   Requires --i-understand. See docs/m4-wfp-recovery.md.
+  guard status     Lists Nextfo WFP objects (Administrator). Installed
+                   filters are a fail-closed block, not 'protected'.
+  guard plan       Prints the fail-closed rule set (loopback, TUN, first
+                   hop, DHCP permits; DNS 53 / mDNS / LLMNR / NetBIOS
+                   blocked off-tunnel; current LAN subnet; public IPv6 and
+                   everything else blocked) without touching WFP. First-hop
+                   address and port are redacted. Domains need
+                   --first-hop-ip; the guard never resolves names.
+  guard apply      Installs that rule set as persistent WFP filters in one
+                   transaction (Administrator); on any error it aborts and
+                   runs cleanup. Not wired into connect.
 
 This command does not implement import / up / down or the protection
 state machine.
@@ -771,6 +806,11 @@ enum Command {
         /// Expected SHA-256 of wintun.dll (default: official 0.14.1 amd64).
         #[arg(long)]
         wintun_sha256: Option<String>,
+    },
+    /// WFP guard: emergency unlock / cleanup, status, plan, apply.
+    Guard {
+        #[command(subcommand)]
+        action: guard_cmd::GuardCommand,
     },
 }
 

@@ -1,6 +1,6 @@
 # 拟议路径：.github/workflows/ci.yml
 # 门禁：windows-latest 必须 rustfmt、clippy -D warnings、test、build（x86_64-pc-windows-msvc）。
-# 另加 ubuntu-latest 跑平台无关 crate（M1：core / exitfile / sub / dataplane / ipc；cli 无 Win32 依赖时也可列入）。
+# 另加 ubuntu-latest 跑平台无关 crate（core / exitfile / sub / dataplane / ipc / guard / cli；guard 的 WFP 代码在 cfg(windows) 后）。
 # 之后引入 windows / clash-lib 等依赖时，不要删掉 Ubuntu job，只保持其 -p 列表为仍可在 Linux 编译的 crate。
 
 name: CI
@@ -77,6 +77,7 @@ jobs:
           -p nextfo-sub
           -p nextfo-dataplane
           -p nextfo-ipc
+          -p nextfo-guard
           -p nextfo-cli
           --all-targets
           -- -D warnings
@@ -89,5 +90,6 @@ jobs:
           -p nextfo-sub
           -p nextfo-dataplane
           -p nextfo-ipc
+          -p nextfo-guard
           -p nextfo-cli
           --all-targets

@@ -34,10 +34,13 @@ All application DNS must go through the tunnel.
   system resolver. After TUN is up, nextfo never falls back to system DNS
   for those hosts.
 
-Leftover hole until M4 (WFP): plaintext UDP/TCP port 53 can still leave the
+Leftover hole in M3 alone: plaintext UDP/TCP port 53 can still leave the
 physical NIC (for example if an app or the OS talks to a LAN resolver, or
 if DHCP/LLMNR/mDNS/NetBIOS name services fire). M3 does not install WFP
-filters. Full blocking of port 53 on the physical NIC is M4 work.
+filters. M4 PR-a adds the WFP guard (`docs/policy/m4-wfp.md`) whose rule
+set blocks port 53, 5353, 5355, and 137–139 on every non-TUN interface
+(not covered by the LAN permit). Live closure is **pending a permitted K93
+run**; until then this hole is not claimed closed.
 
 ## IPv6
 
@@ -50,11 +53,16 @@ Public IPv6 is unreachable by default.
   unicast range `2000::/3` (via the loopback interface) so that an existing
   physical default IPv6 route is not used. These routes are removed on stop.
 
-Leftover holes until M4:
+Leftover holes in M3 alone:
 
 - Link-local, ULA, and other non-`2000::/3` ranges are not blocked.
 - Teredo, 6to4, ISATAP, or a later-installed IPv6 default may reappear.
 - Without WFP, a process can still try to use IPv6 if a route exists.
+
+M4 PR-a adds a WFP block for public IPv6 (`2000::/3`) and a default block
+for all other non-tunnel IPv6 except loopback, link-local, DHCPv6, and the
+current NIC subnet (`docs/policy/m4-wfp.md`). Live closure is **pending a
+permitted K93 run**.
 
 ## UDP
 

@@ -1,0 +1,315 @@
+//! `nextfo-cli guard …`: emergency unlock / cleanup first, then status,
+//! plan, and apply for the M4 user-mode WFP guard.
+//!
+//! The acknowledgement for `unlock` / `emergency-unlock` / `cleanup` is
+//! checked before any WFP call on every platform. `apply` is not wired into
+//! `connect --tun`.
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Subcommand, ValueEnum};
+use nextfo_core::{LandingParams, ProxyKind};
+use nextfo_guard::{
+    audit_lines, build_policy, generate_rules, FirstHopInput, GuardError, GuardInput, GuardPolicy,
+    HopRole, Prefix, Redaction, Transport, TunPermit,
+};
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum GuardCommand {
+    /// Emergency unlock: remove every Nextfo WFP object; protection is off.
+    /// Requires --i-understand. Alias: emergency-unlock.
+    #[command(visible_alias = "emergency-unlock")]
+    Unlock {
+        /// Acknowledge: 我知道此时公网不再经 VPS，保护已关闭
+        #[arg(long)]
+        i_understand: bool,
+    },
+    /// Recovery: remove every Nextfo WFP object after a failed apply, a
+    /// reboot, or lost state. Idempotent. Requires --i-understand.
+    Cleanup {
+        /// Acknowledge: 我知道此时公网不再经 VPS，保护已关闭
+        #[arg(long)]
+        i_understand: bool,
+    },
+    /// Show Nextfo WFP provider / sublayer / filters (Administrator).
+    Status,
+    /// Print the fail-closed rule set without touching WFP.
+    Plan(GuardInputArgs),
+    /// Install the rule set as persistent WFP filters (Administrator).
+    /// Not wired into `connect --tun`.
+    Apply(GuardInputArgs),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TransportArg {
+    Tcp,
+    Udp,
+    TcpUdp,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum RoleArg {
+    Landing,
+    Front,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct GuardInputArgs {
+    /// Landing file; its server/port is the first hop unless a front is selected.
+    #[arg(long)]
+    exit_file: Option<PathBuf>,
+    /// Local subscription copy (with --front-id / --front-name for two-hop).
+    #[arg(long)]
+    sub_file: Option<PathBuf>,
+    /// NodeId (32-char hex) of the front hop (two-hop only).
+    #[arg(long)]
+    front_id: Option<String>,
+    /// Name of the front hop (two-hop only, must be unique).
+    #[arg(long)]
+    front_name: Option<String>,
+    /// First-hop host when no --exit-file is given (IP or domain).
+    #[arg(long)]
+    first_hop_host: Option<String>,
+    /// First-hop port when no --exit-file is given.
+    #[arg(long)]
+    first_hop_port: Option<u16>,
+    /// Role of a manual first hop.
+    #[arg(long, value_enum, default_value = "landing")]
+    first_hop_role: RoleArg,
+    /// Pre-resolved first-hop address (repeatable). Required when the host
+    /// is a domain; the guard never resolves names itself.
+    #[arg(long = "first-hop-ip")]
+    first_hop_ip: Vec<IpAddr>,
+    /// Override the first-hop transport.
+    #[arg(long, value_enum)]
+    first_hop_proto: Option<TransportArg>,
+    /// LUID of the M3 TUN adapter. Without it no TUN permit is installed and
+    /// public traffic stays blocked until apply is re-run with it.
+    #[arg(long)]
+    tun_luid: Option<u64>,
+    /// Current physical NIC subnet (repeatable), e.g. 192.168.1.0/24.
+    #[arg(long = "lan")]
+    lan: Vec<String>,
+}
+
+pub(crate) fn run(cmd: GuardCommand) -> ExitCode {
+    match cmd {
+        GuardCommand::Unlock { i_understand } => run_unlock(i_understand),
+        GuardCommand::Cleanup { i_understand } => run_cleanup(i_understand),
+        GuardCommand::Status => run_status(),
+        GuardCommand::Plan(args) => run_plan(args),
+        GuardCommand::Apply(args) => run_apply(args),
+    }
+}
+
+fn report_error(e: &GuardError) -> ExitCode {
+    eprintln!("nextfo-cli: {e}");
+    match e {
+        GuardError::AckRequired => ExitCode::from(2),
+        _ => ExitCode::from(1),
+    }
+}
+
+fn run_unlock(i_understand: bool) -> ExitCode {
+    match nextfo_guard::emergency_unlock(i_understand) {
+        Ok(report) => {
+            println!("emergency unlock: {report}");
+            println!("protection is OFF: public traffic is no longer forced through the VPS.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(&e),
+    }
+}
+
+fn run_cleanup(i_understand: bool) -> ExitCode {
+    match nextfo_guard::cleanup_acknowledged(i_understand) {
+        Ok(report) => {
+            println!("cleanup: {report}");
+            println!("protection is OFF: no Nextfo WFP filter remains.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(&e),
+    }
+}
+
+fn run_status() -> ExitCode {
+    match nextfo_guard::status() {
+        Ok(status) => {
+            println!("{status}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(&e),
+    }
+}
+
+fn run_plan(args: GuardInputArgs) -> ExitCode {
+    let policy = match policy_from_args(&args) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            eprintln!("nextfo-cli: {msg}");
+            return ExitCode::from(code);
+        }
+    };
+    print_plan(&policy);
+    println!("plan only: nothing was installed.");
+    ExitCode::SUCCESS
+}
+
+fn run_apply(args: GuardInputArgs) -> ExitCode {
+    let policy = match policy_from_args(&args) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            eprintln!("nextfo-cli: {msg}");
+            return ExitCode::from(code);
+        }
+    };
+    print_plan(&policy);
+    println!(
+        "installing persistent WFP filters (survive exit and reboot). Recover with: nextfo-cli guard unlock --i-understand"
+    );
+    match nextfo_guard::apply(&policy) {
+        Ok(report) => {
+            println!(
+                "applied {} filter(s); replaced: {}",
+                report.filters_added, report.replaced
+            );
+            println!("guard is a fail-closed block; it does not by itself mean the tunnel is up.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(&e),
+    }
+}
+
+fn print_plan(policy: &GuardPolicy) {
+    println!(
+        "first hop: {} ({}), {} address(es), transport {} (addresses and port not printed)",
+        policy.role.as_str(),
+        match policy.role {
+            HopRole::Landing => "single-hop",
+            HopRole::Front => "two-hop, explicitly selected",
+        },
+        policy.first_hop_addrs.len(),
+        policy.transport.as_str()
+    );
+    match policy.tun {
+        TunPermit::Luid(_) => println!("tun: permit by LUID"),
+        TunPermit::Pending => println!(
+            "tun: pending (no TUN permit; public traffic stays blocked until apply is re-run with --tun-luid)"
+        ),
+    }
+    for line in audit_lines(&generate_rules(policy), Redaction::FirstHop) {
+        println!("  {line}");
+    }
+}
+
+fn landing_transport(params: &LandingParams) -> Transport {
+    match params {
+        LandingParams::Hysteria2 { .. } => Transport::Udp,
+        LandingParams::VlessReality { .. } | LandingParams::SsAead { .. } => Transport::Tcp,
+    }
+}
+
+fn front_transport(kind: &ProxyKind) -> Transport {
+    match kind {
+        ProxyKind::Hysteria2 { .. } => Transport::Udp,
+        _ => Transport::Tcp,
+    }
+}
+
+fn policy_from_args(args: &GuardInputArgs) -> Result<GuardPolicy, (u8, String)> {
+    let mut lan = Vec::new();
+    for text in &args.lan {
+        lan.push(text.parse::<Prefix>().map_err(|e| (2, e.to_string()))?);
+    }
+
+    let mut first_hop = if let Some(exit_file) = &args.exit_file {
+        if args.first_hop_host.is_some() || args.first_hop_port.is_some() {
+            return Err((
+                2,
+                "use either --exit-file or --first-hop-host/--first-hop-port, not both".into(),
+            ));
+        }
+        if (args.front_id.is_some() || args.front_name.is_some()) && args.sub_file.is_none() {
+            return Err((2, "--front-id / --front-name require --sub-file.".into()));
+        }
+        if args.sub_file.is_some() && args.front_id.is_none() && args.front_name.is_none() {
+            return Err((
+                1,
+                "--sub-file was given without --front-id or --front-name. Two-hop must be selected explicitly.".into(),
+            ));
+        }
+        let file = nextfo_exitfile::parse_path(exit_file)
+            .map_err(|e| (1, format!("failed to parse landing file: {e}")))?;
+        if !file.landing.enabled_for_connect() {
+            return Err((
+                1,
+                format!(
+                    "landing '{}' is parsed only and is not enabled for connect ({}). 仅解析，不作为连接验收。",
+                    file.landing.name,
+                    crate::protocol_variant(&file.landing.params)
+                ),
+            ));
+        }
+        match crate::resolve_front(
+            args.sub_file.clone(),
+            args.front_id.clone(),
+            args.front_name.clone(),
+        )? {
+            Some(node) => FirstHopInput {
+                role: HopRole::Front,
+                host: node.server.clone(),
+                resolved: Vec::new(),
+                port: node.port,
+                transport: front_transport(&node.kind),
+            },
+            None => FirstHopInput {
+                role: HopRole::Landing,
+                host: file.landing.server.clone(),
+                resolved: Vec::new(),
+                port: file.landing.port,
+                transport: landing_transport(&file.landing.params),
+            },
+        }
+    } else {
+        if args.sub_file.is_some() || args.front_id.is_some() || args.front_name.is_some() {
+            return Err((
+                2,
+                "--sub-file / --front-id / --front-name require --exit-file.".into(),
+            ));
+        }
+        let (Some(host), Some(port)) = (&args.first_hop_host, args.first_hop_port) else {
+            return Err((
+                2,
+                "give --exit-file, or both --first-hop-host and --first-hop-port. See guard plan --help.".into(),
+            ));
+        };
+        FirstHopInput {
+            role: match args.first_hop_role {
+                RoleArg::Landing => HopRole::Landing,
+                RoleArg::Front => HopRole::Front,
+            },
+            host: host.clone(),
+            resolved: Vec::new(),
+            port,
+            transport: Transport::Tcp,
+        }
+    };
+    first_hop.resolved = args.first_hop_ip.clone();
+    if let Some(t) = args.first_hop_proto {
+        first_hop.transport = match t {
+            TransportArg::Tcp => Transport::Tcp,
+            TransportArg::Udp => Transport::Udp,
+            TransportArg::TcpUdp => Transport::TcpUdp,
+        };
+    }
+
+    build_policy(&GuardInput {
+        first_hop,
+        tun_luid: args.tun_luid,
+        lan,
+        extra_lan: Vec::new(),
+    })
+    .map_err(|e| (1, e.to_string()))
+}

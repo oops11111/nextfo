@@ -263,3 +263,196 @@ fn connect_hy2_exits_nonzero_without_secrets() {
         "stderr leaked a password field: {stderr}"
     );
 }
+
+const ACK_LINE: &str = "我知道此时公网不再经 VPS，保护已关闭";
+
+#[test]
+fn help_mentions_guard_unlock_and_cleanup() {
+    let output = bin().arg("--help").output().expect("help");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("guard unlock --i-understand"),
+        "help was: {stdout}"
+    );
+    assert!(
+        stdout.contains("guard emergency-unlock --i-understand"),
+        "help was: {stdout}"
+    );
+    assert!(
+        stdout.contains("guard cleanup --i-understand"),
+        "help was: {stdout}"
+    );
+    assert!(stdout.contains("guard status"), "help was: {stdout}");
+    // Unlock is listed before apply.
+    let unlock = stdout.find("guard unlock").unwrap();
+    let apply = stdout.find("guard apply").unwrap();
+    assert!(unlock < apply, "help was: {stdout}");
+}
+
+#[test]
+fn guard_subcommand_help_lists_unlock_first() {
+    let output = bin()
+        .args(["guard", "--help"])
+        .output()
+        .expect("guard help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let unlock = stdout.find("unlock").expect("unlock in guard help");
+    let apply = stdout.find("apply").expect("apply in guard help");
+    assert!(unlock < apply, "guard help was: {stdout}");
+    assert!(
+        stdout.contains("emergency-unlock"),
+        "guard help was: {stdout}"
+    );
+}
+
+// The acknowledgement is checked before any WFP call on every platform, so
+// these tests never touch the filtering engine (also on elevated CI).
+fn assert_ack_rejected(args: &[&str]) {
+    let output = bin().args(args).output().expect("run guard");
+    assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stderr.contains(ACK_LINE), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("Nothing was changed"),
+        "stderr was: {stderr}"
+    );
+    assert!(!stdout.contains("deleted"), "stdout was: {stdout}");
+    assert!(
+        !stdout.contains("protection is OFF"),
+        "stdout was: {stdout}"
+    );
+}
+
+#[test]
+fn guard_unlock_without_ack_is_rejected() {
+    assert_ack_rejected(&["guard", "unlock"]);
+}
+
+#[test]
+fn guard_emergency_unlock_without_ack_is_rejected() {
+    assert_ack_rejected(&["guard", "emergency-unlock"]);
+}
+
+#[test]
+fn guard_cleanup_without_ack_is_rejected() {
+    assert_ack_rejected(&["guard", "cleanup"]);
+}
+
+#[test]
+fn guard_plan_prints_fail_closed_rules_without_addresses() {
+    let output = bin()
+        .args([
+            "guard",
+            "plan",
+            "--first-hop-host",
+            "203.0.113.10",
+            "--first-hop-port",
+            "443",
+            "--lan",
+            "192.168.50.0/24",
+            "--tun-luid",
+            "1234",
+        ])
+        .output()
+        .expect("guard plan");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("block v4 w=12 name-resolution dns-53 rport=53"),
+        "stdout was: {stdout}"
+    );
+    assert!(stdout.contains("permit v4 w=8 lan nic-subnet remote=192.168.50.0/24"));
+    assert!(stdout.contains("block v6 w=2 public-v6 2000::/3 remote=2000::/3"));
+    assert!(stdout.contains("block v4 w=1 default all"));
+    assert!(stdout.contains("remote=<FIRST-HOP> rport=<FIRST-HOP-PORT>"));
+    assert!(stdout.contains("plan only: nothing was installed"));
+    assert!(!stdout.contains("203.0.113.10"), "stdout was: {stdout}");
+}
+
+#[test]
+fn guard_plan_from_exit_file_uses_the_landing() {
+    let output = bin()
+        .arg("guard")
+        .arg("plan")
+        .arg("--exit-file")
+        .arg(fixtures().join("exit/vless-reality-vision.yaml"))
+        .output()
+        .expect("guard plan exit file");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("first hop: landing (single-hop)"),
+        "stdout was: {stdout}"
+    );
+    assert!(stdout.contains("tun: pending"), "stdout was: {stdout}");
+    assert!(
+        stdout.contains("first-hop landing-tcp"),
+        "stdout was: {stdout}"
+    );
+    assert!(!stdout.contains("203.0.113.10"), "stdout was: {stdout}");
+    assert!(!stdout.contains("example.com"), "stdout was: {stdout}");
+}
+
+#[test]
+fn guard_plan_rejects_unresolved_domain() {
+    let output = bin()
+        .args([
+            "guard",
+            "plan",
+            "--first-hop-host",
+            "example.com",
+            "--first-hop-port",
+            "443",
+        ])
+        .output()
+        .expect("guard plan domain");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("pre-resolved"), "stderr was: {stderr}");
+    assert!(!stderr.contains("example.com"), "stderr was: {stderr}");
+}
+
+#[test]
+fn guard_plan_rejects_broad_lan() {
+    let output = bin()
+        .args([
+            "guard",
+            "plan",
+            "--first-hop-host",
+            "203.0.113.10",
+            "--first-hop-port",
+            "443",
+            "--lan",
+            "10.0.0.0/8",
+        ])
+        .output()
+        .expect("guard plan broad lan");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("too broad"), "stderr was: {stderr}");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn guard_engine_commands_are_windows_only_elsewhere() {
+    for args in [
+        vec!["guard", "status"],
+        vec!["guard", "unlock", "--i-understand"],
+        vec!["guard", "cleanup", "--i-understand"],
+        vec![
+            "guard",
+            "apply",
+            "--first-hop-host",
+            "203.0.113.10",
+            "--first-hop-port",
+            "443",
+        ],
+    ] {
+        let output = bin().args(&args).output().expect("guard windows only");
+        assert_eq!(output.status.code(), Some(1), "args: {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Windows only"), "stderr was: {stderr}");
+    }
+}

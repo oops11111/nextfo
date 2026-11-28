@@ -1,0 +1,490 @@
+//! Guard policy input and validation (platform-independent, no I/O).
+//!
+//! The caller passes the current first hop (landing when single-hop, front
+//! when two-hop was explicitly selected) with **pre-resolved** addresses,
+//! the TUN interface LUID if it is already known, and the current physical
+//! NIC subnet(s). This module never performs DNS.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+/// Maximum number of first-hop addresses accepted for one policy.
+pub const MAX_FIRST_HOP_ADDRS: usize = 16;
+
+/// Shortest IPv4 prefix accepted as a LAN exception (current NIC subnet).
+pub const MIN_LAN_PREFIX_V4: u8 = 16;
+
+/// Shortest IPv6 prefix accepted as a LAN exception (current NIC subnet).
+pub const MIN_LAN_PREFIX_V6: u8 = 48;
+
+/// An address prefix with host bits cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Prefix {
+    addr: IpAddr,
+    len: u8,
+}
+
+impl Prefix {
+    /// Builds a prefix, clearing host bits. Fails if `len` is too long.
+    pub fn new(addr: IpAddr, len: u8) -> Result<Self, PolicyError> {
+        match addr {
+            IpAddr::V4(v4) => {
+                if len > 32 {
+                    return Err(PolicyError::BadPrefix(format!("{addr}/{len}")));
+                }
+                let mask = if len == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(len))
+                };
+                Ok(Self {
+                    addr: IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask)),
+                    len,
+                })
+            }
+            IpAddr::V6(v6) => {
+                if len > 128 {
+                    return Err(PolicyError::BadPrefix(format!("{addr}/{len}")));
+                }
+                let mask = if len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(len))
+                };
+                Ok(Self {
+                    addr: IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask)),
+                    len,
+                })
+            }
+        }
+    }
+
+    /// A single-host prefix (`/32` or `/128`).
+    pub fn host(addr: IpAddr) -> Self {
+        let len = if addr.is_ipv4() { 32 } else { 128 };
+        Self { addr, len }
+    }
+
+    /// Network address.
+    pub fn addr(&self) -> IpAddr {
+        self.addr
+    }
+
+    /// Prefix length.
+    pub fn len(&self) -> u8 {
+        self.len
+    }
+
+    /// Whether this is the zero-length prefix.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether this is an IPv4 prefix.
+    pub fn is_ipv4(&self) -> bool {
+        self.addr.is_ipv4()
+    }
+
+    /// Whether `ip` is inside this prefix.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = if self.len == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(self.len))
+                };
+                u32::from(ip) & mask == u32::from(net)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = if self.len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(self.len))
+                };
+                u128::from(ip) & mask == u128::from(net)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Prefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.len)
+    }
+}
+
+impl FromStr for Prefix {
+    type Err = PolicyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = || PolicyError::BadPrefix(s.to_string());
+        let (addr, len) = s.trim().split_once('/').ok_or_else(bad)?;
+        let addr: IpAddr = addr.parse().map_err(|_| bad())?;
+        let len: u8 = len.parse().map_err(|_| bad())?;
+        Prefix::new(addr, len)
+    }
+}
+
+/// Transport protocol(s) the first hop uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// TCP only (SS AEAD/TCP, VLESS, AnyTLS).
+    Tcp,
+    /// UDP only (Hysteria2).
+    Udp,
+    /// Both TCP and UDP.
+    TcpUdp,
+}
+
+impl Transport {
+    /// Lower-case name used in audit output and CLI flags.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Transport::Tcp => "tcp",
+            Transport::Udp => "udp",
+            Transport::TcpUdp => "tcp-udp",
+        }
+    }
+}
+
+/// Which hop is the first hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopRole {
+    /// Single-hop: the landing (VPS) is dialed directly.
+    Landing,
+    /// Two-hop (explicitly selected): the front is dialed first.
+    Front,
+}
+
+impl HopRole {
+    /// Lower-case name used in audit output.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HopRole::Landing => "landing",
+            HopRole::Front => "front",
+        }
+    }
+}
+
+/// The first hop as given by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHopInput {
+    /// Landing or front.
+    pub role: HopRole,
+    /// `server` field from the exit file or the front node (IP or domain).
+    pub host: String,
+    /// Addresses resolved by the caller *before* filters go on. Required
+    /// when `host` is a domain.
+    pub resolved: Vec<IpAddr>,
+    /// Destination port.
+    pub port: u16,
+    /// Transport protocol(s).
+    pub transport: Transport,
+}
+
+/// Everything needed to build a [`GuardPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardInput {
+    /// The current first hop.
+    pub first_hop: FirstHopInput,
+    /// LUID of the M3 TUN adapter, if it is already up. `None` installs the
+    /// policy without a TUN permit (public traffic stays blocked) until a
+    /// later `guard apply --tun-luid` replaces it.
+    pub tun_luid: Option<u64>,
+    /// Current physical NIC subnet(s).
+    pub lan: Vec<Prefix>,
+    /// Extra private prefixes. Out of scope in M4 PR-a: must be empty.
+    pub extra_lan: Vec<Prefix>,
+}
+
+/// TUN permit state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunPermit {
+    /// Permit traffic on the adapter with this LUID.
+    Luid(u64),
+    /// Adapter not known yet: no TUN permit, public traffic stays blocked.
+    Pending,
+}
+
+/// A validated, fail-closed guard policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardPolicy {
+    /// Landing (single-hop) or front (two-hop).
+    pub role: HopRole,
+    /// First-hop addresses (de-duplicated, in input order).
+    pub first_hop_addrs: Vec<IpAddr>,
+    /// First-hop port.
+    pub port: u16,
+    /// First-hop transport.
+    pub transport: Transport,
+    /// TUN permit.
+    pub tun: TunPermit,
+    /// LAN exception prefixes (current NIC subnet only).
+    pub lan: Vec<Prefix>,
+}
+
+/// Why a policy could not be built. Messages never include the first-hop
+/// host or addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyError {
+    /// The first-hop host string was empty.
+    EmptyHost,
+    /// The first-hop host is a domain and no pre-resolved addresses were given.
+    UnresolvedDomain,
+    /// Port 0.
+    ZeroPort,
+    /// A first-hop address is unspecified, loopback, or multicast.
+    BadFirstHopAddr,
+    /// Too many first-hop addresses.
+    TooManyFirstHopAddrs(usize),
+    /// TUN LUID 0.
+    ZeroLuid,
+    /// A prefix string or length was invalid.
+    BadPrefix(String),
+    /// A LAN prefix is broader than the current NIC subnet can be.
+    LanTooBroad(String),
+    /// Extra LAN prefixes are out of scope.
+    ExtraLanNotSupported,
+}
+
+impl fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PolicyError::EmptyHost => write!(f, "first-hop host is empty"),
+            PolicyError::UnresolvedDomain => write!(
+                f,
+                "first-hop host is a domain and no pre-resolved address was given (host not printed); resolve it before the guard is applied, the guard never falls back to system DNS"
+            ),
+            PolicyError::ZeroPort => write!(f, "first-hop port must not be 0"),
+            PolicyError::BadFirstHopAddr => write!(
+                f,
+                "first-hop address must be a unicast, non-loopback, specified address (address not printed)"
+            ),
+            PolicyError::TooManyFirstHopAddrs(n) => write!(
+                f,
+                "too many first-hop addresses ({n}; at most {MAX_FIRST_HOP_ADDRS})"
+            ),
+            PolicyError::ZeroLuid => write!(f, "TUN LUID must not be 0"),
+            PolicyError::BadPrefix(p) => write!(f, "invalid prefix '{p}'"),
+            PolicyError::LanTooBroad(p) => write!(
+                f,
+                "LAN prefix {p} is too broad: the LAN exception is only the current physical NIC subnet (IPv4 /{MIN_LAN_PREFIX_V4} or longer, IPv6 /{MIN_LAN_PREFIX_V6} or longer)"
+            ),
+            PolicyError::ExtraLanNotSupported => {
+                write!(f, "extra LAN prefixes are not supported in this version")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PolicyError {}
+
+fn classify(host: &str) -> Option<IpAddr> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.parse::<IpAddr>().ok()
+}
+
+fn first_hop_addr_ok(ip: IpAddr) -> bool {
+    !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast())
+        && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
+}
+
+/// Validates `input` and builds the fail-closed policy.
+pub fn build_policy(input: &GuardInput) -> Result<GuardPolicy, PolicyError> {
+    let hop = &input.first_hop;
+    if hop.host.trim().is_empty() {
+        return Err(PolicyError::EmptyHost);
+    }
+    if hop.port == 0 {
+        return Err(PolicyError::ZeroPort);
+    }
+    let candidates: Vec<IpAddr> = match classify(&hop.host) {
+        Some(ip) => vec![ip],
+        None => {
+            if hop.resolved.is_empty() {
+                return Err(PolicyError::UnresolvedDomain);
+            }
+            hop.resolved.clone()
+        }
+    };
+    let mut addrs = Vec::new();
+    for ip in candidates {
+        if !first_hop_addr_ok(ip) {
+            return Err(PolicyError::BadFirstHopAddr);
+        }
+        if !addrs.contains(&ip) {
+            addrs.push(ip);
+        }
+    }
+    if addrs.len() > MAX_FIRST_HOP_ADDRS {
+        return Err(PolicyError::TooManyFirstHopAddrs(addrs.len()));
+    }
+
+    let tun = match input.tun_luid {
+        Some(0) => return Err(PolicyError::ZeroLuid),
+        Some(luid) => TunPermit::Luid(luid),
+        None => TunPermit::Pending,
+    };
+
+    if !input.extra_lan.is_empty() {
+        return Err(PolicyError::ExtraLanNotSupported);
+    }
+    let mut lan = Vec::new();
+    for p in &input.lan {
+        let min = if p.is_ipv4() {
+            MIN_LAN_PREFIX_V4
+        } else {
+            MIN_LAN_PREFIX_V6
+        };
+        if p.len() < min {
+            return Err(PolicyError::LanTooBroad(p.to_string()));
+        }
+        if !lan.contains(p) {
+            lan.push(*p);
+        }
+    }
+
+    Ok(GuardPolicy {
+        role: hop.role,
+        first_hop_addrs: addrs,
+        port: hop.port,
+        transport: hop.transport,
+        tun,
+        lan,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hop(host: &str, resolved: &[&str]) -> FirstHopInput {
+        FirstHopInput {
+            role: HopRole::Landing,
+            host: host.into(),
+            resolved: resolved.iter().map(|s| s.parse().unwrap()).collect(),
+            port: 443,
+            transport: Transport::Tcp,
+        }
+    }
+
+    fn input(first_hop: FirstHopInput) -> GuardInput {
+        GuardInput {
+            first_hop,
+            tun_luid: Some(0x0123_4567),
+            lan: vec!["192.168.50.0/24".parse().unwrap()],
+            extra_lan: vec![],
+        }
+    }
+
+    #[test]
+    fn prefix_parsing_masks_host_bits() {
+        let p: Prefix = "192.168.50.77/24".parse().unwrap();
+        assert_eq!(p.to_string(), "192.168.50.0/24");
+        let p: Prefix = "2001:db8::1234/64".parse().unwrap();
+        assert_eq!(p.to_string(), "2001:db8::/64");
+        assert!("203.0.113.1/33".parse::<Prefix>().is_err());
+        assert!("not-an-ip/24".parse::<Prefix>().is_err());
+        assert!("203.0.113.1".parse::<Prefix>().is_err());
+    }
+
+    #[test]
+    fn prefix_contains() {
+        let p: Prefix = "203.0.113.0/25".parse().unwrap();
+        assert!(p.contains("203.0.113.9".parse().unwrap()));
+        assert!(!p.contains("203.0.113.200".parse().unwrap()));
+        assert!(!p.contains("2001:db8::1".parse().unwrap()));
+        let p6: Prefix = "2000::/3".parse().unwrap();
+        assert!(p6.contains("2001:db8::1".parse().unwrap()));
+        assert!(!p6.contains("fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn literal_host_is_used_directly() {
+        let policy = build_policy(&input(hop("203.0.113.10", &[]))).unwrap();
+        assert_eq!(
+            policy.first_hop_addrs,
+            vec!["203.0.113.10".parse::<IpAddr>().unwrap()]
+        );
+        let policy = build_policy(&input(hop("[2001:db8::10]", &[]))).unwrap();
+        assert_eq!(
+            policy.first_hop_addrs,
+            vec!["2001:db8::10".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn domain_without_resolved_addresses_is_an_error() {
+        let err = build_policy(&input(hop("example.com", &[]))).unwrap_err();
+        assert_eq!(err, PolicyError::UnresolvedDomain);
+        assert!(!err.to_string().contains("example.com"));
+    }
+
+    #[test]
+    fn domain_with_resolved_addresses_is_accepted_and_deduplicated() {
+        let policy = build_policy(&input(hop(
+            "example.com",
+            &["203.0.113.10", "2001:db8::10", "203.0.113.10"],
+        )))
+        .unwrap();
+        assert_eq!(policy.first_hop_addrs.len(), 2);
+    }
+
+    #[test]
+    fn empty_host_zero_port_and_bad_addresses_are_errors() {
+        assert_eq!(
+            build_policy(&input(hop("  ", &[]))).unwrap_err(),
+            PolicyError::EmptyHost
+        );
+        let mut h = hop("203.0.113.10", &[]);
+        h.port = 0;
+        assert_eq!(build_policy(&input(h)).unwrap_err(), PolicyError::ZeroPort);
+        for bad in ["0.0.0.0", "127.0.0.1", "224.0.0.1", "::", "::1"] {
+            assert_eq!(
+                build_policy(&input(hop(bad, &[]))).unwrap_err(),
+                PolicyError::BadFirstHopAddr,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn tun_luid_zero_is_rejected_and_none_is_pending() {
+        let mut i = input(hop("203.0.113.10", &[]));
+        i.tun_luid = Some(0);
+        assert_eq!(build_policy(&i).unwrap_err(), PolicyError::ZeroLuid);
+        i.tun_luid = None;
+        assert_eq!(build_policy(&i).unwrap().tun, TunPermit::Pending);
+    }
+
+    #[test]
+    fn lan_must_be_the_current_subnet_not_all_private_space() {
+        for broad in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "0.0.0.0/0",
+            "2001:db8::/32",
+            "fc00::/7",
+        ] {
+            let mut i = input(hop("203.0.113.10", &[]));
+            i.lan = vec![broad.parse().unwrap()];
+            assert!(
+                matches!(build_policy(&i), Err(PolicyError::LanTooBroad(_))),
+                "{broad}"
+            );
+        }
+        let mut i = input(hop("203.0.113.10", &[]));
+        i.extra_lan = vec!["192.168.60.0/24".parse().unwrap()];
+        assert_eq!(
+            build_policy(&i).unwrap_err(),
+            PolicyError::ExtraLanNotSupported
+        );
+    }
+}
