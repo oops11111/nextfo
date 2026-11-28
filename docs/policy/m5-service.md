@@ -38,7 +38,7 @@ CI.** The real install test is `#[ignore]`.
 
 The connect session itself (two-phase guard apply around TUN / routes / DNS,
 network re-apply, teardown) lives in `crates/nextfo-session`, shared by the
-CLI and (from PR-d2) the service; see "Session core" below.
+CLI and the service (PR-d2); see "Session core" below.
 
 Everything above the `windows` module is unit-tested with fakes and runs in
 the Ubuntu CI job (`-p nextfo-service`). LAN detection, debounce and the
@@ -272,7 +272,7 @@ core with a fake session; none registers real notifications.
 
 The guarded connect flow that used to live in `nextfo-cli`'s
 `connect_guard` is one implementation in `nextfo-session`, used by the CLI
-now and by the service's `SessionBackend` in PR-d2 (no copy):
+and by the service's `SessionBackend` since PR-d2 (no copy):
 
 | Item | Role |
 | --- | --- |
@@ -292,7 +292,7 @@ LAN at connect time only). The service will call the same `refresh_now` from
 with unlock: on stop the service restores TUN / routes / DNS with
 `unlock_on_exit = false`; a crash leaves the persistent block in place.
 
-## Files the service opens for a client (PR-d1 policy, used by PR-d2)
+## Files the service opens for a client (PR-d1 policy, enforced since PR-d2)
 
 Connect requests carry references (absolute paths to the exit file and an
 optional front / subscription file), never the secrets themselves. Before
@@ -314,12 +314,13 @@ Refusals name the rule only, never the path or any content, and the service
 never logs or returns node information (server, SNI, credentials) from the
 files it reads.
 
-## clash-rs binary for the service (`--clash-bin`, PR-d1 policy)
+## clash-rs binary for the service (`--clash-bin`, PR-d1 policy, enforced since PR-d2)
 
 The service runs the clash-rs child as LocalSystem, so a standard user must
 not be able to choose or replace that binary. `--clash-bin` sent to the
-service is accepted only if (`fs_trust::check_clash_bin`,
-`windows::fs_trust::verify_clash_bin`):
+service (and `--wintun-dll`, which additionally must match the official
+SHA-256) is accepted only if (`fs_trust::check_clash_bin`,
+`fs_trust::pin_trusted_binary`, `windows::fs_trust::pin_verified_binary`):
 
 1. it is under `%ProgramFiles%` / `%ProgramFiles(x86)%` (directory boundary,
    case-insensitive), **or** it is listed exactly in the admin-owned service
@@ -340,11 +341,44 @@ service is accepted only if (`fs_trust::check_clash_bin`,
    path.
 
 So registering a user-writable directory does not help: the ACL check still
-refuses it. Install clash-rs (and `wintun.dll`) into
-`C:\Program Files\Nextfo\` from an elevated prompt, or register an
-admin-only directory in the config. The CLI's own in-process
-`connect --tun --guard` runs clash-rs as the (elevated) user and is not
-affected.
+refuses it. The CLI's own in-process `connect --tun --guard` runs clash-rs
+as the (elevated) user and is not affected.
+
+Defaults when the request names no binary: `%ProgramFiles%\Nextfo\clash-rs.exe`
+and `wintun.dll` next to the clash-rs binary.
+
+**No check-then-swap (PR #16 review).** The binary is opened first, without
+following links and with **read-only sharing** (`FILE_SHARE_READ`, no
+`FILE_SHARE_WRITE` / `FILE_SHARE_DELETE`); its own owner / DACL / reparse
+facts are then read from that handle, not from the path again, and the
+directories are checked as above. The pins of clash-rs and wintun.dll are
+held for the whole session, so while the service copies them into its
+session directory and starts clash-rs, nobody can write, delete or rename
+them. On any refusal the pin is released. The decision order is unit-tested
+with fakes (`binary_is_pinned_before_any_fact_and_its_facts_come_from_the_pin`,
+`refusal_releases_the_pin_and_untrusted_location_never_opens`) and the share
+mode on Windows with a temp file
+(`pinned_file_cannot_be_written_renamed_or_deleted_until_released`).
+
+**Session directory.** For a TUN start, clash-rs copies the binary and
+wintun.dll next to its profile and runs the copy. In the service that
+directory is `%ProgramData%\Nextfo\run\<pid>-<nonce>`, below a directory the
+service creates (or resets) at start with SYSTEM / Administrators-only
+inheritable access, the same rule as the log directory. A reparse point
+there refuses connect. `%TEMP%` is not used (for LocalSystem it can be
+`C:\Windows\Temp`, where users may create files), so nobody else can plant a
+DLL next to the running copy or read the profile. Leftover session
+directories from a crash are removed when the service starts. The SYSTEM
+first-hop cache is `%ProgramData%\Nextfo\run\first-hop-cache.txt`.
+
+**Development builds are refused.** A clash-rs built or downloaded under a
+user profile (for example `C:\Users\<you>\...\clash-rs.exe`) is not under
+Program Files, and its directories are owned by that user, so the service
+refuses it (`--clash-bin must be under Program Files or registered ...`).
+For a live service test an administrator must first copy `clash-rs.exe`
+and the official `wintun.dll` to `C:\Program Files\Nextfo\` from an
+elevated prompt. That step is manual and is done by the operator (pidan),
+never by an automated agent or a test.
 
 ## CLI client (`--via-service`)
 
@@ -352,7 +386,7 @@ affected.
 | --- | --- |
 | `guard status --via-service` | `status` |
 | `guard unlock --i-understand --via-service` | `unlock` with `confirm` (ack checked locally first, exit 2 without it) |
-| `connect --exit-file … --tun --guard --i-understand --via-service` | `connect` (absolute paths; `--clash-bin` / `--wintun-*` refused for now) |
+| `connect --exit-file … --tun --guard --i-understand --via-service` | `connect` (absolute paths; `--clash-bin` / `--wintun-dll` passed as absolute paths and checked by the service; `--wintun-sha256` refused) |
 | `service disconnect` | `disconnect` |
 
 If the pipe cannot be opened the client exits 1 and points at
@@ -361,23 +395,50 @@ non-elevated prompt gets `forbidden_not_elevated_admin` from the service
 (exit 1). Run it from an elevated prompt, or use the direct
 `guard unlock --i-understand` (which needs Administrator anyway).
 
-## Deferred to M5 PR-d2
+## Service sessions (PR-d2)
 
-M5 PR-d was split. PR-d1 (shared session core, CLI network re-apply, file
-and clash-bin trust policies) is merged first; PR-d2 adds:
+`DeferredSession` is no longer used by the service; `connect` runs
+`ServiceSession<WindowsHost>` (`service_session.rs`,
+`windows/session_host.rs`):
 
-- the service's real `SessionBackend` (replacing `DeferredSession`, which
-  still answers `connect` with `unsupported`): read the exit / front files
-  with `read_client_file` for the caller SID, verify `--clash-bin` with
-  `verify_clash_bin`, then `nextfo_session::windows::prepare` / `start`;
-  `refresh_lan` → `ActiveSession::refresh_now`; `disconnect` → `stop` with
-  `unlock_on_exit` and the caller's authorization; service stop → `stop`
-  with `unlock_on_exit = false`;
-- the `connect` protocol fields for `--clash-bin` / `--wintun-*` and the CLI
-  `--via-service` side;
-- a first-hop cache location for the SYSTEM account;
-- ignored live tests for a service session.
+1. selector sanity (`sub_file` needs a front id / name and vice versa),
+   before any file is opened;
+2. the exit file and the subscription are read with `read_client_file` for
+   the pipe caller's SID (owner = caller or Administrators, not a reparse
+   point, at most 4 MiB, read from the checked handle);
+3. the landing must be connect-ready; the front is picked with the shared
+   `nextfo_session::front` rules (moved out of the CLI, no copy);
+4. clash-rs and wintun.dll are pinned and verified (above);
+5. `nextfo_session::windows::prepare` and `nextfo_session::start`:
+   phase 1 → TUN / routes → phase 2 → DNS, the same code as the CLI.
 
+`refresh_lan` (debounced network change / resume) calls
+`ActiveSession::refresh_now`: one-transaction LAN re-apply, previous policy
+kept on failure. `disconnect` calls `nextfo_session::stop` with
+`unlock_on_exit = false`: TUN, routes and DNS are restored. `ServiceCore`
+then removes the block only if the session was started with
+`unlock_on_exit` and the caller is authorized for that (elevated
+Administrators member). Service stop runs the same `disconnect` and never
+unlocks. A crash runs nothing, so the persistent block stays.
+
+Responses carry no node information. Parse and front-selection errors are
+fixed texts, and file / binary refusals name the rule only. Session errors
+go through `service_session::redact`, which withholds any text that
+mentions the landing / front name, server or id, or anything IP-like.
+Status lines from the flow are not logged.
+
+Fake tests: `service_session::tests` (caller-owned and Administrators-owned
+files, refusal before any binary or start, pins held while running and
+released after stop or a failed start, front selection, redaction,
+refresh / disconnect semantics). Core: `connect_passes_the_pipe_caller_to_the_session`.
+
+## Deferred after PR-d2
+
+- Live service-session tests (`#[ignore]`, see the checklist). They need an
+  installed service and clash-rs in `C:\Program Files\Nextfo\`.
+- Verifying the clash-rs process image path after launch. It is not needed
+  while the source is pinned and the copy lives in the protected session
+  directory.
 - A permitted live install / pipe run on a disposable machine (ignored test
   `crates/nextfo-cli/tests/service_admin.rs`).
 - Session-change handling (logoff / user switch) and multiple concurrent

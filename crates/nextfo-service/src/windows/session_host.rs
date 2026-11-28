@@ -1,0 +1,219 @@
+//! Windows [`SessionHost`]: runs the shared `nextfo-session` flow inside the
+//! service (M5 PR-d2). Never called by default tests.
+//!
+//! - Client files: [`super::fs_trust::read_client_file`] for the caller SID.
+//! - Binaries: [`super::fs_trust::pin_verified_binary`] against the Program
+//!   Files roots plus `%ProgramData%\Nextfo\service.json`; wintun.dll must
+//!   also match the official SHA-256. Both pins are held for the session.
+//! - Work files: the clash-rs session directory (profile with secrets, the
+//!   copied clash-rs.exe and wintun.dll) and the first-hop cache live in
+//!   `%ProgramData%\Nextfo\run`, created / reset to SYSTEM + Administrators
+//!   at service start, never in the (possibly user-writable) `%TEMP%`.
+//! - Status lines from the flow are not logged (they may name the landing);
+//!   only the failure step reaches the client, redacted by the caller.
+
+use std::path::PathBuf;
+
+use nextfo_netwatch::{Debouncer, ReapplyOutcome};
+use nextfo_session::first_hop_cache::{FileHopCache, RealBlockPresence};
+use nextfo_session::windows::{adapter_detector, prepare, RealGuard, WindowsTunSteps};
+use nextfo_session::{ActiveSession, AdapterDetector, Outcome};
+
+use super::fs_trust::{pin_verified_binary, read_client_file, trust_roots, PinnedFile};
+use crate::core::LanRefresh;
+use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
+use crate::service_session::{BinKind, SessionHost, SessionPlan};
+
+/// clash-rs control SOCKS listener inside a service session.
+pub const SERVICE_CONTROL_SOCKS: &str = "127.0.0.1:17890";
+
+/// `%ProgramData%\Nextfo`.
+pub fn program_data_dir() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Nextfo")
+}
+
+/// `%ProgramData%\Nextfo\service.json` (admin-owned clash-bin registry).
+pub fn service_config_path() -> PathBuf {
+    program_data_dir().join("service.json")
+}
+
+/// `%ProgramData%\Nextfo\run`.
+pub fn run_dir() -> PathBuf {
+    program_data_dir().join("run")
+}
+
+/// A running service session.
+pub struct Running {
+    session: ActiveSession,
+    steps: WindowsTunSteps,
+    detector: AdapterDetector,
+    _pins: Vec<PinnedFile>,
+}
+
+/// The real host.
+pub struct WindowsHost {
+    run_dir: Option<PathBuf>,
+}
+
+impl WindowsHost {
+    /// `run_dir` is the protected work directory (`None` when it could not
+    /// be secured: connect is then refused). Leftover session directories
+    /// from a crash (they hold a profile with secrets) are removed.
+    pub fn new(run_dir: Option<PathBuf>) -> Self {
+        if let Some(dir) = &run_dir {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let is_plain_dir = std::fs::symlink_metadata(e.path())
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if is_plain_dir && !crate::audit::is_link(&e.path()).unwrap_or(true) {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+        }
+        Self { run_dir }
+    }
+}
+
+fn outcome_text(o: &Outcome) -> String {
+    match o {
+        Outcome::Phase1Failed { kept_previous } => format!(
+            "guard phase 1 failed; TUN not started{}",
+            if *kept_previous {
+                " (a previous Nextfo block is still installed)"
+            } else {
+                ""
+            }
+        ),
+        Outcome::FailedBlockKept { step } => format!("{step} failed"),
+        Outcome::RestoreFailedBlockKept => "restoring routes / DNS failed".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+impl SessionHost for WindowsHost {
+    type Pin = PinnedFile;
+    type Running = Running;
+
+    fn read_client_file(
+        &mut self,
+        path: &str,
+        caller_sid: Option<&str>,
+    ) -> Result<Vec<u8>, FileRefusal> {
+        read_client_file(path, caller_sid, MAX_CLIENT_FILE_BYTES)
+    }
+
+    fn default_binary(&self, kind: BinKind) -> Option<String> {
+        match kind {
+            BinKind::ClashRs => std::env::var("ProgramFiles")
+                .ok()
+                .map(|pf| format!("{pf}\\Nextfo\\clash-rs.exe")),
+            BinKind::Wintun => None,
+        }
+    }
+
+    fn pin_binary(&mut self, path: &str, kind: BinKind) -> Result<PinnedFile, String> {
+        let config = service_config_path();
+        let roots = trust_roots(config.to_str().unwrap_or_default())?;
+        let pin = pin_verified_binary(path, &roots).map_err(|e| match kind {
+            BinKind::ClashRs => e.to_string(),
+            BinKind::Wintun => e.to_string().replace("--clash-bin", "--wintun-dll"),
+        })?;
+        if kind == BinKind::Wintun {
+            nextfo_dataplane::wintun::verify_wintun_dll(std::path::Path::new(path), None).map_err(
+                |_| "--wintun-dll is not the official wintun.dll (SHA-256 mismatch)".to_string(),
+            )?;
+        }
+        Ok(pin)
+    }
+
+    fn start(&mut self, plan: SessionPlan<PinnedFile>) -> Result<Running, String> {
+        let run_dir = self
+            .run_dir
+            .clone()
+            .ok_or("the service work directory could not be secured; connect refused")?;
+        let mut cache = FileHopCache::new(run_dir.join("first-hop-cache.txt"));
+        let mut quiet = |_line: String| {};
+        let prepared = prepare(
+            &plan.landing,
+            plan.front.as_ref(),
+            SERVICE_CONTROL_SOCKS.into(),
+            &mut cache,
+            &RealBlockPresence,
+            &mut quiet,
+            &mut |_w: String| {},
+        )?;
+        let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(
+            prepared,
+            plan.landing.server.clone(),
+            plan.front.as_ref().map(|f| f.server.clone()),
+            PathBuf::from(&plan.clash_bin),
+            PathBuf::from(&plan.wintun_dll),
+        );
+        steps.set_protected_base(run_dir);
+        let mut warns: Vec<String> = Vec::new();
+        let session = nextfo_session::start(
+            &mut RealGuard,
+            &mut steps,
+            &hop,
+            &lan,
+            Debouncer::default(),
+            &mut quiet,
+            &mut |w| warns.push(w),
+        )
+        .map_err(|o| match warns.first() {
+            Some(first) => format!("{}: {first}", outcome_text(&o)),
+            None => outcome_text(&o),
+        })?;
+        Ok(Running {
+            session,
+            steps,
+            detector: adapter_detector(if_index),
+            _pins: plan.pins,
+        })
+    }
+
+    fn refresh(&mut self, running: &mut Running) -> Result<LanRefresh, String> {
+        match running
+            .session
+            .refresh_now(&mut RealGuard, &mut running.detector)
+        {
+            ReapplyOutcome::NotDue | ReapplyOutcome::Unchanged => Ok(LanRefresh::Unchanged),
+            ReapplyOutcome::Applied { lan } => Ok(LanRefresh::Applied {
+                prefixes: lan.len(),
+            }),
+            ReapplyOutcome::KeptPrevious { reason } => Err(reason),
+        }
+    }
+
+    fn stop(&mut self, running: Running) -> Result<(), String> {
+        let Running {
+            session,
+            mut steps,
+            _pins,
+            ..
+        } = running;
+        let mut quiet = |_line: String| {};
+        let mut warns: Vec<String> = Vec::new();
+        // unlock_on_exit = false: unlocking is ServiceCore's job after an
+        // authorized disconnect, and never happens on service stop.
+        let outcome = nextfo_session::stop(
+            session,
+            &mut RealGuard,
+            &mut steps,
+            false,
+            Ok(()),
+            &mut quiet,
+            &mut |w| warns.push(w),
+        );
+        drop(_pins);
+        match outcome {
+            Outcome::StoppedBlockKept => Ok(()),
+            other => Err(outcome_text(&other)),
+        }
+    }
+}

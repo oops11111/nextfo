@@ -226,6 +226,8 @@ mod tests {
                 front_id: None,
                 front_name: None,
                 unlock_on_exit: false,
+                clash_bin: None,
+                wintun_dll: None,
             },
         })
         .unwrap();

@@ -11,6 +11,7 @@
 //!   asked and restore succeeded), and the blocking [`flow::run_guarded`].
 //! - [`hop`]: first-hop input and host pinning.
 //! - [`lan`]: LAN sources, selection, and the live [`lan::AdapterDetector`].
+//! - [`front`]: front-hop classification and selection (PR-d2).
 //! - [`first_hop_cache`]: per-host cache of resolved first-hop addresses.
 //! - `windows` (cfg(windows)): the real guard, TUN steps, and preparation.
 //!
@@ -19,6 +20,7 @@
 
 pub mod first_hop_cache;
 pub mod flow;
+pub mod front;
 pub mod hop;
 pub mod lan;
 

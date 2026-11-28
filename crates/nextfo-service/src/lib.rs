@@ -15,6 +15,8 @@
 //!   `audit_degraded` in `status`.
 //! - [`fs_trust`]: which client-supplied config files the service may read,
 //!   and which clash-rs binaries it may execute (M5 PR-d1).
+//! - [`service_session`]: the service's real session backend over a
+//!   `SessionHost` (runs the shared `nextfo-session` flow; M5 PR-d2).
 //! - [`logdir_policy`]: startup checks of the log directory (create / reset
 //!   ACL / disable on reparse point).
 //! - [`pipe_security`]: the pipe DACL (SYSTEM, Administrators, interactive
@@ -36,6 +38,7 @@ pub mod logdir_policy;
 pub mod pipe_security;
 pub mod protocol;
 pub mod server;
+pub mod service_session;
 
 #[cfg(windows)]
 pub mod windows;
@@ -54,6 +57,7 @@ pub use protocol::{
     ConnectParams, ErrorCode, GuardSummary, ProtocolError, Request, RequestLine, Response,
     ResponseLine, SessionState, StatusReport, PIPE_NAME, PROTOCOL_VERSION, UNLOCK_CONFIRM,
 };
+pub use service_session::{BinKind, ServiceSession, SessionHost, SessionPlan};
 
 /// Windows service short name.
 pub const SERVICE_NAME: &str = "NextfoGuard";

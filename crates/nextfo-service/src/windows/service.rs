@@ -31,9 +31,11 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 use super::pipe::PipeServer;
 use super::real::RealGuard;
-use crate::core::{DeferredSession, ServiceCore};
+use super::session_host::WindowsHost;
+use crate::core::ServiceCore;
 use crate::logdir_policy::sink_for;
 use crate::server::serve_connection;
+use crate::service_session::ServiceSession;
 use crate::SERVICE_NAME;
 
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
@@ -128,7 +130,13 @@ fn run_service() -> windows_service::Result<()> {
     // service still runs so unlock stays reachable.
     let audit = sink_for(&super::logdir::secure_audit_dir());
     let core = Arc::new(Mutex::new(
-        ServiceCore::new(RealGuard, DeferredSession).with_audit_box(audit),
+        ServiceCore::new(
+            RealGuard,
+            // M5 PR-d2: real sessions (shared nextfo-session flow) with the
+            // work directory under %ProgramData%\Nextfo\run.
+            ServiceSession::new(WindowsHost::new(super::logdir::secure_run_dir())),
+        )
+        .with_audit_box(audit),
     ));
     let stopping = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = mpsc::channel::<()>();

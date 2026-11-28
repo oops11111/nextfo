@@ -211,6 +211,15 @@ impl WindowsTunSteps {
     }
 }
 
+impl WindowsTunSteps {
+    /// Puts the clash-rs session directory under `base`, an existing
+    /// SYSTEM / Administrators-only directory (the service's
+    /// `%ProgramData%\Nextfo\run`), instead of `%TEMP%`.
+    pub fn set_protected_base(&mut self, base: PathBuf) {
+        self.dataplane.set_protected_base(base);
+    }
+}
+
 impl TunSteps for WindowsTunSteps {
     fn start_tun(&mut self) -> Result<u64, String> {
         let nic = self

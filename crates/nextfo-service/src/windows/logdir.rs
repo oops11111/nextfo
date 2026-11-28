@@ -179,6 +179,23 @@ pub fn secure_audit_dir() -> LogSetup {
     secure_log_dirs(&mut RealDirOps, &levels)
 }
 
+/// Service startup: secure `%ProgramData%\Nextfo\run`, the session work
+/// directory (clash-rs profile, copied binaries, first-hop cache), with the
+/// same create / reset rules as the log directory. `None` (connect refused)
+/// if it is a reparse point or cannot be secured.
+pub fn secure_run_dir() -> Option<PathBuf> {
+    let dir = super::session_host::run_dir();
+    let mut levels = Vec::new();
+    if let Some(parent) = dir.parent() {
+        levels.push(parent.to_path_buf());
+    }
+    levels.push(dir);
+    match secure_log_dirs(&mut RealDirOps, &levels) {
+        LogSetup::Enabled(d) => Some(d),
+        LogSetup::Disabled(_) => None,
+    }
+}
+
 /// `%ProgramData%\Nextfo\logs` (falls back to `C:\ProgramData`).
 pub fn audit_dir() -> PathBuf {
     let base = std::env::var_os("ProgramData")

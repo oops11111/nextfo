@@ -25,7 +25,8 @@ use super::pipe::sid_string;
 use crate::audit::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
 use crate::fs_trust::{
     check_admin_file, check_clash_bin, check_client_file, check_path_text, component_prefixes,
-    parse_registered, BinRefusal, FileRefusal, ObjectFacts, TrustRoots,
+    parse_registered, pin_trusted_binary, BinRefusal, FileRefusal, ObjectFacts, PinOps, TrustRoots,
+    PIN_SHARE_MODE,
 };
 
 /// ACE types that grant access (plain and callback). Object ACE types do not
@@ -249,6 +250,70 @@ pub fn verify_clash_bin(path: &str, roots: &TrustRoots) -> Result<(), BinRefusal
     check_clash_bin(path, &facts, roots)
 }
 
+/// A verified binary held open with read-only sharing
+/// ([`PIN_SHARE_MODE`]): while it lives the file cannot be written, deleted
+/// or renamed, so what the session copies and runs is what was verified.
+pub struct PinnedFile {
+    handle: Handle,
+    path: String,
+}
+
+// SAFETY: a file HANDLE may be used and closed from any thread.
+unsafe impl Send for PinnedFile {}
+
+impl PinnedFile {
+    /// The verified path.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// Opens `path` without following links, sharing read only.
+pub fn open_pinned(path: &str) -> io::Result<PinnedFile> {
+    let w = wide(path);
+    // SAFETY: NUL-terminated path; no security attributes or template.
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            PIN_SHARE_MODE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PinnedFile {
+        handle: Handle(h),
+        path: path.to_string(),
+    })
+}
+
+/// The real [`PinOps`].
+pub struct RealPinOps;
+
+impl PinOps for RealPinOps {
+    type Pin = PinnedFile;
+    fn open_pinned(&mut self, path: &str) -> Result<PinnedFile, BinRefusal> {
+        open_pinned(path).map_err(|_| BinRefusal::Unreadable)
+    }
+    fn pinned_facts(&mut self, pin: &PinnedFile) -> Result<ObjectFacts, BinRefusal> {
+        handle_facts(&pin.handle).map_err(|_| BinRefusal::Unreadable)
+    }
+    fn dir_facts(&mut self, dir: &str) -> Result<ObjectFacts, BinRefusal> {
+        object_facts(dir).map_err(|_| BinRefusal::Unreadable)
+    }
+}
+
+/// Pins `path`, then verifies it ([`pin_trusted_binary`]); the returned pin
+/// must be kept until the binary has been copied / started.
+pub fn pin_verified_binary(path: &str, roots: &TrustRoots) -> Result<PinnedFile, BinRefusal> {
+    pin_trusted_binary(&mut RealPinOps, path, roots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +403,42 @@ mod tests {
         let roots = trust_roots(r"C:\nextfo-test-missing-dir\service.json").unwrap();
         assert!(roots.registered.is_empty());
         assert!(!roots.program_files.is_empty());
+    }
+
+    #[test]
+    fn pinned_file_cannot_be_written_renamed_or_deleted_until_released() {
+        let (dir, p) = temp_file("pin", b"MZ");
+        let pin = open_pinned(&p).unwrap();
+        assert_eq!(pin.path(), p);
+        // Reading still works (process creation / LoadLibrary need only this).
+        assert_eq!(std::fs::read(&p).unwrap(), b"MZ");
+        assert!(std::fs::OpenOptions::new().write(true).open(&p).is_err());
+        assert!(std::fs::rename(&p, dir.join("moved.exe")).is_err());
+        assert!(std::fs::remove_file(&p).is_err());
+        drop(pin);
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pin_verified_binary_accepts_registered_system_binary_and_refuses_temp() {
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let cmd = format!("{windir}\\System32\\cmd.exe");
+        let reg = TrustRoots {
+            program_files: vec![],
+            registered: vec![cmd.clone()],
+        };
+        let pin = pin_verified_binary(&cmd, &reg).unwrap();
+        assert_eq!(pin.path(), cmd);
+        drop(pin);
+        let (dir, p) = temp_file("pinbin", b"MZ");
+        let reg = TrustRoots {
+            program_files: vec![],
+            registered: vec![p.clone()],
+        };
+        assert!(pin_verified_binary(&p, &reg).is_err());
+        // The refused file is not left pinned.
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

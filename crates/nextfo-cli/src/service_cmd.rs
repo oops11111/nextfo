@@ -313,7 +313,7 @@ pub(crate) fn via_service_gate(
     };
     if local_only_options {
         return Err(
-            "--clash-bin / --wintun-dll / --wintun-sha256 are not supported with --via-service yet. Nothing was changed."
+            "--wintun-sha256 is not supported with --via-service (the service only accepts the official wintun.dll). Nothing was changed."
                 .into(),
         );
     }
@@ -335,6 +335,8 @@ pub(crate) fn connect_params(
     front_id: Option<String>,
     front_name: Option<String>,
     unlock_on_exit: bool,
+    clash_bin: Option<&std::path::Path>,
+    wintun_dll: Option<&std::path::Path>,
 ) -> Result<ConnectParams, String> {
     Ok(ConnectParams {
         exit_file: absolute(exit_file)?,
@@ -342,6 +344,10 @@ pub(crate) fn connect_params(
         front_id,
         front_name,
         unlock_on_exit,
+        // The service accepts these only from admin-controlled locations
+        // (Program Files or its admin-owned config); see docs/policy.
+        clash_bin: clash_bin.map(absolute).transpose()?,
+        wintun_dll: wintun_dll.map(absolute).transpose()?,
     })
 }
 
@@ -384,8 +390,12 @@ mod tests {
             None,
             Some("front-a".into()),
             false,
+            Some(std::path::Path::new("clash-rs.exe")),
+            None,
         )
         .unwrap();
+        assert!(std::path::Path::new(p.clash_bin.as_deref().unwrap()).is_absolute());
+        assert!(p.wintun_dll.is_none());
         assert!(std::path::Path::new(&p.exit_file).is_absolute());
         assert!(std::path::Path::new(p.sub_file.as_deref().unwrap()).is_absolute());
         assert_eq!(p.front_name.as_deref(), Some("front-a"));
