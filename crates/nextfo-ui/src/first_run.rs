@@ -243,6 +243,21 @@ impl FirstRun {
             self.problem = Some(Problem::Service(Failure::Unconfirmed));
         }
     }
+    /// A new UI control abandons association with prior data work, not the
+    /// already-issued service write. Stay on this step and require user action.
+    pub fn abandon_data_work(&mut self) {
+        if matches!(
+            self.busy,
+            Some(Busy::Pick | Busy::Import | Busy::Subscribe | Busy::List)
+        ) {
+            if self.busy == Some(Busy::Import) {
+                self.exit = None;
+            }
+            self.busy = None;
+            self.pending_file = None;
+            self.problem = Some(Problem::Service(Failure::Unconfirmed));
+        }
+    }
 
     /// The imported exit, once step 3 succeeded.
     pub fn exit(&self) -> Option<&ImportedExit> {
@@ -719,6 +734,41 @@ mod tests {
         assert!(fr.exit_can_continue());
         fr.exit_continue();
         assert_eq!(fr.step(), Step::Accel);
+    }
+
+    #[test]
+    fn emergency_control_abandons_import_without_advancing_or_leaving_busy_forever() {
+        let mut fr = at(Step::Exit);
+        let mut vm = crate::model::ViewModel::new();
+        fr.pick_exit_file();
+        fr.file_picked(Some(abs("fixture.yaml")));
+        assert_eq!(fr.busy(), Some(Busy::Import));
+        let old = vm.ticket();
+        vm.start_with_first_run(crate::model::Command::Unlock, Some(&mut fr))
+            .unwrap();
+        assert_eq!(fr.busy(), None);
+        assert_eq!(fr.problem(), Some(Problem::Service(Failure::Unconfirmed)));
+        assert_eq!(fr.step(), Step::Exit);
+        assert!(!fr.exit_can_continue());
+        let late = Ok(LandingSummary {
+            protocol: "vless-reality".into(),
+            connect_ready: true,
+        });
+        if vm.accepts_ticket(old) {
+            fr.import_finished(late);
+        }
+        assert_eq!(fr.busy(), None);
+        assert_eq!(fr.step(), Step::Exit);
+        assert!(fr.exit().is_none());
+        fr.pick_exit_file();
+        fr.file_picked(Some(abs("new.yaml")));
+        if vm.accepts_ticket(old) {
+            fr.import_finished(Ok(LandingSummary {
+                protocol: "vless-reality".into(),
+                connect_ready: true,
+            }));
+        }
+        assert_eq!(fr.busy(), Some(Busy::Import));
     }
 
     #[test]

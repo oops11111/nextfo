@@ -16,7 +16,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use nextfo_service::protocol::SecretUrl;
 
 use crate::backend::{
-    run_worker, Backend, DataCall, DataReply, Job, PipeBackend, Update, POLL_INTERVAL,
+    run_worker, Backend, DataCall, DataReply, Job, PipeBackend, Ticketed, Update, POLL_INTERVAL,
 };
 use crate::copy::{Key, Lang};
 use crate::elevate::{install_guard, InstallError, ShellRunas};
@@ -166,7 +166,7 @@ enum TrayMsg {
 /// install waits for the UAC prompt and the CLI; the file dialog is modal).
 enum SideMsg {
     Installed(Result<(), InstallError>),
-    Picked(Option<PathBuf>),
+    Picked { ticket: u64, path: Option<PathBuf> },
 }
 
 /// The system file-open dialog for an exit file (`.yaml` / `.yml` /
@@ -267,8 +267,8 @@ fn write_marker(marker: &Path) {
 
 struct NextfoApp {
     vm: ViewModel,
-    jobs: Sender<Job>,
-    updates: Receiver<Update>,
+    jobs: Sender<Ticketed<Job>>,
+    updates: Receiver<Ticketed<Update>>,
     tray_rx: Receiver<TrayMsg>,
     tray: Option<Tray>,
     exiting: bool,
@@ -337,8 +337,14 @@ impl NextfoApp {
         let vm = ViewModel::with_meta(saved_meta.clone());
         // The worker connects with the remembered choice; the list check
         // below drops it if the stored subscription changed meanwhile.
-        let _ = job_tx.send(Job::SetFront(saved_meta.front_ref.clone()));
-        let _ = job_tx.send(Job::Data(DataCall::ListFronts));
+        let _ = job_tx.send(Ticketed {
+            ticket: 0,
+            value: Job::SetFront(saved_meta.front_ref.clone()),
+        });
+        let _ = job_tx.send(Ticketed {
+            ticket: 0,
+            value: Job::Data(DataCall::ListFronts),
+        });
         let entries = vm.tray_entries();
         let shape = vm.tray_shape();
         let tray = TrayIconBuilder::new()
@@ -388,22 +394,26 @@ impl NextfoApp {
     }
 
     fn set_front(&self, front: Option<String>) {
-        let _ = self.jobs.send(Job::SetFront(front));
+        let _ = self.queue(Job::SetFront(front));
     }
 
     fn list_fronts(&mut self) {
         self.vm.start_list();
-        let _ = self.jobs.send(Job::Data(DataCall::ListFronts));
+        let _ = self.queue(Job::Data(DataCall::ListFronts));
     }
 
     fn pick_file(&self, ctx: &egui::Context) {
         let tx = self.side_tx.clone();
         let wake = ctx.clone();
         let lang = self.vm.lang;
+        let ticket = self.vm.ticket();
         let _ = std::thread::Builder::new()
             .name("nextfo-ui-pick".into())
             .spawn(move || {
-                let _ = tx.send(SideMsg::Picked(pick_exit_file(lang)));
+                let _ = tx.send(SideMsg::Picked {
+                    ticket,
+                    path: pick_exit_file(lang),
+                });
                 wake.request_repaint();
             });
     }
@@ -427,18 +437,16 @@ impl NextfoApp {
             }
             Action::PickExitFile => self.pick_file(ctx),
             Action::Import(path) => {
-                let _ = self.jobs.send(Job::Data(DataCall::Import(
+                let _ = self.queue(Job::Data(DataCall::Import(
                     path.to_string_lossy().into_owned(),
                 )));
             }
             Action::Subscribe(url) => {
                 self.sub_input.clear();
-                let _ = self
-                    .jobs
-                    .send(Job::Data(DataCall::Subscribe(Some(SecretUrl(url)))));
+                let _ = self.queue(Job::Data(DataCall::Subscribe(Some(SecretUrl(url)))));
             }
             Action::ListFronts => {
-                let _ = self.jobs.send(Job::Data(DataCall::ListFronts));
+                let _ = self.queue(Job::Data(DataCall::ListFronts));
             }
             Action::Connect(front) => {
                 // Experimental two-hop only when a node was chosen; the
@@ -456,11 +464,14 @@ impl NextfoApp {
     }
 
     fn handle_side(&mut self, ctx: &egui::Context, msg: SideMsg) {
+        if matches!(&msg, SideMsg::Picked { ticket, .. } if !self.vm.accepts_ticket(*ticket)) {
+            return;
+        }
         let Some(fr) = &mut self.first_run else {
             // The exit panel's 「重新导入文件」.
-            if let SideMsg::Picked(path) = msg {
+            if let SideMsg::Picked { path, .. } = msg {
                 if let Some(path) = self.vm.panel_picked(path) {
-                    let _ = self.jobs.send(Job::Data(DataCall::Import(
+                    let _ = self.queue(Job::Data(DataCall::Import(
                         path.to_string_lossy().into_owned(),
                     )));
                 }
@@ -476,7 +487,7 @@ impl NextfoApp {
                 }
                 None
             }
-            SideMsg::Picked(path) => fr.file_picked(path),
+            SideMsg::Picked { path, .. } => fr.file_picked(path),
         };
         if let Some(a) = action {
             self.perform(ctx, a);
@@ -526,13 +537,24 @@ impl NextfoApp {
         self.persist_meta();
     }
 
+    fn queue(&self, value: Job) -> Result<(), std::sync::mpsc::SendError<Ticketed<Job>>> {
+        self.jobs.send(Ticketed {
+            ticket: self.vm.ticket(),
+            value,
+        })
+    }
     fn send(&mut self, cmd: Command) {
-        self.vm.start(cmd);
-        let _ = self.jobs.send(Job::Run(cmd));
+        if self
+            .vm
+            .start_with_first_run(cmd, self.first_run.as_mut())
+            .is_some()
+        {
+            let _ = self.queue(Job::Run(cmd));
+        }
     }
 
     fn refresh(&self) {
-        let _ = self.jobs.send(Job::Refresh);
+        let _ = self.queue(Job::Refresh);
     }
 
     fn show_window(ctx: &egui::Context) {
@@ -545,7 +567,7 @@ impl NextfoApp {
         // Closes only the UI process. The block is the service's business
         // and stays after shutdown, restart or a crash.
         self.exiting = true;
-        let _ = self.jobs.send(Job::Stop);
+        let _ = self.queue(Job::Stop);
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
@@ -1001,7 +1023,7 @@ impl NextfoApp {
         if update {
             let input = std::mem::take(&mut self.sub_input);
             if let Some(url) = self.vm.panel_subscribe(&input) {
-                let _ = self.jobs.send(Job::Data(DataCall::Subscribe(url)));
+                let _ = self.queue(Job::Data(DataCall::Subscribe(url)));
             }
         }
         self.panel_status(ui);
@@ -1491,8 +1513,16 @@ impl NextfoApp {
 
 impl eframe::App for NextfoApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(update) = self.updates.try_recv() {
+        while let Ok(Ticketed {
+            ticket,
+            value: update,
+        }) = self.updates.try_recv()
+        {
+            if !self.vm.accepts_ticket(ticket) {
+                continue;
+            }
             match update {
+                Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
                 Update::Status(s) => {
                     if let Some(fr) = &mut self.first_run {
                         fr.on_service(s.is_ok());
