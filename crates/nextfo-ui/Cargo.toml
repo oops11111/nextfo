@@ -4,4 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Desktop UI for Nextfo (placeholder in M1)"
+description = "跨步 / Nextfo desktop UI: egui window and tray icon (M6)"
+
+[dependencies]
+nextfo-service = { path = "../nextfo-service" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+# Windowing and tray are Windows-only, so Linux builds (and the ubuntu CI
+# job) never compile egui / winit / tray-icon or need their system
+# libraries.
+[target.'cfg(windows)'.dependencies]
+# eframe / egui (emilk): "MIT OR Apache-2.0". glow renderer only, and no
+# `default_fonts`: that feature embeds fonts under OFL-1.1 / Ubuntu Font
+# Licence (epaint_default_fonts); the UI uses the system's own fonts.
+eframe = { version = "0.37", default-features = false, features = ["glow"] }
+# tray-icon (tauri-apps, not Tauri itself): "MIT OR Apache-2.0". Default
+# features are Linux-only (gtk / appindicator) and are switched off.
+tray-icon = { version = "0.27", default-features = false }

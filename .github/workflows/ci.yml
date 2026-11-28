@@ -2,6 +2,7 @@
 # 门禁：windows-latest 必须 rustfmt、clippy -D warnings、test、build（x86_64-pc-windows-msvc）。
 # 另加 ubuntu-latest 跑平台无关 crate（core / exitfile / sub / dataplane / ipc / guard / service / cli；guard 的 WFP 代码和 service 的 Windows 胶水在 cfg(windows) 后）。
 # 之后引入 windows / clash-lib 等依赖时，不要删掉 Ubuntu job，只保持其 -p 列表为仍可在 Linux 编译的 crate。
+# nextfo-ui（M6）：eframe / tray-icon 只是 cfg(windows) 依赖，Linux 上只编译视图模型、文案表与图标代码，不引入 egui 的系统库。
 
 name: CI
 
@@ -82,6 +83,7 @@ jobs:
           -p nextfo-service
           -p nextfo-session
           -p nextfo-cli
+          -p nextfo-ui
           --all-targets
           -- -D warnings
 
@@ -98,4 +100,5 @@ jobs:
           -p nextfo-service
           -p nextfo-session
           -p nextfo-cli
+          -p nextfo-ui
           --all-targets
