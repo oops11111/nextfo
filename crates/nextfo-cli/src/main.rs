@@ -850,6 +850,7 @@ Usage:
   nextfo-cli service retry
   nextfo-cli service import-landing <path>
   nextfo-cli service check [--egress]
+  nextfo-cli service diagnose
   nextfo-cli service log-dir [--open]
   nextfo-cli service update-subscription [--url-stdin]
 

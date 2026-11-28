@@ -107,11 +107,17 @@ pub fn connect_pipe() -> io::Result<PipeClient> {
 }
 
 pub(crate) fn connect_with_budget(budget: Duration) -> io::Result<PipeClient> {
-    connect_named(PIPE_NAME, budget)
+    connect_until(Instant::now() + budget)
+}
+pub(crate) fn connect_until(deadline: Instant) -> io::Result<PipeClient> {
+    connect_named_until(PIPE_NAME, deadline)
 }
 
+#[cfg(test)]
 pub(super) fn connect_named(name: &str, budget: Duration) -> io::Result<PipeClient> {
-    let deadline = Instant::now() + budget;
+    connect_named_until(name, Instant::now() + budget)
+}
+fn connect_named_until(name: &str, deadline: Instant) -> io::Result<PipeClient> {
     let mut was_busy = false;
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let file = loop {

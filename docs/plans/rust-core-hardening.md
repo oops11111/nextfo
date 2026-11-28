@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P 和 A 开发 / 隔离 gate 已由主代理验收，D 真实设备项仍 pending；B1a 已合并，B1b 正在交付，B2 / B3 未开始。日期：2026-11-29。当前阶段基线：main `6cafe92`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P 和 A 开发 / 隔离 gate 已由主代理验收，D 真实设备项仍 pending；B1a / B1b 已合并，B2 正在交付，B3 未开始。日期：2026-11-29。当前阶段基线：main `5dbc8b4`。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -134,11 +134,11 @@ A2b1 已修 DNS 写入结果未知时的恢复标记、成功步骤清除 / 失�
 | 子阶段 | 依赖 / 范围 / 交付物 | 测试与验收 | 停止条件 |
 | --- | --- | --- | --- |
 | B1a（已合并 #41） | A accepted；typed Diagnose/Diagnosed、CNG 实例、代次 / freshness、backend contract、legacy fixture；见 [B1a 记录](../reports/rust-hardening-b1a.md) | fake 代次 / 权限 / 溢出 / 隐私；最小冻结旧 v2 decoder；原 status/check wire 不变，缺生产观测必须 Unknown | 需要改旧 wire、猜底层错误或放宽授权则先报告；不称 B1 完成 |
-| B1b（当前） | B1a 已 pin 合并 `6cafe92`；ServiceSession → WindowsHost → WindowsTunSteps → sidecar 真实 passive getter，保留失败 owner | 当前 Child 退出只清旧证据 / 标 pending，绝不 restore / 重连 / 改 WFP；recorded setup 不能当实时健康；无 identity 时另证内部 owner-generation 关联 | 未能验证观测归属则 Unknown；旧事件不得改变新会话 |
-| B2 | B1a + B1b 双绿；CLI 专用诊断与新连接 fallback | 明确 Unsupported 才称不支持；BadRequest / EOF / 超时等均兼容性未确认；固定文本不暴露 payload | 破坏 v2 兼容、需要控制重放则停 |
+| B1b（已合并 #42） | B1a 已 pin 合并 `6cafe92`；ServiceSession → WindowsHost → WindowsTunSteps → sidecar 真实 passive getter，保留失败 owner | 当前 Child 退出只清旧证据 / 标 pending，绝不 restore / 重连 / 改 WFP；recorded setup 不能当实时健康；无 identity 时另证内部 owner-generation 关联 | 未能验证观测归属则 Unknown；旧事件不得改变新会话 |
+| B2（当前） | B1a + B1b 双绿；CLI 专用诊断与新连接 fallback | 明确 Unsupported 才称不支持；BadRequest / EOF / 超时等均兼容性未确认；固定文本不暴露 payload | 破坏 v2 兼容、需要控制重放则停 |
 | B3 | B1/B2 合并；次级 UI 诊断、generation 失效、Unprotected + pending 显式清理入口 | 四态 / 出口卡不变，清理走原 Disconnect 授权；失败不自动连接或解除；布局真机留 D | 改方向、新产品状态或放宽权限则停 |
 
-每 PR 独立执行 fmt / clippy / 相关测试，主代理审 diff、pin head 且 CI 双绿才合并。B1a 的生产 backend 缺失观测保持 Unknown；B1b 增加内部 epoch / owner 关联的真实被动 getter，见 [B1b 记录](../reports/rust-hardening-b1b.md)。B1a 首轮端口测试失败，同 head 一次 rerun 双绿后合并，未确认根因，D 真实端口项保留；B2 不提前开始。
+每 PR 独立执行 fmt / clippy / 相关测试，主代理审 diff、pin head 且 CI 双绿才合并。B1a 的生产 backend 缺失观测保持 Unknown；B1b 增加内部 epoch / owner 关联的真实被动 getter，见 [B1b 记录](../reports/rust-hardening-b1b.md)。B1a 首轮端口测试失败，同 head 一次 rerun 双绿后合并，未确认根因，D 真实端口项保留；B1b 已 pin 合并 `5dbc8b4`，B2 见 [CLI 诊断记录](../reports/rust-hardening-b2.md)，总预算四秒且最多一次新连接 fallback；B3 尚未开始。
 
 ## C 可重放的故障模拟
 
