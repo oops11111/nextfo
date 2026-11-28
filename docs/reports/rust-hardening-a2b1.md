@@ -1,6 +1,8 @@
 # Rust 核心加固 A2b1：恢复 ledger 与路由所有权
 
-日期：2026-11-28。基线：main `0a8b652`，分支：`fix/tun-recovery-ownership`。状态：本地验证完成，等待主代理审查及 CI；A 仍为 active。
+日期：2026-11-28。基线：main `0a8b652`，分支：`fix/tun-recovery-ownership`。状态：A2b1 已经主代理审查并在 CI 双绿后合并；A 仍为 active。
+
+合并证据：[#31](https://github.com/oops11111/nextfo/pull/31)，最终 head `818142f`，squash 为 `3d6e69e`；[CI 46148732611](https://github.com/oops11111/nextfo/actions/runs/46148732611)，Windows job `140990384384` 和 Ubuntu job `140990384615` 均成功。
 
 前置 A2a 已经主代理审查并合并 [#30](https://github.com/oops11111/nextfo/pull/30)，最终 head `5a7c6b0`，main `0a8b652`；[CI 46147206189](https://github.com/oops11111/nextfo/actions/runs/46147206189) Windows / Ubuntu 均成功。管道停止与长业务的边界见 [A2a 记录](rust-hardening-a2a.md)。
 
@@ -47,7 +49,7 @@ Rust fake 验证：DNS 写入实际发生但回复失败后的恢复；DNS 和�
 
 ## 下一步与剩余边界
 
-- 主审及 Windows / Ubuntu CI 待主代理核对；本地通过不等于已合并。
+- A2b1 主审及 Windows / Ubuntu CI 已完成；后续阶段各自验收，不由本次合并推断通过。
 - WindowsTunGuard 内存状态存活时可重试，不是跨服务重启的恢复 journal。begin_tun_session 失败后的局部对象 Drop 仍只有尽力恢复，未建立持久 owner。
 - ServiceSession.disconnect 的 running.take 与 SessionHost.stop 按值消费仍可能丢失失败步骤；第二次 disconnect 不能因此被当作真实重试成功。后续小 PR 留存失败 Running / steps，停止主动出口探测，并验证失败恢复不会被空成功掩盖。
 - helper、DNS 解析、WinHTTP 与 sidecar 子进程的等待 / 取消仍未改；补偿恢复将使用独立于 setup 停止令牌的预算，不能因 stop 已触发而跳过恢复。

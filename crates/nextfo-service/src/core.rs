@@ -101,6 +101,11 @@ pub trait SessionBackend {
     ) -> Result<(), SessionError>;
     /// Stops the session and restores routes / DNS. Keeps the WFP block.
     fn disconnect(&mut self) -> Result<(), SessionError>;
+    /// The backend retains failed recovery resources, not a usable session.
+    /// Read-only snapshots may expose Idle without dropping the owner.
+    fn cleanup_pending(&self) -> bool {
+        false
+    }
     /// Network changed (debounced) or the machine resumed: re-detect the
     /// physical NIC LAN and re-apply the whole policy in one transaction
     /// (`nextfo_netwatch::LanReapplier`), first hop and TUN permit unchanged.
@@ -400,6 +405,14 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    fn effective_session(&self) -> SessionState {
+        if self.session.cleanup_pending() {
+            SessionState::Idle
+        } else {
+            self.state
+        }
+    }
+
     /// Connect / retry shared path: `params` already validated.
     fn start_session(
         &mut self,
@@ -528,13 +541,17 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 };
                 let ui = derive_ui_state(
                     self.connecting,
-                    self.state,
+                    self.effective_session(),
                     guard.as_ref().ok_or(()),
-                    self.block_reason,
+                    if self.session.cleanup_pending() {
+                        Some(BlockReason::ConnectFailed)
+                    } else {
+                        self.block_reason
+                    },
                 );
                 ok(Response::Status {
                     status: StatusReport {
-                        session: self.state,
+                        session: self.effective_session(),
                         guard,
                         guard_error,
                         audit_degraded: self.audit.degraded(),
@@ -544,6 +561,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 })
             }
             Request::Connect { params } => {
+                if self.session.cleanup_pending() {
+                    return err(
+                        ErrorCode::Failed,
+                        "session cleanup is pending; retry cleanup before connecting".into(),
+                    );
+                }
                 if self.state == SessionState::Connected {
                     return err(
                         ErrorCode::AlreadyConnected,
@@ -585,7 +608,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 }
             }
             Request::Retry => {
-                if self.state == SessionState::Connected {
+                if self.state == SessionState::Connected && !self.session.cleanup_pending() {
                     return err(
                         ErrorCode::AlreadyConnected,
                         "a session is already running".into(),
@@ -602,6 +625,23 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 };
                 if let Err(e) = authorize(op, conn.caller()) {
                     return err(e.code, e.message);
+                }
+                if self.session.cleanup_pending() {
+                    // Explicit Retry is fully authorized before touching
+                    // retained resources. Backend cleanup never unlocks,
+                    // including a previous unlock_on_exit session.
+                    match self.session.disconnect() {
+                        Ok(()) => {
+                            self.state = SessionState::Idle;
+                            self.unlock_on_exit = false;
+                            self.bump();
+                        }
+                        Err(SessionError::Failed(m) | SessionError::Unsupported(m)) => {
+                            self.block_reason = Some(BlockReason::ConnectFailed);
+                            self.bump();
+                            return err(ErrorCode::Failed, m);
+                        }
+                    }
                 }
                 match self.start_session(params, conn.caller()) {
                     Ok(()) => ok(Response::Connected),
@@ -623,7 +663,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     return err(e.code, e.message);
                 }
                 let g = self.guard.status();
-                let connected = self.state == SessionState::Connected;
+                let connected = self.effective_session() == SessionState::Connected;
                 let blocking = matches!(&g, Ok(s) if s.block_filters > 0);
                 // The probe runs only while the session runs behind the
                 // block: then any public traffic outside the tunnel is
@@ -645,7 +685,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                             ServiceCheck::Ok
                         },
                         guard: guard_check(g.as_ref().map_err(|_| ())),
-                        session: self.state,
+                        session: self.effective_session(),
                         first_hop: self.session.first_hop_check(connected),
                         egress: egress_result,
                         egress_country,
@@ -661,7 +701,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 // and no session there is no way out, and no WFP permit is
                 // ever opened for the fetch (an unreadable guard counts as
                 // blocked).
-                if self.state != SessionState::Connected {
+                if self.effective_session() != SessionState::Connected {
                     let blocked = match self.guard.status() {
                         Ok(g) => g.block_filters > 0,
                         Err(_) => true,
@@ -714,7 +754,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 }
             }
             Request::Disconnect => {
-                if self.state != SessionState::Connected {
+                if self.state != SessionState::Connected && !self.session.cleanup_pending() {
                     return err(ErrorCode::NotConnected, "no session is running".into());
                 }
                 let op = Op::Disconnect {
@@ -723,6 +763,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(op, conn.caller()) {
                     return err(e.code, e.message);
                 }
+                let cleanup_was_pending = self.session.cleanup_pending();
                 match self.session.disconnect() {
                     Ok(()) => {
                         self.state = SessionState::Idle;
@@ -743,8 +784,16 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                             ),
                         }
                     }
-                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
-                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                    Err(error) => {
+                        if !cleanup_was_pending && self.session.cleanup_pending() {
+                            self.block_reason = Some(BlockReason::ConnectFailed);
+                            self.bump();
+                        }
+                        match error {
+                            SessionError::Unsupported(m) => err(ErrorCode::Unsupported, m),
+                            SessionError::Failed(m) => err(ErrorCode::Failed, m),
+                        }
+                    }
                 }
             }
             Request::Unlock { confirm } => {
@@ -778,7 +827,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
     /// Debounced network change or resume: re-detect and re-apply through the
     /// session. Never unlocks, never changes the session state.
     pub fn on_network_change(&mut self) -> NetChangeReport {
-        if self.state != SessionState::Connected {
+        if self.effective_session() != SessionState::Connected {
             return NetChangeReport::NoSession;
         }
         match self.session.refresh_lan() {
@@ -802,7 +851,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             disconnect_error: None,
             block_kept: true,
         };
-        if self.state == SessionState::Connected {
+        if self.state == SessionState::Connected || self.session.cleanup_pending() {
             report.session_stopped = true;
             if let Err(SessionError::Failed(m) | SessionError::Unsupported(m)) =
                 self.session.disconnect()
@@ -868,6 +917,9 @@ pub(crate) mod fakes {
         pub disconnects: usize,
         pub fail_connect: bool,
         pub fail_disconnect: bool,
+        /// Models a real stop which retained partially restored resources.
+        pub retain_failed_cleanup: bool,
+        pub cleanup_pending: bool,
         /// Set by connect (the real backend installs the guard).
         pub guard_installed_by_connect: bool,
         pub refreshes: usize,
@@ -903,9 +955,17 @@ pub(crate) mod fakes {
         fn disconnect(&mut self) -> Result<(), SessionError> {
             self.disconnects += 1;
             if self.fail_disconnect {
+                if self.retain_failed_cleanup {
+                    self.cleanup_pending = true;
+                }
                 return Err(SessionError::Failed("route restore failed".into()));
             }
+            self.cleanup_pending = false;
             Ok(())
+        }
+
+        fn cleanup_pending(&self) -> bool {
+            self.cleanup_pending
         }
 
         fn refresh_lan(&mut self) -> Result<LanRefresh, SessionError> {
@@ -1345,6 +1405,161 @@ mod tests {
         }
         assert_eq!(core.guard().unlock_calls, 0);
         assert!(core.guard().installed);
+    }
+
+    fn pending_cleanup(unlock_on_exit: bool) -> (Core, Connection) {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        send(
+            &mut core,
+            &mut conn,
+            Request::Connect {
+                params: params(unlock_on_exit),
+            },
+        );
+        core.session.retain_failed_cleanup = true;
+        core.session.fail_disconnect = true;
+        let previous = core.revision();
+        assert_eq!(
+            code(&send(&mut core, &mut conn, Request::Disconnect)),
+            ErrorCode::Failed
+        );
+        assert!(
+            core.revision() > previous,
+            "public active-to-cleanup transition changes revision"
+        );
+        (core, conn)
+    }
+
+    #[test]
+    fn pending_cleanup_is_idle_blocked_and_never_runs_active_work() {
+        let (mut core, mut conn) = pending_cleanup(false);
+        let Some(Response::Status { status }) =
+            send(&mut core, &mut conn, Request::Status).line.result
+        else {
+            panic!()
+        };
+        assert_eq!(status.session, SessionState::Idle);
+        assert_eq!(
+            status.ui,
+            UiState::Blocked {
+                reason: BlockReason::ConnectFailed
+            }
+        );
+        let Some(Response::Check { report }) =
+            send(&mut core, &mut conn, Request::Check { egress: true })
+                .line
+                .result
+        else {
+            panic!()
+        };
+        assert_eq!(report.session, SessionState::Idle);
+        assert_eq!(report.egress, EgressCheck::NoSession);
+        assert_ne!(report.first_hop, FirstHopCheck::Pinned);
+        assert_eq!(core.session.probes, 0);
+        assert_eq!(
+            code(&send(
+                &mut core,
+                &mut conn,
+                Request::UpdateSubscription { url: None }
+            )),
+            ErrorCode::BlockedNoSession
+        );
+        assert!(core.session.sub_updates.is_empty());
+        assert_eq!(core.on_network_change(), NetChangeReport::NoSession);
+        assert_eq!(core.session.refreshes, 0);
+        assert_eq!(
+            code(&send(
+                &mut core,
+                &mut conn,
+                Request::Connect {
+                    params: params(false)
+                }
+            )),
+            ErrorCode::Failed
+        );
+        assert_eq!(core.session.connects.len(), 1);
+    }
+
+    #[test]
+    fn explicit_retry_retries_cleanup_and_connects_only_after_it_succeeds() {
+        let (mut core, mut conn) = pending_cleanup(false);
+        assert_eq!(
+            code(&send(&mut core, &mut conn, Request::Retry)),
+            ErrorCode::Failed
+        );
+        assert_eq!(core.session.disconnects, 2);
+        assert_eq!(core.session.connects.len(), 1);
+        core.session.fail_disconnect = false;
+        assert_eq!(
+            send(&mut core, &mut conn, Request::Retry).line.result,
+            Some(Response::Connected)
+        );
+        assert_eq!(core.session.disconnects, 3);
+        assert_eq!(core.session.connects.len(), 2);
+        assert_eq!(core.guard.unlock_calls, 0);
+    }
+
+    #[test]
+    fn pending_retry_authorizes_before_cleanup_and_does_not_unlock_on_exit() {
+        let (mut core, mut admin) = pending_cleanup(true);
+        for caller in [standard_user(), filtered_admin()] {
+            let mut user = hello_as(&mut core, Some(caller));
+            assert_eq!(
+                code(&send(&mut core, &mut user, Request::Retry)),
+                ErrorCode::ForbiddenNotElevatedAdmin
+            );
+            assert_eq!(core.session.disconnects, 1);
+            assert_eq!(core.session.connects.len(), 1);
+        }
+        core.session.fail_disconnect = false;
+        assert_eq!(
+            send(&mut core, &mut admin, Request::Retry).line.result,
+            Some(Response::Connected)
+        );
+        assert_eq!(core.session.disconnects, 2);
+        assert_eq!(core.session.connects.len(), 2);
+        assert_eq!(
+            core.guard.unlock_calls, 0,
+            "Retry cleanup never executes unlock_on_exit"
+        );
+        assert!(
+            core.unlock_on_exit,
+            "the newly connected session preserves its original parameter"
+        );
+    }
+
+    #[test]
+    fn repeated_stop_really_retries_pending_cleanup_even_after_internal_idle() {
+        let (mut core, _conn) = pending_cleanup(true);
+        for expected in [2, 3] {
+            let report = core.on_stop();
+            assert!(report.disconnect_error.is_some());
+            assert!(report.block_kept);
+            assert_eq!(core.session.disconnects, expected);
+            assert!(core.session.cleanup_pending());
+            assert_eq!(core.state, SessionState::Idle);
+        }
+        core.session.fail_disconnect = false;
+        assert!(core.on_stop().disconnect_error.is_none());
+        assert_eq!(core.session.disconnects, 4);
+        assert!(!core.session.cleanup_pending());
+        assert_eq!(core.guard.unlock_calls, 0);
+    }
+
+    #[test]
+    fn pending_owner_does_not_bypass_explicit_unlock_authorization_or_disconnect_first() {
+        let (mut core, mut admin) = pending_cleanup(false);
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        assert_eq!(
+            code(&send(&mut core, &mut user, unlock())),
+            ErrorCode::ForbiddenNotElevatedAdmin
+        );
+        assert_eq!(
+            code(&send(&mut core, &mut admin, unlock())),
+            ErrorCode::DisconnectFirst
+        );
+        assert_eq!(core.guard.unlock_calls, 0);
     }
 
     #[test]

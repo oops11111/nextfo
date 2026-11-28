@@ -190,12 +190,14 @@ pub trait SessionHost {
     /// Pins and verifies a binary. Error texts carry no path.
     fn pin_binary(&mut self, path: &str, kind: BinKind) -> Result<Self::Pin, String>;
     /// Starts the guarded session (phase 1 → TUN → phase 2 → DNS). On error
-    /// TUN / routes / DNS are restored and any block stays.
+    /// TUN / routes / DNS recovery is attempted and any block stays. Error
+    /// return does not prove recovery succeeded or retain a failed start.
     fn start(&mut self, plan: SessionPlan<Self::Pin>) -> Result<Self::Running, String>;
     /// Re-detects the LAN and re-applies in one transaction.
     fn refresh(&mut self, running: &mut Self::Running) -> Result<LanRefresh, String>;
-    /// Restores TUN / routes / DNS. Never unlocks.
-    fn stop(&mut self, running: Self::Running) -> Result<(), String>;
+    /// Restores TUN / routes / DNS. Never unlocks. On failure the caller
+    /// retains this owner so the same steps can be retried.
+    fn stop(&mut self, running: &mut Self::Running) -> Result<(), String>;
     /// Writes `item` for the caller `sid` (already checked with
     /// [`store_dir_name`]) into the protected config, replacing any old copy.
     fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String>;
@@ -304,6 +306,7 @@ pub fn wintun_next_to(clash_bin: &str) -> Option<String> {
 pub struct ServiceSession<H: SessionHost> {
     host: H,
     running: Option<(H::Running, Vec<String>)>,
+    cleanup_pending: bool,
     /// `(check_url, landing server)` of the running session.
     probe_target: Option<(Option<String>, String)>,
 }
@@ -314,13 +317,14 @@ impl<H: SessionHost> ServiceSession<H> {
         Self {
             host,
             running: None,
+            cleanup_pending: false,
             probe_target: None,
         }
     }
 
     /// Whether a session runs.
     pub fn is_running(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() && !self.cleanup_pending
     }
 
     /// The host (tests inspect fakes).
@@ -450,6 +454,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         params: &ConnectParams,
         caller: Option<&CallerIdentity>,
     ) -> Result<(), SessionError> {
+        if self.cleanup_pending {
+            return Err(failed(
+                "session cleanup is pending; retry cleanup before connecting",
+            ));
+        }
         if self.running.is_some() {
             return Err(failed("a session is already running"));
         }
@@ -463,26 +472,39 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 Ok(())
             }
             Err(e) => Err(failed(format!(
-                "session start failed: {}; TUN / routes / DNS restored, any Nextfo block stays",
+                "session start failed: {}; recovery was attempted but is not confirmed; any Nextfo block stays",
                 redact(&e, &secrets)
             ))),
         }
     }
 
     fn disconnect(&mut self) -> Result<(), SessionError> {
-        let Some((running, secrets)) = self.running.take() else {
+        let Some((running, secrets)) = self.running.as_mut() else {
             return Ok(());
         };
+        self.cleanup_pending = true;
         self.probe_target = None;
         self.host.stop(running).map_err(|e| {
             failed(format!(
                 "session stopped with errors: {}; the Nextfo block stays",
-                redact(&e, &secrets)
+                redact(&e, secrets)
             ))
-        })
+        })?;
+        self.running.take();
+        self.cleanup_pending = false;
+        Ok(())
+    }
+
+    fn cleanup_pending(&self) -> bool {
+        self.cleanup_pending
     }
 
     fn refresh_lan(&mut self) -> Result<LanRefresh, SessionError> {
+        if self.cleanup_pending {
+            return Err(failed(
+                "session cleanup is pending; active refresh is unavailable",
+            ));
+        }
         let Some((running, secrets)) = self.running.as_mut() else {
             return Ok(LanRefresh::Unchanged);
         };
@@ -599,6 +621,9 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
     }
 
     fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
+        if self.cleanup_pending {
+            return (EgressCheck::NoSession, None);
+        }
         let Some((check_url, server)) = self.probe_target.clone() else {
             return (EgressCheck::NoSession, None);
         };
@@ -619,6 +644,9 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
     }
 
     fn first_hop_check(&mut self, connected: bool) -> FirstHopCheck {
+        if self.cleanup_pending {
+            return FirstHopCheck::Unknown;
+        }
         if connected && self.running.is_some() {
             return FirstHopCheck::Pinned;
         }
@@ -647,6 +675,7 @@ mod tests {
         refuse_bin: Option<BinKind>,
         start_error: Option<String>,
         stop_error: Option<String>,
+        stop_results: std::collections::VecDeque<Result<(), String>>,
         refresh_result: Option<Result<LanRefresh, String>>,
         started: Vec<(String, Option<String>, String, String, usize)>,
         live_pins: std::rc::Rc<std::cell::Cell<usize>>,
@@ -717,9 +746,11 @@ mod tests {
                 .clone()
                 .unwrap_or(Ok(LanRefresh::Unchanged))
         }
-        fn stop(&mut self, r: Running) -> Result<(), String> {
+        fn stop(&mut self, _r: &mut Running) -> Result<(), String> {
             self.log.push("stop".into());
-            drop(r);
+            if let Some(result) = self.stop_results.pop_front() {
+                return result;
+            }
             match &self.stop_error {
                 Some(e) => Err(e.clone()),
                 None => Ok(()),
@@ -1120,7 +1151,8 @@ mod tests {
             "one session at a time"
         );
         s.disconnect().unwrap();
-        // Stop errors are reported (redacted) and the session is gone.
+        // Stop errors are reported (redacted); the active session is gone,
+        // while its failed cleanup owner is retained.
         let mut h = host_for(&user.sid);
         h.stop_error = Some("restore of 192.168.50.1 failed".into());
         let mut s = ServiceSession::new(h);
@@ -1130,6 +1162,166 @@ mod tests {
         };
         assert!(!m.contains("192.168"), "{m}");
         assert!(!s.is_running());
+    }
+
+    #[test]
+    fn failed_cleanup_retains_pins_and_retries_the_same_owner_until_success() {
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        host.stop_results = [
+            Err("restore incomplete".into()),
+            Err("restore incomplete".into()),
+            Ok(()),
+        ]
+        .into();
+        let mut session = ServiceSession::new(host);
+        session.connect(&params(), Some(&user)).unwrap();
+        for _ in 0..2 {
+            assert!(session.disconnect().is_err());
+            assert!(session.cleanup_pending() && !session.is_running());
+            assert_eq!(
+                session.host().live_pins.get(),
+                2,
+                "failed cleanup must retain the same pinned resources"
+            );
+            assert!(session.connect(&params(), Some(&user)).is_err());
+            assert!(session.refresh_lan().is_err());
+            assert_eq!(session.egress_probe(), (EgressCheck::NoSession, None));
+            assert_eq!(session.first_hop_check(true), FirstHopCheck::Unknown);
+        }
+        assert!(session.host().fetched.is_empty());
+        assert_eq!(session.host().started.len(), 1);
+        session.disconnect().unwrap();
+        assert!(!session.cleanup_pending());
+        assert_eq!(session.host().live_pins.get(), 0);
+        assert_eq!(
+            session
+                .host()
+                .log
+                .iter()
+                .filter(|s| s.as_str() == "stop")
+                .count(),
+            3
+        );
+        session.disconnect().unwrap();
+        assert_eq!(
+            session
+                .host()
+                .log
+                .iter()
+                .filter(|s| s.as_str() == "stop")
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_retained_owner_keeps_the_original_redaction_context() {
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        let file = landing_from_bytes(EXIT.as_bytes()).unwrap();
+        host.stop_results = [
+            Err(format!("failed for {}", file.landing.server)),
+            Err(format!("failed for {}", file.landing.name)),
+            Ok(()),
+        ]
+        .into();
+        let mut session = ServiceSession::new(host);
+        session.connect(&params(), Some(&user)).unwrap();
+        for _ in 0..2 {
+            let SessionError::Failed(message) = session.disconnect().unwrap_err() else {
+                panic!()
+            };
+            assert!(
+                !message.contains(&file.landing.server) && !message.contains(&file.landing.name)
+            );
+        }
+        session.disconnect().unwrap();
+    }
+
+    #[test]
+    fn core_retry_cleans_retained_real_backend_resources_before_reconnecting() {
+        use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+        use crate::protocol::{
+            BlockReason, ErrorCode, Request, RequestLine, Response, SessionState, UiState,
+            PROTOCOL_VERSION,
+        };
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        host.stop_results = [
+            Err("restore pending".into()),
+            Err("restore pending".into()),
+            Ok(()),
+        ]
+        .into();
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            ServiceSession::new(host),
+        );
+        let mut conn = Connection::with_caller(Some(user));
+        let mut next = 0;
+        let mut call = |core: &mut ServiceCore<FakeGuard, ServiceSession<FakeHost>>, request| {
+            next += 1;
+            core.handle(&mut conn, RequestLine::new(next, request)).line
+        };
+        call(
+            &mut core,
+            Request::Hello {
+                version: PROTOCOL_VERSION,
+                client: "fixture".into(),
+            },
+        );
+        assert_eq!(
+            call(&mut core, Request::Connect { params: params() }).result,
+            Some(Response::Connected)
+        );
+        assert_eq!(
+            call(&mut core, Request::Disconnect).error.unwrap().code,
+            ErrorCode::Failed
+        );
+        let Response::Status { status } = call(&mut core, Request::Status).result.unwrap() else {
+            panic!()
+        };
+        assert_eq!(status.session, SessionState::Idle);
+        assert_eq!(
+            status.ui,
+            UiState::Blocked {
+                reason: BlockReason::ConnectFailed
+            }
+        );
+        let Response::Check { report } = call(&mut core, Request::Check { egress: true })
+            .result
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(report.egress, EgressCheck::NoSession);
+        assert_eq!(
+            call(&mut core, Request::UpdateSubscription { url: None })
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::BlockedNoSession
+        );
+        assert_eq!(
+            call(&mut core, Request::Retry).error.unwrap().code,
+            ErrorCode::Failed
+        );
+        assert_eq!(core.session().host().started.len(), 1);
+        assert_eq!(core.session().host().live_pins.get(), 2);
+        assert_eq!(
+            call(&mut core, Request::Retry).result,
+            Some(Response::Connected)
+        );
+        assert_eq!(core.session().host().started.len(), 2);
+        assert_eq!(core.session().host().live_pins.get(), 2);
+        assert!(core.session().host().fetched.is_empty());
+        assert_eq!(core.guard().unlock_calls, 0);
+        call(&mut core, Request::Disconnect);
+        assert_eq!(core.session().host().live_pins.get(), 0);
     }
 
     #[test]

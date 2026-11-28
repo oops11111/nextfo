@@ -56,7 +56,7 @@ pub fn config_dir() -> PathBuf {
 
 /// A running service session.
 pub struct Running {
-    session: ActiveSession,
+    session: Option<ActiveSession>,
     steps: WindowsTunSteps,
     detector: AdapterDetector,
     _pins: Vec<PinnedFile>,
@@ -195,7 +195,7 @@ impl SessionHost for WindowsHost {
             None => outcome_text(&o),
         })?;
         Ok(Running {
-            session,
+            session: Some(session),
             steps,
             detector: adapter_detector(if_index),
             _pins: plan.pins,
@@ -203,10 +203,11 @@ impl SessionHost for WindowsHost {
     }
 
     fn refresh(&mut self, running: &mut Running) -> Result<LanRefresh, String> {
-        match running
+        let session = running
             .session
-            .refresh_now(&mut RealGuard, &mut running.detector)
-        {
+            .as_mut()
+            .ok_or("session cleanup is pending; active refresh is unavailable")?;
+        match session.refresh_now(&mut RealGuard, &mut running.detector) {
             ReapplyOutcome::NotDue | ReapplyOutcome::Unchanged => Ok(LanRefresh::Unchanged),
             ReapplyOutcome::Applied { lan } => Ok(LanRefresh::Applied {
                 prefixes: lan.len(),
@@ -215,13 +216,12 @@ impl SessionHost for WindowsHost {
         }
     }
 
-    fn stop(&mut self, running: Running) -> Result<(), String> {
-        let Running {
-            session,
-            mut steps,
-            _pins,
-            ..
-        } = running;
+    fn stop(&mut self, running: &mut Running) -> Result<(), String> {
+        let Some(session) = running.session.take() else {
+            // A previous stop consumed only the active policy handle.
+            // Routes/DNS/profile and binary pins still belong to Running.
+            return nextfo_session::TunSteps::restore(&mut running.steps);
+        };
         let mut quiet = |_line: String| {};
         let mut warns: Vec<String> = Vec::new();
         // unlock_on_exit = false: unlocking is ServiceCore's job after an
@@ -229,13 +229,12 @@ impl SessionHost for WindowsHost {
         let outcome = nextfo_session::stop(
             session,
             &mut RealGuard,
-            &mut steps,
+            &mut running.steps,
             false,
             Ok(()),
             &mut quiet,
             &mut |w| warns.push(w),
         );
-        drop(_pins);
         match outcome {
             Outcome::StoppedBlockKept => Ok(()),
             other => Err(outcome_text(&other)),

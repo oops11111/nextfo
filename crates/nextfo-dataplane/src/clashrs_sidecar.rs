@@ -243,28 +243,26 @@ impl Dataplane for ClashRsSidecar {
     }
 
     fn stop(&mut self) -> Result<(), DataplaneError> {
-        let child = self.child.take();
-        let workdir = self.workdir.take();
+        if let Some(child) = self.child.as_mut() {
+            terminate_retained(child)?;
+        }
+        self.child.take();
         self.status = DataplaneStatus::Stopped;
 
-        if let Some(child) = child {
-            terminate(child);
-        }
-
-        let mut err = None;
-        if let Some(dir) = workdir {
-            if let Err(e) = fs::remove_dir_all(&dir) {
-                if dir.exists() {
-                    err = Some(DataplaneError::StopFailed(format!(
-                        "failed to delete temporary clash-rs profile: {e}"
-                    )));
+        if let Some(dir) = self.workdir.as_ref() {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(DataplaneError::StopFailed(
+                        "failed to delete temporary clash-rs profile; cleanup remains pending"
+                            .into(),
+                    ))
                 }
             }
+            self.workdir.take();
         }
-        match err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     fn status(&self) -> DataplaneStatus {
@@ -472,6 +470,28 @@ fn terminate(mut child: Child) {
     let _ = child.wait();
 }
 
+/// Stop paths retain the Child on every error, unlike best-effort start
+/// rollback. Waiting is still synchronous here; its deadline is a later PR.
+fn terminate_retained(child: &mut Child) -> Result<(), DataplaneError> {
+    let failed = || {
+        DataplaneError::StopFailed(
+            "cannot confirm clash-rs child exit; cleanup remains pending".into(),
+        )
+    };
+    match child.try_wait() {
+        Ok(Some(_)) => return Ok(()),
+        Err(_) => return Err(failed()),
+        Ok(None) => {}
+    }
+    if child.kill().is_err() {
+        return match child.try_wait() {
+            Ok(Some(_)) => Ok(()),
+            _ => Err(failed()),
+        };
+    }
+    child.wait().map(|_| ()).map_err(|_| failed())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -501,6 +521,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn failed_profile_cleanup_keeps_its_owner_for_a_real_retry() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nextfo-profile-recovery-{}-{nonce}",
+            std::process::id()
+        ));
+        // A file replacing the expected directory forces a deterministic
+        // filesystem error without starting a sidecar or changing ACLs.
+        fs::write(&path, b"synthetic fixture").unwrap();
+        let mut sidecar = ClashRsSidecar::new("unused");
+        sidecar.workdir = Some(path.clone());
+        let error = sidecar.stop().unwrap_err().to_string();
+        assert!(error.contains("cleanup remains pending"));
+        assert_eq!(sidecar.workdir(), Some(path.as_path()));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        sidecar.stop().unwrap();
+        assert_eq!(sidecar.workdir(), None);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn protected_base_session_dir_is_created_below_base_without_acl_changes() {
