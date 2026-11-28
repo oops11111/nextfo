@@ -11,7 +11,9 @@
 #![cfg(windows)]
 
 use std::net::IpAddr;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::route_exceptions::{
     build_route_exceptions, ExceptionKind, ExceptionRequest, RouteException,
@@ -57,12 +59,102 @@ impl std::fmt::Display for TunSessionError {
 
 impl std::error::Error for TunSessionError {}
 
+/// Runs an external helper (`powershell`, `netsh`, `route`). The real one is
+/// [`SystemRunner`]; tests use a fake so they never touch the routing table,
+/// DNS settings or adapters of the machine running them.
+pub trait Runner: Send + Sync {
+    /// Runs `program` with `args` and returns its output.
+    fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output>;
+}
+
+/// Runs the real commands.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemRunner;
+
+impl Runner for SystemRunner {
+    fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output> {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+    }
+}
+
+/// Decodes console output: UTF-8 when it is valid UTF-8 (our PowerShell
+/// scripts switch their output to UTF-8), otherwise the console OEM code
+/// page (e.g. 936 on a Chinese system, where `netsh` / `route` write GBK).
+pub fn decode_console(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => decode_oem(bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+fn decode_oem(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: the pointers and lengths describe valid buffers for the
+    // duration of each call; the first call only measures.
+    unsafe {
+        let needed = MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written =
+            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed);
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        Some(String::from_utf16_lossy(&wide))
+    }
+}
+
+/// stdout + stderr of a failed helper, decoded, whitespace-collapsed and
+/// cut to `max` characters, with each of `redact` replaced by `<redacted>`.
+fn command_detail(output: &Output, redact: &[String], max: usize) -> String {
+    let mut text = format!(
+        "{} {}",
+        decode_console(&output.stdout),
+        decode_console(&output.stderr)
+    );
+    for r in redact {
+        if !r.is_empty() {
+            text = text.replace(r.as_str(), "<redacted>");
+        }
+    }
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = collapsed.chars().take(max).collect();
+    if collapsed.chars().count() > max {
+        out.push('…');
+    }
+    if out.is_empty() {
+        out = match output.status.code() {
+            Some(c) => format!("exit code {c}, no output"),
+            None => "no output".into(),
+        };
+    }
+    out
+}
+
+/// Prefix that makes Windows PowerShell write its output as UTF-8.
+const PS_UTF8: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n";
+
+fn ps_args(script: &str) -> [&str; 4] {
+    ["-NoProfile", "-NonInteractive", "-Command", script]
+}
+
 /// Snapshot of the physical NIC used to restore state.
 #[derive(Debug, Clone)]
 pub struct PhysicalNic {
     /// Interface index.
     pub index: u32,
-    /// Interface alias (for netsh).
+    /// Interface alias (display only: commands address the NIC by
+    /// `index`, because non-ASCII aliases such as 「以太网」 broke `netsh`).
     pub alias: String,
     /// IPv4 gateway used for host bypass routes.
     pub gateway_v4: Option<IpAddr>,
@@ -91,6 +183,7 @@ pub struct DefaultRouteRow {
 
 /// Guard that restores routes and DNS when dropped.
 pub struct WindowsTunGuard {
+    runner: Arc<dyn Runner>,
     nic: PhysicalNic,
     added: Vec<AddedRoute>,
     dns_changed: bool,
@@ -209,10 +302,30 @@ pub fn resolve_before_tun(host: &str) -> Result<Vec<IpAddr>, TunSessionError> {
     }
 }
 
+/// Interval between two TUN adapter probes.
+pub const TUN_PROBE_INTERVAL: Duration = Duration::from_millis(500);
+
 /// After clash-rs reported the TUN ready: the LUID of the Nextfo TUN
 /// adapter (`name`, see `clashrs_config::TUN_ADAPTER_NAME`), polled for up
 /// to `timeout`. Used for the WFP guard's TUN permit. Read-only.
-pub fn tun_adapter_luid(name: &str, timeout: std::time::Duration) -> Result<u64, TunSessionError> {
+///
+/// "Adapter not there yet" is not an error: `Get-NetAdapter` exits 1 when
+/// the adapter does not exist, so a failed probe with no LUID in its output
+/// just means "poll again". Only the timeout (or failing to start
+/// PowerShell at all) is an error.
+pub fn tun_adapter_luid(name: &str, timeout: Duration) -> Result<u64, TunSessionError> {
+    tun_adapter_luid_with(&SystemRunner, name, timeout, TUN_PROBE_INTERVAL, &|d| {
+        std::thread::sleep(d)
+    })
+}
+
+fn tun_adapter_luid_with(
+    runner: &dyn Runner,
+    name: &str,
+    timeout: Duration,
+    interval: Duration,
+    sleep: &dyn Fn(Duration),
+) -> Result<u64, TunSessionError> {
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -220,22 +333,35 @@ pub fn tun_adapter_luid(name: &str, timeout: std::time::Duration) -> Result<u64,
         return Err(TunSessionError::Command("invalid TUN adapter name".into()));
     }
     let script = format!(
-        "$a = Get-NetAdapter -Name '{name}' -IncludeHidden -ErrorAction SilentlyContinue | Select-Object -First 1\n\
-         if ($a) {{ [string]$a.NetLuid }}"
+        "{PS_UTF8}try {{\n\
+           $a = Get-NetAdapter -Name '{name}' -IncludeHidden -ErrorAction Stop | Select-Object -First 1\n\
+           if ($a) {{ [string]$a.NetLuid }}\n\
+         }} catch {{ }}\n\
+         exit 0"
     );
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let text = powershell(&script)?;
-        if let Some(luid) = parse_luid(&text) {
+    let attempts = (timeout.as_millis() / interval.as_millis().max(1)) as u64 + 1;
+    let mut last_failure: Option<String> = None;
+    for attempt in 0..attempts {
+        let output = runner
+            .run("powershell", &ps_args(&script))
+            .map_err(|e| TunSessionError::Command(format!("failed to spawn PowerShell: {e}")))?;
+        if let Some(luid) = parse_luid(&decode_console(&output.stdout)) {
             return Ok(luid);
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(TunSessionError::Command(
-                "the Nextfo TUN adapter did not appear; cannot add the WFP TUN permit".into(),
-            ));
+        if !output.status.success() {
+            last_failure = Some(command_detail(&output, &[], 160));
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        if attempt + 1 < attempts {
+            sleep(interval);
+        }
     }
+    Err(TunSessionError::Command(format!(
+        "the Nextfo TUN adapter did not appear within {} s; cannot add the WFP TUN permit{}",
+        timeout.as_secs(),
+        last_failure
+            .map(|d| format!(" (last probe: {d})"))
+            .unwrap_or_default()
+    )))
 }
 
 fn parse_luid(text: &str) -> Option<u64> {
@@ -260,6 +386,7 @@ pub fn begin_tun_session(
     .map_err(|e| TunSessionError::Exceptions(e.to_string()))?;
 
     let mut guard = WindowsTunGuard {
+        runner: Arc::new(SystemRunner),
         nic,
         added: Vec::new(),
         dns_changed: false,
@@ -290,21 +417,20 @@ impl WindowsTunGuard {
         if self.dns_changed {
             return Ok(());
         }
-        let status = netsh(&[
-            "interface",
-            "ip",
-            "set",
-            "dnsservers",
-            &format!("name={}", self.nic.alias),
-            "static",
-            "1.1.1.1",
-            "validate=no",
-        ])?;
-        if !status {
-            return Err(TunSessionError::Command(
-                "failed to set physical NIC DNS to the hijack target".into(),
-            ));
-        }
+        // By interface index, never by alias: a non-ASCII alias such as
+        // 「以太网」 broke the netsh name= form.
+        let hijack: IpAddr = IpAddr::from([1, 1, 1, 1]);
+        set_dns(
+            self.runner.as_ref(),
+            self.nic.index,
+            DnsTarget::Static(&[hijack]),
+        )
+        .map_err(|detail| {
+            TunSessionError::Command(format!(
+                "failed to set physical NIC DNS to the hijack target 1.1.1.1 (interface index {}): {detail}",
+                self.nic.index
+            ))
+        })?;
         self.dns_changed = true;
         Ok(())
     }
@@ -323,12 +449,12 @@ impl WindowsTunGuard {
             }
         }
         if self.ipv6_block_added {
-            if let Err(e) = delete_route("2000::/3") {
+            if let Err(e) = delete_route(self.runner.as_ref(), "2000::/3") {
                 errors.push(format!("failed to remove IPv6 unreachability route: {e}"));
             }
         }
         for added in self.added.drain(..) {
-            if let Err(e) = delete_route(&added.cidr) {
+            if let Err(e) = delete_route(self.runner.as_ref(), &added.cidr) {
                 errors.push(format!(
                     "failed to remove {:?} bypass route: {e}",
                     added.kind
@@ -338,7 +464,7 @@ impl WindowsTunGuard {
         // clash-rs route-all leftovers, in case the adapter is already gone
         // but the split default stayed behind.
         for leftover in ["0.0.0.0/1", "128.0.0.0/1"] {
-            let _ = delete_route(leftover);
+            let _ = delete_route(self.runner.as_ref(), leftover);
         }
 
         if errors.is_empty() {
@@ -381,7 +507,7 @@ impl WindowsTunGuard {
                 continue;
             }
             let cidr = item.cidr_string();
-            add_host_route(&cidr, &gw, self.nic.index)?;
+            add_host_route(self.runner.as_ref(), &cidr, &gw, self.nic.index)?;
             self.added.push(AddedRoute {
                 cidr,
                 kind: item.kind,
@@ -393,20 +519,23 @@ impl WindowsTunGuard {
     fn add_ipv6_unreachability(&mut self) -> Result<(), TunSessionError> {
         // Global unicast IPv6 (2000::/3) via loopback, so public IPv6 is
         // unreachable without taking over the TUN. Link-local / ULA remain.
-        let ok = netsh(&[
-            "interface",
-            "ipv6",
-            "add",
-            "route",
-            "2000::/3",
-            "interface=1",
-            "metric=1",
-            "store=active",
-        ])?;
+        let ok = netsh(
+            self.runner.as_ref(),
+            &[
+                "interface",
+                "ipv6",
+                "add",
+                "route",
+                "2000::/3",
+                "interface=1",
+                "metric=1",
+                "store=active",
+            ],
+        )?;
         if !ok {
             // Treat "object already exists" as success and still undo on stop
             // only if we created it. Check by looking at output in a fallback.
-            let existed = route_exists("2000::/3")?;
+            let existed = route_exists(self.runner.as_ref(), "2000::/3")?;
             if !existed {
                 return Err(TunSessionError::Command(
                     "failed to install IPv6 unreachability route (2000::/3)".into(),
@@ -420,52 +549,80 @@ impl WindowsTunGuard {
     }
 
     fn restore_dns(&self) -> Result<(), TunSessionError> {
+        let idx = self.nic.index;
         if self.nic.dns_v4_dhcp || self.nic.dns_v4.is_empty() {
-            let ok = netsh(&[
-                "interface",
-                "ip",
-                "set",
-                "dnsservers",
-                &format!("name={}", self.nic.alias),
-                "dhcp",
-            ])?;
-            if !ok {
-                return Err(TunSessionError::Command(
-                    "failed to restore physical NIC DNS to DHCP".into(),
-                ));
-            }
-            return Ok(());
+            return set_dns(self.runner.as_ref(), idx, DnsTarget::Dhcp).map_err(|detail| {
+                TunSessionError::Command(format!(
+                    "failed to restore physical NIC DNS to DHCP (interface index {idx}): {detail}"
+                ))
+            });
         }
-        let first = self.nic.dns_v4[0].to_string();
-        let ok = netsh(&[
-            "interface",
-            "ip",
-            "set",
-            "dnsservers",
-            &format!("name={}", self.nic.alias),
-            "static",
-            &first,
-            "validate=no",
-        ])?;
-        if !ok {
-            return Err(TunSessionError::Command(
-                "failed to restore physical NIC DNS".into(),
-            ));
-        }
-        for extra in self.nic.dns_v4.iter().skip(1) {
-            let addr = extra.to_string();
-            let _ = netsh(&[
-                "interface",
-                "ip",
-                "add",
-                "dnsservers",
-                &format!("name={}", self.nic.alias),
-                &format!("address={addr}"),
-                "validate=no",
-            ]);
-        }
-        Ok(())
+        set_dns(
+            self.runner.as_ref(),
+            idx,
+            DnsTarget::Static(&self.nic.dns_v4),
+        )
+        .map_err(|detail| {
+            TunSessionError::Command(format!(
+                "failed to restore physical NIC DNS (interface index {idx}): {detail}"
+            ))
+        })
     }
+}
+
+/// What to set the IPv4 DNS servers of an interface to.
+enum DnsTarget<'a> {
+    /// Back to DHCP-assigned servers.
+    Dhcp,
+    /// These servers, in order.
+    Static(&'a [IpAddr]),
+}
+
+/// The PowerShell script for [`set_dns`]. Index-based only.
+fn dns_script(if_index: u32, target: &DnsTarget<'_>) -> String {
+    let action = match target {
+        DnsTarget::Dhcp => "-ResetServerAddresses".to_string(),
+        DnsTarget::Static(servers) => {
+            let list = servers
+                .iter()
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("-ServerAddresses @({list})")
+        }
+    };
+    format!(
+        "{PS_UTF8}$ErrorActionPreference = 'Stop'\n\
+         try {{\n\
+           Set-DnsClientServerAddress -InterfaceIndex {if_index} {action}\n\
+           exit 0\n\
+         }} catch {{\n\
+           [Console]::Out.Write($_.Exception.Message)\n\
+           exit 1\n\
+         }}"
+    )
+}
+
+/// Sets the IPv4 DNS servers of interface `if_index`. On failure returns
+/// the decoded command output (static server addresses other than 1.1.1.1
+/// redacted).
+fn set_dns(runner: &dyn Runner, if_index: u32, target: DnsTarget<'_>) -> Result<(), String> {
+    let script = dns_script(if_index, &target);
+    let output = runner
+        .run("powershell", &ps_args(&script))
+        .map_err(|e| format!("failed to spawn PowerShell: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let redact: Vec<String> = match target {
+        DnsTarget::Static(servers) => servers
+            .iter()
+            .filter(|s| **s != IpAddr::from([1, 1, 1, 1]))
+            .map(|s| s.to_string())
+            .collect(),
+        DnsTarget::Dhcp => Vec::new(),
+    };
+    Err(command_detail(&output, &redact, 300))
 }
 
 impl Drop for WindowsTunGuard {
@@ -476,6 +633,7 @@ impl Drop for WindowsTunGuard {
 
 fn list_default_routes() -> Result<Vec<DefaultRouteRow>, TunSessionError> {
     let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 $rows = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue |
   Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1') }
@@ -490,8 +648,11 @@ $out = foreach ($r in $rows) {
   }
 }
 ConvertTo-Json -Compress -InputObject @($out)
+# Explicit success: a silenced error above (e.g. Get-NetAdapter for a
+# route on a non-adapter interface) must not leak into the exit code.
+exit 0
 "#;
-    let text = powershell(script)?;
+    let text = powershell(&SystemRunner, script)?;
     parse_default_route_json(&text)
 }
 
@@ -534,6 +695,7 @@ fn parse_rows_serde(trimmed: &str) -> Result<Vec<DefaultRouteRow>, TunSessionErr
 fn read_physical_nic(index: u32, alias: &str) -> Result<PhysicalNic, TunSessionError> {
     let script = format!(
         r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 $idx = {index}
 $alias = @'
@@ -563,9 +725,11 @@ if ($dns) {{
   dns = @($dnsAddrs)
   dhcpDns = $dhcp
 }} | ConvertTo-Json -Compress
+# Explicit success: silenced lookups above must not leak into the exit code.
+exit 0
 "#
     );
-    let text = powershell(&script)?;
+    let text = powershell(&SystemRunner, &script)?;
     parse_nic_json(index, alias, text.trim())
 }
 
@@ -625,7 +789,12 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
     })
 }
 
-fn add_host_route(cidr: &str, gateway: &str, if_index: u32) -> Result<(), TunSessionError> {
+fn add_host_route(
+    runner: &dyn Runner,
+    cidr: &str,
+    gateway: &str,
+    if_index: u32,
+) -> Result<(), TunSessionError> {
     // `route add a.b.c.d mask 255.255.255.255 gateway metric 1 if <idx>`
     let (ip, prefix) = cidr.split_once('/').ok_or_else(|| {
         TunSessionError::Command("internal error: exception was not a CIDR".into())
@@ -635,26 +804,29 @@ fn add_host_route(cidr: &str, gateway: &str, if_index: u32) -> Result<(), TunSes
             "internal error: IPv4 bypass route must be a /32".into(),
         ));
     }
-    let output = Command::new("route")
-        .args([
-            "add",
-            ip,
-            "mask",
-            "255.255.255.255",
-            gateway,
-            "metric",
-            "1",
-            "if",
-            &if_index.to_string(),
-        ])
-        .output()
+    let if_index = if_index.to_string();
+    let output = runner
+        .run(
+            "route",
+            &[
+                "add",
+                ip,
+                "mask",
+                "255.255.255.255",
+                gateway,
+                "metric",
+                "1",
+                "if",
+                &if_index,
+            ],
+        )
         .map_err(|e| TunSessionError::Command(format!("failed to spawn route add: {e}")))?;
     if output.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let combined = format!("{stdout}{stderr}").to_ascii_lowercase();
+    let stderr = decode_console(&output.stderr);
+    let stdout = decode_console(&output.stdout);
+    let combined = format!("{stdout}{stderr}").to_lowercase();
     // "The object already exists" — treat as present.
     if combined.contains("already exists") || combined.contains("对象已存在") {
         return Ok(());
@@ -664,33 +836,35 @@ fn add_host_route(cidr: &str, gateway: &str, if_index: u32) -> Result<(), TunSes
     ))
 }
 
-fn delete_route(cidr: &str) -> Result<(), String> {
-    let output = Command::new("route")
-        .args(["delete", cidr])
-        .output()
+fn delete_route(runner: &dyn Runner, cidr: &str) -> Result<(), String> {
+    let output = runner
+        .run("route", &["delete", cidr])
         .map_err(|e| format!("failed to spawn route delete: {e}"))?;
     if output.status.success() {
         return Ok(());
     }
     // Also try netsh for IPv6 prefixes.
     if cidr.contains(':') {
-        let ok = netsh(&[
-            "interface",
-            "ipv6",
-            "delete",
-            "route",
-            cidr,
-            "interface=1",
-            "store=active",
-        ])
+        let ok = netsh(
+            runner,
+            &[
+                "interface",
+                "ipv6",
+                "delete",
+                "route",
+                cidr,
+                "interface=1",
+                "store=active",
+            ],
+        )
         .map_err(|e| e.to_string())?;
         if ok {
             return Ok(());
         }
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let combined = format!("{stdout}{stderr}").to_ascii_lowercase();
+    let stderr = decode_console(&output.stderr);
+    let stdout = decode_console(&output.stdout);
+    let combined = format!("{stdout}{stderr}").to_lowercase();
     if combined.contains("not found")
         || combined.contains("element not found")
         || combined.contains("找不到")
@@ -701,36 +875,36 @@ fn delete_route(cidr: &str) -> Result<(), String> {
     Err("route delete failed".into())
 }
 
-fn route_exists(cidr: &str) -> Result<bool, TunSessionError> {
-    let output = Command::new("route")
-        .args(["print", cidr])
-        .output()
+fn route_exists(runner: &dyn Runner, cidr: &str) -> Result<bool, TunSessionError> {
+    let output = runner
+        .run("route", &["print", cidr])
         .map_err(|e| TunSessionError::Command(format!("failed to spawn route print: {e}")))?;
     let text = format!(
         "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        decode_console(&output.stdout),
+        decode_console(&output.stderr)
     );
     Ok(text.contains(cidr) || text.contains(&cidr.replace('/', " ")))
 }
 
-fn powershell(script: &str) -> Result<String, TunSessionError> {
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
+/// Runs a data-producing PowerShell script (not a probe: a non-zero exit is
+/// a real failure here; probes use [`tun_adapter_luid_with`]-style polling).
+fn powershell(runner: &dyn Runner, script: &str) -> Result<String, TunSessionError> {
+    let output = runner
+        .run("powershell", &ps_args(script))
         .map_err(|e| TunSessionError::Command(format!("failed to spawn PowerShell: {e}")))?;
     if !output.status.success() {
-        return Err(TunSessionError::Command(
-            "a PowerShell preflight command failed".into(),
-        ));
+        return Err(TunSessionError::Command(format!(
+            "a PowerShell preflight command failed: {}",
+            command_detail(&output, &[], 300)
+        )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(decode_console(&output.stdout))
 }
 
-fn netsh(args: &[&str]) -> Result<bool, TunSessionError> {
-    let output = Command::new("netsh")
-        .args(args)
-        .output()
+fn netsh(runner: &dyn Runner, args: &[&str]) -> Result<bool, TunSessionError> {
+    let output = runner
+        .run("netsh", args)
         .map_err(|e| TunSessionError::Command(format!("failed to spawn netsh: {e}")))?;
     Ok(output.status.success())
 }
@@ -738,6 +912,294 @@ fn netsh(args: &[&str]) -> Result<bool, TunSessionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    use std::sync::Mutex;
+
+    /// Scripted fake: returns queued outputs in order (then a default
+    /// success) and records every call. Never runs anything.
+    #[derive(Default)]
+    struct FakeRunner {
+        queue: Mutex<VecDeque<Output>>,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl FakeRunner {
+        fn push(&self, code: u32, stdout: &[u8], stderr: &[u8]) {
+            self.queue
+                .lock()
+                .unwrap()
+                .push_back(out(code, stdout, stderr));
+        }
+        fn calls(&self) -> Vec<(String, Vec<String>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    fn out(code: u32, stdout: &[u8], stderr: &[u8]) -> Output {
+        Output {
+            status: ExitStatus::from_raw(code),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        }
+    }
+
+    impl Runner for FakeRunner {
+        fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output> {
+            self.calls.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|a| a.to_string()).collect(),
+            ));
+            Ok(self
+                .queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| out(0, b"", b"")))
+        }
+    }
+
+    struct SpawnFails;
+    impl Runner for SpawnFails {
+        fn run(&self, _: &str, _: &[&str]) -> std::io::Result<Output> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+    }
+
+    fn no_sleep() -> impl Fn(Duration) {
+        |_| {}
+    }
+
+    #[test]
+    fn luid_probe_keeps_polling_while_the_adapter_is_missing() {
+        let fake = FakeRunner::default();
+        // Get-NetAdapter for a missing adapter: exit 1, empty output.
+        for _ in 0..4 {
+            fake.push(1, b"", b"");
+        }
+        fake.push(0, b"1689399632855040\r\n", b"");
+        let slept = Mutex::new(0u32);
+        let luid = tun_adapter_luid_with(
+            &fake,
+            "nextfo",
+            Duration::from_secs(15),
+            Duration::from_millis(500),
+            &|_| *slept.lock().unwrap() += 1,
+        )
+        .unwrap();
+        assert_eq!(luid, 1_689_399_632_855_040);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(*slept.lock().unwrap(), 4);
+        for (prog, args) in &calls {
+            assert_eq!(prog, "powershell");
+            let script = args.last().unwrap();
+            assert!(script.contains("Get-NetAdapter -Name 'nextfo'"));
+            assert!(script.contains("exit 0"), "probe exits 0 when not found");
+            assert!(script.contains("catch"));
+        }
+    }
+
+    #[test]
+    fn luid_probe_errors_only_after_the_timeout() {
+        let fake = FakeRunner::default();
+        for _ in 0..100 {
+            fake.push(1, b"", "Get-NetAdapter : 没有找到".as_bytes());
+        }
+        let err = tun_adapter_luid_with(
+            &fake,
+            "nextfo",
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+            &no_sleep(),
+        )
+        .unwrap_err()
+        .to_string();
+        // 2 s / 500 ms = 4 intervals -> 5 probes.
+        assert_eq!(fake.calls().len(), 5);
+        assert!(err.contains("did not appear within 2 s"), "{err}");
+        assert!(err.contains("没有找到"), "decoded stderr kept: {err}");
+        assert!(!err.contains("preflight command failed"), "{err}");
+
+        // Empty output with exit 0 (the fixed script) also keeps polling.
+        let fake = FakeRunner::default();
+        let err = tun_adapter_luid_with(
+            &fake,
+            "nextfo",
+            Duration::from_secs(1),
+            Duration::from_millis(500),
+            &no_sleep(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(fake.calls().len(), 3);
+        assert!(err.contains("did not appear"), "{err}");
+    }
+
+    #[test]
+    fn luid_probe_fails_fast_on_bad_name_or_missing_powershell() {
+        let fake = FakeRunner::default();
+        assert!(tun_adapter_luid_with(
+            &fake,
+            "bad'name",
+            Duration::from_secs(1),
+            TUN_PROBE_INTERVAL,
+            &no_sleep()
+        )
+        .is_err());
+        assert!(fake.calls().is_empty());
+        let err = tun_adapter_luid_with(
+            &SpawnFails,
+            "nextfo",
+            Duration::from_secs(15),
+            TUN_PROBE_INTERVAL,
+            &no_sleep(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("failed to spawn PowerShell"), "{err}");
+    }
+
+    fn guard_with(fake: Arc<FakeRunner>, nic: PhysicalNic) -> WindowsTunGuard {
+        WindowsTunGuard {
+            runner: fake,
+            nic,
+            added: Vec::new(),
+            dns_changed: false,
+            ipv6_block_added: false,
+            restored: false,
+        }
+    }
+
+    fn chinese_nic(dhcp: bool, dns: Vec<IpAddr>) -> PhysicalNic {
+        PhysicalNic {
+            index: 12,
+            alias: "以太网".into(),
+            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            subnets: vec![("192.168.1.20".parse().unwrap(), 24)],
+            dns_v4: dns,
+            dns_v4_dhcp: dhcp,
+        }
+    }
+
+    fn script_of(call: &(String, Vec<String>)) -> &str {
+        assert_eq!(call.0, "powershell");
+        call.1.last().unwrap()
+    }
+
+    #[test]
+    fn dns_hijack_and_dhcp_restore_use_the_interface_index() {
+        let fake = Arc::new(FakeRunner::default());
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        g.apply_physical_dns_hijack_target().unwrap();
+        g.restore().unwrap();
+        let calls = fake.calls();
+        let apply = script_of(&calls[0]);
+        assert!(
+            apply.contains(
+                "Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses @('1.1.1.1')"
+            ),
+            "{apply}"
+        );
+        let restore = script_of(&calls[1]);
+        assert!(
+            restore.contains("Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses"),
+            "{restore}"
+        );
+        for (prog, args) in &calls {
+            for a in args {
+                assert!(!a.contains("以太网"), "{prog} {a}: no alias in any command");
+                assert!(!a.contains("name="), "{prog} {a}: no netsh name= form");
+            }
+        }
+        // The remaining restore calls are the leftover split-default deletes,
+        // all through the fake (nothing touched the real routing table).
+        assert!(calls[2..].iter().all(|(p, _)| p == "route" || p == "netsh"));
+    }
+
+    #[test]
+    fn static_dns_restore_sets_all_servers_by_index() {
+        let fake = Arc::new(FakeRunner::default());
+        let dns = vec![
+            "192.168.1.1".parse().unwrap(),
+            "192.168.1.2".parse().unwrap(),
+        ];
+        let mut g = guard_with(fake.clone(), chinese_nic(false, dns));
+        g.apply_physical_dns_hijack_target().unwrap();
+        g.restore().unwrap();
+        let calls = fake.calls();
+        let restore = script_of(&calls[1]);
+        assert!(
+            restore.contains("-InterfaceIndex 12 -ServerAddresses @('192.168.1.1','192.168.1.2')"),
+            "{restore}"
+        );
+    }
+
+    #[test]
+    fn dns_failure_reports_decoded_output() {
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(
+            1,
+            "找不到 InterfaceIndex 属性等于 12 的 MSFT_DNSClientServerAddress 对象".as_bytes(),
+            b"",
+        );
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        let err = g
+            .apply_physical_dns_hijack_target()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("interface index 12"), "{err}");
+        assert!(err.contains("1.1.1.1"), "{err}");
+        assert!(err.contains("找不到 InterfaceIndex"), "{err}");
+        assert!(!g.dns_changed);
+
+        // Restore failure: the user's own DNS servers are redacted.
+        let fake = Arc::new(FakeRunner::default());
+        let dns = vec!["192.168.1.53".parse().unwrap()];
+        let mut g = guard_with(fake.clone(), chinese_nic(false, dns));
+        g.apply_physical_dns_hijack_target().unwrap();
+        fake.push(1, b"", "cannot set 192.168.1.53 on interface".as_bytes());
+        let err = g.restore().unwrap_err().to_string();
+        assert!(
+            err.contains("failed to restore physical NIC DNS (interface index 12)"),
+            "{err}"
+        );
+        assert!(err.contains("<redacted>"), "{err}");
+        assert!(!err.contains("192.168.1.53"), "{err}");
+    }
+
+    #[test]
+    fn data_scripts_switch_to_utf8_and_exit_zero() {
+        let fake = FakeRunner::default();
+        fake.push(0, "[]".as_bytes(), b"");
+        assert_eq!(powershell(&fake, "x").unwrap(), "[]");
+        fake.push(1, b"", "Get-NetRoute : 拒绝访问".as_bytes());
+        let err = powershell(&fake, "x").unwrap_err().to_string();
+        assert!(err.contains("拒绝访问"), "{err}");
+        let src = include_str!("tun_windows.rs");
+        // Both preflight scripts end with an explicit `exit 0` and UTF-8
+        // output, so a silenced lookup cannot turn into "preflight failed".
+        assert_eq!(src.matches("\nexit 0\n\"#").count(), 2);
+        assert!(
+            src.matches("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8")
+                .count()
+                >= 3
+        );
+    }
+
+    #[test]
+    fn console_output_decoding() {
+        assert_eq!(decode_console("以太网".as_bytes()), "以太网");
+        assert_eq!(decode_console(b""), "");
+        // Not UTF-8: decoded with the OEM code page, never a panic.
+        assert!(!decode_console(&[0xD2, 0xD4, 0xCC, 0xAB, 0xCD, 0xF8]).is_empty());
+        let o = out(5, b"", b"");
+        assert_eq!(command_detail(&o, &[], 50), "exit code 5, no output");
+        let o = out(1, b"a   b\r\n", b"c");
+        assert_eq!(command_detail(&o, &[], 50), "a b c");
+        assert_eq!(command_detail(&o, &[], 2), "a …");
+    }
 
     #[test]
     fn luid_parse_rejects_empty_and_zero() {

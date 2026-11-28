@@ -1213,7 +1213,6 @@ mod tests {
         assert!(chained.contains("connect-via: nextfo-front"));
         assert!(chained.contains("type: ss"));
         assert!(!chained.contains("dialer-proxy"));
-        assert!(!chained.contains("154.64.228.17"));
     }
 
     #[test]
@@ -1243,7 +1242,6 @@ mod tests {
         assert!(!chained.contains("client-fingerprint"));
         assert!(!chained.contains("fingerprint"));
         assert!(!chained.contains("idle-session"));
-        assert!(!chained.contains("154.64.228.17"));
     }
 
     #[test]

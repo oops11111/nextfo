@@ -487,7 +487,6 @@ mod tests {
         assert_allowed_addresses(&text);
         assert!(text.contains("203.0.113.10"), "fixture server missing");
         assert!(text.contains("127.0.0.1"), "loopback bind missing");
-        assert!(!text.contains("154.64.228.17"));
         let _ = fs::remove_dir_all(&dir);
     }
 

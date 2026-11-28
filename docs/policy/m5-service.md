@@ -1,7 +1,9 @@
 # M5 Nextfo Guard service and control pipe
 
-This is the product policy for M5 (`nextfo-service`, `nextfo-cli service …`,
-and the `--via-service` client mode). It builds on
+This is the product policy for M5 (the `nextfo-service` crate, `nextfo-cli
+service …`, and the `--via-service` client mode). There is no separate
+`nextfo-service.exe`: the service executable is `nextfo-cli.exe`, started by
+the SCM as `nextfo-cli.exe service run`. It builds on
 [`m4-wfp.md`](m4-wfp.md) and the offline recovery in
 [`../m4-wfp-recovery.md`](../m4-wfp-recovery.md). Placeholders: `<EGRESS>`,
 `<FIRST-HOP>`; fixtures use only `example.com`, `203.0.113.0/24`,
@@ -514,7 +516,7 @@ refuses it (`--clash-bin must be under Program Files or registered ...`).
 For a live service test an administrator must first copy `clash-rs.exe`
 and the official `wintun.dll` to `C:\Program Files\Nextfo\` from an
 elevated prompt. That step is manual and is done by the operator (pidan),
-never by an automated agent or a test.
+or by an agent after the operator's explicit approval; never by a test.
 
 ## CLI client (`--via-service`)
 
