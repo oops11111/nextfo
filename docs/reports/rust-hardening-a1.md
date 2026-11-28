@@ -24,7 +24,7 @@ CLI / UI 对未知结果只复查状态，最多三次、总计六秒，每次�
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
 | `cargo test -p nextfo-service --lib` | 184 通过；6 个显式测试默认忽略 |
 | `cargo test -p nextfo-ui --lib` | 66 通过 |
-| `cargo test -p nextfo-cli --bins` | 22 通过 |
+| `cargo test -p nextfo-cli --bins` | 23 通过 |
 | `cargo build --workspace` | 通过 |
 | `cargo test -p nextfo-service --lib isolated_pipe_ -- --ignored --test-threads=1` | 5 通过，见下表 |
 
@@ -48,3 +48,5 @@ CLI / UI 对未知结果只复查状态，最多三次、总计六秒，每次�
 - 计划规定的完整负载仍待验收：两个 CLI 各 100 次、完成后间隔 100 毫秒，同时 UI 一秒轮询，含分类及耗时分布。本次两客户端屏障用例仅是传输冒烟。
 - D：安装后的真实并发、四态提示、未知结果文案及固定窗口布局仍须当场授权和已验证恢复任务；本次未执行真机验收。
 - CI 与主审待主代理记录，不把本地通过写成 CI 双绿或已合并。
+
+首轮 CI 的 Ubuntu 集成测试发现固定错误提示缺少服务名：`via_service_without_a_service_fails_cleanly` 要求 stderr 可识别 NextfoGuard。已恢复固定服务名、分类和只读状态命令提示，保留阶段及未知结果语义，不恢复 OS 原文，也不弱化原有断言。K93 仅运行对应纯函数回归，没有执行依赖「服务未安装」前置的集成测试；CI 将复核该用例。

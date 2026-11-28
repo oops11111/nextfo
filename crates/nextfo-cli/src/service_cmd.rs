@@ -231,10 +231,24 @@ fn call(request: Request) -> Result<Response, (u8, String)> {
         eprintln!("nextfo-cli: operation result unknown; rechecking guard status. Do not repeat the operation.");
         recheck_status(|budget| nextfo_service::client::call_status(&client_name(), budget));
     }
-    result.map_err(|e| match e {
-        ClientError::Rejected(err) => (1, refusal_text(&err)),
-        other => (1, other.to_string()),
-    })
+    result.map_err(|e| (1, service_error_text(&e)))
+}
+
+/// Fixed service identity and recovery hint; never prints an OS error.
+fn service_error_text(error: &ClientError) -> String {
+    use nextfo_service::client::FailureKind;
+    match error {
+        ClientError::Rejected(err) => refusal_text(err),
+        ClientError::Failed(failure) => {
+            let summary = match failure.kind {
+                FailureKind::Busy => "NextfoGuard service is busy",
+                FailureKind::Unreachable => "cannot reach the NextfoGuard service",
+                FailureKind::Timeout => "NextfoGuard service request timed out",
+                FailureKind::Protocol => "NextfoGuard service reply is invalid",
+            };
+            format!("{summary} ({error}). Read status with `nextfo-cli service status`; do not repeat an operation whose result is unknown.")
+        }
+    }
 }
 
 /// Rechecks only status, at most three times and within six seconds. A
@@ -639,6 +653,27 @@ mod tests {
         assert!(std::path::Path::new(&p.exit_file).is_absolute());
         assert!(std::path::Path::new(p.sub_file.as_deref().unwrap()).is_absolute());
         assert_eq!(p.front_name.as_deref(), Some("front-a"));
+    }
+
+    #[test]
+    fn service_failure_text_identifies_the_service_without_os_details() {
+        use nextfo_service::client::{ClientFailure, FailureKind, FailureStage};
+        let raw = std::io::Error::new(std::io::ErrorKind::TimedOut, "synthetic-private-input");
+        for kind in [
+            FailureKind::Busy,
+            FailureKind::Unreachable,
+            FailureKind::Timeout,
+            FailureKind::Protocol,
+        ] {
+            let mut failure = ClientFailure::from_io(FailureStage::Read, &raw, true);
+            failure.kind = kind;
+            let text = service_error_text(&ClientError::Failed(failure));
+            assert!(text.contains("NextfoGuard"));
+            assert!(text.contains("nextfo-cli service status"));
+            assert!(text.contains("Read") && text.contains(&format!("{kind:?}")));
+            assert!(text.contains("operation result unknown"));
+            assert!(!text.contains("synthetic-private-input"));
+        }
     }
 
     #[test]

@@ -685,9 +685,9 @@ fn guard_unlock_via_service_without_ack_is_rejected() {
     assert_ack_rejected(&["guard", "unlock", "--via-service"]);
 }
 
-// No service is installed on CI runners or on the dev box: the client only
-// tries to open the pipe and reports that it is unreachable. Nothing is
-// created or changed.
+// Precondition: no NextfoGuard service pipe exists (as on CI runners).
+// Do not run this test on a dev machine with the service installed: these
+// commands would reach it. Without a service, only pipe opening is tried.
 #[test]
 fn via_service_without_a_service_fails_cleanly() {
     for args in [
