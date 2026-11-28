@@ -7,7 +7,7 @@
 - `v0.10.12` 尚未实现 `client-fingerprint`（uTLS）。若 VLESS Reality 握手失败，改测备用 SS 落地，不要改仓库里的生成器去猜字段。
 - `sock2proc` 无许可证声明。本机冒烟可以拉起已构建的 clash-rs；**不要分发**该二进制。
 - 临时 clash 配置写在 `%TEMP%\nextfo-smoke\<唯一目录>\`，尽可能收紧 ACL。`Ctrl+C` 后 CLI 会 `stop` 并删除该目录。不要把配置写进源码树。
-- 验证出口时只用 `--socks5-hostname`（DNS 也走代理）。期望经 SOCKS 看到的公网 IPv4 为 `154.64.228.17`。直连 `ifconfig.me` 看到的本机公网 IP **不要**写进仓库、PR 或本文件。
+- 验证出口时只用 `--socks5-hostname`（DNS 也走代理）。期望经 SOCKS 看到的公网 IPv4 为 `<EGRESS>`。直连 `ifconfig.me` 看到的本机公网 IP **不要**写进仓库、PR 或本文件。
 
 ## 准备
 
@@ -49,9 +49,9 @@ curl.exe -sS --max-time 25 --socks5-hostname 127.0.0.1:17890 https://ifconfig.me
 curl.exe -sS --max-time 25 --socks5-hostname 127.0.0.1:17890 "<check_url>"
 ```
 
-期望：`ifconfig.me` 的标准输出为 **`154.64.228.17`**（允许末尾换行）。`check_url` 的响应须能表明同一出口（若它返回的是 IP，同样应为 `154.64.228.17`）。必须使用 `--socks5-hostname`，不要用只代理连接、本地解析 DNS 的形式。
+期望：`ifconfig.me` 的标准输出为 **`<EGRESS>`**（允许末尾换行）。`check_url` 的响应须能表明同一出口（若它返回的是 IP，同样应为 `<EGRESS>`）。必须使用 `--socks5-hostname`，不要用只代理连接、本地解析 DNS 的形式。
 
-再测备用 SS 落地（若有 `exit-ss.yaml`），同样期望 `154.64.228.17`：
+再测备用 SS 落地（若有 `exit-ss.yaml`），同样期望 `<EGRESS>`：
 
 ```text
 & $NF smoke --exit-file $env:USERPROFILE\.nextfo\smoke\exit-ss.yaml --listen 127.0.0.1:17890 --clash-bin <path-to-clash-rs.exe>
@@ -81,9 +81,9 @@ curl.exe -sS --max-time 25 --socks5-hostname 127.0.0.1:17890 "<check_url>"
 & $NF smoke --exit-file $env:USERPROFILE\.nextfo\smoke\exit-vless.yaml --sub-file $env:USERPROFILE\.nextfo\smoke\subscription.yaml --front-id <id> --listen 127.0.0.1:17890 --clash-bin <path-to-clash-rs.exe>
 ```
 
-终端 B 重复 7.1 的 curl。期望仍是 **`154.64.228.17`**，不是前置机场的出口 IP。若得到的是其它 IP，视为链式失败（可能走成了只经机场），**不要**把它写成成功。落地仍是 Reality / `exit-vless.yaml`；没有 `exit-ss.yaml` 时如实记录，不要改配置蒙混，也不要把 HY2 当落地。
+终端 B 重复 7.1 的 curl。期望仍是 **`<EGRESS>`**，不是前置机场的出口 IP。若得到的是其它 IP，视为链式失败（可能走成了只经机场），**不要**把它写成成功。落地仍是 Reality / `exit-vless.yaml`；没有 `exit-ss.yaml` 时如实记录，不要改配置蒙混，也不要把 HY2 当落地。
 
 ## 7.3 写入报告时
 
-只写：日期（Australia/Perth）、clash-rs tag、集成方式（sidecar）、题目、通过或失败、出口是否为 `154.64.228.17`、大约耗时与稳定性。不要贴落地文件、订阅、完整配置或未打码 URL。
+只写：日期（Australia/Perth）、clash-rs tag、集成方式（sidecar）、题目、通过或失败、出口是否为 `<EGRESS>`、大约耗时与稳定性。不要贴落地文件、订阅、完整配置或未打码 URL。
 

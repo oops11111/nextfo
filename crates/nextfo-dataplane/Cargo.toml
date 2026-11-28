@@ -15,6 +15,9 @@ sha2 = "0.10"
 [target.'cfg(windows)'.dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Same windows-sys line the workspace already uses (nextfo-service); only
+# for decoding console output in the OEM code page. "MIT OR Apache-2.0".
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 
 [dev-dependencies]
 nextfo-exitfile = { path = "../nextfo-exitfile" }

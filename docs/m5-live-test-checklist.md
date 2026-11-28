@@ -83,10 +83,12 @@ cargo test -p nextfo-cli --test leak_live -- --ignored --test-threads=1
 
 ## 5. Service-managed session (M5 PR-d2)
 
-Prerequisite, done by the operator from an elevated prompt (never by an
-agent or a test): copy `clash-rs.exe` and the official `wintun.dll` to
-`C:\Program Files\Nextfo\`, and install / start the service
-(`nextfo-cli service install --i-understand`). A development clash-rs under
+Prerequisite, done from an elevated prompt by the operator, or by an agent
+after the operator's explicit approval (never by a test): copy
+`clash-rs.exe` and the official `wintun.dll` to `C:\Program Files\Nextfo\`,
+and install / start the service (`nextfo-cli service install --i-understand`).
+The service executable is `nextfo-cli.exe` itself, registered as
+`nextfo-cli.exe service run`; there is no separate `nextfo-service.exe`. A development clash-rs under
 a user profile is refused by the service by design.
 
 ```text
