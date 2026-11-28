@@ -4,9 +4,11 @@
 //!   objects outlive the process. A dynamic session would fail *open* on a
 //!   crash and is not used here.
 //! - Provider, sublayer, and filters carry the `*_FLAG_PERSISTENT` flags.
-//! - Every write runs inside `FwpmTransactionBegin0` / `Commit0`. A failed
-//!   apply aborts the transaction (nothing becomes visible) and then runs a
-//!   separate cleanup transaction so no Nextfo object is left behind.
+//! - Every write runs inside `FwpmTransactionBegin0` / `Commit0`; any
+//!   failure, including a failed commit, calls `FwpmTransactionAbort0`.
+//!   A failed re-apply keeps the previously installed Nextfo policy; only
+//!   a failed first install runs a separate cleanup transaction (see
+//!   `txn_flow`).
 
 use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
@@ -38,6 +40,7 @@ use crate::ids::{
 use crate::policy::Prefix;
 use crate::rules::{Action, Condition, Family, PortMatch, Rule};
 use crate::status::{GuardStatus, StatusFilter};
+use crate::txn_flow;
 use crate::unlock::{plan_cleanup, CleanupReport, ObservedFilter};
 
 const ERROR_SUCCESS: u32 = 0;
@@ -85,35 +88,76 @@ impl Drop for Engine {
     }
 }
 
-/// A transaction that aborts on drop unless committed.
-struct Txn<'a> {
+/// [`txn_flow::Backend`] over a real engine session. Tracks whether a
+/// transaction is open and aborts it on drop (panic safety); the flow
+/// itself aborts explicitly on every failure, including a failed commit.
+struct WfpBackend<'a> {
     engine: &'a Engine,
-    open: bool,
+    in_txn: bool,
 }
 
-impl<'a> Txn<'a> {
-    fn begin(engine: &'a Engine) -> Result<Self, GuardError> {
-        check("FwpmTransactionBegin0", unsafe {
-            FwpmTransactionBegin0(engine.0, 0)
-        })?;
-        Ok(Txn { engine, open: true })
+impl<'a> WfpBackend<'a> {
+    fn new(engine: &'a Engine) -> Self {
+        WfpBackend {
+            engine,
+            in_txn: false,
+        }
+    }
+}
+
+impl Drop for WfpBackend<'_> {
+    fn drop(&mut self) {
+        if self.in_txn {
+            txn_flow::Backend::abort(self);
+        }
+    }
+}
+
+impl txn_flow::Backend for WfpBackend<'_> {
+    fn nextfo_installed(&mut self) -> Result<bool, GuardError> {
+        Ok(!status_with(self.engine)?.is_clean())
     }
 
-    fn commit(mut self) -> Result<(), GuardError> {
-        self.open = false;
+    fn begin(&mut self) -> Result<(), GuardError> {
+        check("FwpmTransactionBegin0", unsafe {
+            FwpmTransactionBegin0(self.engine.0, 0)
+        })?;
+        self.in_txn = true;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), GuardError> {
+        // On failure `in_txn` stays true; the flow then calls `abort`.
         check("FwpmTransactionCommit0", unsafe {
             FwpmTransactionCommit0(self.engine.0)
-        })
+        })?;
+        self.in_txn = false;
+        Ok(())
     }
-}
 
-impl Drop for Txn<'_> {
-    fn drop(&mut self) {
-        if self.open {
+    fn abort(&mut self) {
+        if self.in_txn {
             unsafe {
                 let _ = FwpmTransactionAbort0(self.engine.0);
             }
+            self.in_txn = false;
         }
+    }
+
+    fn cleanup_in_txn(&mut self) -> Result<CleanupReport, GuardError> {
+        cleanup_in_txn(self.engine)
+    }
+
+    fn add_provider_and_sublayer(&mut self) -> Result<(), GuardError> {
+        add_provider_and_sublayer(self.engine)
+    }
+
+    fn add_filter(&mut self, rule: &Rule) -> Result<(), GuardError> {
+        let mut storage = FilterStorage::default();
+        let filter = build_filter(rule, &mut storage);
+        check("FwpmFilterAdd0", unsafe {
+            FwpmFilterAdd0(self.engine.0, &filter, None, None)
+        })
     }
 }
 
@@ -234,20 +278,20 @@ fn cleanup_in_txn(engine: &Engine) -> Result<CleanupReport, GuardError> {
     Ok(report)
 }
 
-fn cleanup_with(engine: &Engine) -> Result<CleanupReport, GuardError> {
-    let txn = Txn::begin(engine)?;
-    let report = cleanup_in_txn(engine)?;
-    txn.commit()?;
-    Ok(report)
-}
-
 pub fn cleanup() -> Result<CleanupReport, GuardError> {
     let engine = Engine::open()?;
-    cleanup_with(&engine)
+    let mut backend = WfpBackend::new(&engine);
+    let result = txn_flow::cleanup(&mut backend);
+    drop(backend);
+    result
 }
 
 pub fn status() -> Result<GuardStatus, GuardError> {
     let engine = Engine::open()?;
+    status_with(&engine)
+}
+
+fn status_with(engine: &Engine) -> Result<GuardStatus, GuardError> {
     let provider_present = {
         let key = guid(PROVIDER_KEY);
         let mut out: *mut FWPM_PROVIDER0 = null_mut();
@@ -268,7 +312,7 @@ pub fn status() -> Result<GuardStatus, GuardError> {
         }
         found_or_missing("FwpmSubLayerGetByKey0", rc, FWP_E_SUBLAYER_NOT_FOUND)?
     };
-    let filters = enumerate_filters(&engine)?
+    let filters = enumerate_filters(engine)?
         .into_iter()
         .filter(|f| f.observed.is_nextfo())
         .map(|f| f.status)
@@ -487,39 +531,8 @@ fn add_provider_and_sublayer(engine: &Engine) -> Result<(), GuardError> {
 pub fn apply_rules(rules: &[Rule], fault: Option<usize>) -> Result<ApplyReport, GuardError> {
     // If the engine cannot be opened nothing was changed; no rollback needed.
     let engine = Engine::open()?;
-    let attempt = (|| -> Result<ApplyReport, GuardError> {
-        let txn = Txn::begin(&engine)?;
-        let replaced = cleanup_in_txn(&engine)?;
-        add_provider_and_sublayer(&engine)?;
-        for (i, rule) in rules.iter().enumerate() {
-            if fault == Some(i) {
-                return Err(GuardError::Injected);
-            }
-            let mut storage = FilterStorage::default();
-            let filter = build_filter(rule, &mut storage);
-            check("FwpmFilterAdd0", unsafe {
-                FwpmFilterAdd0(engine.0, &filter, None, None)
-            })?;
-        }
-        if fault == Some(rules.len()) {
-            return Err(GuardError::Injected);
-        }
-        txn.commit()?;
-        Ok(ApplyReport {
-            replaced,
-            filters_added: rules.len(),
-        })
-    })();
-    match attempt {
-        Ok(report) => Ok(report),
-        Err(cause) => {
-            // The transaction guard has already aborted. Cleanup runs in a
-            // fresh transaction so a partial earlier state cannot linger.
-            let cleanup = cleanup_with(&engine).map_err(Box::new);
-            Err(GuardError::RolledBack {
-                cause: Box::new(cause),
-                cleanup,
-            })
-        }
-    }
+    let mut backend = WfpBackend::new(&engine);
+    let result = txn_flow::apply(&mut backend, rules, fault);
+    drop(backend);
+    result
 }

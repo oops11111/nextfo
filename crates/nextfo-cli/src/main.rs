@@ -677,7 +677,7 @@ Usage:
   nextfo-cli guard plan (--exit-file <path> | --first-hop-host <host>
              --first-hop-port <port>) [--first-hop-ip <ip>]... [--lan <cidr>]...
              [--tun-luid <luid>]
-  nextfo-cli guard apply <same options as plan>
+  nextfo-cli guard apply --i-understand <same options as plan>
 
 Options:
   -h, --help       Show this help
@@ -724,8 +724,14 @@ Commands:
                    address and port are redacted. Domains need
                    --first-hop-ip; the guard never resolves names.
   guard apply      Installs that rule set as persistent WFP filters in one
-                   transaction (Administrator); on any error it aborts and
-                   runs cleanup. Not wired into connect.
+                   transaction (Administrator). Cuts public traffic except
+                   the first hop. Requires --i-understand; without it,
+                   prints 「我知道应用后公网将被阻断，只放行第一跳、局域网和隧道」,
+                   exits 2, and changes nothing. On error the transaction
+                   is aborted; an already installed Nextfo policy is kept
+                   (fail-closed), only a failed first install runs cleanup.
+                   --lan accepts only private / CGNAT / link-local IPv4 and
+                   ULA / link-local IPv6 subnets. Not wired into connect.
 
 This command does not implement import / up / down or the protection
 state machine.

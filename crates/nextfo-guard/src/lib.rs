@@ -25,14 +25,17 @@ pub mod ids;
 pub mod policy;
 pub mod rules;
 pub mod status;
+// Used by the Windows engine; unit-tested with a fake on every platform.
+#[cfg(any(windows, test))]
+mod txn_flow;
 pub mod unlock;
 
 #[cfg(windows)]
 mod wfp_windows;
 
 pub use engine::{
-    apply, apply_rules, cleanup, cleanup_acknowledged, emergency_unlock, status, ApplyReport,
-    GuardError,
+    apply, apply_acknowledged, apply_rules, cleanup, cleanup_acknowledged, emergency_unlock,
+    status, ApplyReport, GuardError,
 };
 pub use policy::{
     build_policy, FirstHopInput, GuardInput, GuardPolicy, HopRole, PolicyError, Prefix, Transport,
@@ -40,4 +43,7 @@ pub use policy::{
 };
 pub use rules::{audit_lines, generate_rules, Redaction, Rule};
 pub use status::GuardStatus;
-pub use unlock::{require_acknowledgement, AckRequired, CleanupReport, ACK_LINE};
+pub use unlock::{
+    require_acknowledgement, require_apply_acknowledgement, AckRequired, ApplyAckRequired,
+    CleanupReport, ACK_LINE, APPLY_ACK_LINE,
+};

@@ -1,0 +1,423 @@
+//! Platform-independent transaction flow for apply and cleanup.
+//!
+//! The Windows engine implements [`Backend`] on top of real WFP calls; the
+//! unit tests below implement it with an in-memory fake so every failure
+//! path (begin, cleanup, provider, filter N, before-commit, commit) is
+//! exercised on every platform without touching WFP.
+//!
+//! Rules this module enforces (PR #9 review items 1 and 2):
+//!
+//! * Any failure after `begin` calls [`Backend::abort`] — including a failed
+//!   `FwpmTransactionCommit0`.
+//! * If a Nextfo policy was already installed before the attempt, a failed
+//!   re-apply only aborts. WFP restores the previous policy, which stays in
+//!   force (fail-closed). No cleanup runs, so a failed re-apply never opens
+//!   the network.
+//! * Only a failed **first** install (nothing of Nextfo present before)
+//!   runs a follow-up cleanup in a fresh transaction, so no partial state
+//!   can linger.
+
+use crate::engine::{ApplyReport, GuardError};
+use crate::rules::Rule;
+use crate::unlock::CleanupReport;
+
+/// Minimal set of engine operations the flow needs.
+pub(crate) trait Backend {
+    /// Whether any Nextfo object (provider, sublayer or filter) is
+    /// currently committed. Called outside a transaction.
+    fn nextfo_installed(&mut self) -> Result<bool, GuardError>;
+    /// `FwpmTransactionBegin0`.
+    fn begin(&mut self) -> Result<(), GuardError>;
+    /// `FwpmTransactionCommit0`.
+    fn commit(&mut self) -> Result<(), GuardError>;
+    /// `FwpmTransactionAbort0`. Best effort; errors are ignored.
+    fn abort(&mut self);
+    /// Deletes every Nextfo object inside the open transaction.
+    fn cleanup_in_txn(&mut self) -> Result<CleanupReport, GuardError>;
+    /// Adds the Nextfo provider and sublayer inside the open transaction.
+    fn add_provider_and_sublayer(&mut self) -> Result<(), GuardError>;
+    /// Adds one filter inside the open transaction.
+    fn add_filter(&mut self, rule: &Rule) -> Result<(), GuardError>;
+}
+
+/// Runs `body` inside a transaction. Commits on success; aborts on any
+/// error, including a failed commit.
+fn in_txn<B: Backend, T>(
+    backend: &mut B,
+    body: impl FnOnce(&mut B) -> Result<T, GuardError>,
+) -> Result<T, GuardError> {
+    backend.begin()?;
+    let result = body(backend).and_then(|value| backend.commit().map(|()| value));
+    if result.is_err() {
+        backend.abort();
+    }
+    result
+}
+
+/// Deletes every Nextfo object in one transaction.
+pub(crate) fn cleanup<B: Backend>(backend: &mut B) -> Result<CleanupReport, GuardError> {
+    in_txn(backend, |b| b.cleanup_in_txn())
+}
+
+/// Replaces any Nextfo objects with `rules` in one transaction.
+///
+/// `fault` injects [`GuardError::Injected`] before adding the filter at that
+/// index; `Some(rules.len())` fails just before commit.
+pub(crate) fn apply<B: Backend>(
+    backend: &mut B,
+    rules: &[Rule],
+    fault: Option<usize>,
+) -> Result<ApplyReport, GuardError> {
+    // Read-only probe; if it fails nothing was changed.
+    let had_previous = backend.nextfo_installed()?;
+    let attempt = in_txn(backend, |b| {
+        let replaced = b.cleanup_in_txn()?;
+        b.add_provider_and_sublayer()?;
+        for (i, rule) in rules.iter().enumerate() {
+            if fault == Some(i) {
+                return Err(GuardError::Injected);
+            }
+            b.add_filter(rule)?;
+        }
+        if fault == Some(rules.len()) {
+            return Err(GuardError::Injected);
+        }
+        Ok(ApplyReport {
+            replaced,
+            filters_added: rules.len(),
+        })
+    });
+    match attempt {
+        Ok(report) => Ok(report),
+        Err(cause) if had_previous => Err(GuardError::KeptPrevious {
+            cause: Box::new(cause),
+        }),
+        Err(cause) => {
+            let cleanup = cleanup(backend).map_err(Box::new);
+            Err(GuardError::RolledBack {
+                cause: Box::new(cause),
+                cleanup,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Prefix;
+    use crate::rules::{Action, Condition, Family, RuleKind, Tier};
+
+    /// Where the fake fails.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fail {
+        Probe,
+        Begin,
+        Cleanup,
+        Provider,
+        Filter(usize),
+        Commit,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct State {
+        provider: bool,
+        sublayer: bool,
+        filters: Vec<&'static str>,
+    }
+
+    impl State {
+        fn is_clean(&self) -> bool {
+            !self.provider && !self.sublayer && self.filters.is_empty()
+        }
+    }
+
+    /// In-memory WFP: `committed` is what the kernel enforces, `staged` is
+    /// the open transaction.
+    #[derive(Default)]
+    struct Fake {
+        committed: State,
+        staged: Option<State>,
+        fail: Option<Fail>,
+        filters_added_in_txn: usize,
+        aborts: usize,
+        commits: usize,
+        begins: usize,
+        cleanups: usize,
+    }
+
+    fn wfp(op: &'static str) -> GuardError {
+        GuardError::Wfp {
+            op,
+            code: 0x8032_0001,
+        }
+    }
+
+    impl Fake {
+        fn trip(&self, at: Fail, op: &'static str) -> Result<(), GuardError> {
+            if self.fail == Some(at) {
+                Err(wfp(op))
+            } else {
+                Ok(())
+            }
+        }
+        fn staged(&mut self) -> &mut State {
+            self.staged
+                .as_mut()
+                .expect("operation outside a transaction")
+        }
+    }
+
+    impl Backend for Fake {
+        fn nextfo_installed(&mut self) -> Result<bool, GuardError> {
+            assert!(self.staged.is_none());
+            self.trip(Fail::Probe, "probe")?;
+            Ok(!self.committed.is_clean())
+        }
+        fn begin(&mut self) -> Result<(), GuardError> {
+            assert!(self.staged.is_none(), "nested transaction");
+            self.begins += 1;
+            self.trip(Fail::Begin, "FwpmTransactionBegin0")?;
+            self.staged = Some(self.committed.clone());
+            self.filters_added_in_txn = 0;
+            Ok(())
+        }
+        fn commit(&mut self) -> Result<(), GuardError> {
+            self.trip(Fail::Commit, "FwpmTransactionCommit0")?;
+            self.commits += 1;
+            self.committed = self.staged.take().expect("commit without txn");
+            Ok(())
+        }
+        fn abort(&mut self) {
+            self.aborts += 1;
+            self.staged = None;
+        }
+        fn cleanup_in_txn(&mut self) -> Result<CleanupReport, GuardError> {
+            self.cleanups += 1;
+            self.trip(Fail::Cleanup, "FwpmFilterDeleteByKey0")?;
+            let s = self.staged();
+            let report = CleanupReport {
+                filters_deleted: s.filters.len(),
+                sublayer_deleted: s.sublayer,
+                provider_deleted: s.provider,
+            };
+            *s = State::default();
+            Ok(report)
+        }
+        fn add_provider_and_sublayer(&mut self) -> Result<(), GuardError> {
+            self.trip(Fail::Provider, "FwpmProviderAdd0")?;
+            let s = self.staged();
+            s.provider = true;
+            s.sublayer = true;
+            Ok(())
+        }
+        fn add_filter(&mut self, rule: &Rule) -> Result<(), GuardError> {
+            let n = self.filters_added_in_txn;
+            self.trip(Fail::Filter(n), "FwpmFilterAdd0")?;
+            self.filters_added_in_txn += 1;
+            self.staged().filters.push(rule.label);
+            Ok(())
+        }
+    }
+
+    fn rule(index: u16, label: &'static str) -> Rule {
+        Rule {
+            index,
+            action: Action::Block,
+            family: Family::V4,
+            tier: Tier::DefaultBlock,
+            kind: RuleKind::Default,
+            label,
+            conditions: vec![Condition::RemotePrefix(
+                "203.0.113.0/24".parse::<Prefix>().unwrap(),
+            )],
+        }
+    }
+
+    fn old_rules() -> Vec<Rule> {
+        vec![rule(0, "old-a"), rule(1, "old-b")]
+    }
+
+    fn new_rules() -> Vec<Rule> {
+        vec![rule(0, "new-a"), rule(1, "new-b"), rule(2, "new-c")]
+    }
+
+    fn installed() -> Fake {
+        let mut f = Fake::default();
+        apply(&mut f, &old_rules(), None).expect("seed install");
+        f.aborts = 0;
+        f.commits = 0;
+        f.begins = 0;
+        f.cleanups = 0;
+        f
+    }
+
+    fn old_state() -> State {
+        State {
+            provider: true,
+            sublayer: true,
+            filters: vec!["old-a", "old-b"],
+        }
+    }
+
+    #[test]
+    fn first_install_commits_all_filters() {
+        let mut f = Fake::default();
+        let report = apply(&mut f, &new_rules(), None).unwrap();
+        assert_eq!(report.filters_added, 3);
+        assert!(report.replaced.was_noop());
+        assert_eq!(f.committed.filters, vec!["new-a", "new-b", "new-c"]);
+        assert_eq!((f.commits, f.aborts), (1, 0));
+    }
+
+    #[test]
+    fn reapply_replaces_in_one_transaction() {
+        let mut f = installed();
+        let report = apply(&mut f, &new_rules(), None).unwrap();
+        assert_eq!(report.replaced.filters_deleted, 2);
+        assert_eq!(f.committed.filters, vec!["new-a", "new-b", "new-c"]);
+        assert_eq!((f.begins, f.commits, f.aborts), (1, 1, 0));
+    }
+
+    /// Review item 1: a failed re-apply aborts and keeps the old policy.
+    #[test]
+    fn failed_reapply_keeps_previous_policy_on_every_fault_point() {
+        let faults = [
+            Fail::Begin,
+            Fail::Cleanup,
+            Fail::Provider,
+            Fail::Filter(0),
+            Fail::Filter(2),
+            Fail::Commit,
+        ];
+        for fail in faults {
+            let mut f = installed();
+            f.fail = Some(fail);
+            let err = apply(&mut f, &new_rules(), None).expect_err("must fail");
+            assert!(
+                matches!(err, GuardError::KeptPrevious { .. }),
+                "{fail:?}: {err:?}"
+            );
+            assert_eq!(f.committed, old_state(), "{fail:?}: old policy lost");
+            assert_eq!(f.commits, 0, "{fail:?}");
+            // Only the apply transaction ran; no follow-up cleanup txn.
+            assert_eq!(f.begins, 1, "{fail:?}: cleanup must not run");
+            if fail != Fail::Begin {
+                assert_eq!(f.aborts, 1, "{fail:?}");
+            }
+            assert!(f.staged.is_none());
+            assert!(err.to_string().contains("previous Nextfo policy"), "{err}");
+        }
+    }
+
+    #[test]
+    fn injected_fault_on_reapply_keeps_previous_policy() {
+        for at in [0, 1, new_rules().len()] {
+            let mut f = installed();
+            let err = apply(&mut f, &new_rules(), Some(at)).expect_err("fault");
+            match err {
+                GuardError::KeptPrevious { cause } => assert_eq!(*cause, GuardError::Injected),
+                other => panic!("unexpected {other:?}"),
+            }
+            assert_eq!(f.committed, old_state());
+            assert_eq!((f.begins, f.aborts), (1, 1));
+        }
+    }
+
+    /// Review item 1: only a failed FIRST install runs cleanup.
+    #[test]
+    fn failed_first_install_aborts_then_cleans_up() {
+        let faults = [
+            Fail::Begin,
+            Fail::Provider,
+            Fail::Filter(0),
+            Fail::Filter(1),
+            Fail::Commit,
+        ];
+        for fail in faults {
+            let mut f = Fake {
+                fail: Some(fail),
+                ..Default::default()
+            };
+            let err = apply(&mut f, &new_rules(), None).expect_err("must fail");
+            match &err {
+                GuardError::RolledBack { cause, cleanup } => {
+                    assert!(matches!(**cause, GuardError::Wfp { .. }), "{fail:?}");
+                    // Begin / commit failures also fail the cleanup txn in the
+                    // fake (same fault); the others clean up fine.
+                    if !matches!(fail, Fail::Begin | Fail::Commit) {
+                        assert!(cleanup.as_ref().unwrap().was_noop(), "{fail:?}");
+                    }
+                }
+                other => panic!("{fail:?}: unexpected {other:?}"),
+            }
+            assert!(f.committed.is_clean(), "{fail:?}: partial state left");
+            assert_eq!(f.begins, 2, "{fail:?}: cleanup txn must run");
+            assert!(f.staged.is_none());
+        }
+    }
+
+    #[test]
+    fn injected_fault_on_first_install_cleans_up() {
+        for at in [0, 2, new_rules().len()] {
+            let mut f = Fake::default();
+            let err = apply(&mut f, &new_rules(), Some(at)).expect_err("fault");
+            match err {
+                GuardError::RolledBack { cause, cleanup } => {
+                    assert_eq!(*cause, GuardError::Injected);
+                    assert!(cleanup.unwrap().was_noop());
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            assert!(f.committed.is_clean());
+            assert_eq!((f.begins, f.commits, f.aborts), (2, 1, 1));
+        }
+    }
+
+    /// Review item 2: a failed commit is followed by an explicit abort.
+    #[test]
+    fn commit_failure_calls_abort() {
+        let mut f = Fake {
+            fail: Some(Fail::Commit),
+            ..Default::default()
+        };
+        let err = cleanup(&mut f).expect_err("commit fails");
+        assert!(matches!(
+            err,
+            GuardError::Wfp {
+                op: "FwpmTransactionCommit0",
+                ..
+            }
+        ));
+        assert_eq!((f.begins, f.commits, f.aborts), (1, 0, 1));
+        assert!(f.staged.is_none());
+
+        let mut f = installed();
+        f.fail = Some(Fail::Commit);
+        let _ = apply(&mut f, &new_rules(), None).expect_err("commit fails");
+        assert_eq!(f.aborts, 1);
+        assert!(f.staged.is_none());
+        assert_eq!(f.committed, old_state());
+    }
+
+    #[test]
+    fn probe_failure_changes_nothing() {
+        let mut f = installed();
+        f.fail = Some(Fail::Probe);
+        let err = apply(&mut f, &new_rules(), None).expect_err("probe fails");
+        assert!(matches!(err, GuardError::Wfp { .. }));
+        assert_eq!(f.begins, 0);
+        assert_eq!(f.committed, old_state());
+    }
+
+    #[test]
+    fn cleanup_is_idempotent_and_safe_when_empty() {
+        let mut f = Fake::default();
+        assert!(cleanup(&mut f).unwrap().was_noop());
+        let mut f = installed();
+        let r = cleanup(&mut f).unwrap();
+        assert_eq!(r.filters_deleted, 2);
+        assert!(f.committed.is_clean());
+        assert!(cleanup(&mut f).unwrap().was_noop());
+    }
+}

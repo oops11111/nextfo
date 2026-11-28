@@ -58,12 +58,21 @@ recovery document exist and were built first.
   previous Nextfo objects, adds provider, sublayer, and every filter, then
   `FwpmTransactionCommit0`. Re-running `apply` therefore replaces the policy
   atomically (this is also how a TUN LUID is added later).
-- Any error aborts the transaction (`FwpmTransactionAbort0`, nothing becomes
-  visible) and then runs `cleanup` in a fresh transaction, so no Nextfo
-  filter is left behind. If that cleanup also fails, the error says so and
-  points at `guard cleanup` and the recovery doc.
-- A process crash in the middle of a transaction leaves nothing: BFE
-  discards uncommitted transactions when the session closes.
+- Any error after `FwpmTransactionBegin0`, **including a failed
+  `FwpmTransactionCommit0`**, calls `FwpmTransactionAbort0` (nothing
+  becomes visible).
+- **Re-apply never fails open.** If a Nextfo policy was already installed
+  before the attempt, a failed re-apply only aborts: the previous policy
+  stays installed and enforced, and the error says so
+  (`GuardError::KeptPrevious`). No cleanup runs in that case.
+- Only a failed **first** install (no Nextfo object present before) runs
+  `cleanup` in a fresh transaction (`GuardError::RolledBack`), so no
+  partial Nextfo state is left behind. If that cleanup also fails, the
+  error says so and points at `guard cleanup` and the recovery doc.
+- The flow lives in a platform-independent module (`txn_flow`) and is
+  unit-tested with an in-memory fake engine on every platform: failures at
+  begin, cleanup, provider, filter N, before commit, and commit, for both
+  first install and re-apply.
 - `cleanup` runs in its own transaction and is idempotent: a second run
   reports "nothing to delete".
 
@@ -95,8 +104,20 @@ Consequences:
   Domains require pre-resolved IPs (`--first-hop-ip`); an unresolved domain
   is an error and nothing is applied. The guard never resolves names.
 - **LAN exception** is only the current NIC subnet (IPv4 `/16` or longer,
-  IPv6 `/48` or longer), not all RFC1918. `extra_lan` exists in the data
-  model and must be empty. ULA is not permitted unless it is the NIC subnet.
+  IPv6 `/48` or longer), not all RFC1918. Each `--lan` prefix must also lie
+  inside IPv4 private `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+  CGNAT `100.64.0.0/10`, link-local `169.254.0.0/16`, or IPv6 ULA
+  `fc00::/7` / link-local `fe80::/10`; anything else (public, documentation,
+  loopback, multicast) is rejected with `LanNotPrivate` and nothing is
+  applied. `extra_lan` exists in the data model and must be empty.
+  Accepting a NIC subnet outside these ranges after reading it from the
+  adapter is a possible follow-up (needs adapter enumeration, M5).
+- **DHCP permit** (UDP 68 → 67) is restricted to remote
+  `255.255.255.255/32` plus the IPv4 `--lan` prefix(es) (unicast renewals);
+  DHCPv6 (546 → 547) to `ff02::1:2/128`, `fe80::/10`, plus the IPv6 `--lan`
+  prefix(es). Several remote-address conditions on one filter are OR'ed by
+  WFP (same field key) and AND'ed with the port / protocol conditions; the
+  pure evaluator models the same semantics.
 - **Public IPv6** is a WFP block (`2000::/3`), not only the M3 routes.
   Link-local stays permitted for NDP / DHCPv6.
 - **No application-wide hole.** The first-hop permit is not tied to a whole
@@ -124,7 +145,7 @@ nextfo-cli guard status
 nextfo-cli guard plan  (--exit-file <path> [--sub-file <path> --front-id <hex>] |
                         --first-hop-host <host> --first-hop-port <port>)
                        [--first-hop-ip <ip>]... [--lan <cidr>]... [--tun-luid <luid>]
-nextfo-cli guard apply <same as plan>             # Administrator; not run on K93 yet
+nextfo-cli guard apply --i-understand <same as plan>  # Administrator; not run on K93 yet
 ```
 
 - Without `--i-understand`, `unlock` / `emergency-unlock` / `cleanup` print
@@ -136,8 +157,14 @@ nextfo-cli guard apply <same as plan>             # Administrator; not run on K9
   fail-closed block, never shown as "protected".
 - `plan` / `apply` output redacts the first-hop address and port
   (`<FIRST-HOP>`, `<FIRST-HOP-PORT>`).
-- On non-Windows, `status` / `unlock` / `cleanup` / `apply` exit 1 with a
-  "Windows only" error. `plan` works everywhere.
+- `apply` cuts public traffic except the first hop, so it also requires
+  `--i-understand`. Without it, it prints
+  「我知道应用后公网将被阻断，只放行第一跳、局域网和隧道」, exits 2, and
+  changes nothing; the check runs before inputs are read and before any WFP
+  call, on every platform.
+- On non-Windows, `status` / `unlock --i-understand` / `cleanup
+  --i-understand` / `apply --i-understand` exit 1 with a "Windows only"
+  error. `plan` works everywhere.
 - `apply` is not wired into `connect --tun` in this PR.
 
 ## Tests
@@ -145,16 +172,24 @@ nextfo-cli guard apply <same as plan>             # Administrator; not run on K9
 - Unit tests (Ubuntu and Windows CI): rule generation for single-hop and
   two-hop, weights, DNS/mDNS/LLMNR/NetBIOS not covered by the LAN permit,
   public IPv6 block, link-local, DHCP, loopback, pending TUN, unresolved
-  domain, broad LAN rejection, audit text, cleanup planner (only Nextfo
-  keys), acknowledgement, CLI help and rejections.
+  domain, broad and non-private LAN rejection, DHCP restricted to
+  broadcast / LAN, audit text, cleanup planner (only Nextfo keys),
+  acknowledgement (unlock / cleanup / apply), CLI help and rejections, and
+  the transaction flow against an in-memory fake engine (keep previous
+  policy on failed re-apply, cleanup only after failed first install,
+  abort after failed commit).
 - `crates/nextfo-guard/tests/wfp_admin.rs`: real install → status →
-  cleanup, re-apply, deliberate half-apply failure, abort before commit,
-  unlock after install. All `#[ignore]` (GitHub `windows-latest` is
-  elevated) and use only `203.0.113.0/24` rules. Run only with permission:
+  cleanup, re-apply, unlock after install, and (with the `fault-injection`
+  feature) half-apply failure, abort before commit, and failed re-apply
+  keeping the previous policy. All `#[ignore]` (GitHub `windows-latest` is
+  elevated) and use only `203.0.113.0/24` rules. They **remove any local
+  Nextfo policy** (see the recovery doc). Run only with permission:
 
   ```text
-  cargo test -p nextfo-guard --test wfp_admin -- --ignored --test-threads=1
+  cargo test -p nextfo-guard --features fault-injection --test wfp_admin -- --ignored --test-threads=1
   ```
+- `engine::apply_rules_with_fault` exists only with the `fault-injection`
+  cargo feature (off by default, never in release builds).
 
 ## Not in this PR
 
