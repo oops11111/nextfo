@@ -4,18 +4,13 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::AsHandle;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, HANDLE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile, FILE_FLAG_OVERLAPPED};
+use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::client::{request_budget, Client, ClientError, LOCAL_BUDGET};
 use crate::protocol::{Request, Response, PIPE_NAME};
@@ -24,17 +19,6 @@ use crate::protocol::{Request, Response, PIPE_NAME};
 struct Transport {
     file: Arc<File>,
     deadline: Arc<Mutex<Instant>>,
-}
-
-struct Event(HANDLE);
-
-impl Drop for Event {
-    fn drop(&mut self) {
-        // SAFETY: owns the event; every pending operation has been drained.
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
 }
 
 fn remaining_ms(deadline: Instant) -> io::Result<u32> {
@@ -49,99 +33,47 @@ fn remaining_ms(deadline: Instant) -> io::Result<u32> {
         .min(u32::MAX as u128 - 1) as u32)
 }
 
-impl Transport {
-    fn transfer(&self, buffer: *mut u8, length: usize, write: bool) -> io::Result<usize> {
-        let deadline = *self.deadline.lock().unwrap_or_else(|p| p.into_inner());
-        remaining_ms(deadline)?;
-        // SAFETY: manual-reset event; no inherited handle or external name.
-        let event = Event(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
-        if event.0.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let mut overlapped = OVERLAPPED {
-            hEvent: event.0,
-            ..Default::default()
-        };
-        let handle = self.file.as_raw_handle() as HANDLE;
-        let count = length.min(u32::MAX as usize) as u32;
-        let mut transferred = 0;
-        // SAFETY: the caller supplies a live buffer. It, `overlapped` and
-        // `event` remain alive until completion, including after cancellation.
-        let ok = unsafe {
-            if write {
-                WriteFile(handle, buffer, count, &mut transferred, &mut overlapped)
-            } else {
-                ReadFile(handle, buffer, count, &mut transferred, &mut overlapped)
-            }
-        };
-        if ok != 0 {
-            return Ok(transferred as usize);
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
-            if !write && error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                return Ok(0);
-            }
-            return Err(error);
-        }
-        let wait = match remaining_ms(deadline) {
-            Ok(ms) => {
-                // SAFETY: valid event for this operation, bounded wait.
-                unsafe { WaitForSingleObject(event.0, ms) }
-            }
-            Err(_) => WAIT_TIMEOUT,
-        };
-        if wait != WAIT_OBJECT_0 {
-            let failure = if wait == WAIT_TIMEOUT {
-                io::Error::from(io::ErrorKind::TimedOut)
-            } else {
-                io::Error::last_os_error()
-            };
-            // SAFETY: target only this operation. ERROR_NOT_FOUND is a
-            // normal race with completion; either way drain completion.
-            unsafe {
-                CancelIoEx(handle, &overlapped);
-                GetOverlappedResult(handle, &overlapped, &mut transferred, 1);
-            }
-            return Err(failure);
-        }
-        // SAFETY: the operation's event signalled; obtain its final status.
-        if unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 0) } == 0 {
-            let error = io::Error::last_os_error();
-            if !write && error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                return Ok(0);
-            }
-            return Err(error);
-        }
-        Ok(transferred as usize)
-    }
-}
-
 impl Read for Transport {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
-        self.transfer(buffer.as_mut_ptr(), buffer.len(), false)
+        let deadline = *self.deadline.lock().unwrap_or_else(|p| p.into_inner());
+        super::pipe_operation::Operation::transfer(
+            self.file.as_handle(),
+            super::pipe_operation::Buffer::Read(buffer),
+            None,
+            Some(deadline),
+            || {},
+        )
+        .or_else(|error| {
+            if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                Ok(0)
+            } else {
+                Err(error)
+            }
+        })
     }
 }
-
 impl Write for Transport {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
-        // WriteFile treats this pointer as const; it does not mutate it.
-        self.transfer(buffer.as_ptr().cast_mut(), buffer.len(), true)
+        let deadline = *self.deadline.lock().unwrap_or_else(|p| p.into_inner());
+        super::pipe_operation::Operation::transfer(
+            self.file.as_handle(),
+            super::pipe_operation::Buffer::Write(buffer),
+            None,
+            Some(deadline),
+            || {},
+        )
     }
-
     fn flush(&mut self) -> io::Result<()> {
-        // WriteFile completion commits each write to the pipe. Do not use
-        // FlushFileBuffers: it waits for the peer to consume all data.
+        // Write completion, never synchronous peer-consumption flushing.
         Ok(())
     }
 }
-
 /// Real pipe client. A failed exchange poisons the inner protocol stream.
 #[derive(Debug)]
 pub struct PipeClient {
@@ -228,6 +160,7 @@ pub(super) fn connect_named(name: &str, budget: Duration) -> io::Result<PipeClie
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::AsRawHandle;
 
     #[test]
     fn deadline_is_absolute_and_never_infinite() {

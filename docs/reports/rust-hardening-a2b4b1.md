@@ -1,6 +1,6 @@
 # Rust 核心加固 A2b4b1：可取消解析与共同探测预算
 
-日期：2026-11-28。基线：main `09b01dc`，分支：`fix/cancellable-dns`。状态：本地验证完成，等待主代理审查及双平台 CI；A 仍 active。
+日期：2026-11-28。基线：main `09b01dc`，分支：`fix/cancellable-dns`。状态：主代理审查后已合并 [#35](https://github.com/oops11111/nextfo/pull/35)，最终 head `311bd780`，main `aae2369`；[CI 46154287362](https://github.com/oops11111/nextfo/actions/runs/46154287362) Windows / Ubuntu 均成功；A 仍 active。
 
 前置 [#34](https://github.com/oops11111/nextfo/pull/34) 已主审合并，最终 head `5e9e0d7`，main `09b01dc`；[CI 46152966725](https://github.com/oops11111/nextfo/actions/runs/46152966725) Windows / Ubuntu 均成功。
 

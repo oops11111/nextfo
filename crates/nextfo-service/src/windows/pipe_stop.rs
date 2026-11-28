@@ -4,13 +4,9 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
-};
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 pub(super) struct OwnedEvent(HANDLE);
 
@@ -73,6 +69,10 @@ impl StopSignal {
         self.0.requested.load(Ordering::SeqCst)
     }
 
+    pub(super) fn event_handle(&self) -> HANDLE {
+        self.0.event.0
+    }
+
     pub(super) fn check(&self) -> io::Result<()> {
         if self.is_requested() {
             Err(stopped())
@@ -85,77 +85,4 @@ impl StopSignal {
 pub(super) fn stopped() -> io::Error {
     // Not Interrupted: std::io::read_until/write_all retry Interrupted.
     io::Error::from(io::ErrorKind::ConnectionAborted)
-}
-
-/// Owns the operation's event. Keep this object at a stable address after
-/// issuing the operation and call `complete` before dropping any buffers.
-pub(super) struct Operation {
-    pub overlapped: OVERLAPPED,
-    _event: OwnedEvent,
-}
-
-impl Operation {
-    pub fn new() -> io::Result<Self> {
-        let event = OwnedEvent::new()?;
-        Ok(Self {
-            overlapped: OVERLAPPED {
-                hEvent: event.0,
-                ..Default::default()
-            },
-            _event: event,
-        })
-    }
-
-    pub fn complete(
-        &mut self,
-        handle: HANDLE,
-        stop: &StopSignal,
-        deadline: Option<Instant>,
-        error: io::Error,
-    ) -> io::Result<u32> {
-        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
-            return Err(error);
-        }
-        let timeout = deadline
-            .map(|d| {
-                let remaining = d.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    0
-                } else {
-                    remaining
-                        .as_millis()
-                        .saturating_add(1)
-                        .min(u32::MAX as u128 - 1) as u32
-                }
-            })
-            .unwrap_or(INFINITE);
-        // Stop is first: if completion and stop are both signalled we stop
-        // and drain, never dispatch a just-arrived request after stopping.
-        let events = [stop.0.event.0, self.overlapped.hEvent];
-        // SAFETY: both manual-reset events remain live for the whole wait.
-        let wait = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, timeout) };
-        let mut transferred = 0;
-        if wait != WAIT_OBJECT_0 + 1 {
-            let failure = if wait == WAIT_OBJECT_0 {
-                stopped()
-            } else if wait == windows_sys::Win32::Foundation::WAIT_TIMEOUT {
-                io::ErrorKind::TimedOut.into()
-            } else {
-                io::Error::last_os_error()
-            };
-            // SAFETY: cancel only this pending operation, then drain even
-            // if CancelIoEx loses a race (ERROR_NOT_FOUND) with completion.
-            unsafe {
-                CancelIoEx(handle, &self.overlapped);
-                GetOverlappedResult(handle, &self.overlapped, &mut transferred, 1);
-            }
-            return Err(failure);
-        }
-        // SAFETY: own completion event signalled; collect the final status.
-        if unsafe { GetOverlappedResult(handle, &self.overlapped, &mut transferred, 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        stop.check()?;
-        Ok(transferred)
-    }
 }
