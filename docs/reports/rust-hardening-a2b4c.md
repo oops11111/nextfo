@@ -1,6 +1,6 @@
 # Rust 核心加固 A2b4c：WinHTTP 取消与总预算
 
-日期：2026-11-28。基线：main `d362f5a`，分支：`fix/winhttp-cancellation-budget`。状态：本地验证完成，待主代理审查及双平台 CI；A 保持 active。
+日期：2026-11-28。基线：main `d362f5a`，分支：`fix/winhttp-cancellation-budget`。状态：主代理审查后已合并 [#39](https://github.com/oops11111/nextfo/pull/39)，修复最终 head `0d84f77`，main `b821853`；[CI 46159141334](https://github.com/oops11111/nextfo/actions/runs/46159141334) Windows / Ubuntu 均成功；A 保持 active。
 
 前置 [#38](https://github.com/oops11111/nextfo/pull/38) 已主审合并，最终 head `0db25e5`，main `d362f5a`；[CI 46157135808](https://github.com/oops11111/nextfo/actions/runs/46157135808) Windows / Ubuntu 均成功。
 
@@ -57,7 +57,7 @@ fake 事件与生产状态机共同验证：Send / Receive / Read 在 API 返回
 
 首轮 [CI 46158823779](https://github.com/oops11111/nextfo/actions/runs/46158823779) Ubuntu 成功；Windows job 141021325073 的 clippy 在 rustc 1.100.1 将 AtomicUsize::fetch_update 标记 deprecated 后，被既有 -D warnings 正确拒绝。没有降低 CI 门槛、allow 警告或升级本地 toolchain。
 
-追加修复使用 checked_add + compare_exchange_weak CAS 循环分配 token，保留非零、单调不复用和溢出拒绝。私有分配器测试覆盖零值拒绝、末尾合法值、连续溢出不改计数器，以及四个工作者共 400 个唯一值。相关 WinHTTP 子集、workspace clippy / build 均通过；等待新 head 双 CI 后才可合并。
+追加修复使用 checked_add + compare_exchange_weak CAS 循环分配 token，保留非零、单调不复用和溢出拒绝。私有分配器测试覆盖零值拒绝、末尾合法值、连续溢出不改计数器，以及四个工作者共 400 个唯一值。相关 WinHTTP 子集、workspace clippy / build 均通过；修复后最终 head `0d84f77` 已通过上述双 CI，由主代理 pin 合并；没有放宽门槛。
 
 ## 后续验收
 
