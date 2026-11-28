@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A1 已合并，A2a 正在交付；A 阶段尚未完成。日期：2026-11-28。初始基线：main `c4984e1`，A1 基线：`4acf0be`，A2a 基线：`074e9ab`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A1、A2a 已合并，A2b1 正在交付；A 阶段尚未完成。日期：2026-11-28。初始基线：main `c4984e1`，A1 基线：`4acf0be`，A2a 基线：`074e9ab`，A2b1 基线：`0a8b652`。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -66,7 +66,7 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | 阶段 | 状态 | 下一步 |
 | --- | --- | --- |
 | P：计划入库 | accepted | [#28](https://github.com/oops11111/nextfo/pull/28) 已合并为 `4acf0be`；[CI 46144036057](https://github.com/oops11111/nextfo/actions/runs/46144036057) 双绿 |
-| A：管道定位与最小修复 | active | A1 [#29](https://github.com/oops11111/nextfo/pull/29) 已合并为 `074e9ab`，[CI 46145811507](https://github.com/oops11111/nextfo/actions/runs/46145811507) 双绿；A2a 管道停止与隔离负载交付；A2b 长业务等待边界待处理 |
+| A：管道定位与最小修复 | active | A1 [#29](https://github.com/oops11111/nextfo/pull/29) 为 `074e9ab`；A2a [#30](https://github.com/oops11111/nextfo/pull/30) 为 `0a8b652`，[CI 46147206189](https://github.com/oops11111/nextfo/actions/runs/46147206189) 双绿；A2b1 先修恢复 ledger / 路由所有权，再处理跨 host 恢复所有权和长业务等待 |
 | B：安全诊断 | pending | A 验收后实施 |
 | C：故障模拟 | pending | A、B 验收后实施 |
 | D：M6 实机补验 | pending | A–C 验收后，取得操作员当场同意并验证恢复任务 |
@@ -80,6 +80,8 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 **依据与入口：** K93 验收记录中的并行管道失败；`nextfo-service/src/client.rs`、`windows/pipe.rs`、`windows/service.rs`、`server.rs`，以及 `nextfo-ui/src/backend.rs`。
 
 本阶段继续拆小：A1 只改客户端传输、错误分类及 CLI / UI 消费，已合并；A2a 处理服务端管道停止取消、真实 join 和隔离并发基线；A2b 处理已确认的长业务 / helper 等待边界，必要的执行模型调整单独论证，不默认重构串行核心。A2a 不宣称长业务已取消或整个停止有硬期限。隔离验收不替代 D；A 未全部验收前不开始 B。证据见 [A1 客户端记录](../reports/rust-hardening-a1.md) 和 [A2a 管道停止记录](../reports/rust-hardening-a2a.md)。
+
+A2b1 先修 DNS 写入结果未知时的恢复标记、成功步骤清除 / 失败步骤保留，以及精确路由所有权，见 [A2b1 恢复记录](../reports/rust-hardening-a2b1.md)。helper 超时不能先于安全补偿上线。随后单列跨 host 恢复 owner 留存及真实重试；有界 helper、子进程树回收、可取消解析和 HTTP 总预算再按依赖拆 PR，保留串行核心。当前仅承诺 WindowsTunGuard 存活期间可重试，不将按值消费 Running 后的状态丢失误写为已解决。
 
 先在 fake transport 中复现连接、hello、请求写入、回复读取、EOF 和超时；原生管道验证使用独立测试入口，默认测试不接触已安装服务。实机只读检查覆盖 UI 轮询与 CLI 同时发起状态请求的情形。
 
