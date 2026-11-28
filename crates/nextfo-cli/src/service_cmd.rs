@@ -10,6 +10,8 @@
 //! until `guard unlock --i-understand` (directly or `--via-service`).
 
 use std::process::ExitCode;
+#[path = "service_diagnostics.rs"]
+mod diagnostics;
 
 use clap::Subcommand;
 use nextfo_service::protocol::{
@@ -25,6 +27,9 @@ pub(crate) const SERVICE_ACK_HINT: &str = "service install / uninstall changes t
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ServiceCommand {
+    /// Passive diagnostics (recorded setup is not live health). Read-only,
+    /// at most 4 seconds including a fresh legacy status fallback.
+    Diagnose,
     /// Register and start the NextfoGuard service (LocalSystem, auto-start,
     /// after BFE). Administrator. Requires --i-understand.
     Install {
@@ -107,6 +112,7 @@ pub(crate) fn run(cmd: ServiceCommand) -> ExitCode {
             imp::uninstall()
         }
         ServiceCommand::Status => imp::status(),
+        ServiceCommand::Diagnose => diagnostics::run(),
         ServiceCommand::Disconnect => via_disconnect(),
         ServiceCommand::Retry => via_retry(),
         ServiceCommand::ImportLanding { path } => via_import_landing(&path),
