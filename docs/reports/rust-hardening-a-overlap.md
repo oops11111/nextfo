@@ -1,6 +1,6 @@
 # Rust 核心加固 A：隔离调用区间测量与验收盘点
 
-日期：2026-11-28。基线：main `b821853`，分支：`test/pipe-overlap-measurement`。状态：本地测量及检查完成，待主代理审查和双平台 CI；不自行将 A 标 accepted。
+日期：2026-11-28。基线：main `b821853`，分支：`test/pipe-overlap-measurement`。状态：主代理审查后已合并 [#40](https://github.com/oops11111/nextfo/pull/40)，head `39828bc`，main `dba7050`；[CI 46159885662](https://github.com/oops11111/nextfo/actions/runs/46159885662) 双绿（Windows `141024628092`、Ubuntu `141024627843`）。主代理已判 A 开发 / 隔离 gate accepted，D 实机仍 pending。
 
 前置 [#39](https://github.com/oops11111/nextfo/pull/39) 首轮 Windows clippy 在 rustc 1.100.1 因 fetch_update deprecated 被 -D warnings 拒绝，Ubuntu 成功。追加 CAS 修复及边界 / 并发分配测试后，最终 head `0d84f77` 的 [CI 46159141334](https://github.com/oops11111/nextfo/actions/runs/46159141334) 双绿，Windows job `141022315325`、Ubuntu job `141022315008`；主代理 pin squash 后 main `b821853`。没有 allow 警告、改 CI 门槛或重写已推送历史。
 
@@ -39,7 +39,7 @@ fixture 不强行 assert 实际交集必须 100。若后续运行不足，输出
 | 失败资源不丢、fail-closed、不假报 Stopped | [恢复所有权](rust-hardening-a2b1.md) #31、[retained cleanup](rust-hardening-a2b2.md) #32、[failed start](rust-hardening-a2b3.md) #33；DNS 写前 dirty、精确路由 / Uncertain、原 owner / pins；[SCM 顺序](rust-hardening-scm-final-drop.md) #38 在真实 final Drop 后才 publication | 无持久 journal；无所有权证据的遗留不乱删；profile 最终删除失败固定报告，不声称已删 |
 | 受保护 DACL / 远程拒绝 / 身份 / 授权链不放宽 | pipe_security、authz、core 默认测试；SYSTEM / Administrators full、交互用户 data-only，PIPE_REJECT_REMOTE_CLIENTS / 单实例；Impersonate 后 RAII revert；Unlock / unlock_on_exit / Retry 提权及清理前授权回归 | 真实身份 / UAC / SCM 仍须 D；本 PR 没有改授权或安全参数 |
 
-这些是证据盘点，A gate 由主代理在本 PR 审查及双 CI 后决定；本报告不替主代理作 accepted 决定，也不将 D 现场条目改为已通过。只读盘点未发现另一个已证实、需要扩大生产核心的局部缺陷；不据历史偶发争用重构串行 core。
+主代理已依据本逐项盘点、100 严格区间及全链 CI 判定 A 开发 / 隔离 gate accepted；D 现场条目仍未通过。只读盘点未发现另一个已证实、需要扩大生产核心的局部缺陷；不据历史偶发争用重构串行 core。
 
 ## 本 PR 检查
 

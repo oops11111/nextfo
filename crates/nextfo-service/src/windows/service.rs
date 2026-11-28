@@ -311,7 +311,7 @@ fn run_service() -> windows_service::Result<()> {
     };
     let audit = sink_for(&log_setup);
     let core = Arc::new(Mutex::new(
-        ServiceCore::new(
+        ServiceCore::new_with_instance(
             RealGuard,
             // M5 PR-d2: real sessions (shared nextfo-session flow) with the
             // work directory under %ProgramData%\Nextfo\run; PR-e1: the
@@ -321,6 +321,7 @@ fn run_service() -> windows_service::Result<()> {
                     .with_stop(stop.clone())
                     .with_store(super::logdir::secure_config_store()),
             ),
+            super::instance::generate(),
         )
         .with_audit_box(audit)
         .with_log_dir(log_dir),

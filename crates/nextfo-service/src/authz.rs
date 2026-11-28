@@ -46,6 +46,8 @@ pub enum Op {
     Hello,
     /// `status`.
     Status,
+    /// Passive diagnostics, same tier as status.
+    Diagnose,
     /// `connect`; `unlock_on_exit` when the session would remove the block
     /// when it ends.
     Connect {
@@ -169,9 +171,10 @@ mod tests {
     use super::fakes::*;
     use super::*;
 
-    const ALL: [Op; 14] = [
+    const ALL: [Op; 15] = [
         Op::Hello,
         Op::Status,
+        Op::Diagnose,
         Op::Connect {
             unlock_on_exit: false,
         },

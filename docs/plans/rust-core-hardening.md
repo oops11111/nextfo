@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A1、A2a、A2b1、A2b2、A2b3、A2b4a、A2b4b1 已合并，管道异步存储修复已合并，A2b4b2 已合并，SCM 最终销毁顺序修复已合并，A2b4c 已合并，隔离并发实际区间测量正在交付；A 阶段尚未完成。日期：2026-11-28。初始基线：main `c4984e1`，A1 基线：`4acf0be`，A2a 基线：`074e9ab`，A2b1 基线：`0a8b652`，A2b2 基线：`3d6e69e`，A2b3 基线：`556094a`，A2b4a 基线：`0a4257c`，A2b4b1 基线：`09b01dc`，管道存储修复基线：`aae2369`，A2b4b2 基线：`477672a`，SCM 顺序修复基线：`88889ea`，A2b4c 基线：`d362f5a`，区间测量基线：`b821853`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P 和 A 开发 / 隔离 gate 已由主代理验收，D 真实设备项仍 pending；B1a 正在交付，B1b / B2 / B3 未开始。日期：2026-11-28。当前阶段基线：main `dba7050`。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -66,8 +66,8 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | 阶段 | 状态 | 下一步 |
 | --- | --- | --- |
 | P：计划入库 | accepted | [#28](https://github.com/oops11111/nextfo/pull/28) 已合并为 `4acf0be`；[CI 46144036057](https://github.com/oops11111/nextfo/actions/runs/46144036057) 双绿 |
-| A：管道定位与最小修复 | active | A1 [#29](https://github.com/oops11111/nextfo/pull/29)、A2a [#30](https://github.com/oops11111/nextfo/pull/30)、A2b1 [#31](https://github.com/oops11111/nextfo/pull/31) 已合并；#31 main 为 `3d6e69e`，[CI 46148732611](https://github.com/oops11111/nextfo/actions/runs/46148732611) 双绿；A2b2 [#32](https://github.com/oops11111/nextfo/pull/32) 已合并 main `556094a`，[CI 46149911840](https://github.com/oops11111/nextfo/actions/runs/46149911840) 双绿；A2b3 [#33](https://github.com/oops11111/nextfo/pull/33) 已合并 main `0a4257c`，[CI 46151502514](https://github.com/oops11111/nextfo/actions/runs/46151502514) 双绿；A2b4a [#34](https://github.com/oops11111/nextfo/pull/34) 已合并 main `09b01dc`，[CI 46152966725](https://github.com/oops11111/nextfo/actions/runs/46152966725) 双绿；A2b4b1 [#35](https://github.com/oops11111/nextfo/pull/35) 已合并 main `aae2369`，[CI 46154287362](https://github.com/oops11111/nextfo/actions/runs/46154287362) 双绿；管道存储修复 [#36](https://github.com/oops11111/nextfo/pull/36) 已合并 main `477672a`，[CI 46155206310](https://github.com/oops11111/nextfo/actions/runs/46155206310) 双绿；A2b4b2 [#37](https://github.com/oops11111/nextfo/pull/37) 已合并 main `88889ea`，[CI 46156604208](https://github.com/oops11111/nextfo/actions/runs/46156604208) 双绿；SCM 最终销毁顺序 [#38](https://github.com/oops11111/nextfo/pull/38) 已合并 main `d362f5a`，[CI 46157135808](https://github.com/oops11111/nextfo/actions/runs/46157135808) 双绿；A2b4c [#39](https://github.com/oops11111/nextfo/pull/39) 已合并 main `b821853`，修复后 [CI 46159141334](https://github.com/oops11111/nextfo/actions/runs/46159141334) 双绿；隔离并发实际区间测量正在交付，A 待主审验收 |
-| B：安全诊断 | pending | A 验收后实施 |
+| A：管道定位与最小修复 | accepted | 主代理依据 [A 逐项盘点与 100 严格区间](../reports/rust-hardening-a-overlap.md)、[#40](https://github.com/oops11111/nextfo/pull/40) 与 [CI 46159885662](https://github.com/oops11111/nextfo/actions/runs/46159885662) 双绿验收开发 / 隔离 gate；main `dba7050`，D 现场不在此 accepted 范围 |
+| B：安全诊断 | active | B1a 协议 / 实例 / 代次；B1b 真实被动 getter、B2 CLI、B3 UI 各独立 PR，整体 B 尚未验收 |
 | C：故障模拟 | pending | A、B 验收后实施 |
 | D：M6 实机补验 | pending | A–C 验收后，取得操作员当场同意并验证恢复任务 |
 | E：能力表 | pending | D 验收后实施 |
@@ -128,6 +128,17 @@ A2b1 已修 DNS 写入结果未知时的恢复标记、成功步骤清除 / 失�
 - 保留现有审计边界；新增审计只记操作 / 结果枚举和必要数量。UI 使用次级诊断视图，不改变四态和出口卡契约。
 - 新旧 v2 请求及响应兼容用例通过；诊断不改变 WFP 对象集合。
 - TODO：显式 Unlock 后 guard clean 且 cleanup pending 时，仍诚实显示 Unprotected；通过专用 diagnose 的只读元数据及次级显式恢复入口闭环。旧 status / check 字段及四态不变，不将其谎报为 Blocked；恢复沿用 Disconnect / Retry 完整授权，不自动连接或解除。
+
+### B 阶段拆分（先 Plan 后逐 PR）
+
+| 子阶段 | 依赖 / 范围 / 交付物 | 测试与验收 | 停止条件 |
+| --- | --- | --- | --- |
+| B1a（当前） | A accepted；typed Diagnose/Diagnosed、CNG 实例、代次 / freshness、backend contract、legacy fixture；见 [B1a 记录](../reports/rust-hardening-b1a.md) | fake 代次 / 权限 / 溢出 / 隐私；最小冻结旧 v2 decoder；原 status/check wire 不变，缺生产观测必须 Unknown | 需要改旧 wire、猜底层错误或放宽授权则先报告；不称 B1 完成 |
+| B1b | B1a 合并；ServiceSession → WindowsHost → WindowsTunSteps → sidecar 真实 passive getter，保留失败 owner | 当前 Child 退出只清旧证据 / 标 pending，绝不 restore / 重连 / 改 WFP；recorded setup 不能当实时健康；无 identity 时另证内部 owner-generation 关联 | 未能验证观测归属则 Unknown；旧事件不得改变新会话 |
+| B2 | B1a + B1b 双绿；CLI 专用诊断与新连接 fallback | 明确 Unsupported 才称不支持；BadRequest / EOF / 超时等均兼容性未确认；固定文本不暴露 payload | 破坏 v2 兼容、需要控制重放则停 |
+| B3 | B1/B2 合并；次级 UI 诊断、generation 失效、Unprotected + pending 显式清理入口 | 四态 / 出口卡不变，清理走原 Disconnect 授权；失败不自动连接或解除；布局真机留 D | 改方向、新产品状态或放宽权限则停 |
+
+每 PR 独立执行 fmt / clippy / 相关测试，主代理审 diff、pin head 且 CI 双绿才合并。B1a 的生产 backend 尚未接 getter，进程 / TUN / DNS 均 Unknown；B2 不提前开始。
 
 ## C 可重放的故障模拟
 
