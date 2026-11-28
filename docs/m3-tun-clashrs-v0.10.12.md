@@ -90,3 +90,21 @@ inspection failure ends the wait and runs route/DNS restoration immediately.
 For guarded sessions the WFP block stays installed on this failure, including
 when `--unlock-on-exit` was requested. The error does not print child logs,
 configuration, or an exit address. Startup failures use the same cleanup path.
+
+
+### Readiness before physical DNS mutation
+
+A loopback SOCKS listener or an adapter LUID alone does not prove TUN startup
+succeeded: clash-rs v0.10.12 can keep running after its separate TUN task fails.
+The shared sidecar start path now waits for the exact `nextfo` adapter to report
+operational Up, its configured IPv4 gateway/prefix in Preferred state, and both
+IPv4 split default routes on that adapter. It checks the child before each probe
+and once more after a successful snapshot. This gate applies to unguarded CLI,
+guarded CLI, and service sessions before their physical DNS setup is reachable.
+Readiness failures stop the child and return a fixed error without helper output;
+guarded callers restore bypass routes and retain their phase-1 WFP block.
+
+No adapter-description substring is required: tun-rs can use the configured name
+as the adapter's tunnel description. The sidecar no longer requests a raw log
+file (`-l`); stdout/stderr remain discarded. Upstream log output may contain
+addresses, and its file appender does not create a missing log file.
