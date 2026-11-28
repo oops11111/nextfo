@@ -306,11 +306,63 @@ struct Stats {
     timeout: usize,
     protocol: usize,
     unknown: usize,
-    millis: Vec<u128>,
+    samples: Vec<Sample>,
+}
+
+#[derive(Clone, Copy)]
+enum SampleOutcome {
+    Ok,
+    Busy,
+    Unreachable,
+    Timeout,
+    Protocol,
+    Unknown,
+}
+struct Sample {
+    round: usize,
+    start: Instant,
+    end: Instant,
+    outcome: SampleOutcome,
+}
+
+struct Overlap {
+    paired: usize,
+    micros: Vec<u128>,
+}
+fn analyze_overlap(left: &[Sample], right: &[Sample]) -> Overlap {
+    fn indexed(samples: &[Sample]) -> std::collections::BTreeMap<usize, &Sample> {
+        let mut rounds = std::collections::BTreeMap::new();
+        for sample in samples {
+            assert!(
+                rounds.insert(sample.round, sample).is_none(),
+                "duplicate measurement round"
+            );
+        }
+        rounds
+    }
+    let left = indexed(left);
+    let right = indexed(right);
+    assert!(
+        left.keys().eq(right.keys()),
+        "measurement rounds must match"
+    );
+    let mut micros = Vec::new();
+    for (round, a) in &left {
+        let b = right[round];
+        let start = a.start.max(b.start);
+        let end = a.end.min(b.end);
+        if start < end {
+            micros.push(end.duration_since(start).as_micros());
+        }
+    }
+    Overlap {
+        paired: left.len(),
+        micros,
+    }
 }
 
 impl Stats {
-    fn read(&mut self, name: &str, role: &str) {
+    fn read(&mut self, round: usize, name: &str, role: &str) {
         use crate::client::{ClientError, ClientFailure, FailureKind, FailureStage, LOCAL_BUDGET};
         let start = Instant::now();
         let result = super::super::pipe_client::connect_named(name, LOCAL_BUDGET)
@@ -321,33 +373,59 @@ impl Stats {
                 client.hello(role)?;
                 client.call(Request::Status)
             });
-        self.millis.push(start.elapsed().as_millis());
-        match result {
-            Ok(Response::Status { .. }) => self.ok += 1,
-            Err(ClientError::Failed(f)) if f.outcome_unknown => self.unknown += 1,
+        let end = Instant::now();
+        let outcome = match result {
+            Ok(Response::Status { .. }) => SampleOutcome::Ok,
+            Err(ClientError::Failed(f)) if f.outcome_unknown => SampleOutcome::Unknown,
             Err(ClientError::Failed(f)) => match f.kind {
-                FailureKind::Busy => self.busy += 1,
-                FailureKind::Unreachable => self.unreachable += 1,
-                FailureKind::Timeout => self.timeout += 1,
-                FailureKind::Protocol => self.protocol += 1,
+                FailureKind::Busy => SampleOutcome::Busy,
+                FailureKind::Unreachable => SampleOutcome::Unreachable,
+                FailureKind::Timeout => SampleOutcome::Timeout,
+                FailureKind::Protocol => SampleOutcome::Protocol,
             },
-            _ => self.protocol += 1,
+            _ => SampleOutcome::Protocol,
+        };
+        self.samples.push(Sample {
+            round,
+            start,
+            end,
+            outcome,
+        });
+        match outcome {
+            SampleOutcome::Ok => self.ok += 1,
+            SampleOutcome::Busy => self.busy += 1,
+            SampleOutcome::Unreachable => self.unreachable += 1,
+            SampleOutcome::Timeout => self.timeout += 1,
+            SampleOutcome::Protocol => self.protocol += 1,
+            SampleOutcome::Unknown => self.unknown += 1,
         }
     }
 
-    fn report(mut self, role: &str, expected: Option<usize>) {
+    fn report(&self, role: &str, expected: Option<usize>) {
         if let Some(expected) = expected {
-            assert_eq!(self.millis.len(), expected);
+            assert_eq!(self.samples.len(), expected);
         }
         assert_eq!(
             self.ok,
-            self.millis.len(),
+            self.samples.len(),
             "all fixture requests should succeed"
         );
-        self.millis.sort();
-        let p95 = self.millis[(self.millis.len() * 95 / 100).min(self.millis.len() - 1)];
-        println!("{role}: ok={} busy={} unreachable={} timeout={} protocol={} unknown={} p95_ms={p95} max_ms={}",
-            self.ok, self.busy, self.unreachable, self.timeout, self.protocol, self.unknown, self.millis.last().unwrap());
+        assert_eq!(
+            self.ok,
+            self.samples
+                .iter()
+                .filter(|s| matches!(s.outcome, SampleOutcome::Ok))
+                .count()
+        );
+        let mut micros: Vec<_> = self
+            .samples
+            .iter()
+            .map(|s| s.end.duration_since(s.start).as_micros())
+            .collect();
+        micros.sort_unstable();
+        let p95 = micros[(micros.len() * 95 / 100).min(micros.len() - 1)];
+        println!("{role}: ok={} busy={} unreachable={} timeout={} protocol={} unknown={} p50_us={} p95_us={p95} max_us={}",
+            self.ok, self.busy, self.unreachable, self.timeout, self.protocol, self.unknown, micros[micros.len()/2], micros.last().unwrap());
     }
 }
 
@@ -367,19 +445,22 @@ fn isolated_server_two_cli_and_one_second_ui_polling_baseline() {
             let paired_rounds = Arc::clone(&paired_rounds);
             std::thread::spawn(move || {
                 let mut stats = Stats::default();
-                for _ in 0..100 {
+                for round_id in 0..100 {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     if round.wait().is_leader() {
                         assert_eq!(attempts.load(Ordering::SeqCst), 2);
                         paired_rounds.fetch_add(1, Ordering::SeqCst);
                     }
-                    stats.read(&name, "test-cli");
+                    // Timing begins inside read, after this round's barrier;
+                    // waiting to offer demand is never counted as request I/O.
+                    stats.read(round_id, &name, "test-cli");
                     round.wait();
                     attempts.fetch_sub(1, Ordering::SeqCst);
                     round.wait();
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 stats.report(&format!("cli-{index}"), Some(100));
+                stats
             })
         })
         .collect();
@@ -387,7 +468,7 @@ fn isolated_server_two_cli_and_one_second_ui_polling_baseline() {
     let ui = std::thread::spawn(move || {
         let mut stats = Stats::default();
         loop {
-            stats.read(&name, "test-ui");
+            stats.read(stats.samples.len(), &name, "test-ui");
             match finished.recv_timeout(Duration::from_secs(1)) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 _ => break,
@@ -396,13 +477,42 @@ fn isolated_server_two_cli_and_one_second_ui_polling_baseline() {
         assert!(stats.ok >= 9);
         stats.report("ui-poll-fixture", None);
     });
-    for client in clients {
-        client.join().unwrap();
-    }
+    let clients: Vec<_> = clients
+        .into_iter()
+        .map(|client| client.join().unwrap())
+        .collect();
     finish.send(()).unwrap();
     ui.join().unwrap();
     assert_eq!(paired_rounds.load(Ordering::SeqCst), 100);
-    println!("paired_cli_rounds=100; cli_interval_ms=100; ui_interval_ms=1000");
+    let mut overlap = analyze_overlap(&clients[0].samples, &clients[1].samples);
+    assert_eq!(overlap.paired, 100);
+    overlap.micros.sort_unstable();
+    let actual = overlap.micros.len();
+    println!("offered_cli_rounds=100 measured_cli_rounds={} actual_overlap_rounds={actual} nonoverlap_rounds={} cli_interval_ms=100 ui_interval_ms=1000 overlap_acceptance={}", overlap.paired, overlap.paired-actual, if actual == 100 { "met" } else { "insufficient_coverage" });
+    if !overlap.micros.is_empty() {
+        println!(
+            "overlap_p50_us={} overlap_p95_us={} overlap_max_us={}",
+            overlap.micros[actual / 2],
+            overlap.micros[(actual * 95 / 100).min(actual - 1)],
+            overlap.micros.last().unwrap()
+        );
+    }
     stop.request();
     worker.join().unwrap();
+}
+
+#[test]
+fn overlap_measurement_uses_strict_intersection_and_round_ids() {
+    let origin = Instant::now();
+    let sample = |round, start, end| Sample {
+        round,
+        start: origin + Duration::from_millis(start),
+        end: origin + Duration::from_millis(end),
+        outcome: SampleOutcome::Ok,
+    };
+    let a = [sample(0, 0, 5), sample(1, 10, 15), sample(2, 20, 25)];
+    let b = [sample(2, 26, 30), sample(0, 3, 8), sample(1, 15, 19)];
+    let overlap = analyze_overlap(&a, &b);
+    assert_eq!(overlap.paired, 3);
+    assert_eq!(overlap.micros, [2000]); // touching endpoints are not overlap
 }
