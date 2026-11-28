@@ -7,13 +7,13 @@
 //! are deleted in [`ClashRsSidecar::stop`].
 
 use std::fs;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::clashrs_config::render_clash_rs_config;
+use crate::clashrs_config::{render_clash_rs_config, render_with_tun_runtime};
 use crate::{ChainConfig, Dataplane, DataplaneError, DataplaneStatus, Inbound};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -28,6 +28,7 @@ pub struct ClashRsSidecar {
     workdir: Option<PathBuf>,
     status: DataplaneStatus,
     protected_base: Option<PathBuf>,
+    outbound_interface: Option<String>,
 }
 
 impl ClashRsSidecar {
@@ -43,6 +44,26 @@ impl ClashRsSidecar {
             workdir: None,
             status: DataplaneStatus::Stopped,
             protected_base: None,
+            outbound_interface: None,
+        }
+    }
+
+    /// Pins outbound sockets and DNS clients to the preflight-selected physical NIC.
+    pub fn set_outbound_interface(&mut self, interface: String) {
+        self.outbound_interface = Some(interface);
+    }
+
+    /// Checks the actual child process, without logging its output or configuration.
+    pub fn check_running(&mut self) -> Result<(), String> {
+        match self.child.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => Ok(()),
+            Some(Ok(Some(_))) | None => {
+                self.status = DataplaneStatus::Stopped;
+                Err("clash-rs dataplane exited; restoring routes and DNS".into())
+            }
+            Some(Err(_)) => {
+                Err("cannot inspect clash-rs dataplane; restoring routes and DNS".into())
+            }
         }
     }
 
@@ -97,8 +118,33 @@ impl Dataplane for ClashRsSidecar {
         }
 
         let listen = control_socks_addr(&chain.inbound)?;
-        let yaml = render_clash_rs_config(chain)
-            .map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
+        // Reserve both protocols while preparing the profile. Release immediately
+        // before spawn. There is a small bind race; TUN DNS hijack uses the
+        // in-process resolver and does not depend on this loopback listener.
+        let dns_reservation = if tun_mode {
+            Some(reserve_dns_listener()?)
+        } else {
+            None
+        };
+        let yaml = if let Some((tcp, _)) = &dns_reservation {
+            let interface = self
+                .outbound_interface
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DataplaneError::StartFailed(
+                        "physical outbound interface is required for TUN".into(),
+                    )
+                })?;
+            let port = tcp
+                .local_addr()
+                .map_err(|_| DataplaneError::StartFailed("cannot read DNS listener port".into()))?
+                .port();
+            render_with_tun_runtime(chain, Some((interface, port)))
+        } else {
+            render_clash_rs_config(chain)
+        }
+        .map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
 
         if !self.bin.is_file() {
             return Err(DataplaneError::StartFailed(format!(
@@ -152,6 +198,7 @@ impl Dataplane for ClashRsSidecar {
             cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
 
+        drop(dns_reservation);
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -230,6 +277,26 @@ pub fn write_clash_rs_profile(chain: &ChainConfig, dir: &Path) -> Result<PathBuf
     let path = dir.join(CONFIG_FILE);
     write_secret_file(&path, yaml.as_bytes(), false)?;
     Ok(path)
+}
+
+fn reserve_dns_listener() -> Result<(TcpListener, UdpSocket), DataplaneError> {
+    for _ in 0..32 {
+        let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(|_| {
+            DataplaneError::StartFailed("cannot reserve loopback DNS listener".into())
+        })?;
+        let addr = tcp
+            .local_addr()
+            .map_err(|_| DataplaneError::StartFailed("cannot read DNS listener port".into()))?;
+        if addr.port() < 1024 {
+            continue;
+        }
+        if let Ok(udp) = UdpSocket::bind(addr) {
+            return Ok((tcp, udp));
+        }
+    }
+    Err(DataplaneError::StartFailed(
+        "no available loopback DNS listener port".into(),
+    ))
 }
 
 fn control_socks_addr(inbound: &Inbound) -> Result<SocketAddr, DataplaneError> {
@@ -391,6 +458,32 @@ fn terminate(mut child: Child) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dns_reservation_uses_available_high_port_for_both_protocols() {
+        let (tcp, udp) = super::reserve_dns_listener().unwrap();
+        let addr = tcp.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert!(addr.port() >= 1024);
+        assert_eq!(udp.local_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn actual_child_exit_is_detected() {
+        let mut sidecar = super::ClashRsSidecar::new("unused");
+        let mut command = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        if cfg!(windows) {
+            command.args(["/c", "exit", "0"]);
+        } else {
+            command.args(["-c", "exit 0"]);
+        }
+        let mut child = command.spawn().unwrap();
+        child.wait().unwrap();
+        sidecar.child = Some(child);
+        sidecar.status = crate::DataplaneStatus::Running;
+        assert!(sidecar.check_running().is_err());
+        assert_eq!(sidecar.status, crate::DataplaneStatus::Stopped);
+    }
+
     use super::*;
 
     #[test]

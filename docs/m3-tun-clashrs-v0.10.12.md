@@ -66,3 +66,27 @@ probe** only. Live TUN checks must not use that SOCKS port.
   refuses to start if the process is not elevated, and refuses if another
   TUN/VPN adapter already owns the default route (for example Clash Verge
   TUN). It will not modify or restart Clash Verge.
+
+
+## Runtime selection and child exit recovery (2026-11-28)
+
+Nextfo selects an IPv4 default route on an adapter reporting
+`HardwareInterface=true`, with the lowest combined route/interface metric.
+Virtual switches (including Hyper-V Default Switch) cannot be selected.
+The selected adapter alias is written to clash-rs's top-level `interface`
+field before starting the sidecar. It is not hardcoded to one machine.
+
+The sidecar reserves an available high loopback port for both TCP and UDP
+and writes it to `dns.listen`. It releases those sockets immediately before
+spawn, so a small release/spawn bind race remains. The loopback DNS listener
+is separate from TUN interception: pinned v0.10.12's UDP/53 hijack calls its
+in-process resolver directly (`proxy/tun/datagram.rs`), rather than forwarding
+to `dns.listen`. Keep `tun.dns-hijack: true` and the physical adapter's DNS
+hijack target on standard DNS port 53. No process occupying port 53 is changed.
+
+The CLI checks actual child liveness at most every 250 ms while connected,
+alongside its Ctrl+C and network-change handling. Unexpected child exit or
+inspection failure ends the wait and runs route/DNS restoration immediately.
+For guarded sessions the WFP block stays installed on this failure, including
+when `--unlock-on-exit` was requested. The error does not print child logs,
+configuration, or an exit address. Startup failures use the same cleanup path.

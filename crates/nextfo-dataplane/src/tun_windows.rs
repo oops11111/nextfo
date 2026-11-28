@@ -169,6 +169,10 @@ pub struct PhysicalNic {
 /// Live default-route row used for preflight.
 #[derive(Debug, Clone)]
 pub struct DefaultRouteRow {
+    /// Adapter reports HardwareInterface=true; virtual switches are excluded.
+    pub physical: bool,
+    /// Sum of route and interface metrics.
+    pub metric: u64,
     /// Destination prefix (`0.0.0.0/0`, `0.0.0.0/1`, or `128.0.0.0/1`).
     pub destination: String,
     /// Interface index.
@@ -223,12 +227,9 @@ pub fn preflight_default_route() -> Result<PhysicalNic, TunSessionError> {
             )));
         }
     }
-    let default = rows
-        .iter()
-        .find(|r| r.destination == "0.0.0.0/0")
-        .ok_or_else(|| {
-            TunSessionError::NoPhysicalDefault("no IPv4 default route (0.0.0.0/0)".into())
-        })?;
+    let default = select_physical_default(&rows).ok_or_else(|| {
+        TunSessionError::NoPhysicalDefault("no IPv4 default route (0.0.0.0/0)".into())
+    })?;
     if is_foreign_tun_adapter(default) {
         return Err(TunSessionError::OtherTunOwnsDefault(format!(
             "interface '{}' ({}) holds 0.0.0.0/0",
@@ -236,6 +237,12 @@ pub fn preflight_default_route() -> Result<PhysicalNic, TunSessionError> {
         )));
     }
     read_physical_nic(default.if_index, &default.alias)
+}
+
+fn select_physical_default(rows: &[DefaultRouteRow]) -> Option<&DefaultRouteRow> {
+    rows.iter()
+        .filter(|r| r.destination == "0.0.0.0/0" && r.physical && !is_foreign_tun_adapter(r))
+        .min_by_key(|r| (r.metric, r.if_index))
 }
 
 /// True when the adapter looks like a TUN/VPN rather than a physical NIC.
@@ -636,10 +643,13 @@ fn list_default_routes() -> Result<Vec<DefaultRouteRow>, TunSessionError> {
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 $rows = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-  Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1') }
+  Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1') } |
+  Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
 $out = foreach ($r in $rows) {
   $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue
   [pscustomobject]@{
+    physical = [bool]($a -and $a.HardwareInterface)
+    metric = [long]$r.RouteMetric + [long]$r.InterfaceMetric
     destination = $r.DestinationPrefix
     ifIndex = $r.InterfaceIndex
     alias = $r.InterfaceAlias
@@ -671,6 +681,10 @@ fn parse_rows_serde(trimmed: &str) -> Result<Vec<DefaultRouteRow>, TunSessionErr
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row {
+        #[serde(default)]
+        physical: bool,
+        #[serde(default)]
+        metric: u64,
         destination: String,
         if_index: u32,
         alias: String,
@@ -683,6 +697,8 @@ fn parse_rows_serde(trimmed: &str) -> Result<Vec<DefaultRouteRow>, TunSessionErr
     Ok(rows
         .into_iter()
         .map(|r| DefaultRouteRow {
+            physical: r.physical,
+            metric: r.metric,
             destination: r.destination,
             if_index: r.if_index,
             alias: r.alias,
@@ -1215,6 +1231,8 @@ mod tests {
     #[test]
     fn foreign_tun_detection_uses_description_not_physical_nic() {
         let physical = DefaultRouteRow {
+            physical: true,
+            metric: 20,
             destination: "0.0.0.0/0".into(),
             if_index: 10,
             alias: "Ethernet".into(),
@@ -1222,8 +1240,21 @@ mod tests {
             media_type: "802.3".into(),
         };
         assert!(!is_foreign_tun_adapter(&physical));
+        let mut hyperv = physical.clone();
+        hyperv.physical = false;
+        hyperv.metric = 0;
+        hyperv.if_index = 24;
+        hyperv.alias = "vEthernet (Default Switch)".into();
+        let mut slower = physical.clone();
+        slower.metric = 50;
+        slower.if_index = 11;
+        let rows = [hyperv.clone(), slower, physical.clone()];
+        assert_eq!(select_physical_default(&rows).unwrap().if_index, 10);
+        assert!(select_physical_default(&[hyperv]).is_none());
 
         let clash = DefaultRouteRow {
+            physical: false,
+            metric: 0,
             destination: "0.0.0.0/1".into(),
             if_index: 23,
             alias: "Meta".into(),
@@ -1236,6 +1267,8 @@ mod tests {
     #[test]
     fn chinese_ethernet_alias_is_not_a_tun() {
         let row = DefaultRouteRow {
+            physical: false,
+            metric: 0,
             destination: "0.0.0.0/0".into(),
             if_index: 10,
             alias: "以太网".into(),

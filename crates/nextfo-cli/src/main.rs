@@ -505,10 +505,12 @@ fn wait_for_ctrl_c_or_network(live: &mut dyn nextfo_session::LiveLan) -> Result<
     let start = Instant::now();
     let now_ms = || start.elapsed().as_millis() as u64;
     loop {
+        live.check_dataplane()?;
         let wait = live
             .deadline()
             .map(|d| Duration::from_millis(d.saturating_sub(now_ms())))
-            .unwrap_or(Duration::from_secs(3600));
+            .unwrap_or(Duration::from_millis(250))
+            .min(Duration::from_millis(250));
         match rx.recv_timeout(wait) {
             Ok(Ev::Stop) => return Ok(()),
             Ok(Ev::Net) => live.network_event(now_ms()),
@@ -561,6 +563,7 @@ fn run_connect_windows(
         None => Vec::new(),
     };
 
+    let outbound_interface = nic.alias.clone();
     let mut guard = match begin_tun_session(
         nic,
         &file.landing.server,
@@ -585,6 +588,7 @@ fn run_connect_windows(
 
     let mut dataplane = ClashRsSidecar::new(bin);
     dataplane.set_wintun_dll(dll);
+    dataplane.set_outbound_interface(outbound_interface);
     if let Err(e) = dataplane.start(&chain) {
         eprintln!("nextfo-cli: {e}");
         if let Err(rest) = guard.restore() {
@@ -602,7 +606,7 @@ fn run_connect_windows(
     }
 
     print_connect_banner(&file, front.as_ref());
-    let code = match wait_for_ctrl_c() {
+    let code = match wait_for_ctrl_c_or_dataplane(&mut dataplane) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("nextfo-cli: {msg}");
@@ -767,6 +771,23 @@ fn which_clash_rs() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(windows)]
+fn wait_for_ctrl_c_or_dataplane(dataplane: &mut ClashRsSidecar) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    ctrlc::set_handler(move || {
+        let _ = tx.send(());
+    })
+    .map_err(|e| format!("failed to install Ctrl+C handler: {e}"))?;
+    loop {
+        dataplane.check_running()?;
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Ctrl+C channel closed".into()),
+        }
+    }
 }
 
 fn wait_for_ctrl_c() -> Result<(), String> {

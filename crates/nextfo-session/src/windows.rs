@@ -191,6 +191,7 @@ impl WindowsTunSteps {
     ) -> (Self, FirstHopInput, LanSelection, u32) {
         let mut dataplane = ClashRsSidecar::new(clash_bin);
         dataplane.set_wintun_dll(wintun_dll);
+        dataplane.set_outbound_interface(prepared.nic.alias.clone());
         let if_index = prepared.nic.index;
         (
             Self {
@@ -240,6 +241,10 @@ impl TunSteps for WindowsTunSteps {
             .map_err(|e| e.to_string())?;
         self.running = true;
         tun_adapter_luid(TUN_ADAPTER_NAME, Duration::from_secs(15)).map_err(|e| e.to_string())
+    }
+
+    fn check_dataplane(&mut self) -> Result<(), String> {
+        self.dataplane.check_running()
     }
 
     fn finish_setup(&mut self) -> Result<(), String> {
