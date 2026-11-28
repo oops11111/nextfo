@@ -49,4 +49,4 @@ CLI / UI 对未知结果只复查状态，最多三次、总计六秒，每次�
 - D：安装后的真实并发、四态提示、未知结果文案及固定窗口布局仍须当场授权和已验证恢复任务；本次未执行真机验收。
 - CI 与主审待主代理记录，不把本地通过写成 CI 双绿或已合并。
 
-首轮 CI 的 Ubuntu 集成测试发现固定错误提示缺少服务名：`via_service_without_a_service_fails_cleanly` 要求 stderr 可识别 NextfoGuard。已恢复固定服务名、分类和只读状态命令提示，保留阶段及未知结果语义，不恢复 OS 原文，也不弱化原有断言。K93 仅运行对应纯函数回归，没有执行依赖「服务未安装」前置的集成测试；CI 将复核该用例。
+首轮 CI 的 Ubuntu 集成测试发现固定错误提示缺少服务名：`via_service_without_a_service_fails_cleanly` 要求 stderr 可识别 NextfoGuard。已恢复固定服务名、分类和只读查询提示：`service status` 只查询服务安装 / 运行，`guard status --via-service` 才查询守卫状态；服务运行不等于守卫已保护。保留阶段及未知结果语义，不恢复 OS 原文，也不弱化原有断言。K93 仅运行对应纯函数回归，没有执行依赖「服务未安装」前置的集成测试；CI 将复核该用例。

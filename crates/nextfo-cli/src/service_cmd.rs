@@ -246,7 +246,7 @@ fn service_error_text(error: &ClientError) -> String {
                 FailureKind::Timeout => "NextfoGuard service request timed out",
                 FailureKind::Protocol => "NextfoGuard service reply is invalid",
             };
-            format!("{summary} ({error}). Read status with `nextfo-cli service status`; do not repeat an operation whose result is unknown.")
+            format!("{summary} ({error}). Inspect service installation/running state with `nextfo-cli service status`; read guard state with `nextfo-cli guard status --via-service`. Do not repeat an operation whose result is unknown.")
         }
     }
 }
@@ -670,6 +670,7 @@ mod tests {
             let text = service_error_text(&ClientError::Failed(failure));
             assert!(text.contains("NextfoGuard"));
             assert!(text.contains("nextfo-cli service status"));
+            assert!(text.contains("nextfo-cli guard status --via-service"));
             assert!(text.contains("Read") && text.contains(&format!("{kind:?}")));
             assert!(text.contains("operation result unknown"));
             assert!(!text.contains("synthetic-private-input"));
