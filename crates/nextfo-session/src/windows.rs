@@ -258,11 +258,11 @@ impl TunSteps for WindowsTunSteps {
 
     fn restore(&mut self) -> Result<(), String> {
         let mut errors = Vec::new();
-        if self.running {
-            self.running = false;
-            if let Err(e) = self.dataplane.stop() {
-                errors.push(e.to_string());
-            }
+        // stop is idempotent and must also retry a retained profile from a
+        // failed start/stop; the old running bit was cleared too early.
+        match self.dataplane.stop() {
+            Ok(()) => self.running = false,
+            Err(e) => errors.push(e.to_string()),
         }
         if let Some(routes) = self.routes.as_mut() {
             if let Err(e) = routes.restore() {
