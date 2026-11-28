@@ -161,7 +161,6 @@ impl Dataplane for ClashRsSidecar {
             return Err(e);
         }
 
-        let log_path = workdir.join("clash-rs.log");
         let exe = if tun_mode {
             match arrange_tun_binaries(
                 &self.bin,
@@ -179,13 +178,14 @@ impl Dataplane for ClashRsSidecar {
             self.bin.clone()
         };
 
+        // No raw sidecar log file: upstream logs can contain node addresses.
+        // In v0.10.12, -l also requires a pre-existing file and disables its
+        // logging subscriber on open failure. Console output is discarded.
         let mut cmd = Command::new(&exe);
         cmd.arg("-d")
             .arg(&workdir)
             .arg("-c")
             .arg(&config_path)
-            .arg("-l")
-            .arg(&log_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -218,6 +218,22 @@ impl Dataplane for ClashRsSidecar {
             terminate(child);
             let _ = fs::remove_dir_all(&workdir);
             return Err(e);
+        }
+
+        #[cfg(windows)]
+        if tun_mode {
+            let readiness =
+                crate::tun_windows::wait_tun_ready(Duration::from_secs(15), &mut || match child
+                    .try_wait()
+                {
+                    Ok(None) => Ok(()),
+                    _ => Err("child unavailable".into()),
+                });
+            if let Err(error) = readiness {
+                terminate(child);
+                let _ = fs::remove_dir_all(&workdir);
+                return Err(DataplaneError::StartFailed(error.to_string()));
+            }
         }
 
         self.child = Some(child);

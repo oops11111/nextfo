@@ -371,6 +371,99 @@ fn tun_adapter_luid_with(
     )))
 }
 
+/// Waits for a usable Nextfo TUN, not merely an adapter LUID or SOCKS listener.
+/// The child is checked before every read-only probe; no DNS setting is changed.
+pub fn wait_tun_ready(
+    timeout: Duration,
+    child_alive: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(), TunSessionError> {
+    wait_tun_ready_with(
+        &SystemRunner,
+        timeout,
+        TUN_PROBE_INTERVAL,
+        &|d| std::thread::sleep(d),
+        child_alive,
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TunReadiness {
+    up: bool,
+    address: bool,
+    lower_route: bool,
+    upper_route: bool,
+}
+
+impl TunReadiness {
+    fn ready(&self) -> bool {
+        self.up && self.address && self.lower_route && self.upper_route
+    }
+}
+
+fn wait_tun_ready_with(
+    runner: &dyn Runner,
+    timeout: Duration,
+    interval: Duration,
+    sleep: &dyn Fn(Duration),
+    child_alive: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(), TunSessionError> {
+    use crate::clashrs_config::{TUN_ADAPTER_NAME, TUN_GATEWAY};
+    let (gateway, prefix) = TUN_GATEWAY.split_once('/').expect("fixed TUN prefix");
+    // Only booleans leave PowerShell. Never return addresses, routing tables,
+    // descriptions, or helper exception text to the caller or a log.
+    let script = format!(
+        r#"{PS_UTF8}
+$ErrorActionPreference = 'Stop'
+$up = $false; $address = $false; $lower = $false; $upper = $false
+try {{
+  $adapters = @(Get-NetAdapter -Name '{TUN_ADAPTER_NAME}' -IncludeHidden -ErrorAction Stop)
+  if ($adapters.Count -eq 1 -and $adapters[0].Name -ceq '{TUN_ADAPTER_NAME}') {{
+    $a = $adapters[0]
+    $up = ([int]$a.InterfaceOperationalStatus -eq 1)
+    $address = @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+      Where-Object {{ $_.IPAddress -eq '{gateway}' -and $_.PrefixLength -eq {prefix} -and $_.AddressState -eq 'Preferred' }}).Count -gt 0
+    $routes = @(Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+    $lower = @($routes | Where-Object {{ $_.DestinationPrefix -eq '0.0.0.0/1' }}).Count -gt 0
+    $upper = @($routes | Where-Object {{ $_.DestinationPrefix -eq '128.0.0.0/1' }}).Count -gt 0
+  }}
+}} catch {{ }}
+@{{ up = $up; address = $address; lowerRoute = $lower; upperRoute = $upper }} | ConvertTo-Json -Compress
+exit 0
+"#
+    );
+    let attempts = (timeout.as_millis() / interval.as_millis().max(1)) as u64 + 1;
+    for attempt in 0..attempts {
+        child_alive().map_err(|_| {
+            TunSessionError::Command(
+                "clash-rs exited or could not be inspected before the TUN was ready".into(),
+            )
+        })?;
+        let output = runner
+            .run("powershell", &ps_args(&script))
+            .map_err(|_| TunSessionError::Command("cannot inspect Nextfo TUN readiness".into()))?;
+        if output.status.success()
+            && serde_json::from_slice::<TunReadiness>(&output.stdout)
+                .map(|s| s.ready())
+                .unwrap_or(false)
+        {
+            // Do not accept a snapshot after the child exited during the probe.
+            child_alive().map_err(|_| {
+                TunSessionError::Command(
+                    "clash-rs exited or could not be inspected before the TUN was ready".into(),
+                )
+            })?;
+            return Ok(());
+        }
+        if attempt + 1 < attempts {
+            sleep(interval);
+        }
+    }
+    Err(TunSessionError::Command(
+        "Nextfo TUN did not become operational with its configured address and both split routes; physical DNS was not changed".into()
+    ))
+}
+
 fn parse_luid(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok().filter(|v| *v != 0)
 }
@@ -987,6 +1080,108 @@ mod tests {
         |_| {}
     }
 
+    fn readiness(up: bool, address: bool, lower: bool, upper: bool) -> Vec<u8> {
+        format!(r#"{{"up":{up},"address":{address},"lowerRoute":{lower},"upperRoute":{upper}}}"#)
+            .into_bytes()
+    }
+
+    #[test]
+    fn readiness_requires_operational_address_and_both_routes() {
+        let fake = FakeRunner::default();
+        // A visible-but-down adapter, absent address, and each missing split
+        // route must all remain unready, even if SOCKS/LUID already exists.
+        for state in [
+            (false, true, true, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, false),
+            (true, true, true, true),
+        ] {
+            fake.push(0, &readiness(state.0, state.1, state.2, state.3), b"");
+        }
+        let slept = Mutex::new(0);
+        let mut checks = 0;
+        wait_tun_ready_with(
+            &fake,
+            Duration::from_secs(4),
+            Duration::from_secs(1),
+            &|_| *slept.lock().unwrap() += 1,
+            &mut || {
+                checks += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fake.calls().len(), 5);
+        assert_eq!(*slept.lock().unwrap(), 4);
+        assert_eq!(checks, 6, "check the child again after the ready snapshot");
+        let script = &fake.calls()[0].1[3];
+        assert!(script.contains("InterfaceOperationalStatus"));
+        assert!(script.contains(".Name -ceq 'nextfo'"));
+        assert!(script.contains("PrefixLength -eq 24"));
+        assert!(!script.contains("InterfaceDescription"));
+    }
+
+    #[test]
+    fn readiness_child_failure_aborts_before_any_probe_or_sleep() {
+        let fake = FakeRunner::default();
+        let error = wait_tun_ready_with(
+            &fake,
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            &|_| panic!("must not sleep"),
+            &mut || Err("sensitive helper text".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(fake.calls().is_empty());
+        assert!(!error.contains("sensitive"));
+        assert!(error.contains("clash-rs exited"));
+    }
+
+    #[test]
+    fn readiness_rejects_child_exit_during_successful_probe() {
+        let fake = FakeRunner::default();
+        fake.push(0, &readiness(true, true, true, true), b"");
+        let mut checks = 0;
+        let result = wait_tun_ready_with(
+            &fake,
+            Duration::ZERO,
+            Duration::from_secs(1),
+            &no_sleep(),
+            &mut || {
+                checks += 1;
+                if checks == 1 {
+                    Ok(())
+                } else {
+                    Err("exited".into())
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn readiness_timeout_is_fixed_and_does_not_include_helper_output() {
+        let fake = FakeRunner::default();
+        fake.push(1, b"sensitive stdout", b"sensitive stderr");
+        fake.push(0, b"{invalid json}", b"");
+        let error = wait_tun_ready_with(
+            &fake,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            &no_sleep(),
+            &mut || Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("physical DNS was not changed"));
+        assert!(!error.contains("sensitive"));
+        assert!(!error.contains("invalid json"));
+        assert_eq!(fake.calls().len(), 2);
+    }
+
     #[test]
     fn luid_probe_keeps_polling_while_the_adapter_is_missing() {
         let fake = FakeRunner::default();
@@ -1193,10 +1388,10 @@ mod tests {
         fake.push(1, b"", "Get-NetRoute : 拒绝访问".as_bytes());
         let err = powershell(&fake, "x").unwrap_err().to_string();
         assert!(err.contains("拒绝访问"), "{err}");
-        let src = include_str!("tun_windows.rs");
-        // Both preflight scripts end with an explicit `exit 0` and UTF-8
+        let src = include_str!("tun_windows.rs").replace("\r\n", "\n");
+        // The two preflight scripts and readiness probe end with `exit 0` and UTF-8
         // output, so a silenced lookup cannot turn into "preflight failed".
-        assert_eq!(src.matches("\nexit 0\n\"#").count(), 2);
+        assert_eq!(src.matches("\nexit 0\n\"#").count(), 3);
         assert!(
             src.matches("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8")
                 .count()
