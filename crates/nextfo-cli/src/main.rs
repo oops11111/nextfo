@@ -273,7 +273,7 @@ fn run_connect(
     {
         let _ = (file, front, bin, dll, listen);
         eprintln!("nextfo-cli: TUN inbound is only supported on Windows.");
-        return ExitCode::from(1);
+        ExitCode::from(1)
     }
 
     #[cfg(windows)]
