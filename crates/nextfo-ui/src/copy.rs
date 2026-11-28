@@ -131,6 +131,30 @@ copy_table! {
 
     // Secondary actions (last row).
     ActImportExit => "导入出口文件", "Import exit file";
+    ActDiagnostics => "诊断", "Diagnostics";
+    DiagRefresh => "刷新诊断", "Refresh diagnostics";
+    DiagCleanup => "重试清理", "Retry cleanup";
+    DiagUnavailable => "当前没有可确认的诊断依据，请刷新。", "No confirmed diagnostic evidence is available; refresh to read again.";
+    DiagRecorded => "Current 仅表示同代次采集；Recorded 仅表示设置曾完成，不证明当前网卡或 DNS 健康。", "Current means same-generation capture. Recorded means setup completed earlier, not current adapter or DNS health.";
+    DiagPolicy => "清理按原断开策略执行，可能解除保护并需要管理员授权。不会自动连接。", "Cleanup follows the original disconnect policy; it may release protection and require administrator authorization. It never connects automatically.";
+    DiagPendingHint => "仍有资源可能待清理。请打开诊断，刷新并确认后重试清理。", "Resources may still need cleanup. Open diagnostics, refresh, then confirm retrying cleanup.";
+    DiagCleanupTitle => "确认重试清理", "Confirm cleanup retry";
+    DiagCleanupConsent => "我理解这次断开清理可能按原策略解除保护。", "I accept that this disconnect cleanup may release protection under the original policy.";
+    DiagCleanupCancel => "取消清理", "Cancel cleanup";
+    DiagService => "服务", "Service";
+    DiagGuard => "守卫", "Guard";
+    DiagSession => "会话", "Session";
+    DiagProcess => "进程", "Process";
+    DiagFreshness => "证据状态", "Evidence freshness";
+    DiagTun => "TUN 设置记录", "TUN setup record";
+    DiagDns => "DNS 设置记录", "DNS setup record";
+    DiagPending => "待清理", "Cleanup pending";
+    DiagFailure => "失败阶段 / 分类", "Failure stage / kind";
+    DiagCompatibility => "兼容性", "Compatibility";
+    DiagLegacy => "旧服务报告（非当前健康证据）", "Legacy service report (not current health evidence)";
+    DiagYes => "是", "yes";
+    DiagNo => "否", "no";
+    DiagNone => "无", "none";
     ActAccel => "加速订阅", "Subscription";
     ActCheck => "检查", "Check";
     ActLogDir => "日志文件夹", "Log folder";
@@ -155,7 +179,7 @@ copy_table! {
     ErrTimeout => "读取守卫状态超时，当前保护状态未确认", "Guard status timed out; current protection is unconfirmed";
     ErrUnknown => "操作结果尚未确认。正在重新读取守卫状态，请勿重复操作。", "Operation result unknown. Rechecking guard status; do not repeat the operation.";
     ErrUnconfirmed => "操作结果仍未确认，请勿重复操作。可重新读取状态，或使用原有紧急解除流程。", "Operation result remains unknown; do not repeat it. Refresh status or use the existing emergency unlock flow.";
-    ErrStateUnconfirmed => "状态未确认或已变化，请刷新状态后再检查出口。", "State is unconfirmed or changed; refresh before checking egress.";
+    ErrStateUnconfirmed => "状态未确认或已变化，请刷新诊断后重试。", "State is unconfirmed or changed; refresh diagnostics before retrying.";
     ErrNeedsAdmin => "此操作需要以管理员身份运行界面", "This needs the window to run as administrator";
     ErrNothingToRetry => "还没有可重试的连接", "Nothing to retry yet";
     ErrRejected => "服务拒绝请求或回复无效", "The service rejected the request or the reply was invalid";

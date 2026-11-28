@@ -864,6 +864,10 @@ impl NextfoApp {
             }
         });
         match clicked {
+            Some(SecondaryAction::Diagnostics) => {
+                self.vm.show(View::Diagnostics);
+                self.refresh();
+            }
             Some(SecondaryAction::Send(cmd)) => self.send(cmd),
             Some(SecondaryAction::OpenUnlock) => self.vm.open_unlock(),
             Some(SecondaryAction::ExitFilePanel) => self.vm.show(View::ExitPanel),
@@ -899,6 +903,28 @@ impl NextfoApp {
             );
         });
         ui.add_space(8.0);
+    }
+    fn diagnostic_panel(&mut self, ui: &mut egui::Ui) {
+        self.panel_header(ui, Key::ActDiagnostics);
+        let read = self
+            .vm
+            .diagnostic_current()
+            .then(|| self.vm.diagnostic())
+            .flatten();
+        let rows = crate::diagnostics::rows(read, self.vm.lang);
+        let (action, _) = draw_diagnostic_content(
+            ui,
+            self.vm.lang,
+            &rows,
+            self.vm.cleanup_ready(),
+            self.vm.pending().is_none(),
+            self.vm.cleanup_may_be_pending(),
+        );
+        match action {
+            Some(DiagnosticAction::Refresh) => self.refresh(),
+            Some(DiagnosticAction::Cleanup) => self.vm.open_cleanup_confirmation(),
+            None => {}
+        }
     }
 
     fn panel_status(&self, ui: &mut egui::Ui) {
@@ -1132,6 +1158,130 @@ impl NextfoApp {
             }
         }
     }
+    fn cleanup_overlay(&mut self, ctx: &egui::Context) {
+        if self.vm.cleanup_confirmation().is_none() {
+            return;
+        }
+        let lang = self.vm.lang;
+        let warning = self.texture(ctx, Shape::WarningTriangle);
+        let eligible = self.vm.cleanup_ready();
+        let mut cancel = false;
+        let mut confirm = false;
+        let modal = egui::Modal::new(Id::unique("nextfo-cleanup-confirmation"))
+            .backdrop_color(Color32::from_black_alpha(110))
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::new((warning.id(), Vec2::splat(22.0))));
+                    ui.heading(Key::DiagCleanupTitle.text(lang));
+                });
+                ui.label(Key::DiagPolicy.text(lang));
+                let Some(consent) = self.vm.cleanup_confirmation_mut() else {
+                    return;
+                };
+                ui.checkbox(
+                    consent.acknowledged_mut(),
+                    Key::DiagCleanupConsent.text(lang),
+                );
+                ui.horizontal(|ui| {
+                    let response = ui.button(Key::DiagCleanupCancel.text(lang));
+                    if consent.take_initial_focus() {
+                        response.request_focus();
+                    }
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(
+                            response.rect.expand(2.0),
+                            CornerRadius::same(5),
+                            Stroke::new(2.0, c(palette::FOCUS_BLUE)),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    cancel = response.clicked();
+                    confirm = ui
+                        .add_enabled(
+                            eligible && consent.confirm_enabled(),
+                            egui::Button::new(Key::DiagCleanup.text(lang)),
+                        )
+                        .clicked();
+                });
+            });
+        if cancel || modal.should_close() {
+            self.vm.cancel_cleanup();
+        } else if confirm && self.vm.confirm_cleanup(self.first_run.as_mut()).is_some() {
+            let _ = self.queue(Job::Cleanup);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DiagnosticAction {
+    Refresh,
+    Cleanup,
+}
+type DiagnosticGeometry = (egui::Rect, egui::Rect, Vec<egui::Rect>, bool);
+fn draw_diagnostic_content(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    rows: &[(Key, String)],
+    cleanup: bool,
+    idle: bool,
+    pending: bool,
+) -> (Option<DiagnosticAction>, DiagnosticGeometry) {
+    let size = ui.available_size();
+    let (panel, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let footer =
+        egui::Rect::from_min_max(egui::pos2(panel.left(), panel.bottom() - 108.0), panel.max);
+    let body = egui::Rect::from_min_max(panel.min, egui::pos2(panel.right(), footer.top() - 8.0));
+    let mut scrolling = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("diagnostic-body")
+            .max_height(body.height())
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(Key::DiagRecorded.text(lang)).size(12.0));
+                if pending {
+                    ui.label(egui::RichText::new(Key::DiagPendingHint.text(lang)).size(12.0));
+                }
+                if rows.is_empty() {
+                    ui.label(Key::DiagUnavailable.text(lang));
+                }
+                for (key, value) in rows {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{}: {value}", key.text(lang))).size(12.0),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        scrolling = scroll.content_size.y > scroll.inner_rect.height();
+    });
+    let mut action = None;
+    let mut buttons = Vec::new();
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| {
+        ui.label(egui::RichText::new(Key::DiagPolicy.text(lang)).size(11.0));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let refresh = ui.add_enabled(
+                idle,
+                egui::Button::new(Key::DiagRefresh.text(lang)).min_size(Vec2::new(120.0, 28.0)),
+            );
+            buttons.push(refresh.rect);
+            if refresh.clicked() {
+                action = Some(DiagnosticAction::Refresh);
+            }
+            let cleanup = ui.add_enabled(
+                cleanup,
+                egui::Button::new(Key::DiagCleanup.text(lang)).min_size(Vec2::new(120.0, 28.0)),
+            );
+            buttons.push(cleanup.rect);
+            if cleanup.clicked() {
+                action = Some(DiagnosticAction::Cleanup);
+            }
+        });
+    });
+    (action, (body, footer, buttons, scrolling))
 }
 
 /// A full-width button; returns true when clicked.
@@ -1475,8 +1625,20 @@ impl NextfoApp {
                     kv_row(ui, t(Key::RowAccel), &accel);
                 });
                 ui.add_space(12.0);
-                if wide_button(ui, t(Key::BtnEnableConnect), palette::TEAL, idle) {
+                if wide_button(
+                    ui,
+                    t(Key::BtnEnableConnect),
+                    palette::TEAL,
+                    idle && self.vm.first_run_connect_enabled(),
+                ) {
                     action = self.first_run.as_mut().and_then(FirstRun::connect);
+                }
+                if self.vm.cleanup_may_be_pending() {
+                    ui.label(t(Key::DiagPendingHint));
+                    if outline_button(ui, t(Key::ActDiagnostics), true) {
+                        self.vm.show(View::Diagnostics);
+                        self.refresh();
+                    }
                 }
             }
         }
@@ -1582,12 +1744,18 @@ impl eframe::App for NextfoApp {
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 self.header(ui);
+                if self.vm.view() == View::Diagnostics {
+                    ui.add_space(10.0);
+                    self.diagnostic_panel(ui);
+                    return;
+                }
                 if self.first_run.is_some() {
                     ui.add_space(10.0);
                     self.first_run_ui(ui);
                     return;
                 }
                 match self.vm.view() {
+                    View::Diagnostics => unreachable!("diagnostics precedes first-run view"),
                     View::ExitPanel => {
                         ui.add_space(10.0);
                         self.exit_panel(ui);
@@ -1621,8 +1789,60 @@ impl eframe::App for NextfoApp {
                 }
             });
         self.unlock_overlay(&ctx);
+        self.cleanup_overlay(&ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.vm.overlay().is_some() {
             self.vm.cancel_unlock();
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_layout_tests {
+    use super::*;
+    #[test]
+    fn offline_380_by_520_diagnostic_body_scrolls_and_actions_stay_inside() {
+        for lang in [Lang::Zh, Lang::En] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx); // existing bounded system-font loader, never bundled fonts
+            let mut geometry = None;
+            let mut rows = crate::diagnostics::rows(
+                Some(&crate::model::tests::pending_diagnostic(true)),
+                lang,
+            );
+            rows.push((
+                Key::DiagFailure,
+                Key::ErrStateUnconfirmed.text(lang).repeat(32),
+            ));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(380.0, 520.0));
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            // Reserve existing application and panel chrome. Test the
+                            // exact production content function, with no native window.
+                            ui.add_space(68.0);
+                            geometry =
+                                Some(draw_diagnostic_content(ui, lang, &rows, true, true, true).1);
+                        });
+                },
+            );
+            // Layout-only fixture has no GPU renderer; explicitly discard the
+            // font texture updates as required by egui 0.37's ownership API.
+            output.textures_delta.clear();
+            let (body, footer, buttons, scrolling) = geometry.unwrap();
+            assert!(screen.contains_rect(body) && screen.contains_rect(footer));
+            assert!(body.bottom() <= footer.top());
+            assert!(scrolling);
+            assert_eq!(buttons.len(), 2);
+            for button in buttons {
+                assert!(footer.contains_rect(button));
+                assert!(screen.contains_rect(button));
+            }
         }
     }
 }

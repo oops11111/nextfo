@@ -28,6 +28,7 @@
 
 pub mod backend;
 pub mod copy;
+pub mod diagnostics;
 pub mod elevate;
 pub mod first_run;
 pub mod fonts;
