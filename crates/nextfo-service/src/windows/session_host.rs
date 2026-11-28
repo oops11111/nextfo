@@ -66,6 +66,7 @@ pub struct Running {
 pub struct WindowsHost {
     run_dir: Option<PathBuf>,
     store: Option<ConfigStore>,
+    cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl WindowsHost {
@@ -88,12 +89,18 @@ impl WindowsHost {
         Self {
             run_dir,
             store: None,
+            cancelled: std::sync::Arc::new(|| false),
         }
     }
 
     /// Sets the per-caller config store (`None`: import refused).
     pub fn with_store(mut self, store: Option<ConfigStore>) -> Self {
         self.store = store;
+        self
+    }
+
+    pub fn with_stop(mut self, stop: super::pipe::StopSignal) -> Self {
+        self.cancelled = std::sync::Arc::new(move || stop.is_requested());
         self
     }
 
@@ -157,6 +164,9 @@ impl SessionHost for WindowsHost {
     }
 
     fn start(&mut self, plan: SessionPlan<PinnedFile>) -> Result<Running, StartFailure<Running>> {
+        let _operation = nextfo_dataplane::windows_helper::enter_context(
+            nextfo_core::operation::OperationContext::setup(self.cancelled.clone()),
+        );
         let run_dir = self.run_dir.clone().ok_or_else(|| {
             StartFailure::without_owner(
                 "the service work directory could not be secured; connect refused",
@@ -219,6 +229,9 @@ impl SessionHost for WindowsHost {
     }
 
     fn refresh(&mut self, running: &mut Running) -> Result<LanRefresh, String> {
+        let _operation = nextfo_dataplane::windows_helper::enter_context(
+            nextfo_core::operation::OperationContext::setup(self.cancelled.clone()),
+        );
         let session = running
             .session
             .as_mut()
@@ -233,6 +246,7 @@ impl SessionHost for WindowsHost {
     }
 
     fn stop(&mut self, running: &mut Running) -> Result<(), String> {
+        let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
         let Some(session) = running.session.take() else {
             // A previous stop consumed only the active policy handle.
             // Routes/DNS/profile and binary pins still belong to Running.
@@ -280,5 +294,25 @@ impl SessionHost for WindowsHost {
     fn first_hop_cache_present(&mut self) -> Option<bool> {
         let dir = self.run_dir.as_ref()?;
         Some(dir.join("first-hop-cache.txt").is_file())
+    }
+}
+
+#[cfg(test)]
+mod operation_tests {
+    use super::*;
+    #[test]
+    fn host_stop_signal_cancels_setup_but_not_recovery_budget() {
+        let stop = super::super::pipe::StopSignal::new().unwrap();
+        let host = WindowsHost::new(None).with_stop(stop.clone());
+        let setup = nextfo_core::operation::OperationContext::setup(host.cancelled.clone());
+        assert!(setup.remaining().is_ok());
+        stop.request();
+        assert_eq!(
+            setup.remaining(),
+            Err(nextfo_core::operation::OperationFailure::Cancelled)
+        );
+        assert!(nextfo_core::operation::OperationContext::cleanup()
+            .remaining()
+            .is_ok());
     }
 }

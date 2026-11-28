@@ -11,7 +11,9 @@
 #![cfg(windows)]
 
 use std::net::IpAddr;
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
+#[cfg(test)]
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,10 +75,7 @@ pub struct SystemRunner;
 
 impl Runner for SystemRunner {
     fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output> {
-        Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
+        crate::windows_helper::run(program, args)
     }
 }
 
@@ -245,13 +244,28 @@ enum RouteOwnership {
 
 /// Returns true when the current process token is elevated.
 pub fn is_administrator() -> bool {
-    let status = Command::new("net")
-        .arg("session")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    matches!(status, Ok(s) if s.success())
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut length = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of_val(&elevation) as u32,
+            &mut length,
+        ) != 0;
+        CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
 }
 
 /// Looks at the current 0/0 and split-default routes and refuses if a
@@ -602,6 +616,7 @@ impl WindowsTunGuard {
 
     /// Restores routes and DNS. Idempotent. Always attempts every step.
     pub fn restore(&mut self) -> Result<(), TunSessionError> {
+        let _cleanup = crate::windows_helper::enter_cleanup();
         if self.restored {
             return Ok(());
         }

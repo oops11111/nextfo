@@ -438,15 +438,13 @@ fn tighten_acl(path: &Path) -> Result<(), DataplaneError> {
         } else {
             format!("{user}:F")
         };
-        let status = Command::new("icacls")
-            .arg(path)
-            .arg("/inheritance:r")
-            .arg("/grant:r")
-            .arg(&grant)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| DataplaneError::StartFailed(format!("failed to run icacls: {e}")))?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| DataplaneError::StartFailed("invalid profile path".into()))?;
+        let status =
+            crate::windows_helper::run("icacls", &[path, "/inheritance:r", "/grant:r", &grant])
+                .map(|output| output.status)
+                .map_err(|e| DataplaneError::StartFailed(format!("failed to run icacls: {e}")))?;
         if !status.success() {
             return Err(DataplaneError::StartFailed(format!(
                 "icacls failed with status {status}"

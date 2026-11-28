@@ -1,6 +1,6 @@
 # Rust 核心加固 A2b3：启动失败资源所有权
 
-日期：2026-11-28。基线：main `556094a`，分支：`fix/startup-recovery-ownership`。状态：本地验证完成，等待主代理审查和双平台 CI；A 仍 active。
+日期：2026-11-28。基线：main `556094a`，分支：`fix/startup-recovery-ownership`。状态：主代理审查后已合并 [#33](https://github.com/oops11111/nextfo/pull/33)，最终 head `0d68a9d`，main `0a4257c`；[CI 46151502514](https://github.com/oops11111/nextfo/actions/runs/46151502514) Windows / Ubuntu 均成功；A 仍 active。
 
 前置 [#32](https://github.com/oops11111/nextfo/pull/32) 已主审合并，最终 head `8aca54b`，main `556094a`；[CI 46149911840](https://github.com/oops11111/nextfo/actions/runs/46149911840) Windows / Ubuntu 均成功。
 

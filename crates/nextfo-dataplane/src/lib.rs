@@ -12,6 +12,8 @@ pub mod clashrs_sidecar;
 pub mod route_exceptions;
 #[cfg(windows)]
 pub mod tun_windows;
+#[cfg(windows)]
+pub mod windows_helper;
 pub mod wintun;
 
 pub use clashrs_config::{render_clash_rs_config, ConfigGenError};

@@ -423,6 +423,10 @@ fn run_connect_windows_guarded(
     use nextfo_session::first_hop_cache::{EmptyCache, FileHopCache, HopCache, RealBlockPresence};
     use nextfo_session::windows::{adapter_detector, prepare, RealGuard, WindowsTunSteps};
 
+    let mut setup_scope = Some(nextfo_dataplane::windows_helper::enter_context(
+        nextfo_core::operation::OperationContext::setup(std::sync::Arc::new(|| false)),
+    ));
+
     let mut cache: Box<dyn HopCache> = match FileHopCache::from_default_path() {
         Some(c) => Box::new(c),
         None => Box::new(EmptyCache),
@@ -451,6 +455,9 @@ fn run_connect_windows_guarded(
     );
     let mut detector = adapter_detector(if_index);
     let mut wait = |live: &mut dyn nextfo_session::LiveLan| -> Result<(), String> {
+        // Startup is complete; a long-lived session must not age the setup
+        // deadline into subsequent explicit cleanup or refresh operations.
+        drop(setup_scope.take());
         print_connect_banner(&file, front.as_ref());
         println!(
             "guard: ON (WFP fail-closed; on exit the block is kept unless --unlock-on-exit; LAN re-applied on network change)"
