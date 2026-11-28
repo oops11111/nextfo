@@ -194,10 +194,23 @@ static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
 fn registry() -> &'static Mutex<HashMap<usize, Arc<State>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
+fn allocate_token(next: &AtomicUsize) -> Result<usize, FetchError> {
+    let mut observed = next.load(Ordering::Relaxed);
+    loop {
+        // Refuse zero and exhaustion; never wrap into a retired token.
+        if observed == 0 {
+            return Err(FetchError::Network);
+        }
+        let successor = observed.checked_add(1).ok_or(FetchError::Network)?;
+        match next.compare_exchange_weak(observed, successor, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return Ok(observed),
+            Err(current) => observed = current,
+        }
+    }
+}
 pub(super) fn register(state: Arc<State>) -> Result<usize, FetchError> {
-    let token = NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| FetchError::Network)?;
+    let token = allocate_token(&NEXT_TOKEN)?;
     registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -328,6 +341,36 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
+
+    #[test]
+    fn token_allocator_refuses_zero_and_overflow_without_reusing_values() {
+        let zero = AtomicUsize::new(0);
+        assert_eq!(allocate_token(&zero), Err(FetchError::Network));
+        assert_eq!(zero.load(Ordering::Relaxed), 0);
+        let end = AtomicUsize::new(usize::MAX - 1);
+        assert_eq!(allocate_token(&end), Ok(usize::MAX - 1));
+        for _ in 0..2 {
+            assert_eq!(allocate_token(&end), Err(FetchError::Network));
+        }
+        assert_eq!(end.load(Ordering::Relaxed), usize::MAX);
+        let shared = Arc::new(AtomicUsize::new(1));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    (0..100)
+                        .map(|_| allocate_token(&shared).unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut values: Vec<_> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, (1..=400).collect::<Vec<_>>());
+    }
 
     struct TestClock(Mutex<Instant>);
     impl TestClock {

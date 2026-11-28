@@ -40,9 +40,9 @@ State 的 Send / Sync 不意味着 buffer 可任意并发访问；它依赖单 w
 | --- | --- |
 | fmt / workspace clippy all-targets -D warnings | 通过 |
 | workspace build | 通过 |
-| service lib | 218 通过 / 16 忽略 |
+| service lib | 218 项全量通过 / 16 忽略；修复后新增分配器 1 项增量通过 |
 | CLI --bins / UI lib | 23 / 66 通过 |
-| 默认 WinHTTP 子集 | 10 通过 / 2 忽略 |
+| 默认 WinHTTP 子集 | 11 通过 / 2 忽略 |
 | 显式未发送 native request | 1 通过，0.02 秒 |
 
 fake 事件与生产状态机共同验证：Send / Receive / Read 在 API 返回后等待期间取消且不重放；callback 早到仍不能跨越 API 返回门；慢 body 总预算；FALSE / callbackFailed / 非 200 / 超限；Close 后晚到事件及最后 closing；issue panic 后 ApiCall 先退出再 close；初始化未注册 / 未发起 I/O 不等待事件。实际线程持 callback Arc 跨 token 移除继续，join 后 Weak 才释放；token 不重复。
@@ -52,6 +52,12 @@ fake 事件与生产状态机共同验证：Send / Receive / Read 在 API 返回
 显式入口：`cargo test -p nextfo-service --lib windows::winhttp::tests::native_unsent_request_closes_and_retires_callback_context -- --ignored --exact`。直接调用生产 Native::open 和 close_and_drain，合成 .invalid 目标，始终断言未 issue。验证成功关闭及三个初始化阶段各 Err / panic 的 token 移除、Weak 最终释放。**未调用任何 SendRequest / ReceiveResponse / ReadData，未发送 HTTP 请求，未验证真实 DNS / TLS / 网络 Stop。**
 
 原生 fixture 不启动监听器、不请求 localhost，不操作生产管道 / SCM / WFP / 路由 / DNS / 安装目录或 Clash Verge。相关库既有合成临时 ACL 测试使用精确 sandbox 外测试权限。没有新增 crate、feature 或 lockfile 变更；沿用已审 windows-sys 0.61.2 WinHTTP。
+
+## 首轮 CI 失败与修复
+
+首轮 [CI 46158823779](https://github.com/oops11111/nextfo/actions/runs/46158823779) Ubuntu 成功；Windows job 141021325073 的 clippy 在 rustc 1.100.1 将 AtomicUsize::fetch_update 标记 deprecated 后，被既有 -D warnings 正确拒绝。没有降低 CI 门槛、allow 警告或升级本地 toolchain。
+
+追加修复使用 checked_add + compare_exchange_weak CAS 循环分配 token，保留非零、单调不复用和溢出拒绝。私有分配器测试覆盖零值拒绝、末尾合法值、连续溢出不改计数器，以及四个工作者共 400 个唯一值。相关 WinHTTP 子集、workspace clippy / build 均通过；等待新 head 双 CI 后才可合并。
 
 ## 后续验收
 
