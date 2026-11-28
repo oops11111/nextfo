@@ -224,6 +224,9 @@ pub enum ErrorCode {
     DisconnectFirst,
     /// Not available in this build.
     Unsupported,
+    /// `unlock` (or a `disconnect` that would unlock) from a caller that is
+    /// not an elevated member of BUILTIN\Administrators.
+    ForbiddenNotElevatedAdmin,
     /// The operation failed.
     Failed,
 }
@@ -401,6 +404,23 @@ fn no_unknown_fields(sent: &Value, known: &Value) -> bool {
     }
 }
 
+/// For a line the decoder rejected: which audited operation it asked for,
+/// read only from `request.type` (nothing else from the payload).
+pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
+    use crate::audit::AuditOp;
+    let line = strip_eol(line);
+    if line.len() > MAX_LINE_BYTES {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(line).ok()?;
+    match value.get("request")?.get("type")?.as_str()? {
+        "connect" => Some(AuditOp::Connect),
+        "disconnect" => Some(AuditOp::Disconnect),
+        "unlock" => Some(AuditOp::Unlock),
+        _ => None,
+    }
+}
+
 /// Encodes a request as one line including `\n`.
 pub fn encode_request(req: &RequestLine) -> String {
     let mut s = serde_json::to_string(req).expect("request serializes");
@@ -519,6 +539,24 @@ mod tests {
             Decoded::Request(r) => assert!(matches!(r.request, Request::Connect { .. })),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn audit_op_of_reads_only_the_type() {
+        use crate::audit::AuditOp;
+        assert_eq!(
+            audit_op_of(br#"{"v":1,"id":1,"request":{"type":"unlock"}}"#),
+            Some(AuditOp::Unlock)
+        );
+        assert_eq!(
+            audit_op_of(br#"{"v":9,"id":1,"request":{"type":"connect","params":{}}}"#),
+            Some(AuditOp::Connect)
+        );
+        assert_eq!(
+            audit_op_of(br#"{"v":1,"id":1,"request":{"type":"status"}}"#),
+            None
+        );
+        assert_eq!(audit_op_of(b"garbage"), None);
     }
 
     #[test]

@@ -10,10 +10,17 @@
 //!   `unlock_on_exit`.
 //! - `unlock` needs the exact confirmation text (checked again here, after
 //!   the decoder) and is refused while a session runs.
+//! - `unlock`, and a `disconnect` that would unlock (`unlock_on_exit`), are
+//!   only allowed for an elevated Administrators member
+//!   ([`crate::authz::authorize`]); others get
+//!   `forbidden_not_elevated_admin` and nothing changes.
+//! - Every connect / disconnect / unlock is written to the audit sink.
 //! - [`ServiceCore::on_stop`] (service stop / shutdown) stops the session but
 //!   never unlocks, whatever `unlock_on_exit` says. A crash runs no code at
 //!   all, and the persistent WFP filters stay. Both are fail-closed.
 
+use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
+use crate::authz::{authorize, CallerIdentity, Op};
 use crate::protocol::{
     confirm_ok, ConnectParams, ErrorCode, ProtocolError, Request, RequestLine, Response,
     ResponseLine, SessionState, StatusReport, CONFIRM_REQUIRED_MSG, PROTOCOL_VERSION,
@@ -75,12 +82,31 @@ impl SessionBackend for DeferredSession {
 #[derive(Debug, Default, Clone)]
 pub struct Connection {
     hello: bool,
+    caller: Option<CallerIdentity>,
 }
 
 impl Connection {
-    /// A fresh connection (no `hello` yet).
+    /// A fresh connection (no `hello` yet, caller unknown).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A fresh connection for a known caller.
+    pub fn with_caller(caller: Option<CallerIdentity>) -> Self {
+        Self {
+            hello: false,
+            caller,
+        }
+    }
+
+    /// Sets the caller once it is known (after the first read).
+    pub fn set_caller(&mut self, caller: Option<CallerIdentity>) {
+        self.caller = caller;
+    }
+
+    /// The caller, if its token could be read.
+    pub fn caller(&self) -> Option<&CallerIdentity> {
+        self.caller.as_ref()
     }
 
     /// Whether `hello` succeeded.
@@ -110,23 +136,97 @@ pub struct StopReport {
 }
 
 /// The service-side state machine.
-#[derive(Debug)]
 pub struct ServiceCore<G, S> {
     guard: G,
     session: S,
     state: SessionState,
     unlock_on_exit: bool,
+    audit: Box<dyn AuditSink>,
+}
+
+impl<G, S> std::fmt::Debug for ServiceCore<G, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceCore")
+            .field("state", &self.state)
+            .field("unlock_on_exit", &self.unlock_on_exit)
+            .finish_non_exhaustive()
+    }
+}
+
+fn audit_op(req: &Request) -> Option<AuditOp> {
+    match req {
+        Request::Connect { .. } => Some(AuditOp::Connect),
+        Request::Disconnect => Some(AuditOp::Disconnect),
+        Request::Unlock { .. } => Some(AuditOp::Unlock),
+        Request::Hello { .. } | Request::Status => None,
+    }
+}
+
+fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
+    match (&line.result, &line.error) {
+        (Some(Response::Connected), _) => AuditOutcome::Connected,
+        (Some(Response::Disconnected { block_kept }), _) => AuditOutcome::Disconnected {
+            block_kept: *block_kept,
+        },
+        (
+            Some(Response::Unlocked {
+                filters_deleted, ..
+            }),
+            _,
+        ) => AuditOutcome::Unlocked {
+            filters_deleted: *filters_deleted,
+        },
+        (_, Some(e)) => AuditOutcome::Error { code: e.code },
+        _ => AuditOutcome::Error {
+            code: ErrorCode::Failed,
+        },
+    }
 }
 
 impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
-    /// A core with no session.
+    /// A core with no session and no audit sink.
     pub fn new(guard: G, session: S) -> Self {
         Self {
             guard,
             session,
             state: SessionState::Idle,
             unlock_on_exit: false,
+            audit: Box::new(NullSink),
         }
+    }
+
+    /// Sets the audit sink.
+    pub fn with_audit(mut self, sink: impl AuditSink + 'static) -> Self {
+        self.audit = Box::new(sink);
+        self
+    }
+
+    /// Sets an already boxed audit sink.
+    pub fn with_audit_box(mut self, sink: Box<dyn AuditSink>) -> Self {
+        self.audit = sink;
+        self
+    }
+
+    /// Records a connect / disconnect / unlock that was rejected before it
+    /// reached [`ServiceCore::handle`] (decoder errors such as a missing
+    /// `confirm`).
+    pub fn audit_rejected(&mut self, conn: &Connection, op: AuditOp, code: ErrorCode) {
+        let sid = conn.caller().map(|c| c.sid.as_str());
+        self.audit
+            .record(&AuditRecord::now(sid, op, AuditOutcome::Error { code }));
+    }
+
+    /// Handles one decoded request for `conn`; connect / disconnect / unlock
+    /// are audited whatever the outcome.
+    pub fn handle(&mut self, conn: &mut Connection, req: RequestLine) -> Reply {
+        let op = audit_op(&req.request);
+        let reply = self.handle_inner(conn, req);
+        if let Some(op) = op {
+            let sid = conn.caller().map(|c| c.sid.as_str());
+            let rec = AuditRecord::now(sid, op, audit_outcome(&reply.line));
+            self.audit.record(&rec);
+        }
+        reply
     }
 
     /// Current session state.
@@ -144,8 +244,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         &self.session
     }
 
-    /// Handles one decoded request for `conn`.
-    pub fn handle(&mut self, conn: &mut Connection, req: RequestLine) -> Reply {
+    fn handle_inner(&mut self, conn: &mut Connection, req: RequestLine) -> Reply {
         let id = req.id;
         let ok = |r| Reply {
             line: ResponseLine::ok(id, r),
@@ -223,6 +322,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if self.state != SessionState::Connected {
                     return err(ErrorCode::NotConnected, "no session is running".into());
                 }
+                let op = Op::Disconnect {
+                    unlock_effect: self.unlock_on_exit,
+                };
+                if let Err(e) = authorize(op, conn.caller()) {
+                    return err(e.code, e.message);
+                }
                 match self.session.disconnect() {
                     Ok(()) => {
                         self.state = SessionState::Idle;
@@ -245,6 +350,9 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             Request::Unlock { confirm } => {
                 if !confirm_ok(&confirm) {
                     return err(ErrorCode::ConfirmRequired, CONFIRM_REQUIRED_MSG.into());
+                }
+                if let Err(e) = authorize(Op::Unlock, conn.caller()) {
+                    return err(e.code, e.message);
                 }
                 if self.state == SessionState::Connected {
                     return err(
@@ -365,6 +473,8 @@ pub(crate) mod fakes {
 mod tests {
     use super::fakes::{FakeGuard, FakeSession};
     use super::*;
+    use crate::audit::{contains_ip_like, MemorySink};
+    use crate::authz::fakes::{elevated_admin, filtered_admin, standard_user};
     use crate::protocol::{GuardSummary, UNLOCK_CONFIRM};
 
     type Core = ServiceCore<FakeGuard, FakeSession>;
@@ -394,7 +504,11 @@ mod tests {
     }
 
     fn hello(core: &mut Core) -> Connection {
-        let mut conn = Connection::new();
+        hello_as(core, Some(elevated_admin()))
+    }
+
+    fn hello_as(core: &mut Core, caller: Option<CallerIdentity>) -> Connection {
+        let mut conn = Connection::with_caller(caller);
         let r = send(
             core,
             &mut conn,
@@ -817,5 +931,164 @@ mod tests {
         let mut conn = Connection::new();
         let r = core.handle(&mut conn, RequestLine::new(42, Request::Status));
         assert_eq!(r.line.id, 42);
+    }
+
+    #[test]
+    fn unlock_forbidden_for_non_elevated_callers() {
+        for caller in [None, Some(standard_user()), Some(filtered_admin())] {
+            let mut core = core_with_block();
+            let mut conn = hello_as(&mut core, caller.clone());
+            let r = send(&mut core, &mut conn, unlock());
+            assert_eq!(code(&r), ErrorCode::ForbiddenNotElevatedAdmin, "{caller:?}");
+            assert_eq!(core.guard().unlock_calls, 0);
+            assert!(core.guard().installed);
+        }
+    }
+
+    #[test]
+    fn status_and_connect_allowed_for_standard_user() {
+        let mut core = core_with_block();
+        let mut conn = hello_as(&mut core, Some(standard_user()));
+        assert!(send(&mut core, &mut conn, Request::Status)
+            .line
+            .result
+            .is_some());
+        let r = send(
+            &mut core,
+            &mut conn,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert_eq!(r.line.result, Some(Response::Connected));
+        // Plain disconnect (no unlock effect) is allowed too.
+        assert_eq!(
+            send(&mut core, &mut conn, Request::Disconnect).line.result,
+            Some(Response::Disconnected { block_kept: true })
+        );
+    }
+
+    #[test]
+    fn disconnect_with_unlock_effect_needs_elevated_admin() {
+        let mut core = core_with_block();
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        send(
+            &mut core,
+            &mut user,
+            Request::Connect {
+                params: params(true),
+            },
+        );
+        let r = send(&mut core, &mut user, Request::Disconnect);
+        assert_eq!(code(&r), ErrorCode::ForbiddenNotElevatedAdmin);
+        // Nothing changed: still connected, session not stopped, no unlock.
+        assert_eq!(core.state(), SessionState::Connected);
+        assert_eq!(core.session().disconnects, 0);
+        assert_eq!(core.guard().unlock_calls, 0);
+        // An elevated admin on another connection may.
+        let mut admin = hello(&mut core);
+        assert_eq!(
+            send(&mut core, &mut admin, Request::Disconnect).line.result,
+            Some(Response::Disconnected { block_kept: false })
+        );
+        assert_eq!(core.guard().unlock_calls, 1);
+    }
+
+    #[test]
+    fn every_state_change_request_is_audited() {
+        let sink = MemorySink::default();
+        let mut core = core_with_block().with_audit(sink.clone());
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        send(&mut core, &mut user, Request::Status);
+        send(&mut core, &mut user, unlock());
+        send(
+            &mut core,
+            &mut user,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        send(&mut core, &mut user, Request::Disconnect);
+        let mut admin = hello(&mut core);
+        send(&mut core, &mut admin, unlock());
+        let mut anon = Connection::new();
+        send(&mut core, &mut anon, Request::Disconnect);
+
+        let recs = sink.records();
+        let summary: Vec<(String, AuditOp, AuditOutcome)> = recs
+            .iter()
+            .map(|r| (r.sid.clone(), r.op, r.outcome))
+            .collect();
+        let user_sid = standard_user().sid;
+        let admin_sid = elevated_admin().sid;
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    user_sid.clone(),
+                    AuditOp::Unlock,
+                    AuditOutcome::Error {
+                        code: ErrorCode::ForbiddenNotElevatedAdmin
+                    }
+                ),
+                (user_sid.clone(), AuditOp::Connect, AuditOutcome::Connected),
+                (
+                    user_sid,
+                    AuditOp::Disconnect,
+                    AuditOutcome::Disconnected { block_kept: true }
+                ),
+                (
+                    admin_sid,
+                    AuditOp::Unlock,
+                    AuditOutcome::Unlocked { filters_deleted: 5 }
+                ),
+                (
+                    "unknown".to_string(),
+                    AuditOp::Disconnect,
+                    AuditOutcome::Error {
+                        code: ErrorCode::HelloRequired
+                    }
+                ),
+            ]
+        );
+        assert!(recs.iter().all(|r| r.ts.ends_with('Z')));
+    }
+
+    #[test]
+    fn audit_never_contains_request_payload() {
+        let sink = MemorySink::default();
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            FakeSession {
+                fail_connect: true,
+                ..Default::default()
+            },
+        )
+        .with_audit(sink.clone());
+        let mut conn = hello(&mut core);
+        let payload = ConnectParams {
+            exit_file: r"C:\\203.0.113.7\share\landing-example.com.yaml".into(),
+            sub_file: Some(r"\\2001:db8::7\sub\nodes.yaml".into()),
+            front_id: Some("0123456789abcdef0123456789abcdef".into()),
+            front_name: Some("front 203.0.113.23 example.com".into()),
+            unlock_on_exit: true,
+        };
+        send(&mut core, &mut conn, Request::Connect { params: payload });
+        let text: String = sink.records().iter().map(|r| r.to_line()).collect();
+        assert!(!text.is_empty());
+        assert!(!contains_ip_like(&text), "{text}");
+        for needle in [
+            "example.com",
+            "landing",
+            "nodes",
+            "front",
+            "0123456789abcdef",
+            "yaml",
+        ] {
+            assert!(!text.contains(needle), "{needle} leaked: {text}");
+        }
     }
 }

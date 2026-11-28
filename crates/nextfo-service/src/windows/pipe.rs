@@ -10,17 +10,24 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, RevertToSelf, TokenElevation,
+    TokenUser, WinBuiltinAdministratorsSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
 };
+use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
+use crate::authz::CallerIdentity;
 use crate::pipe_security::{MAX_INSTANCES, PIPE_SDDL};
 use crate::protocol::PIPE_NAME;
 
@@ -52,6 +59,13 @@ impl SecurityDescriptor {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(sd))
+    }
+}
+
+impl SecurityDescriptor {
+    /// Raw pointer for `SECURITY_ATTRIBUTES`.
+    pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
     }
 }
 
@@ -118,6 +132,33 @@ impl PipeServer {
         Ok(())
     }
 
+    /// Reads the connected client's identity: `ImpersonateNamedPipeClient`,
+    /// `OpenThreadToken` (TOKEN_QUERY, as self), then `RevertToSelf` before
+    /// anything else (also on every error path, via a guard). The token is
+    /// then queried for its user SID, `TokenElevation`, and
+    /// `CheckTokenMembership(BUILTIN\Administrators)`.
+    ///
+    /// Must be called after at least one read from the pipe.
+    pub fn client_identity(&self) -> io::Result<CallerIdentity> {
+        let token = {
+            // SAFETY: valid, connected pipe handle.
+            if unsafe { ImpersonateNamedPipeClient(self.handle) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _revert = RevertGuard;
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: the current thread is impersonating; `token` receives a
+            // handle owned by `OwnedToken` below.
+            let ok = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            OwnedToken(token)
+            // `_revert` drops here: RevertToSelf before the token is queried.
+        };
+        token_identity(&token)
+    }
+
     /// The connected pipe as a `File` for `Read` / `Write`. Not closed on drop.
     pub fn io(&self) -> ManuallyDrop<File> {
         // SAFETY: the handle stays owned by `self`; ManuallyDrop prevents a
@@ -133,6 +174,131 @@ impl PipeServer {
             DisconnectNamedPipe(self.handle);
         }
     }
+}
+
+/// Reverts impersonation on drop. If `RevertToSelf` fails the thread would
+/// keep the client's identity, so the process aborts (fail-closed: the WFP
+/// block stays and the SCM sees a crash).
+struct RevertGuard;
+
+impl Drop for RevertGuard {
+    fn drop(&mut self) {
+        // SAFETY: trivially safe; reverts the calling thread.
+        if unsafe { RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+    }
+}
+
+struct OwnedToken(HANDLE);
+
+impl Drop for OwnedToken {
+    fn drop(&mut self) {
+        // SAFETY: we own the token handle.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn token_identity(token: &OwnedToken) -> io::Result<CallerIdentity> {
+    // User SID.
+    let mut buf = vec![0u8; 256];
+    let mut len = 0u32;
+    // SAFETY: buffer and length are valid; retried once with the size asked for.
+    let mut ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut len,
+        )
+    };
+    if ok == 0 && len as usize > buf.len() {
+        buf.resize(len as usize, 0);
+        // SAFETY: as above with the larger buffer.
+        ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut len,
+            )
+        };
+    }
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: on success the buffer starts with a TOKEN_USER; read unaligned.
+    let user: TOKEN_USER = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+    let sid = sid_string(user.User.Sid)?;
+
+    // Elevation.
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    // SAFETY: correctly sized output struct.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // BUILTIN\Administrators membership (deny-only in a filtered token → false).
+    let mut admins = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut size = SECURITY_MAX_SID_SIZE;
+    // SAFETY: buffer of SECURITY_MAX_SID_SIZE bytes.
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            admins.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut member = 0;
+    // SAFETY: impersonation token from OpenThreadToken; valid SID buffer.
+    let ok = unsafe { CheckTokenMembership(token.0, admins.as_mut_ptr().cast(), &mut member) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(CallerIdentity {
+        sid,
+        is_admin_member: member != 0,
+        is_elevated: elevation.TokenIsElevated != 0,
+    })
+}
+
+fn sid_string(sid: *mut core::ffi::c_void) -> io::Result<String> {
+    let mut out: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid` points into the TOKEN_USER buffer; `out` is LocalAlloc'd.
+    if unsafe { ConvertSidToStringSidW(sid, &mut out) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: NUL-terminated wide string from the API.
+    let s = unsafe {
+        let mut n = 0;
+        while *out.add(n) != 0 {
+            n += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(out, n))
+    };
+    // SAFETY: allocated by ConvertSidToStringSidW.
+    unsafe {
+        LocalFree(out.cast());
+    }
+    Ok(s)
 }
 
 impl Drop for PipeServer {
@@ -166,6 +332,40 @@ mod tests {
             windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ
                 | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA
         );
+    }
+
+    // Read-only: queries this test process's own token (duplicated as an
+    // identification token, which CheckTokenMembership requires). No pipe,
+    // no impersonation, no system change.
+    #[test]
+    fn token_identity_of_own_process() {
+        use windows_sys::Win32::Security::{
+            DuplicateToken, SecurityIdentification, TOKEN_DUPLICATE,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut primary: HANDLE = std::ptr::null_mut();
+        // SAFETY: pseudo-handle of the current process; output handle owned below.
+        let ok = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &mut primary,
+            )
+        };
+        assert_ne!(ok, 0);
+        let primary = OwnedToken(primary);
+        let mut dup: HANDLE = std::ptr::null_mut();
+        // SAFETY: valid token with TOKEN_DUPLICATE.
+        let ok = unsafe { DuplicateToken(primary.0, SecurityIdentification, &mut dup) };
+        assert_ne!(ok, 0);
+        let dup = OwnedToken(dup);
+        let id = token_identity(&dup).expect("identity");
+        assert!(id.sid.starts_with("S-1-5-"), "{}", id.sid);
+        assert_eq!(crate::authz::sanitize_sid(&id.sid), id.sid);
+        // Elevated runners: both true; a non-elevated dev box: elevation false.
+        if !id.is_elevated {
+            assert!(!id.is_elevated_admin());
+        }
     }
 
     #[test]

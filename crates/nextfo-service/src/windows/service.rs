@@ -18,6 +18,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 use super::pipe::PipeServer;
 use super::real::RealGuard;
+use crate::audit::{AuditSink, NullSink, RotatingFileSink, DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES};
 use crate::core::{DeferredSession, ServiceCore};
 use crate::server::serve_connection;
 use crate::SERVICE_NAME;
@@ -80,7 +81,20 @@ fn run_service() -> windows_service::Result<()> {
             return Ok(());
         }
     };
-    let core = Arc::new(Mutex::new(ServiceCore::new(RealGuard, DeferredSession)));
+    // Audit log under %ProgramData%\Nextfo\logs. If the directory cannot be
+    // created the service still runs (unlock must stay reachable) without a
+    // file log.
+    let audit: Box<dyn AuditSink> = match super::logdir::ensure_audit_dir() {
+        Ok(dir) => Box::new(RotatingFileSink::new(
+            dir,
+            DEFAULT_MAX_BYTES,
+            DEFAULT_MAX_FILES,
+        )),
+        Err(_) => Box::new(NullSink),
+    };
+    let core = Arc::new(Mutex::new(
+        ServiceCore::new(RealGuard, DeferredSession).with_audit_box(audit),
+    ));
     let stopping = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = mpsc::channel::<()>();
     {
@@ -89,7 +103,9 @@ fn run_service() -> windows_service::Result<()> {
         std::thread::spawn(move || {
             while server.accept().is_ok() && !stopping.load(Ordering::SeqCst) {
                 let io = server.io();
-                let _ = serve_connection(&core, BufReader::new(&*io), &*io);
+                let _ = serve_connection(&core, BufReader::new(&*io), &*io, || {
+                    server.client_identity().ok()
+                });
                 server.disconnect();
             }
             let _ = done_tx.send(());

@@ -195,7 +195,7 @@ fn call(request: Request) -> Result<Response, (u8, String)> {
         .hello(&client_name())
         .map_err(|e| (1, e.to_string()))?;
     client.call(request).map_err(|e| match e {
-        ClientError::Rejected(err) => (1, format!("service refused: {err}")),
+        ClientError::Rejected(err) => (1, refusal_text(&err)),
         other => (1, other.to_string()),
     })
 }
@@ -211,6 +211,17 @@ fn finish(result: Result<Response, (u8, String)>, ok: impl FnOnce(Response)) -> 
             ExitCode::from(code)
         }
     }
+}
+
+/// Text for a refused request; adds a hint for the elevation tier.
+pub(crate) fn refusal_text(err: &nextfo_service::ProtocolError) -> String {
+    let mut text = format!("service refused: {err}");
+    if err.code == nextfo_service::ErrorCode::ForbiddenNotElevatedAdmin {
+        text.push_str(
+            "\nRun this from an elevated prompt (Run as administrator). The WFP block was not changed.",
+        );
+    }
+    text
 }
 
 pub(crate) fn format_status(s: &StatusReport) -> String {
@@ -375,6 +386,19 @@ mod tests {
         assert!(std::path::Path::new(&p.exit_file).is_absolute());
         assert!(std::path::Path::new(p.sub_file.as_deref().unwrap()).is_absolute());
         assert_eq!(p.front_name.as_deref(), Some("front-a"));
+    }
+
+    #[test]
+    fn forbidden_refusal_has_elevation_hint() {
+        use nextfo_service::{ErrorCode, ProtocolError};
+        let t = refusal_text(&ProtocolError::new(
+            ErrorCode::ForbiddenNotElevatedAdmin,
+            "x",
+        ));
+        assert!(t.contains("forbidden_not_elevated_admin"));
+        assert!(t.contains("Run as administrator"));
+        let t = refusal_text(&ProtocolError::new(ErrorCode::Failed, "x"));
+        assert!(!t.contains("Run as administrator"));
     }
 
     #[test]

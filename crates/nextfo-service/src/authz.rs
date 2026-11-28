@@ -1,0 +1,226 @@
+//! Pipe authorization tiers (platform-independent).
+//!
+//! The pipe DACL already limits who can open `\\.\pipe\NextfoGuard`
+//! (SYSTEM, Administrators, the interactive user). On top of that, each
+//! request is checked against the caller's token, read by the Windows glue
+//! (`ImpersonateNamedPipeClient` → `OpenThreadToken` → `RevertToSelf`):
+//!
+//! | Operation | Who |
+//! | --- | --- |
+//! | `hello`, `status`, `connect`, `disconnect` without unlock effect | any client the DACL admits |
+//! | `unlock`, `disconnect` that would unlock (`unlock_on_exit`) | member of BUILTIN\Administrators **and** elevated |
+//!
+//! A caller whose identity could not be read is treated as unprivileged.
+
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::{ErrorCode, ProtocolError};
+
+/// The caller as read from its token. Only non-secret fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerIdentity {
+    /// User SID string (`S-1-5-21-…`).
+    pub sid: String,
+    /// `CheckTokenMembership(BUILTIN\Administrators)` is true. For a UAC
+    /// filtered token the group is deny-only, so this is false.
+    pub is_admin_member: bool,
+    /// `TokenElevation.TokenIsElevated` is non-zero.
+    pub is_elevated: bool,
+}
+
+impl CallerIdentity {
+    /// True for an elevated Administrators member.
+    pub fn is_elevated_admin(&self) -> bool {
+        self.is_admin_member && self.is_elevated
+    }
+}
+
+/// Operations as far as authorization is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    /// `hello`.
+    Hello,
+    /// `status`.
+    Status,
+    /// `connect`.
+    Connect,
+    /// `disconnect`; `unlock_effect` when it would also remove the block.
+    Disconnect {
+        /// The session was started with `unlock_on_exit`.
+        unlock_effect: bool,
+    },
+    /// `unlock`.
+    Unlock,
+}
+
+impl Op {
+    /// Whether the operation removes fail-closed protection.
+    pub fn is_privileged(self) -> bool {
+        matches!(
+            self,
+            Op::Unlock
+                | Op::Disconnect {
+                    unlock_effect: true
+                }
+        )
+    }
+}
+
+/// Message for [`ErrorCode::ForbiddenNotElevatedAdmin`].
+pub const FORBIDDEN_MSG: &str = "this request removes the fail-closed block and is only allowed from an elevated Administrator (Run as administrator)";
+
+/// The authorization decision.
+pub fn authorize(op: Op, caller: Option<&CallerIdentity>) -> Result<(), ProtocolError> {
+    if !op.is_privileged() {
+        return Ok(());
+    }
+    match caller {
+        Some(c) if c.is_elevated_admin() => Ok(()),
+        _ => Err(ProtocolError::new(
+            ErrorCode::ForbiddenNotElevatedAdmin,
+            FORBIDDEN_MSG,
+        )),
+    }
+}
+
+/// Keeps a SID only if it looks like one (`S-1-` + digits and dashes);
+/// anything else becomes `unknown`. Used for the audit log.
+pub fn sanitize_sid(sid: &str) -> String {
+    let ok = sid.len() <= 184
+        && sid.starts_with("S-1-")
+        && sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-')
+        && !sid.ends_with('-');
+    if ok {
+        sid.to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fakes {
+    use super::CallerIdentity;
+
+    pub fn elevated_admin() -> CallerIdentity {
+        CallerIdentity {
+            sid: "S-1-5-21-1000000001-1000000002-1000000003-500".into(),
+            is_admin_member: true,
+            is_elevated: true,
+        }
+    }
+
+    /// Admin account with a UAC-filtered (non-elevated) token.
+    pub fn filtered_admin() -> CallerIdentity {
+        CallerIdentity {
+            sid: "S-1-5-21-1000000001-1000000002-1000000003-1001".into(),
+            is_admin_member: false,
+            is_elevated: false,
+        }
+    }
+
+    pub fn standard_user() -> CallerIdentity {
+        CallerIdentity {
+            sid: "S-1-5-21-1000000001-1000000002-1000000003-1002".into(),
+            is_admin_member: false,
+            is_elevated: false,
+        }
+    }
+
+    pub fn local_system() -> CallerIdentity {
+        CallerIdentity {
+            sid: "S-1-5-18".into(),
+            is_admin_member: true,
+            is_elevated: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fakes::*;
+    use super::*;
+
+    const ALL: [Op; 6] = [
+        Op::Hello,
+        Op::Status,
+        Op::Connect,
+        Op::Disconnect {
+            unlock_effect: false,
+        },
+        Op::Disconnect {
+            unlock_effect: true,
+        },
+        Op::Unlock,
+    ];
+
+    #[test]
+    fn unprivileged_ops_are_open_to_every_admitted_caller() {
+        for op in ALL.into_iter().filter(|o| !o.is_privileged()) {
+            for c in [
+                None,
+                Some(standard_user()),
+                Some(filtered_admin()),
+                Some(elevated_admin()),
+            ] {
+                assert!(authorize(op, c.as_ref()).is_ok(), "{op:?} {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn privileged_ops_need_elevated_admin() {
+        for op in [
+            Op::Unlock,
+            Op::Disconnect {
+                unlock_effect: true,
+            },
+        ] {
+            assert!(authorize(op, Some(&elevated_admin())).is_ok());
+            assert!(authorize(op, Some(&local_system())).is_ok());
+            for c in [None, Some(standard_user()), Some(filtered_admin())] {
+                let e = authorize(op, c.as_ref()).unwrap_err();
+                assert_eq!(e.code, ErrorCode::ForbiddenNotElevatedAdmin, "{op:?} {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn membership_and_elevation_are_both_required() {
+        for (member, elevated, ok) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let c = CallerIdentity {
+                sid: "S-1-5-21-1-2-3-1000".into(),
+                is_admin_member: member,
+                is_elevated: elevated,
+            };
+            assert_eq!(authorize(Op::Unlock, Some(&c)).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn forbidden_code_is_stable_on_the_wire() {
+        let v = serde_json::to_value(ErrorCode::ForbiddenNotElevatedAdmin).unwrap();
+        assert_eq!(v, "forbidden_not_elevated_admin");
+    }
+
+    #[test]
+    fn sid_sanitizer() {
+        assert_eq!(sanitize_sid("S-1-5-18"), "S-1-5-18");
+        assert_eq!(sanitize_sid(&elevated_admin().sid), elevated_admin().sid);
+        for bad in [
+            "",
+            "S-1-",
+            "S-1-5-",
+            "203.0.113.7",
+            "S-1-5-18\n",
+            "S-1-5-x",
+            "s-1-5-18",
+        ] {
+            assert_eq!(sanitize_sid(bad), "unknown", "{bad:?}");
+        }
+    }
+}
