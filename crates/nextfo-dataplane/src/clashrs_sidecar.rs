@@ -72,6 +72,40 @@ impl ClashRsSidecar {
         self.workdir.as_deref()
     }
 
+    /// Ownership, not liveness: a stopped process may still own a profile
+    /// whose deletion failed. Used when returning a failed-start owner.
+    pub fn has_cleanup_resources(&self) -> bool {
+        self.child.is_some() || self.workdir.is_some()
+    }
+
+    fn rollback_start(&mut self, original: DataplaneError) -> DataplaneError {
+        match self.stop() {
+            Ok(()) => original,
+            Err(_) => {
+                DataplaneError::StartFailed(format!("{original}; startup cleanup remains pending"))
+            }
+        }
+    }
+
+    fn initialize_workdir<T>(
+        &mut self,
+        create: impl FnOnce() -> Result<PathBuf, DataplaneError>,
+        initialize: impl FnOnce(&Path) -> Result<T, DataplaneError>,
+    ) -> Result<T, DataplaneError> {
+        let directory = create()?;
+        self.workdir = Some(directory.clone());
+        initialize(&directory).map_err(|error| self.rollback_start(error))
+    }
+
+    fn initialize_child(
+        &mut self,
+        spawn: impl FnOnce() -> Result<Child, DataplaneError>,
+        ready: impl FnOnce(&mut Child) -> Result<(), DataplaneError>,
+    ) -> Result<(), DataplaneError> {
+        self.child = Some(spawn().map_err(|error| self.rollback_start(error))?);
+        ready(self.child.as_mut().expect("owned child")).map_err(|error| self.rollback_start(error))
+    }
+
     /// Sets the official `wintun.dll` that will be checksum-verified and
     /// copied next to the session `clash-rs` executable for a TUN start.
     pub fn set_wintun_dll(&mut self, path: impl Into<PathBuf>) {
@@ -154,36 +188,38 @@ impl Dataplane for ClashRsSidecar {
         }
 
         let protected = self.protected_base.is_some();
-        let workdir = fresh_smoke_dir(self.protected_base.as_deref())?;
-        let config_path = workdir.join(CONFIG_FILE);
-        if let Err(e) = write_secret_file(&config_path, yaml.as_bytes(), protected) {
-            let _ = fs::remove_dir_all(&workdir);
-            return Err(e);
-        }
-
-        let exe = if tun_mode {
-            match arrange_tun_binaries(
-                &self.bin,
-                self.wintun_dll.as_deref().unwrap(),
-                &workdir,
-                protected,
-            ) {
-                Ok(exe) => exe,
-                Err(e) => {
-                    let _ = fs::remove_dir_all(&workdir);
-                    return Err(e);
+        let base = self.protected_base.clone();
+        let binary = self.bin.clone();
+        let dll = self.wintun_dll.clone();
+        let (exe, config_path) = self.initialize_workdir(
+            || create_session_directory(base.as_deref()),
+            |workdir| {
+                if !protected {
+                    tighten_acl(workdir)?;
                 }
-            }
-        } else {
-            self.bin.clone()
-        };
+                let config_path = workdir.join(CONFIG_FILE);
+                write_secret_file(&config_path, yaml.as_bytes(), protected)?;
+                let exe = if tun_mode {
+                    arrange_tun_binaries(
+                        &binary,
+                        dll.as_deref().expect("verified DLL"),
+                        workdir,
+                        protected,
+                    )?
+                } else {
+                    binary
+                };
+                Ok((exe, config_path))
+            },
+        )?;
+        let workdir = self.workdir.as_ref().expect("owned workdir");
 
         // No raw sidecar log file: upstream logs can contain node addresses.
         // In v0.10.12, -l also requires a pre-existing file and disables its
         // logging subscriber on open failure. Console output is discarded.
         let mut cmd = Command::new(&exe);
         cmd.arg("-d")
-            .arg(&workdir)
+            .arg(workdir)
             .arg("-c")
             .arg(&config_path)
             .stdin(Stdio::null())
@@ -199,45 +235,34 @@ impl Dataplane for ClashRsSidecar {
         }
 
         drop(dns_reservation);
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&workdir);
-                return Err(DataplaneError::StartFailed(format!(
-                    "failed to spawn clash-rs: {e}"
-                )));
-            }
-        };
-
         let ready = if tun_mode {
             TUN_READY_TIMEOUT
         } else {
             READY_TIMEOUT
         };
-        if let Err(e) = wait_until_ready(listen, &mut child, ready) {
-            terminate(child);
-            let _ = fs::remove_dir_all(&workdir);
-            return Err(e);
-        }
+        self.initialize_child(
+            || {
+                cmd.spawn().map_err(|e| {
+                    DataplaneError::StartFailed(format!("failed to spawn clash-rs: {e}"))
+                })
+            },
+            |child| {
+                wait_until_ready(listen, child, ready)?;
+                #[cfg(windows)]
+                if tun_mode {
+                    crate::tun_windows::wait_tun_ready(
+                        Duration::from_secs(15),
+                        &mut || match child.try_wait() {
+                            Ok(None) => Ok(()),
+                            _ => Err("child unavailable".into()),
+                        },
+                    )
+                    .map_err(|error| DataplaneError::StartFailed(error.to_string()))?;
+                }
+                Ok(())
+            },
+        )?;
 
-        #[cfg(windows)]
-        if tun_mode {
-            let readiness =
-                crate::tun_windows::wait_tun_ready(Duration::from_secs(15), &mut || match child
-                    .try_wait()
-                {
-                    Ok(None) => Ok(()),
-                    _ => Err("child unavailable".into()),
-                });
-            if let Err(error) = readiness {
-                terminate(child);
-                let _ = fs::remove_dir_all(&workdir);
-                return Err(DataplaneError::StartFailed(error.to_string()));
-            }
-        }
-
-        self.child = Some(child);
-        self.workdir = Some(workdir);
         self.status = DataplaneStatus::Running;
         Ok(())
     }
@@ -352,7 +377,9 @@ fn arrange_tun_binaries(
     Ok(dest_exe)
 }
 
-fn fresh_smoke_dir(protected_base: Option<&Path>) -> Result<PathBuf, DataplaneError> {
+/// Only creates a genuinely new directory. The sidecar records the path
+/// immediately after success, before securing/initializing its contents.
+fn create_session_directory(protected_base: Option<&Path>) -> Result<PathBuf, DataplaneError> {
     if let Some(base) = protected_base {
         // The base exists with a protected inheritable DACL; never create
         // or re-ACL it here.
@@ -371,10 +398,6 @@ fn fresh_smoke_dir(protected_base: Option<&Path>) -> Result<PathBuf, DataplaneEr
     fs::create_dir(&dir).map_err(|e| {
         DataplaneError::StartFailed(format!("failed to create temp directory: {e}"))
     })?;
-    if let Err(e) = tighten_acl(&dir) {
-        let _ = fs::remove_dir_all(&dir);
-        return Err(e);
-    }
     Ok(dir)
 }
 
@@ -465,13 +488,8 @@ fn wait_until_ready(
     }
 }
 
-fn terminate(mut child: Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Stop paths retain the Child on every error, unlike best-effort start
-/// rollback. Waiting is still synchronous here; its deadline is a later PR.
+/// Stop and rollback retain Child on every error. Waiting is still
+/// synchronous here; its deadline is a later PR.
 fn terminate_retained(child: &mut Child) -> Result<(), DataplaneError> {
     let failed = || {
         DataplaneError::StopFailed(
@@ -522,6 +540,155 @@ mod tests {
 
     use super::*;
 
+    fn startup_fixture_path(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "nextfo-start-{label}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    fn finish_file_recovery(sidecar: &mut ClashRsSidecar, path: &Path) {
+        fs::remove_file(path).unwrap();
+        fs::create_dir(path).unwrap();
+        sidecar.stop().unwrap();
+        assert!(!sidecar.has_cleanup_resources());
+    }
+
+    #[test]
+    fn startup_create_collision_never_claims_or_removes_the_existing_directory() {
+        let path = startup_fixture_path("preexisting");
+        fs::create_dir(&path).unwrap();
+        let mut sidecar = ClashRsSidecar::new("unused");
+        let result: Result<(), _> = sidecar.initialize_workdir(
+            || {
+                fs::create_dir(&path)
+                    .map(|_| path.clone())
+                    .map_err(|_| DataplaneError::StartFailed("create collision fixture".into()))
+            },
+            |_| panic!("preexisting directory must not be initialized"),
+        );
+        assert!(result.is_err());
+        assert!(!sidecar.has_cleanup_resources());
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+    }
+
+    #[test]
+    fn startup_security_failure_retains_the_new_directory_when_rollback_fails() {
+        let path = startup_fixture_path("security");
+        let mut sidecar = ClashRsSidecar::new("unused");
+        let result: Result<(), _> = sidecar.initialize_workdir(
+            || {
+                fs::create_dir(&path).unwrap();
+                Ok(path.clone())
+            },
+            |directory| {
+                assert!(
+                    !directory.join(CONFIG_FILE).exists(),
+                    "security precedes profile contents"
+                );
+                fs::remove_dir(directory).unwrap();
+                fs::write(directory, b"synthetic rollback fault").unwrap();
+                Err(DataplaneError::StartFailed(
+                    "security fixture failed".into(),
+                ))
+            },
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("startup cleanup remains pending"));
+        assert!(sidecar.has_cleanup_resources());
+        assert_eq!(sidecar.workdir(), Some(path.as_path()));
+        finish_file_recovery(&mut sidecar, &path);
+    }
+
+    #[test]
+    fn startup_profile_write_failure_retains_the_registered_owner() {
+        let path = startup_fixture_path("profile");
+        let mut sidecar = ClashRsSidecar::new("unused");
+        let result: Result<(), _> = sidecar.initialize_workdir(
+            || {
+                fs::create_dir(&path).unwrap();
+                Ok(path.clone())
+            },
+            |directory| {
+                // Writing to a directory fails without creating secrets.
+                let error = write_secret_file(directory, b"synthetic fixture", true).unwrap_err();
+                fs::remove_dir(directory).unwrap();
+                fs::write(directory, b"synthetic rollback fault").unwrap();
+                Err(error)
+            },
+        );
+        assert!(result.is_err() && sidecar.has_cleanup_resources());
+        finish_file_recovery(&mut sidecar, &path);
+    }
+
+    #[test]
+    fn startup_spawn_failure_keeps_failed_profile_cleanup_for_retry() {
+        let path = startup_fixture_path("spawn");
+        fs::write(&path, b"synthetic rollback fault").unwrap();
+        let mut sidecar = ClashRsSidecar::new("unused");
+        sidecar.workdir = Some(path.clone());
+        let result = sidecar.initialize_child(
+            || Err(DataplaneError::StartFailed("spawn fixture failed".into())),
+            |_| panic!("no child exists after spawn failure"),
+        );
+        assert!(result.is_err() && sidecar.has_cleanup_resources());
+        assert!(sidecar.child.is_none());
+        finish_file_recovery(&mut sidecar, &path);
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic exit-only child; no real sidecar, service or network"]
+    fn startup_readiness_failure_keeps_profile_owner_with_a_synthetic_child() {
+        let path = startup_fixture_path("readiness");
+        fs::write(&path, b"synthetic rollback fault").unwrap();
+        let mut sidecar = ClashRsSidecar::new("unused");
+        sidecar.workdir = Some(path.clone());
+        let result = sidecar.initialize_child(
+            || {
+                let mut command = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+                if cfg!(windows) {
+                    command.args(["/c", "exit", "0"]);
+                } else {
+                    command.args(["-c", "exit 0"]);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(0x08000000);
+                }
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|_| DataplaneError::StartFailed("synthetic spawn failed".into()))
+            },
+            |child| {
+                assert!(child.id() != 0);
+                Err(DataplaneError::StartFailed(
+                    "readiness fixture failed".into(),
+                ))
+            },
+        );
+        assert!(result.is_err());
+        assert!(
+            sidecar.child.is_none(),
+            "the owned synthetic child was reaped by rollback"
+        );
+        assert!(
+            sidecar.has_cleanup_resources(),
+            "profile cleanup still needs the owner"
+        );
+        finish_file_recovery(&mut sidecar, &path);
+    }
+
     #[test]
     fn failed_profile_cleanup_keeps_its_owner_for_a_real_retry() {
         let nonce = std::time::SystemTime::now()
@@ -540,10 +707,16 @@ mod tests {
         let error = sidecar.stop().unwrap_err().to_string();
         assert!(error.contains("cleanup remains pending"));
         assert_eq!(sidecar.workdir(), Some(path.as_path()));
+        assert_eq!(sidecar.status(), DataplaneStatus::Stopped);
+        assert!(
+            sidecar.has_cleanup_resources(),
+            "stopped is not proof that the owned profile was deleted"
+        );
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         sidecar.stop().unwrap();
         assert_eq!(sidecar.workdir(), None);
+        assert!(!sidecar.has_cleanup_resources());
         assert!(!path.exists());
     }
 
@@ -552,12 +725,12 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("nextfo-protected-base-{}", std::process::id()));
         fs::create_dir_all(&base).unwrap();
-        let dir = fresh_smoke_dir(Some(&base)).unwrap();
+        let dir = create_session_directory(Some(&base)).unwrap();
         assert_eq!(dir.parent(), Some(base.as_path()));
         assert!(dir.is_dir());
         // A missing base is an error, never created here.
         let missing = base.join("missing");
-        assert!(fresh_smoke_dir(Some(&missing)).is_err());
+        assert!(create_session_directory(Some(&missing)).is_err());
         assert!(!missing.exists());
         fs::remove_dir_all(&base).unwrap();
     }

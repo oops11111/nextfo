@@ -61,7 +61,9 @@ pub use protocol::{
     ResponseLine, SecretUrl, ServiceCheck, SessionState, StatusReport, UiState, PIPE_NAME,
     PROTOCOL_VERSION, UNLOCK_CONFIRM,
 };
-pub use service_session::{BinKind, ServiceSession, SessionHost, SessionPlan, StoreItem};
+pub use service_session::{
+    BinKind, ServiceSession, SessionHost, SessionPlan, StartFailure, StoreItem,
+};
 
 /// Windows service short name.
 pub const SERVICE_NAME: &str = "NextfoGuard";

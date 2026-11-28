@@ -19,6 +19,8 @@ struct Table {
     fail_dns_after_write: bool,
     fail_dns_restore: bool,
     fail_create_after_write: bool,
+    fail_create_number: Option<usize>,
+    creates: usize,
     fail_remove: Option<RouteIdentity>,
 }
 
@@ -100,7 +102,10 @@ impl Runner for FixtureRunner {
                 metric: 1,
                 protocol: "NetMgmt",
             });
-            if std::mem::take(&mut table.fail_create_after_write) {
+            table.creates += 1;
+            if std::mem::take(&mut table.fail_create_after_write)
+                || table.fail_create_number == Some(table.creates)
+            {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "synthetic-private-input",
@@ -163,6 +168,32 @@ fn guard(runner: Arc<FixtureRunner>) -> WindowsTunGuard {
 
 fn add(guard: &mut WindowsTunGuard, route: RouteIdentity) -> Result<(), TunSessionError> {
     guard.ensure_route(route, RoutePurpose::Bypass(ExceptionKind::Landing))
+}
+
+#[test]
+fn original_owner_keeps_partial_apply_ledger_when_a_later_route_fails() {
+    let runner = Arc::new(FixtureRunner::default());
+    runner.0.lock().unwrap().fail_create_number = Some(2);
+    let mut guard = guard(runner.clone());
+    assert!(!guard.has_cleanup_resources());
+    assert!(guard
+        .apply_routes(
+            "landing.fixture.invalid",
+            &[route(9, 12).destination],
+            Some("front.fixture.invalid"),
+            &[route(10, 12).destination]
+        )
+        .is_err());
+    assert!(guard.has_cleanup_resources());
+    assert_eq!(guard.added.len(), 2);
+    assert_eq!(guard.added[0].ownership, RouteOwnership::Created);
+    assert_eq!(guard.added[1].ownership, RouteOwnership::Uncertain);
+    assert!(guard.restore().is_err());
+    assert_eq!(guard.added.len(), 1);
+    assert_eq!(runner.0.lock().unwrap().rows.len(), 1);
+    runner.0.lock().unwrap().rows.clear();
+    guard.restore().unwrap();
+    assert!(!guard.has_cleanup_resources());
 }
 
 #[test]

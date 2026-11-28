@@ -11,8 +11,7 @@ use nextfo_core::{LandingConfig, ProxyNode};
 use nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME;
 use nextfo_dataplane::route_exceptions::{classify_host, HostLiteral};
 use nextfo_dataplane::tun_windows::{
-    begin_tun_session, preflight_default_route, resolve_before_tun, tun_adapter_luid, PhysicalNic,
-    WindowsTunGuard,
+    preflight_default_route, resolve_before_tun, tun_adapter_luid, PhysicalNic, WindowsTunGuard,
 };
 use nextfo_dataplane::{ChainConfig, ClashRsSidecar, Dataplane, Inbound};
 use nextfo_guard::{ApplyReport, CleanupReport, FirstHopInput, GuardError, GuardPolicy};
@@ -219,6 +218,15 @@ impl WindowsTunSteps {
     pub fn set_protected_base(&mut self, base: PathBuf) {
         self.dataplane.set_protected_base(base);
     }
+
+    /// Conservative in-memory ownership check, not a health probe.
+    pub fn has_cleanup_resources(&self) -> bool {
+        self.dataplane.has_cleanup_resources()
+            || self
+                .routes
+                .as_ref()
+                .is_some_and(WindowsTunGuard::has_cleanup_resources)
+    }
 }
 
 impl TunSteps for WindowsTunSteps {
@@ -227,15 +235,17 @@ impl TunSteps for WindowsTunSteps {
             .nic
             .take()
             .ok_or_else(|| "TUN session already started".to_string())?;
-        let routes = begin_tun_session(
-            nic,
-            &self.landing_host,
-            &self.landing_resolved,
-            self.front_host.as_deref(),
-            &self.front_resolved,
-        )
-        .map_err(|e| e.to_string())?;
-        self.routes = Some(routes);
+        self.routes = Some(WindowsTunGuard::new(nic));
+        self.routes
+            .as_mut()
+            .expect("route owner")
+            .apply_routes(
+                &self.landing_host,
+                &self.landing_resolved,
+                self.front_host.as_deref(),
+                &self.front_resolved,
+            )
+            .map_err(|e| e.to_string())?;
         self.dataplane
             .start(&self.chain)
             .map_err(|e| e.to_string())?;
@@ -274,5 +284,66 @@ impl TunSteps for WindowsTunSteps {
         } else {
             Err(errors.join("; "))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_one_failure_does_not_create_a_cleanup_owner_or_touch_tun_steps() {
+        struct Reject;
+        impl GuardOps for Reject {
+            fn apply(&mut self, _: &GuardPolicy) -> Result<ApplyReport, GuardError> {
+                Err(GuardError::Injected)
+            }
+            fn cleanup(&mut self) -> Result<CleanupReport, GuardError> {
+                panic!("startup never unlocks")
+            }
+        }
+        let landing = crate::hop::fixtures::landing("fixture.invalid");
+        let addresses = vec![IpAddr::from([192, 0, 2, 9])];
+        let hop = first_hop_input(&landing, &addresses, None);
+        let lan = select_lan(&StaticLan(Vec::new()));
+        let prepared = Prepared {
+            nic: PhysicalNic {
+                index: 12,
+                alias: "fixture".into(),
+                gateway_v4: None,
+                subnets: Vec::new(),
+                dns_v4: Vec::new(),
+                dns_v4_dhcp: true,
+            },
+            first_hop: hop.clone(),
+            lan: lan.clone(),
+            landing_resolved: addresses,
+            front_resolved: Vec::new(),
+            chain: ChainConfig {
+                landing,
+                front: None,
+                inbound: Inbound::tun_default(),
+            },
+        };
+        let (mut steps, hop, lan, _) = WindowsTunSteps::new(
+            prepared,
+            "fixture.invalid".into(),
+            None,
+            PathBuf::from("must-not-execute"),
+            PathBuf::from("must-not-read"),
+        );
+        let outcome = crate::start(
+            &mut Reject,
+            &mut steps,
+            &hop,
+            &lan,
+            nextfo_netwatch::Debouncer::default(),
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(outcome, crate::Outcome::Phase1Failed { .. }));
+        assert!(steps.routes.is_none() && steps.nic.is_some());
+        assert!(!steps.has_cleanup_resources());
     }
 }

@@ -518,29 +518,10 @@ pub fn begin_tun_session(
     front_host: Option<&str>,
     front_resolved: &[IpAddr],
 ) -> Result<WindowsTunGuard, TunSessionError> {
-    let exceptions = build_route_exceptions(ExceptionRequest {
-        landing_host,
-        landing_resolved,
-        front_host,
-        front_resolved,
-        lan_subnets: &nic.subnets,
-    })
-    .map_err(|e| TunSessionError::Exceptions(e.to_string()))?;
-
-    let mut guard = WindowsTunGuard {
-        runner: Arc::new(SystemRunner),
-        nic,
-        added: Vec::new(),
-        dns_changed: false,
-        dns_applied: false,
-        restored: false,
-    };
-
-    if let Err(e) = guard.add_exceptions(&exceptions) {
-        let _ = guard.restore();
-        return Err(e);
-    }
-    if let Err(e) = guard.add_ipv6_unreachability() {
+    let mut guard = WindowsTunGuard::new(nic);
+    // Compatibility wrapper for direct callers: still best-effort rollback
+    // on failure. Owners needing retry use new + apply_routes in place.
+    if let Err(e) = guard.apply_routes(landing_host, landing_resolved, front_host, front_resolved) {
         let _ = guard.restore();
         return Err(e);
     }
@@ -548,6 +529,44 @@ pub fn begin_tun_session(
 }
 
 impl WindowsTunGuard {
+    /// Creates a recovery owner before any routing or DNS side effect.
+    pub fn new(nic: PhysicalNic) -> Self {
+        Self {
+            runner: Arc::new(SystemRunner),
+            nic,
+            added: Vec::new(),
+            dns_changed: false,
+            dns_applied: false,
+            restored: false,
+        }
+    }
+
+    /// Applies setup while the caller already holds this owner. Failure
+    /// leaves the ledger in this object instead of dropping a local guard.
+    pub fn apply_routes(
+        &mut self,
+        landing_host: &str,
+        landing_resolved: &[IpAddr],
+        front_host: Option<&str>,
+        front_resolved: &[IpAddr],
+    ) -> Result<(), TunSessionError> {
+        let exceptions = build_route_exceptions(ExceptionRequest {
+            landing_host,
+            landing_resolved,
+            front_host,
+            front_resolved,
+            lan_subnets: &self.nic.subnets,
+        })
+        .map_err(|e| TunSessionError::Exceptions(e.to_string()))?;
+        self.add_exceptions(&exceptions)?;
+        self.add_ipv6_unreachability()
+    }
+
+    /// Whether this owner still has known or uncertain mutations to restore.
+    pub fn has_cleanup_resources(&self) -> bool {
+        self.dns_changed || !self.added.is_empty()
+    }
+
     /// Physical NIC discovered at preflight.
     pub fn nic(&self) -> &PhysicalNic {
         &self.nic
