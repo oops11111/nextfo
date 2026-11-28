@@ -14,8 +14,7 @@
 //! never unlocks.
 
 use std::ffi::OsString;
-use std::io::BufReader;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,21 +25,22 @@ use windows_service::service::{
     PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
     ServiceStatus, ServiceType,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use super::pipe::PipeServer;
+use super::pipe::{PipeServer, StopSignal};
 use super::real::RealGuard;
 use super::session_host::WindowsHost;
 use crate::core::ServiceCore;
 use crate::logdir_policy::sink_for;
-use crate::server::serve_connection;
 use crate::service_session::ServiceSession;
 use crate::SERVICE_NAME;
 
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
-/// How long a stop waits for the pipe thread before stopping anyway.
-const STOP_GRACE: Duration = Duration::from_secs(5);
+/// SCM hint, not a deadline after which it is safe to abandon a worker.
+const STOP_WAIT_HINT: Duration = Duration::from_secs(5);
 /// Idle wake-up of the event loop when nothing is pending.
 const IDLE_TICK: Duration = Duration::from_secs(60);
 
@@ -92,15 +92,153 @@ fn status(state: ServiceState, accept: ServiceControlAccept, exit: u32) -> Servi
     }
 }
 
+fn pending_status(checkpoint: u32) -> ServiceStatus {
+    let mut result = status(ServiceState::StopPending, ServiceControlAccept::empty(), 0);
+    result.checkpoint = checkpoint;
+    result.wait_hint = STOP_WAIT_HINT;
+    result
+}
+
+fn completed_status(checkpoint: u32, failed: bool) -> Option<ServiceStatus> {
+    // Phase 3 is published only after the worker joined and cleanup
+    // returned. Never turn a still-running worker/restore into Stopped.
+    (checkpoint == 3).then(|| {
+        status(
+            ServiceState::Stopped,
+            ServiceControlAccept::empty(),
+            if failed { 2 } else { 0 },
+        )
+    })
+}
+
+struct StatusUpdates {
+    handle: Mutex<Option<ServiceStatusHandle>>,
+    stop: StopSignal,
+    checkpoint: AtomicU32,
+    failed: AtomicBool,
+}
+
+impl StatusUpdates {
+    fn pending(&self) {
+        let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(handle) = *handle {
+            if handle
+                .set_service_status(pending_status(self.checkpoint.load(Ordering::SeqCst)))
+                .is_err()
+            {
+                self.failed.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn advance(&self, checkpoint: u32) {
+        self.checkpoint.store(checkpoint, Ordering::SeqCst);
+        self.pending();
+    }
+
+    fn running(&self) -> windows_service::Result<()> {
+        let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(handle) = *handle {
+            // Serialize with the handler's pending update. A late startup
+            // must never regress an accepted stop back to Running.
+            if self.stop.is_requested() {
+                handle.set_service_status(pending_status(self.checkpoint.load(Ordering::SeqCst)))
+            } else {
+                handle.set_service_status(status(
+                    ServiceState::Running,
+                    ServiceControlAccept::STOP
+                        | ServiceControlAccept::SHUTDOWN
+                        | ServiceControlAccept::POWER_EVENT,
+                    0,
+                ))
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Observability while an admitted business operation or restoration is
+/// finishing. Checkpoints advance only at real phase boundaries; a stuck
+/// business operation retains the same checkpoint rather than fake progress.
+struct PendingReporter {
+    finish: mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PendingReporter {
+    fn start(updates: Arc<StatusUpdates>) -> Self {
+        let (finish, finished) = mpsc::channel();
+        let thread = std::thread::spawn(move || loop {
+            if updates.stop.is_requested() {
+                updates.pending();
+            }
+            match finished.recv_timeout(Duration::from_secs(1)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        });
+        Self {
+            finish,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for PendingReporter {
+    fn drop(&mut self) {
+        let _ = self.finish.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The worker is always stopped and joined before its owner can return,
+/// including error paths. No five-second timeout detaches a live thread.
+struct JoinOnStop {
+    stop: StopSignal,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl JoinOnStop {
+    fn join(&mut self) -> bool {
+        self.stop.request();
+        self.thread
+            .take()
+            .is_none_or(|thread| thread.join().is_ok())
+    }
+}
+
+impl Drop for JoinOnStop {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
 fn run_service() -> windows_service::Result<()> {
+    let stop = StopSignal::new().map_err(windows_service::Error::Winapi)?;
+    let updates = Arc::new(StatusUpdates {
+        handle: Mutex::new(None),
+        stop: stop.clone(),
+        checkpoint: AtomicU32::new(1),
+        failed: AtomicBool::new(false),
+    });
     let (event_tx, event_rx) = mpsc::channel::<Event>();
     let control_tx = Mutex::new(event_tx.clone());
+    let control_updates = Arc::clone(&updates);
     let handler = move |control: ServiceControl| -> ServiceControlHandlerResult {
         if let ServiceControl::Interrogate = control {
             return ServiceControlHandlerResult::NoError;
         }
         match event_of(&control) {
             Some(e) => {
+                if e == Event::Stop {
+                    // Independent of the service main/core lock: a long
+                    // business operation cannot prevent pipe cancellation.
+                    control_updates.stop.request();
+                    control_updates.pending();
+                }
                 let _ = control_tx.lock().unwrap_or_else(|p| p.into_inner()).send(e);
                 ServiceControlHandlerResult::NoError
             }
@@ -112,10 +250,14 @@ fn run_service() -> windows_service::Result<()> {
         }
     };
     let handle = service_control_handler::register(SERVICE_NAME, handler)?;
+    *updates.handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+    let reporter = PendingReporter::start(Arc::clone(&updates));
 
-    let server = match PipeServer::create() {
+    let server = match PipeServer::create_with_stop(stop.clone()) {
         Ok(s) => s,
         Err(_) => {
+            drop(reporter);
+            *updates.handle.lock().unwrap_or_else(|p| p.into_inner()) = None;
             handle.set_service_status(status(
                 ServiceState::Stopped,
                 ServiceControlAccept::empty(),
@@ -148,22 +290,13 @@ fn run_service() -> windows_service::Result<()> {
         .with_audit_box(audit)
         .with_log_dir(log_dir),
     ));
-    let stopping = Arc::new(AtomicBool::new(false));
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    {
+    let mut pipe_worker = {
         let core = Arc::clone(&core);
-        let stopping = Arc::clone(&stopping);
-        std::thread::spawn(move || {
-            while server.accept().is_ok() && !stopping.load(Ordering::SeqCst) {
-                let io = server.io();
-                let _ = serve_connection(&core, BufReader::new(&*io), &*io, || {
-                    server.client_identity().ok()
-                });
-                server.disconnect();
-            }
-            let _ = done_tx.send(());
-        });
-    }
+        JoinOnStop {
+            stop: stop.clone(),
+            thread: Some(std::thread::spawn(move || server.serve(&core))),
+        }
+    };
 
     // Interface / address change notifications (read-only callbacks). If
     // registration fails the service still runs; resume events still work.
@@ -176,18 +309,12 @@ fn run_service() -> windows_service::Result<()> {
     }))
     .ok();
 
-    handle.set_service_status(status(
-        ServiceState::Running,
-        ServiceControlAccept::STOP
-            | ServiceControlAccept::SHUTDOWN
-            | ServiceControlAccept::POWER_EVENT,
-        0,
-    ))?;
+    let running_status = updates.running();
 
     let start = Instant::now();
     let now_ms = || start.elapsed().as_millis() as u64;
     let mut debouncer = Debouncer::default();
-    loop {
+    while running_status.is_ok() && !stop.is_requested() {
         let wait = debouncer
             .deadline()
             .map(|d| Duration::from_millis(d.saturating_sub(now_ms())))
@@ -197,40 +324,111 @@ fn run_service() -> windows_service::Result<()> {
             Ok(Event::NetChange | Event::Resume) => debouncer.event(now_ms()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        if stop.is_requested() {
+            break;
+        }
         if debouncer.fire_if_due(now_ms()) {
             // Re-detect + one-transaction re-apply inside the session;
             // failure keeps the previous policy and never unlocks.
-            let _report = core
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .on_network_change();
+            let _report = crate::server::with_running_core(
+                &core,
+                || stop.is_requested(),
+                |core| core.on_network_change(),
+            );
         }
     }
+    stop.request();
+    updates.pending();
     drop(_notifier);
-    handle.set_service_status(status(
-        ServiceState::StopPending,
-        ServiceControlAccept::empty(),
-        0,
-    ))?;
-    stopping.store(true, Ordering::SeqCst);
-    // Wake a pending ConnectNamedPipe so the thread sees `stopping`.
-    let _ = crate::client::connect_pipe();
-    let _ = done_rx.recv_timeout(STOP_GRACE);
+    let worker_joined = pipe_worker.join();
+    updates.advance(2);
 
     // Fail-closed: stop the session, keep the WFP block.
-    let _report = core.lock().unwrap_or_else(|p| p.into_inner()).on_stop();
+    let report = core.lock().unwrap_or_else(|p| p.into_inner()).on_stop();
+    updates.advance(3);
+    // Stop the observer before publishing Stopped. A worker or cleanup
+    // which has not finished leaves StopPending at its last checkpoint.
+    drop(reporter);
+    // The registered callback may still exist. Remove its publication
+    // handle before Stopped so a late control cannot regress SCM state.
+    *updates.handle.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
-    handle.set_service_status(status(
-        ServiceState::Stopped,
-        ServiceControlAccept::empty(),
-        0,
-    ))?;
-    Ok(())
+    let complete = completed_status(
+        updates.checkpoint.load(Ordering::SeqCst),
+        !worker_joined
+            || report.disconnect_error.is_some()
+            || updates.failed.load(Ordering::SeqCst),
+    )
+    .ok_or_else(|| {
+        windows_service::Error::Winapi(std::io::Error::other("service cleanup is incomplete"))
+    })?;
+    let stopped_status = handle.set_service_status(complete);
+    running_status?;
+    stopped_status
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_status_exposes_phase_without_fabricated_progress_or_running_controls() {
+        for checkpoint in [1, 2, 3] {
+            let first = pending_status(checkpoint);
+            let again = pending_status(checkpoint);
+            assert_eq!(first.current_state, ServiceState::StopPending);
+            assert_eq!(first.controls_accepted, ServiceControlAccept::empty());
+            assert_eq!(first.checkpoint, checkpoint);
+            assert_eq!(
+                again.checkpoint, checkpoint,
+                "heartbeats must not manufacture progress"
+            );
+            assert_eq!(first.wait_hint, STOP_WAIT_HINT);
+        }
+    }
+
+    #[test]
+    fn stopped_is_unavailable_until_worker_join_and_cleanup_return() {
+        for checkpoint in [0, 1, 2] {
+            assert!(completed_status(checkpoint, false).is_none());
+            assert!(completed_status(checkpoint, true).is_none());
+        }
+        let complete = completed_status(3, false).unwrap();
+        assert_eq!(complete.current_state, ServiceState::Stopped);
+        assert_eq!(complete.exit_code, ServiceExitCode::Win32(0));
+        let failed = completed_status(3, true).unwrap();
+        assert_eq!(failed.exit_code, ServiceExitCode::ServiceSpecific(2));
+    }
+
+    #[test]
+    #[ignore = "explicit lifecycle event/worker test; no SCM, service pipe or network"]
+    fn isolated_server_owner_does_not_detach_an_admitted_business_worker() {
+        let stop = StopSignal::new().unwrap();
+        let (release, waiting) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            waiting.recv().unwrap();
+        });
+        let owner = JoinOnStop {
+            stop: stop.clone(),
+            thread: Some(worker),
+        };
+        let (done, finished) = mpsc::channel();
+        let joiner = std::thread::spawn(move || {
+            drop(owner);
+            done.send(()).unwrap();
+        });
+        assert!(
+            matches!(
+                finished.recv_timeout(Duration::from_millis(30)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "stop request must not detach an in-flight business worker"
+        );
+        assert!(stop.is_requested());
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        joiner.join().unwrap();
+    }
 
     #[test]
     fn controls_map_to_events() {

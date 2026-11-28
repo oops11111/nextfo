@@ -178,7 +178,7 @@ pub(crate) fn connect_with_budget(budget: Duration) -> io::Result<PipeClient> {
     connect_named(PIPE_NAME, budget)
 }
 
-fn connect_named(name: &str, budget: Duration) -> io::Result<PipeClient> {
+pub(super) fn connect_named(name: &str, budget: Duration) -> io::Result<PipeClient> {
     let deadline = Instant::now() + budget;
     let mut was_busy = false;
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();

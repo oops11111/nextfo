@@ -42,17 +42,35 @@ fn send<W: Write>(writer: &mut W, line: &ResponseLine) -> io::Result<()> {
     writer.flush()
 }
 
+/// Shared admission point for decoded requests and network refreshes.
+/// A caller waiting for the core lock must recheck stop after acquiring it.
+pub(crate) fn with_running_core<G, S, T>(
+    core: &Mutex<ServiceCore<G, S>>,
+    stopping: impl Fn() -> bool,
+    action: impl FnOnce(&mut ServiceCore<G, S>) -> T,
+) -> io::Result<T>
+where
+    G: GuardBackend,
+    S: SessionBackend,
+{
+    let mut core = core.lock().unwrap_or_else(|p| p.into_inner());
+    if stopping() {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
+    Ok(action(&mut core))
+}
+
 /// Serves one client until it disconnects or a reply asks to close. The core
 /// lock is held only while a request is handled, never while waiting for
-/// input, so a service stop can always reach [`ServiceCore::on_stop`].
+/// input. An admitted long business operation may still delay shutdown.
 ///
 /// `resolve_caller` is called once, after the first line has been read (a
 /// named pipe can only be impersonated after data was read from it). If it
 /// returns `None` the caller is treated as unprivileged.
 pub fn serve_connection<R, W, G, S, F>(
     core: &Mutex<ServiceCore<G, S>>,
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     resolve_caller: F,
 ) -> io::Result<()>
 where
@@ -62,13 +80,43 @@ where
     S: SessionBackend,
     F: FnOnce() -> Option<CallerIdentity>,
 {
+    serve_connection_until(core, reader, writer, resolve_caller, || false)
+}
+
+/// Cancellable framing. The transport must wake blocked I/O itself; this
+/// gate prevents already-buffered frames from being admitted after stop.
+/// A request whose final admission check precedes stop may finish normally.
+pub fn serve_connection_until<R, W, G, S, F, C>(
+    core: &Mutex<ServiceCore<G, S>>,
+    mut reader: R,
+    mut writer: W,
+    resolve_caller: F,
+    stopping: C,
+) -> io::Result<()>
+where
+    R: BufRead,
+    W: Write,
+    G: GuardBackend,
+    S: SessionBackend,
+    F: FnOnce() -> Option<CallerIdentity>,
+    C: Fn() -> bool,
+{
+    let check_stop = || {
+        if stopping() {
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+        } else {
+            Ok(())
+        }
+    };
     let mut conn = Connection::new();
     let mut resolve = Some(resolve_caller);
     let mut buf = Vec::new();
     loop {
+        check_stop()?;
         match read_line_limited(&mut reader, &mut buf)? {
             LineRead::Eof => return Ok(()),
             LineRead::TooLong => {
+                check_stop()?;
                 let d = decode_request(&buf);
                 if let Decoded::Reject { id, error, .. } = d {
                     send(&mut writer, &ResponseLine::err(id, error))?;
@@ -77,6 +125,7 @@ where
             }
             LineRead::Line => {}
         }
+        check_stop()?;
         if let Some(f) = resolve.take() {
             conn.set_caller(f());
         }
@@ -86,18 +135,19 @@ where
         let (line, close) = match decode_request(&buf) {
             Decoded::Reject { id, error, close } => {
                 if let Some(op) = audit_op_of(&buf) {
-                    core.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .audit_rejected(&conn, op, error.code);
+                    with_running_core(core, &stopping, |guard| {
+                        guard.audit_rejected(&conn, op, error.code)
+                    })?;
                 }
                 (ResponseLine::err(id, error), close)
             }
             Decoded::Request(req) => {
-                let mut guard = core.lock().unwrap_or_else(|p| p.into_inner());
-                let reply = guard.handle(&mut conn, req);
+                let reply =
+                    with_running_core(core, &stopping, |guard| guard.handle(&mut conn, req))?;
                 (reply.line, reply.close)
             }
         };
+        check_stop()?;
         send(&mut writer, &line)?;
         if close {
             return Ok(());
@@ -152,6 +202,82 @@ mod tests {
                 client: "t".into(),
             },
         ))
+    }
+
+    #[test]
+    fn stop_after_read_rejects_a_buffered_frame_before_identity_or_dispatch() {
+        use std::cell::Cell;
+        struct StopOnRead<'a> {
+            bytes: Cursor<Vec<u8>>,
+            stop: &'a Cell<bool>,
+        }
+        impl Read for StopOnRead<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                self.bytes.read(bytes)
+            }
+        }
+        impl BufRead for StopOnRead<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                self.stop.set(true);
+                self.bytes.fill_buf()
+            }
+            fn consume(&mut self, amount: usize) {
+                self.bytes.consume(amount);
+            }
+        }
+        let stop = Cell::new(false);
+        let c = core();
+        let mut out = Vec::new();
+        let result = serve_connection_until(
+            &c,
+            StopOnRead {
+                bytes: Cursor::new(hello_line().into_bytes()),
+                stop: &stop,
+            },
+            &mut out,
+            || panic!("stopped frame must not resolve a caller"),
+            || stop.get(),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn stop_while_waiting_for_core_lock_prevents_late_admission() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        };
+        let c = Arc::new(core());
+        let held = c.lock().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (read_tx, read_rx) = mpsc::channel();
+        let worker = {
+            let c = Arc::clone(&c);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let result = serve_connection_until(
+                    &c,
+                    Cursor::new(hello_line().into_bytes()),
+                    &mut out,
+                    || {
+                        read_tx.send(()).unwrap();
+                        Some(standard_user())
+                    },
+                    || stop.load(Ordering::SeqCst),
+                );
+                (result, out)
+            })
+        };
+        read_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        drop(held);
+        let (result, out) = worker.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert!(out.is_empty());
     }
 
     #[test]
