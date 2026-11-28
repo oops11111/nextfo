@@ -1495,9 +1495,15 @@ impl eframe::App for NextfoApp {
             match update {
                 Update::Status(s) => {
                     if let Some(fr) = &mut self.first_run {
-                        fr.on_service(s.is_some());
+                        fr.on_service(s.is_ok());
                     }
-                    self.vm.apply_status(s);
+                    self.vm.apply_poll(s);
+                }
+                Update::RecoveryFinished => {
+                    self.vm.recovery_finished();
+                    if let Some(fr) = &mut self.first_run {
+                        fr.recovery_finished();
+                    }
                 }
                 Update::Outcome(o) => self.handle_outcome(o),
                 Update::Data(r) => self.handle_data_reply(ctx, r),

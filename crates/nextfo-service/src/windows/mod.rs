@@ -8,6 +8,7 @@
 pub mod fs_trust;
 pub mod logdir;
 pub mod pipe;
+pub mod pipe_client;
 pub mod real;
 pub mod scm;
 pub mod service;

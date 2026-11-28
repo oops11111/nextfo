@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::io::{self, BufRead, Write};
+use std::time::Duration;
 
 use crate::protocol::{
     decode_response, encode_request, ProtocolError, Request, RequestLine, Response,
@@ -10,13 +11,126 @@ use crate::protocol::{
 };
 use crate::server::{read_line_limited, LineRead};
 
-/// Client errors.
+/// Deadline for opening, hello and short local reads together.
+pub const LOCAL_BUDGET: Duration = Duration::from_secs(2);
+/// Client wait for operations which include sidecar readiness or HTTP.
+/// This is not a claim that the service operation was cancelled on timeout.
+pub const BUSINESS_BUDGET: Duration = Duration::from_secs(120);
+
+/// A fixed transport stage; never includes a path, address or request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureStage {
+    /// Opening the pipe.
+    Open,
+    /// Protocol handshake before the business request.
+    Hello,
+    /// Sending a request.
+    Write,
+    /// Finishing the request write.
+    Flush,
+    /// Reading the reply.
+    Read,
+    /// Validating the reply and its ID.
+    Decode,
+}
+
+/// Fixed failure classification, independent of OS error strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// All instances remained busy within the opening budget.
+    Busy,
+    /// No pipe or a broken transport.
+    Unreachable,
+    /// Deadline expired.
+    Timeout,
+    /// Bad framing, version, reply ID or reply shape.
+    Protocol,
+}
+
+/// Safe failure detail for CLI/UI consumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientFailure {
+    /// The stage which failed.
+    pub stage: FailureStage,
+    /// Fixed error class.
+    pub kind: FailureKind,
+    /// A mutating request may have reached the service; never replay it.
+    pub outcome_unknown: bool,
+}
+
+/// Whether a request changes state. An active check is read-only but has
+/// a longer business deadline and must still satisfy the service's gates.
+pub fn mutates(request: &Request) -> bool {
+    !matches!(
+        request,
+        Request::Hello { .. }
+            | Request::Status
+            | Request::Check { .. }
+            | Request::OpenLogDir
+            | Request::ListFronts
+    )
+}
+
+/// Client-side reply budget. Long business work does not inherit 2 seconds.
+pub fn request_budget(request: &Request) -> Duration {
+    match request {
+        Request::Connect { .. }
+        | Request::Retry
+        | Request::UpdateSubscription { .. }
+        | Request::Check { egress: true }
+        | Request::Disconnect
+        | Request::Unlock { .. }
+        | Request::ImportLanding { .. } => BUSINESS_BUDGET,
+        _ => LOCAL_BUDGET,
+    }
+}
+
+fn reply_matches(request: &Request, response: &Response) -> bool {
+    matches!(
+        (request, response),
+        (Request::Hello { .. }, Response::Hello { .. })
+            | (Request::Status, Response::Status { .. })
+            | (
+                Request::Connect { .. } | Request::Retry,
+                Response::Connected
+            )
+            | (Request::Disconnect, Response::Disconnected { .. })
+            | (Request::Unlock { .. }, Response::Unlocked { .. })
+            | (Request::ImportLanding { .. }, Response::Imported { .. })
+            | (Request::Check { .. }, Response::Check { .. })
+            | (Request::OpenLogDir, Response::LogDir { .. })
+            | (
+                Request::UpdateSubscription { .. },
+                Response::SubscriptionUpdated { .. }
+            )
+            | (Request::ListFronts, Response::Fronts { .. })
+    )
+}
+
+impl ClientFailure {
+    /// Classifies an OS error without retaining its message.
+    pub fn from_io(stage: FailureStage, error: &io::Error, outcome_unknown: bool) -> Self {
+        let kind = if stage == FailureStage::Open && matches!(error.raw_os_error(), Some(231 | 121))
+        {
+            FailureKind::Busy
+        } else if error.kind() == io::ErrorKind::TimedOut {
+            FailureKind::Timeout
+        } else {
+            FailureKind::Unreachable
+        };
+        Self {
+            stage,
+            kind,
+            outcome_unknown,
+        }
+    }
+}
+
+/// Client errors. Transport details are fixed enums, never OS/codec text.
 #[derive(Debug)]
 pub enum ClientError {
-    /// Transport error.
-    Io(io::Error),
-    /// The service closed the connection or sent something unreadable.
-    Protocol(String),
+    /// The request failed or its result could not be confirmed.
+    Failed(ClientFailure),
     /// The service answered with an error.
     Rejected(ProtocolError),
 }
@@ -24,8 +138,17 @@ pub enum ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ClientError::Io(e) => write!(f, "pipe I/O error: {e}"),
-            ClientError::Protocol(m) => write!(f, "protocol error: {m}"),
+            ClientError::Failed(e) => write!(
+                f,
+                "pipe {:?}: {:?}{}",
+                e.stage,
+                e.kind,
+                if e.outcome_unknown {
+                    "; operation result unknown; do not repeat the operation"
+                } else {
+                    ""
+                }
+            ),
             ClientError::Rejected(e) => write!(f, "service refused: {e}"),
         }
     }
@@ -33,18 +156,13 @@ impl fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-impl From<io::Error> for ClientError {
-    fn from(e: io::Error) -> Self {
-        ClientError::Io(e)
-    }
-}
-
 /// A protocol client.
 #[derive(Debug)]
 pub struct Client<R, W> {
     reader: R,
     writer: W,
     next_id: u64,
+    usable: bool,
 }
 
 impl<R: BufRead, W: Write> Client<R, W> {
@@ -54,67 +172,126 @@ impl<R: BufRead, W: Write> Client<R, W> {
             reader,
             writer,
             next_id: 1,
+            usable: true,
         }
     }
 
     /// Sends one request and reads its reply.
     pub fn call(&mut self, request: Request) -> Result<Response, ClientError> {
+        if !self.usable {
+            return Err(ClientError::Failed(ClientFailure {
+                stage: FailureStage::Open,
+                kind: FailureKind::Protocol,
+                outcome_unknown: false,
+            }));
+        }
+        let unknown = mutates(&request);
+        // A failed/partial exchange poisons this stream. A late reply must
+        // never be accepted as the response to a later request.
+        self.usable = false;
+        let protocol = |stage| {
+            ClientError::Failed(ClientFailure {
+                stage,
+                kind: FailureKind::Protocol,
+                outcome_unknown: unknown,
+            })
+        };
         let id = self.next_id;
         self.next_id += 1;
+        let line = RequestLine::new(id, request);
         self.writer
-            .write_all(encode_request(&RequestLine::new(id, request)).as_bytes())?;
-        self.writer.flush()?;
+            .write_all(encode_request(&line).as_bytes())
+            .map_err(|e| {
+                ClientError::Failed(ClientFailure::from_io(FailureStage::Write, &e, unknown))
+            })?;
+        self.writer.flush().map_err(|e| {
+            ClientError::Failed(ClientFailure::from_io(FailureStage::Flush, &e, unknown))
+        })?;
         let mut buf = Vec::new();
-        match read_line_limited(&mut self.reader, &mut buf)? {
-            LineRead::Eof => {
-                return Err(ClientError::Protocol(
-                    "service closed the connection".into(),
-                ))
-            }
-            LineRead::TooLong => return Err(ClientError::Protocol("reply too long".into())),
+        match read_line_limited(&mut self.reader, &mut buf).map_err(|e| {
+            ClientError::Failed(ClientFailure::from_io(FailureStage::Read, &e, unknown))
+        })? {
+            LineRead::Eof => return Err(protocol(FailureStage::Read)),
+            LineRead::TooLong => return Err(protocol(FailureStage::Decode)),
             LineRead::Line => {}
         }
-        let resp = decode_response(&buf).map_err(ClientError::Protocol)?;
+        let resp = decode_response(&buf).map_err(|_| protocol(FailureStage::Decode))?;
         if resp.id != id {
-            return Err(ClientError::Protocol(format!(
-                "reply id {} does not match request id {id}",
-                resp.id
-            )));
+            return Err(protocol(FailureStage::Decode));
         }
         match (resp.result, resp.error) {
-            (Some(r), None) => Ok(r),
-            (None, Some(e)) => Err(ClientError::Rejected(e)),
-            _ => Err(ClientError::Protocol("malformed reply".into())),
+            (Some(r), None) if reply_matches(&line.request, &r) => {
+                self.usable = true;
+                Ok(r)
+            }
+            (None, Some(e)) => {
+                self.usable = true;
+                Err(ClientError::Rejected(e))
+            }
+            _ => Err(protocol(FailureStage::Decode)),
         }
     }
 
     /// Sends `hello`; returns the server name.
     pub fn hello(&mut self, client: &str) -> Result<String, ClientError> {
-        match self.call(Request::Hello {
-            version: PROTOCOL_VERSION,
-            client: client.into(),
-        })? {
-            Response::Hello { server, .. } => Ok(server),
-            other => Err(ClientError::Protocol(format!(
-                "unexpected reply to hello: {other:?}"
-            ))),
+        let result = self
+            .call(Request::Hello {
+                version: PROTOCOL_VERSION,
+                client: client.into(),
+            })
+            .map_err(|e| match e {
+                ClientError::Failed(mut f) => {
+                    f.stage = FailureStage::Hello;
+                    f.outcome_unknown = false;
+                    ClientError::Failed(f)
+                }
+                other => other,
+            })?;
+        match result {
+            Response::Hello { server, version } if version == PROTOCOL_VERSION => Ok(server),
+            _ => {
+                self.usable = false;
+                Err(ClientError::Failed(ClientFailure {
+                    stage: FailureStage::Hello,
+                    kind: FailureKind::Protocol,
+                    outcome_unknown: false,
+                }))
+            }
         }
     }
 }
 
 /// A client on the real pipe.
+#[cfg(not(windows))]
 pub type PipeClient = Client<io::BufReader<std::fs::File>, std::fs::File>;
 
 /// Opens `\\.\pipe\NextfoGuard` with the minimal access the pipe DACL grants
 /// to the interactive user (read + write data; no pipe-instance creation).
 #[cfg(windows)]
-pub fn connect_pipe() -> io::Result<PipeClient> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(crate::pipe_security::CLIENT_ACCESS_MASK)
-        .open(crate::protocol::PIPE_NAME)?;
-    let reader = io::BufReader::new(file.try_clone()?);
-    Ok(Client::new(reader, file))
+pub use crate::windows::pipe_client::{connect_pipe, PipeClient};
+
+/// A bounded read-only status refresh, including open and hello. Used by
+/// finite recovery loops so their last attempt cannot exceed the budget.
+pub fn call_status(name: &str, budget: Duration) -> Result<Response, ClientError> {
+    #[cfg(windows)]
+    let connection = crate::windows::pipe_client::connect_with_budget(budget.min(LOCAL_BUDGET));
+    #[cfg(not(windows))]
+    let connection = {
+        let _ = budget;
+        connect_pipe()
+    };
+    let mut client = connection
+        .map_err(|e| ClientError::Failed(ClientFailure::from_io(FailureStage::Open, &e, false)))?;
+    client.hello(name)?;
+    client.call(Request::Status)
+}
+
+/// One connection, hello, request and reply. No request is replayed.
+pub fn call_pipe(request: Request, name: &str) -> Result<Response, ClientError> {
+    let mut client = connect_pipe()
+        .map_err(|e| ClientError::Failed(ClientFailure::from_io(FailureStage::Open, &e, false)))?;
+    client.hello(name)?;
+    client.call(request)
 }
 
 /// Not available off Windows.
@@ -279,8 +456,147 @@ mod tests {
         let reply = encode_response(&ResponseLine::ok(99, Response::Connected));
         let mut c = Client::new(io::Cursor::new(reply.into_bytes()), Vec::new());
         match c.call(Request::Status) {
-            Err(ClientError::Protocol(m)) => assert!(m.contains("does not match")),
+            Err(ClientError::Failed(f)) => assert_eq!(
+                f,
+                ClientFailure {
+                    stage: FailureStage::Decode,
+                    kind: FailureKind::Protocol,
+                    outcome_unknown: false
+                }
+            ),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn mutation_bad_replies_are_unknown_and_poison_the_stream() {
+        let replies = [
+            Vec::new(),
+            b"not-json with synthetic-private-input\n".to_vec(),
+            encode_response(&ResponseLine::ok(99, Response::Connected)).into_bytes(),
+            encode_response(&ResponseLine::ok(1, Response::Connected)).into_bytes(),
+        ];
+        for reply in replies {
+            let mut c = Client::new(io::Cursor::new(reply), Vec::new());
+            let error = c
+                .call(Request::Unlock {
+                    confirm: UNLOCK_CONFIRM.into(),
+                })
+                .unwrap_err();
+            assert!(matches!(&error, ClientError::Failed(f) if f.outcome_unknown));
+            assert!(!format!("{error:?} {error}").contains("synthetic-private-input"));
+            let written = c.writer.len();
+            assert!(
+                matches!(c.call(Request::Unlock { confirm: UNLOCK_CONFIRM.into() }),
+                Err(ClientError::Failed(f)) if !f.outcome_unknown && f.stage == FailureStage::Open)
+            );
+            assert_eq!(
+                written,
+                c.writer.len(),
+                "a poisoned connection must never send another request"
+            );
+        }
+    }
+
+    struct FaultWriter {
+        written: Vec<u8>,
+        fail_flush: bool,
+    }
+
+    impl Write for FaultWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !self.fail_flush && !self.written.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic-private-input",
+                ));
+            }
+            let n = if self.fail_flush {
+                bytes.len()
+            } else {
+                bytes.len().min(3)
+            };
+            self.written.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    #[test]
+    fn partial_write_and_flush_failure_do_not_claim_not_executed() {
+        for fail_flush in [false, true] {
+            let writer = FaultWriter {
+                written: Vec::new(),
+                fail_flush,
+            };
+            let mut c = Client::new(io::Cursor::new(Vec::new()), writer);
+            let error = c.call(Request::Disconnect).unwrap_err();
+            assert!(
+                matches!(&error, ClientError::Failed(f) if f.outcome_unknown && f.stage ==
+                if fail_flush { FailureStage::Flush } else { FailureStage::Write })
+            );
+            assert!(!format!("{error:?} {error}").contains("synthetic-private-input"));
+        }
+    }
+
+    #[test]
+    fn execution_with_lost_reply_is_never_replayed() {
+        struct DropReply(Shared);
+        impl Write for DropReply {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let n = self.0.write(bytes)?;
+                self.0 .0.borrow_mut().out.clear();
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut original, shared) = client(FakeGuard {
+            installed: true,
+            ..Default::default()
+        });
+        original.hello("test").unwrap();
+        let mut c = Client::new(BufReader::new(shared.clone()), DropReply(shared.clone()));
+        for attempt in 0..2 {
+            assert!(
+                matches!(c.call(Request::Unlock { confirm: UNLOCK_CONFIRM.into() }),
+                Err(ClientError::Failed(f)) if f.outcome_unknown == (attempt == 0))
+            );
+        }
+        assert_eq!(shared.0.borrow().core.guard().unlock_calls, 1);
+    }
+
+    #[test]
+    fn handshake_failure_is_not_a_business_outcome() {
+        let mut c = Client::new(io::Cursor::new(b"bad reply\n"), Vec::new());
+        assert!(matches!(c.hello("test"), Err(ClientError::Failed(f))
+            if f.stage == FailureStage::Hello && !f.outcome_unknown));
+    }
+
+    #[test]
+    fn local_and_business_budgets_are_separate() {
+        assert_eq!(request_budget(&Request::Status), LOCAL_BUDGET);
+        assert_eq!(
+            request_budget(&Request::Check { egress: false }),
+            LOCAL_BUDGET
+        );
+        for request in [
+            Request::Retry,
+            Request::UpdateSubscription { url: None },
+            Request::Check { egress: true },
+        ] {
+            assert_eq!(request_budget(&request), BUSINESS_BUDGET);
+        }
+        for code in [231, 121] {
+            let f = ClientFailure::from_io(
+                FailureStage::Open,
+                &io::Error::from_raw_os_error(code),
+                false,
+            );
+            assert_eq!(f.kind, FailureKind::Busy);
         }
     }
 

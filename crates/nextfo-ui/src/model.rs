@@ -344,6 +344,14 @@ impl CheckLine {
 pub enum Failure {
     /// Pipe not reachable.
     Unreachable,
+    /// Pipe remained busy before the request was sent.
+    Busy,
+    /// A read-only request or hello timed out.
+    Timeout,
+    /// A mutation may have executed; only read-only status is retried.
+    Unknown,
+    /// Finite recheck ended without settling the mutation's result.
+    Unconfirmed,
     /// Refused with a code.
     Rejected(ErrorCode),
     /// Unreadable reply.
@@ -355,6 +363,10 @@ impl Failure {
     pub fn key(self) -> Key {
         match self {
             Failure::Unreachable => Key::ErrUnreachable,
+            Failure::Busy => Key::ErrBusy,
+            Failure::Timeout => Key::ErrTimeout,
+            Failure::Unknown => Key::ErrUnknown,
+            Failure::Unconfirmed => Key::ErrUnconfirmed,
             Failure::Rejected(ErrorCode::ForbiddenNotElevatedAdmin) => Key::ErrNeedsAdmin,
             Failure::Rejected(ErrorCode::NothingToRetry) => Key::ErrNothingToRetry,
             Failure::Rejected(_) | Failure::Protocol => Key::ErrRejected,
@@ -643,6 +655,8 @@ pub struct ViewModel {
     overlay: Option<UnlockOverlay>,
     pending: Option<Command>,
     last_failure: Option<Failure>,
+    link_failure: Option<Failure>,
+    may_need_unlock: bool,
     check: Option<CheckLine>,
     country: Option<CountryCode>,
     view: View,
@@ -669,6 +683,8 @@ impl ViewModel {
             overlay: None,
             pending: None,
             last_failure: None,
+            link_failure: None,
+            may_need_unlock: false,
             check: None,
             country: None,
             view: View::Main,
@@ -705,6 +721,7 @@ impl ViewModel {
     pub fn apply_status(&mut self, poll: Option<StatusReport>) -> bool {
         match poll {
             Some(status) => {
+                self.may_need_unlock = !matches!(status.ui, UiState::Unprotected);
                 let changed =
                     self.revision != Some(status.revision) || !matches!(self.link, Link::Status(_));
                 if changed {
@@ -725,8 +742,29 @@ impl ViewModel {
                 let changed = !matches!(self.link, Link::Unreachable);
                 self.link = Link::Unreachable;
                 self.revision = None;
+                self.check = None;
+                self.country = None;
                 changed
             }
+        }
+    }
+
+    /// Preserves busy/timeout/protocol detail while invalidating stale
+    /// protection and egress evidence on every failed poll.
+    pub fn apply_poll(&mut self, poll: Result<StatusReport, Failure>) -> bool {
+        let failure = poll.as_ref().err().copied();
+        let changed = self.link_failure != failure;
+        self.link_failure = failure;
+        self.apply_status(poll.ok()) || changed
+    }
+
+    /// Reading a status is not proof of the previous command's outcome.
+    pub fn recovery_finished(&mut self) {
+        if self.last_failure == Some(Failure::Unknown) {
+            self.last_failure = Some(Failure::Unconfirmed);
+        }
+        if let Some(PanelProblem::Service(Failure::Unknown)) = self.panel_problem {
+            self.panel_problem = Some(PanelProblem::Service(Failure::Unconfirmed));
         }
     }
 
@@ -735,6 +773,16 @@ impl ViewModel {
     /// tray changed the stored copy, so every opaque id changed).
     pub fn apply_outcome(&mut self, outcome: Outcome, now: u64) -> bool {
         self.pending = None;
+        let keep_uncertainty = matches!(
+            &outcome,
+            Outcome::Checked(..)
+                | Outcome::LogDir(_)
+                | Outcome::Done(Command::Check | Command::OpenLogDir)
+                | Outcome::Failed(Command::Check | Command::OpenLogDir, _)
+        )
+        .then_some(self.last_failure)
+        .flatten()
+        .filter(|f| matches!(f, Failure::Unknown | Failure::Unconfirmed));
         match outcome {
             Outcome::Done(Command::Unlock) => {
                 self.overlay = None;
@@ -756,7 +804,22 @@ impl ViewModel {
                 self.meta.sub_failed = true;
                 self.last_failure = Some(f);
             }
-            Outcome::Failed(_, f) => self.last_failure = Some(f),
+            Outcome::Failed(cmd, f) => {
+                if f == Failure::Unknown
+                    && matches!(
+                        cmd,
+                        Command::Connect | Command::Retry | Command::Disconnect | Command::Unlock
+                    )
+                {
+                    self.may_need_unlock = true;
+                    self.check = None;
+                    self.country = None;
+                }
+                self.last_failure = Some(f);
+            }
+        }
+        if let Some(failure) = keep_uncertainty {
+            self.last_failure = Some(failure);
         }
         false
     }
@@ -1004,7 +1067,21 @@ impl ViewModel {
     /// outcome arrives).
     pub fn start(&mut self, cmd: Command) {
         self.pending = Some(cmd);
-        self.last_failure = None;
+        if matches!(
+            cmd,
+            Command::Connect | Command::Retry | Command::Disconnect | Command::Unlock
+        ) {
+            self.check = None;
+            self.country = None;
+        }
+        if !matches!(cmd, Command::Check | Command::OpenLogDir)
+            || !matches!(
+                self.last_failure,
+                Some(Failure::Unknown | Failure::Unconfirmed)
+            )
+        {
+            self.last_failure = None;
+        }
     }
 
     /// Command in flight.
@@ -1014,7 +1091,7 @@ impl ViewModel {
 
     /// Last failure (fixed text plus code).
     pub fn last_failure(&self) -> Option<Failure> {
-        self.last_failure
+        self.last_failure.or(self.link_failure)
     }
 
     /// Check line (protected only).
@@ -1064,6 +1141,17 @@ impl ViewModel {
 
     /// The one main button.
     pub fn main_button(&self) -> MainButton {
+        if matches!(
+            self.last_failure,
+            Some(Failure::Unknown | Failure::Unconfirmed)
+        ) {
+            return MainButton {
+                label: Key::BtnRefresh,
+                style: ButtonStyle::Outline,
+                hint: None,
+                action: MainAction::Refresh,
+            };
+        }
         match self.resident() {
             None => MainButton {
                 label: Key::BtnRefresh,
@@ -1149,10 +1237,10 @@ impl ViewModel {
     /// Emergency unlock is offered only when something can be unlocked.
     pub fn unlock_available(&self) -> bool {
         self.pending.is_none()
-            && matches!(
+            && (matches!(
                 self.resident(),
                 Some(Resident::Connecting | Resident::Protected | Resident::Blocked(_))
-            )
+            ) || (self.link_failure.is_some() && self.may_need_unlock))
     }
 
     /// Opens the overlay (no-op when unlock is not available).
@@ -1798,6 +1886,50 @@ pub(crate) mod tests {
         vm.apply_fronts(Ok(fronts(2)));
         vm.start(Command::Connect);
         assert!(!vm.select_front(Some("0a1b2c3d4e5f-0".into())));
+    }
+
+    #[test]
+    fn failed_poll_invalidates_egress_even_if_same_status_returns() {
+        let mut vm = vm_in(UiState::Protected);
+        vm.apply_outcome(
+            Outcome::Checked(EgressCheck::MatchesLanding, CountryCode::parse("NL")),
+            0,
+        );
+        assert_eq!(vm.exit_card().unwrap().result, Key::CheckPassed);
+        vm.apply_poll(Err(Failure::Busy));
+        assert_eq!(vm.last_failure(), Some(Failure::Busy));
+        assert!(vm.exit_card().is_none());
+        assert!(
+            vm.unlock_available(),
+            "manual emergency path remains reachable after status loss"
+        );
+        vm.apply_poll(Ok(status(UiState::Protected, 1)));
+        assert_eq!(vm.exit_card().unwrap().result, Key::CardUnchecked);
+        assert_eq!(vm.exit_card().unwrap().country, None);
+    }
+
+    #[test]
+    fn a_new_connection_attempt_cannot_reuse_old_egress_evidence() {
+        for command in [Command::Connect, Command::Retry] {
+            let mut vm = vm_in(UiState::Protected);
+            vm.apply_outcome(
+                Outcome::Checked(EgressCheck::MatchesLanding, CountryCode::parse("NL")),
+                0,
+            );
+            vm.start(command);
+            assert_eq!(vm.exit_card().unwrap().result, Key::CardUnchecked);
+            assert_eq!(vm.exit_card().unwrap().country, None);
+        }
+    }
+
+    #[test]
+    fn a_read_only_check_cannot_settle_an_unknown_control_result() {
+        let mut vm = vm_in(UiState::Protected);
+        vm.apply_outcome(Outcome::Failed(Command::Disconnect, Failure::Unknown), 0);
+        vm.recovery_finished();
+        vm.start(Command::Check);
+        vm.apply_outcome(Outcome::Checked(EgressCheck::MatchesLanding, None), 0);
+        assert_eq!(vm.last_failure(), Some(Failure::Unconfirmed));
     }
 
     #[test]
