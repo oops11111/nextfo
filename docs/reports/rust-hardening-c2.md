@@ -43,4 +43,6 @@ Core 实际新 start 80、真正可注入旧 owner 的事件 36。79 次 Check �
 
 本批尚未发现新生产缺陷。若发现，停止扩大本 PR，保留 seed 与固定失败 trace、补固定回归并报告最小修复；不得删 seed、弱化不变量或跳过场景换绿。原 C1 精确 stash `0a881c36429da83e219787edf924e4b1682e522c` 已恢复但继续保留，用户未跟踪文件未纳入。
 
+主审后追加被动诊断证据：生成的 Diagnose 专属断言不仅比较 HTTP 次数，还比较 host stop / refresh / start 次数、pins、retained owner 是否存在及 guard unlock 次数均不变；允许当前 owner 失效使 metadata / probe 变化。此补强不改变事件序列或生产行为。
+
 下一步由主代理依据 C1 + C2 diff / CI 决定 C 开发 gate；D 现场阶段仍要求当场操作员同意、验证 watchdog、真实清理与网络恢复证据，不能由这些纯 fake 测试替代。

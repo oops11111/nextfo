@@ -107,6 +107,22 @@ fn seeded_core_sequences_exercise_actual_owner_probe_and_cleanup_gates() {
             let before_running = core.session().is_running();
             let before_owner = core.session().running.is_some();
             let before_child = child.load(Ordering::SeqCst);
+            let before_stops = core
+                .session()
+                .host
+                .log
+                .iter()
+                .filter(|entry| entry.as_str() == "stop")
+                .count();
+            let before_refreshes = core
+                .session()
+                .host
+                .log
+                .iter()
+                .filter(|entry| entry.as_str() == "refresh")
+                .count();
+            let before_pins = core.session().host.live_pins.get();
+            let before_unlocks = core.guard().unlock_calls;
             match event {
                 Connect | Retry | Disconnect | Status | Diagnose | Check => {
                     let request = match event {
@@ -160,7 +176,27 @@ fn seeded_core_sequences_exercise_actual_owner_probe_and_cleanup_gates() {
                             seed,
                             &trace,
                             "diagnose-never-cleans-or-fetches",
-                            core.session().host.fetched.len() == before_http,
+                            core.session().host.fetched.len() == before_http
+                                && core.session().host.started.len() == before_starts
+                                && core.session().host.live_pins.get() == before_pins
+                                && core.session().running.is_some() == before_owner
+                                && core.guard().unlock_calls == before_unlocks
+                                && core
+                                    .session()
+                                    .host
+                                    .log
+                                    .iter()
+                                    .filter(|entry| entry.as_str() == "stop")
+                                    .count()
+                                    == before_stops
+                                && core
+                                    .session()
+                                    .host
+                                    .log
+                                    .iter()
+                                    .filter(|entry| entry.as_str() == "refresh")
+                                    .count()
+                                    == before_refreshes,
                         );
                     }
                 }
