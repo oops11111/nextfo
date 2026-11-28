@@ -84,8 +84,14 @@ By default `connect --tun --guard` **keeps** the WFP block when it exits
 (normal exit, failure, or crash), so public traffic stays blocked after the
 session; this is intended. Run `nextfo-cli guard unlock --i-understand`
 (printed on exit) to restore normal networking, or use `--unlock-on-exit`
-next time. A kept block also blocks system DNS, so a later `connect` with a
-domain landing cannot resolve it until unlocked.
+next time. A kept block also blocks system DNS. A later
+`connect --tun --guard` will, when a kept block is present, fall back to
+the last successfully resolved address for that hostname, stored in
+`%USERPROFILE%\.nextfo\first-hop-cache.txt` (not in the repository). The
+CLI says it is using the cached address and redacts it as `<FIRST-HOP>`.
+If there is no cache for this hop, unlock first, or use a literal IP. If
+the cached address is stale (the hop changed), unlock, delete that cache
+file if needed, and reconnect.
 
 ## 2. Inspect without the CLI
 
