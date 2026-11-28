@@ -5,7 +5,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
-use nextfo_service::client::ClientError;
+use nextfo_service::client::{ClientError, FailureKind};
 use nextfo_service::protocol::{
     ConnectParams, LandingSummary, Request, Response, SecretUrl, StatusReport, UNLOCK_CONFIRM,
 };
@@ -20,6 +20,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub trait Backend {
     /// Sends `request`, returns the reply.
     fn call(&mut self, request: Request) -> Result<Response, Failure>;
+    /// Short read with a remaining recovery budget. Fakes complete inline.
+    fn status(&mut self, _budget: Duration) -> Result<Response, Failure> {
+        self.call(Request::Status)
+    }
 }
 
 /// The real service pipe. Each exchange opens the pipe, says `hello` and
@@ -30,10 +34,11 @@ pub struct PipeBackend;
 
 impl Backend for PipeBackend {
     fn call(&mut self, request: Request) -> Result<Response, Failure> {
-        let mut client =
-            nextfo_service::client::connect_pipe().map_err(|_| Failure::Unreachable)?;
-        client.hello(&client_name()).map_err(failure_of)?;
-        client.call(request).map_err(failure_of)
+        nextfo_service::client::call_pipe(request, &client_name()).map_err(failure_of)
+    }
+
+    fn status(&mut self, budget: Duration) -> Result<Response, Failure> {
+        nextfo_service::client::call_status(&client_name(), budget).map_err(failure_of)
     }
 }
 
@@ -44,8 +49,13 @@ pub fn client_name() -> String {
 
 fn failure_of(e: ClientError) -> Failure {
     match e {
-        ClientError::Io(_) => Failure::Unreachable,
-        ClientError::Protocol(_) => Failure::Protocol,
+        ClientError::Failed(f) if f.outcome_unknown => Failure::Unknown,
+        ClientError::Failed(f) => match f.kind {
+            FailureKind::Busy => Failure::Busy,
+            FailureKind::Timeout => Failure::Timeout,
+            FailureKind::Protocol => Failure::Protocol,
+            FailureKind::Unreachable => Failure::Unreachable,
+        },
         ClientError::Rejected(p) => Failure::Rejected(p.code),
     }
 }
@@ -172,10 +182,15 @@ pub fn run_data_call(backend: &mut dyn Backend, call: DataCall) -> DataReply {
 
 /// Polls `status` once. `None` when the service is not reachable or the
 /// reply is not a status.
-pub fn poll_status(backend: &mut dyn Backend) -> Option<StatusReport> {
-    match backend.call(Request::Status) {
-        Ok(Response::Status { status }) => Some(status),
-        _ => None,
+pub fn poll_status(backend: &mut dyn Backend) -> Result<StatusReport, Failure> {
+    poll_with_budget(backend, nextfo_service::client::LOCAL_BUDGET)
+}
+
+fn poll_with_budget(backend: &mut dyn Backend, budget: Duration) -> Result<StatusReport, Failure> {
+    match backend.status(budget) {
+        Ok(Response::Status { status }) => Ok(status),
+        Ok(_) => Err(Failure::Protocol),
+        Err(f) => Err(f),
     }
 }
 
@@ -183,7 +198,9 @@ pub fn poll_status(backend: &mut dyn Backend) -> Option<StatusReport> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
     /// A poll result.
-    Status(Option<StatusReport>),
+    Status(Result<StatusReport, Failure>),
+    /// The finite status recheck ended; this does not settle the command.
+    RecoveryFinished,
     /// A command outcome.
     Outcome(Outcome),
     /// A data call result.
@@ -218,14 +235,43 @@ pub fn run_worker(
     interval: Duration,
 ) {
     let mut front: Option<String> = None;
+    let mut backoff = PollBackoff::default();
+    let mut recovery: Option<(std::time::Instant, u8)> = None;
     loop {
-        if updates.send(Update::Status(poll_status(backend))).is_err() {
+        let budget = recovery
+            .as_ref()
+            .map(|(start, _)| Duration::from_secs(6).saturating_sub(start.elapsed()))
+            .unwrap_or(nextfo_service::client::LOCAL_BUDGET);
+        let status = if budget.is_zero() {
+            Err(Failure::Timeout)
+        } else {
+            poll_with_budget(backend, budget.min(nextfo_service::client::LOCAL_BUDGET))
+        };
+        let wait = backoff.observe(&status, interval);
+        let answered = status.is_ok();
+        if updates.send(Update::Status(status)).is_err() {
             return;
         }
+        if let Some((started, attempts)) = &mut recovery {
+            *attempts += 1;
+            if answered || *attempts >= 3 || started.elapsed() >= Duration::from_secs(6) {
+                recovery = None;
+                if updates.send(Update::RecoveryFinished).is_err() {
+                    return;
+                }
+            }
+        }
         wake();
-        match jobs.recv_timeout(interval) {
+        match jobs.recv_timeout(if recovery.is_some() {
+            Duration::ZERO
+        } else {
+            wait
+        }) {
             Ok(Job::Run(cmd)) => {
                 let outcome = run_command(backend, cmd, front.as_deref());
+                if matches!(outcome, Outcome::Failed(_, Failure::Unknown)) {
+                    recovery = Some((std::time::Instant::now(), 0));
+                }
                 if updates.send(Update::Outcome(outcome)).is_err() {
                     return;
                 }
@@ -233,6 +279,13 @@ pub fn run_worker(
             }
             Ok(Job::Data(call)) => {
                 let reply = run_data_call(backend, call);
+                if matches!(
+                    &reply,
+                    DataReply::Imported(Err(Failure::Unknown))
+                        | DataReply::Subscribed(Err(Failure::Unknown))
+                ) {
+                    recovery = Some((std::time::Instant::now(), 0));
+                }
                 if updates.send(Update::Data(reply)).is_err() {
                     return;
                 }
@@ -241,6 +294,26 @@ pub fn run_worker(
             Ok(Job::SetFront(f)) => front = f,
             Ok(Job::Refresh) | Err(RecvTimeoutError::Timeout) => {}
             Ok(Job::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Contention changes read-only polling, never the delivery of commands.
+#[derive(Debug, Default)]
+struct PollBackoff(u8);
+
+impl PollBackoff {
+    fn observe(&mut self, status: &Result<StatusReport, Failure>, base: Duration) -> Duration {
+        if matches!(
+            status,
+            Err(Failure::Busy | Failure::Timeout | Failure::Unreachable)
+        ) {
+            let multiplier = 1u32 << self.0.min(2);
+            self.0 = self.0.saturating_add(1);
+            base.saturating_mul(multiplier).min(Duration::from_secs(4))
+        } else {
+            self.0 = 0;
+            base
         }
     }
 }
@@ -337,11 +410,11 @@ mod tests {
             ..Default::default()
         };
         let mut vm = ViewModel::new();
-        assert!(vm.apply_status(poll_status(&mut fake)));
+        assert!(vm.apply_poll(poll_status(&mut fake)));
         assert!(matches!(vm.resident(), Some(Resident::Blocked(_))));
         assert_eq!(fake.seen, vec![Request::Status]);
         fake.status = None;
-        assert!(vm.apply_status(poll_status(&mut fake)));
+        assert!(vm.apply_poll(poll_status(&mut fake)));
         assert_eq!(vm.resident(), None);
     }
 
@@ -426,10 +499,10 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                Update::Status(Some(status(UiState::Protected, 1))),
+                Update::Status(Ok(status(UiState::Protected, 1))),
                 Update::Outcome(Outcome::Done(Command::Disconnect)),
-                Update::Status(Some(status(UiState::Protected, 1))),
-                Update::Status(Some(status(UiState::Protected, 1))),
+                Update::Status(Ok(status(UiState::Protected, 1))),
+                Update::Status(Ok(status(UiState::Protected, 1))),
             ]
         );
         assert_eq!(wakes.get(), 4);
@@ -627,6 +700,108 @@ mod tests {
             })
             .collect();
         assert_eq!(connects, vec![Some("0a1b2c3d4e5f-1".into()), None]);
+    }
+
+    #[test]
+    fn status_failures_keep_their_class_and_backoff_is_bounded() {
+        let mut backoff = PollBackoff::default();
+        let base = Duration::from_secs(1);
+        for expected in [1, 2, 4, 4] {
+            assert_eq!(
+                backoff.observe(&Err(Failure::Busy), base),
+                Duration::from_secs(expected)
+            );
+        }
+        assert_eq!(
+            backoff.observe(&Ok(status(UiState::Unprotected, 1)), base),
+            base
+        );
+        assert_eq!(backoff.observe(&Err(Failure::Timeout), base), base);
+        struct Busy;
+        impl Backend for Busy {
+            fn call(&mut self, _: Request) -> Result<Response, Failure> {
+                Err(Failure::Busy)
+            }
+        }
+        assert_eq!(poll_status(&mut Busy), Err(Failure::Busy));
+    }
+
+    #[test]
+    fn unknown_control_result_rechecks_only_status_at_most_three_times() {
+        struct Lost {
+            seen: Vec<Request>,
+            polls: usize,
+            jobs: std::sync::mpsc::Sender<Job>,
+        }
+        impl Backend for Lost {
+            fn call(&mut self, request: Request) -> Result<Response, Failure> {
+                self.seen.push(request.clone());
+                if matches!(request, Request::Disconnect) {
+                    return Err(Failure::Unknown);
+                }
+                self.polls += 1;
+                if self.polls == 4 {
+                    self.jobs.send(Job::Stop).unwrap();
+                }
+                Err(Failure::Busy)
+            }
+        }
+        let (job_tx, job_rx) = mpsc::channel();
+        let (up_tx, up_rx) = mpsc::channel();
+        let mut backend = Lost {
+            seen: Vec::new(),
+            polls: 0,
+            jobs: job_tx.clone(),
+        };
+        job_tx.send(Job::Run(Command::Disconnect)).unwrap();
+        run_worker(
+            &mut backend,
+            &job_rx,
+            &up_tx,
+            &|| {},
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            backend
+                .seen
+                .iter()
+                .filter(|r| matches!(r, Request::Disconnect))
+                .count(),
+            1
+        );
+        assert_eq!(
+            backend.polls, 4,
+            "one initial poll and three bounded recovery reads"
+        );
+        let updates: Vec<_> = up_rx.try_iter().collect();
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|u| matches!(u, Update::RecoveryFinished))
+                .count(),
+            1
+        );
+        assert!(updates.contains(&Update::Outcome(Outcome::Failed(
+            Command::Disconnect,
+            Failure::Unknown
+        ))));
+    }
+
+    #[test]
+    fn a_fresh_snapshot_does_not_turn_unknown_into_command_success() {
+        let mut fake = FakeBackend {
+            status: Some(status(UiState::Protected, 1)),
+            ..Default::default()
+        };
+        fake.replies.push_back(Err(Failure::Unknown));
+        let outcome = run_command(&mut fake, Command::Disconnect, None);
+        let mut vm = ViewModel::new();
+        vm.apply_outcome(outcome, 0);
+        vm.apply_poll(poll_status(&mut fake));
+        vm.recovery_finished();
+        assert_eq!(vm.last_failure(), Some(Failure::Unconfirmed));
+        assert_eq!(vm.main_button().action, crate::model::MainAction::Refresh);
+        assert_eq!(fake.seen, [Request::Disconnect, Request::Status]);
     }
 
     #[test]

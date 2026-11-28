@@ -16,7 +16,9 @@ use nextfo_service::protocol::{
     BlockReason, CheckReport, ConnectParams, EgressCheck, FirstHopCheck, GuardCheck, Request,
     Response, SecretUrl, ServiceCheck, StatusReport, UiState, UNLOCK_CONFIRM,
 };
-use nextfo_service::{ClientError, PIPE_NAME};
+use nextfo_service::ClientError;
+#[cfg(windows)]
+use nextfo_service::PIPE_NAME;
 
 /// Acknowledgement for `service install` / `service uninstall`.
 pub(crate) const SERVICE_ACK_HINT: &str = "service install / uninstall changes the system service configuration (LocalSystem service `NextfoGuard`, Administrator). Stopping or removing it does NOT unlock the WFP guard. Re-run with --i-understand.";
@@ -222,23 +224,36 @@ fn client_name() -> String {
     format!("nextfo-cli {}", env!("CARGO_PKG_VERSION"))
 }
 
-fn unreachable_hint(e: &std::io::Error) -> String {
-    format!(
-        "cannot reach the Nextfo Guard service on {PIPE_NAME}: {e}. Is it installed and running? See `nextfo-cli service status`."
-    )
-}
-
 /// Opens the pipe, says hello, sends one request.
 fn call(request: Request) -> Result<Response, (u8, String)> {
-    let mut client =
-        nextfo_service::client::connect_pipe().map_err(|e| (1, unreachable_hint(&e)))?;
-    client
-        .hello(&client_name())
-        .map_err(|e| (1, e.to_string()))?;
-    client.call(request).map_err(|e| match e {
+    let result = nextfo_service::client::call_pipe(request, &client_name());
+    if matches!(&result, Err(ClientError::Failed(f)) if f.outcome_unknown) {
+        eprintln!("nextfo-cli: operation result unknown; rechecking guard status. Do not repeat the operation.");
+        recheck_status(|budget| nextfo_service::client::call_status(&client_name(), budget));
+    }
+    result.map_err(|e| match e {
         ClientError::Rejected(err) => (1, refusal_text(&err)),
         other => (1, other.to_string()),
     })
+}
+
+/// Rechecks only status, at most three times and within six seconds. A
+/// fresh status cannot settle a previously timed-out control request.
+fn recheck_status(mut read: impl FnMut(std::time::Duration) -> Result<Response, ClientError>) {
+    let start = std::time::Instant::now();
+    for _ in 0..3 {
+        let remaining = std::time::Duration::from_secs(6).saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Ok(Response::Status { status }) =
+            read(remaining.min(nextfo_service::client::LOCAL_BUDGET))
+        {
+            eprintln!("{}\nThe earlier operation result remains unknown; this is a current status snapshot only.", format_status(&status));
+            return;
+        }
+    }
+    eprintln!("nextfo-cli: current protection status cannot be confirmed. Refresh status, or use the existing emergency unlock flow.");
 }
 
 fn finish(result: Result<Response, (u8, String)>, ok: impl FnOnce(Response)) -> ExitCode {
@@ -624,6 +639,21 @@ mod tests {
         assert!(std::path::Path::new(&p.exit_file).is_absolute());
         assert!(std::path::Path::new(p.sub_file.as_deref().unwrap()).is_absolute());
         assert_eq!(p.front_name.as_deref(), Some("front-a"));
+    }
+
+    #[test]
+    fn unknown_result_recovery_has_three_read_only_attempts() {
+        let mut attempts = 0;
+        recheck_status(|budget| {
+            attempts += 1;
+            assert!(budget <= nextfo_service::client::LOCAL_BUDGET);
+            Err(ClientError::Failed(nextfo_service::client::ClientFailure {
+                stage: nextfo_service::client::FailureStage::Open,
+                kind: nextfo_service::client::FailureKind::Busy,
+                outcome_unknown: false,
+            }))
+        });
+        assert_eq!(attempts, 3);
     }
 
     #[test]

@@ -151,9 +151,13 @@ copy_table! {
 
     // Errors from a command (fixed texts; service messages are not shown).
     ErrUnreachable => "无法连接守卫服务", "Cannot reach the guard service";
+    ErrBusy => "守卫服务正忙，请稍后重新读取状态", "The guard service is busy; refresh status shortly";
+    ErrTimeout => "读取守卫状态超时，当前保护状态未确认", "Guard status timed out; current protection is unconfirmed";
+    ErrUnknown => "操作结果尚未确认。正在重新读取守卫状态，请勿重复操作。", "Operation result unknown. Rechecking guard status; do not repeat the operation.";
+    ErrUnconfirmed => "操作结果仍未确认，请勿重复操作。可重新读取状态，或使用原有紧急解除流程。", "Operation result remains unknown; do not repeat it. Refresh status or use the existing emergency unlock flow.";
     ErrNeedsAdmin => "此操作需要以管理员身份运行界面", "This needs the window to run as administrator";
     ErrNothingToRetry => "还没有可重试的连接", "Nothing to retry yet";
-    ErrRejected => "服务未执行此操作", "The service did not do this";
+    ErrRejected => "服务拒绝请求或回复无效", "The service rejected the request or the reply was invalid";
 
     // Emergency unlock overlay.
     UnlockTitle => "紧急解除", "Emergency unlock";

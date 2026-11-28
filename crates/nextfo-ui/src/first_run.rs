@@ -237,6 +237,13 @@ impl FirstRun {
         self.problem
     }
 
+    /// Finite status recovery cannot settle the earlier mutation.
+    pub fn recovery_finished(&mut self) {
+        if self.problem == Some(Problem::Service(Failure::Unknown)) {
+            self.problem = Some(Problem::Service(Failure::Unconfirmed));
+        }
+    }
+
     /// The imported exit, once step 3 succeeded.
     pub fn exit(&self) -> Option<&ImportedExit> {
         self.exit.as_ref()
