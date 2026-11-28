@@ -10,6 +10,7 @@
 
 #![cfg(windows)]
 
+use nextfo_core::operation::{Clock, OperationFailure, Stage, SystemClock};
 use std::net::IpAddr;
 use std::process::Output;
 #[cfg(test)]
@@ -353,9 +354,13 @@ pub const TUN_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// just means "poll again". Only the timeout (or failing to start
 /// PowerShell at all) is an error.
 pub fn tun_adapter_luid(name: &str, timeout: Duration) -> Result<u64, TunSessionError> {
-    tun_adapter_luid_with(&SystemRunner, name, timeout, TUN_PROBE_INTERVAL, &|d| {
-        std::thread::sleep(d)
-    })
+    tun_adapter_luid_with(
+        &SystemRunner,
+        name,
+        timeout,
+        TUN_PROBE_INTERVAL,
+        &SystemClock,
+    )
 }
 
 fn tun_adapter_luid_with(
@@ -363,7 +368,7 @@ fn tun_adapter_luid_with(
     name: &str,
     timeout: Duration,
     interval: Duration,
-    sleep: &dyn Fn(Duration),
+    clock: &dyn Clock,
 ) -> Result<u64, TunSessionError> {
     if !name
         .chars()
@@ -378,31 +383,44 @@ fn tun_adapter_luid_with(
          }} catch {{ }}\n\
          exit 0"
     );
-    let attempts = (timeout.as_millis() / interval.as_millis().max(1)) as u64 + 1;
-    let mut last_failure: Option<String> = None;
-    for attempt in 0..attempts {
-        let output = runner
-            .run("powershell", &ps_args(&script))
-            .map_err(|e| TunSessionError::Command(format!("failed to spawn PowerShell: {e}")))?;
-        if let Some(luid) = parse_luid(&decode_console(&output.stdout)) {
-            return Ok(luid);
+    let stage = Stage::new(crate::windows_helper::current_context(), timeout, clock);
+    loop {
+        let timeout_error = || {
+            TunSessionError::Command(format!(
+                "the Nextfo TUN adapter did not appear within {} s; cannot add the WFP TUN permit",
+                timeout.as_secs()
+            ))
+        };
+        if let Err(error) = stage.remaining() {
+            return Err(if error == OperationFailure::Cancelled {
+                TunSessionError::Command("TUN readiness cancelled".into())
+            } else {
+                timeout_error()
+            });
         }
-        if !output.status.success() {
-            last_failure = Some(command_detail(&output, &[], 160));
+        let result = {
+            let _stage = crate::windows_helper::enter_context(stage.context().clone());
+            runner.run("powershell", &ps_args(&script))
+        };
+        if let Err(error) = stage.remaining() {
+            return Err(if error == OperationFailure::Cancelled {
+                TunSessionError::Command("TUN readiness cancelled".into())
+            } else {
+                timeout_error()
+            });
         }
-        if attempt + 1 < attempts {
-            sleep(interval);
+        let output = result.map_err(|_| {
+            TunSessionError::Command("failed to spawn PowerShell readiness helper".into())
+        })?;
+        if output.status.success() {
+            if let Some(luid) = parse_luid(&decode_console(&output.stdout)) {
+                return Ok(luid);
+            }
         }
+        // On expiry, the next iteration returns the fixed timeout category.
+        let _ = stage.pause(interval);
     }
-    Err(TunSessionError::Command(format!(
-        "the Nextfo TUN adapter did not appear within {} s; cannot add the WFP TUN permit{}",
-        timeout.as_secs(),
-        last_failure
-            .map(|d| format!(" (last probe: {d})"))
-            .unwrap_or_default()
-    )))
 }
-
 /// Waits for a usable Nextfo TUN, not merely an adapter LUID or SOCKS listener.
 /// The child is checked before every read-only probe; no DNS setting is changed.
 pub fn wait_tun_ready(
@@ -413,7 +431,7 @@ pub fn wait_tun_ready(
         &SystemRunner,
         timeout,
         TUN_PROBE_INTERVAL,
-        &|d| std::thread::sleep(d),
+        &SystemClock,
         child_alive,
     )
 }
@@ -437,7 +455,7 @@ fn wait_tun_ready_with(
     runner: &dyn Runner,
     timeout: Duration,
     interval: Duration,
-    sleep: &dyn Fn(Duration),
+    clock: &dyn Clock,
     child_alive: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), TunSessionError> {
     use crate::clashrs_config::{TUN_ADAPTER_NAME, TUN_GATEWAY};
@@ -464,15 +482,27 @@ try {{
 exit 0
 "#
     );
-    let attempts = (timeout.as_millis() / interval.as_millis().max(1)) as u64 + 1;
-    for attempt in 0..attempts {
+    let stage = Stage::new(crate::windows_helper::current_context(), timeout, clock);
+    let check_budget = || {
+        stage.remaining().map(|_| ()).map_err(|error| TunSessionError::Command(
+        if error == OperationFailure::Cancelled { "TUN readiness cancelled".into() }
+        else { "Nextfo TUN did not become operational with its configured address and both split routes; physical DNS was not changed".into() }
+    ))
+    };
+    loop {
+        check_budget()?;
         child_alive().map_err(|_| {
             TunSessionError::Command(
                 "clash-rs exited or could not be inspected before the TUN was ready".into(),
             )
         })?;
-        let output = runner
-            .run("powershell", &ps_args(&script))
+        check_budget()?;
+        let result = {
+            let _stage = crate::windows_helper::enter_context(stage.context().clone());
+            runner.run("powershell", &ps_args(&script))
+        };
+        check_budget()?;
+        let output = result
             .map_err(|_| TunSessionError::Command("cannot inspect Nextfo TUN readiness".into()))?;
         if output.status.success()
             && serde_json::from_slice::<TunReadiness>(&output.stdout)
@@ -485,15 +515,11 @@ exit 0
                     "clash-rs exited or could not be inspected before the TUN was ready".into(),
                 )
             })?;
+            check_budget()?;
             return Ok(());
         }
-        if attempt + 1 < attempts {
-            sleep(interval);
-        }
+        let _ = stage.pause(interval);
     }
-    Err(TunSessionError::Command(
-        "Nextfo TUN did not become operational with its configured address and both split routes; physical DNS was not changed".into()
-    ))
 }
 
 fn parse_luid(text: &str) -> Option<u64> {
@@ -1171,8 +1197,8 @@ mod tests {
         }
     }
 
-    fn no_sleep() -> impl Fn(Duration) {
-        |_| {}
+    fn no_sleep() -> crate::test_clock::TestClock {
+        crate::test_clock::TestClock::default()
     }
 
     fn readiness(up: bool, address: bool, lower: bool, upper: bool) -> Vec<u8> {
@@ -1198,9 +1224,11 @@ mod tests {
         let mut checks = 0;
         wait_tun_ready_with(
             &fake,
-            Duration::from_secs(4),
+            Duration::from_secs(5),
             Duration::from_secs(1),
-            &|_| *slept.lock().unwrap() += 1,
+            &crate::test_clock::TestClock::new(|d: Duration| {
+                *slept.lock().unwrap() += d.as_millis()
+            }),
             &mut || {
                 checks += 1;
                 Ok(())
@@ -1208,7 +1236,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fake.calls().len(), 5);
-        assert_eq!(*slept.lock().unwrap(), 4);
+        assert_eq!(*slept.lock().unwrap(), 4000);
         assert_eq!(checks, 6, "check the child again after the ready snapshot");
         let script = &fake.calls()[0].1[3];
         assert!(script.contains("InterfaceOperationalStatus"));
@@ -1224,7 +1252,7 @@ mod tests {
             &fake,
             Duration::from_secs(2),
             Duration::from_secs(1),
-            &|_| panic!("must not sleep"),
+            &crate::test_clock::TestClock::new(|_| panic!("must not sleep")),
             &mut || Err("sensitive helper text".into()),
         )
         .unwrap_err()
@@ -1241,7 +1269,7 @@ mod tests {
         let mut checks = 0;
         let result = wait_tun_ready_with(
             &fake,
-            Duration::ZERO,
+            Duration::from_secs(1),
             Duration::from_secs(1),
             &no_sleep(),
             &mut || {
@@ -1274,7 +1302,7 @@ mod tests {
         assert!(error.contains("physical DNS was not changed"));
         assert!(!error.contains("sensitive"));
         assert!(!error.contains("invalid json"));
-        assert_eq!(fake.calls().len(), 2);
+        assert_eq!(fake.calls().len(), 1);
     }
 
     #[test]
@@ -1291,13 +1319,15 @@ mod tests {
             "nextfo",
             Duration::from_secs(15),
             Duration::from_millis(500),
-            &|_| *slept.lock().unwrap() += 1,
+            &crate::test_clock::TestClock::new(|d: Duration| {
+                *slept.lock().unwrap() += d.as_millis() as u32
+            }),
         )
         .unwrap();
         assert_eq!(luid, 1_689_399_632_855_040);
         let calls = fake.calls();
         assert_eq!(calls.len(), 5);
-        assert_eq!(*slept.lock().unwrap(), 4);
+        assert_eq!(*slept.lock().unwrap(), 2000);
         for (prog, args) in &calls {
             assert_eq!(prog, "powershell");
             let script = args.last().unwrap();
@@ -1322,10 +1352,13 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        // 2 s / 500 ms = 4 intervals -> 5 probes.
-        assert_eq!(fake.calls().len(), 5);
+        // No probe is admitted at the absolute deadline itself.
+        assert_eq!(fake.calls().len(), 4);
         assert!(err.contains("did not appear within 2 s"), "{err}");
-        assert!(err.contains("没有找到"), "decoded stderr kept: {err}");
+        assert!(
+            !err.contains("没有找到"),
+            "raw helper stderr must not escape: {err}"
+        );
         assert!(!err.contains("preflight command failed"), "{err}");
 
         // Empty output with exit 0 (the fixed script) also keeps polling.
@@ -1339,7 +1372,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert_eq!(fake.calls().len(), 3);
+        assert_eq!(fake.calls().len(), 2);
         assert!(err.contains("did not appear"), "{err}");
     }
 
@@ -1376,6 +1409,165 @@ mod tests {
             dns_applied: false,
             restored: false,
         }
+    }
+
+    struct TimedRunner {
+        clock: Arc<crate::test_clock::TestClock>,
+        outputs: FakeRunner,
+        costs: Mutex<std::collections::VecDeque<Duration>>,
+        remaining: Mutex<Vec<Duration>>,
+    }
+    #[test]
+    fn zero_readiness_budget_does_not_start_a_probe() {
+        let runner = FakeRunner::default();
+        let clock = crate::test_clock::TestClock::default();
+        assert!(wait_tun_ready_with(
+            &runner,
+            Duration::ZERO,
+            TUN_PROBE_INTERVAL,
+            &clock,
+            &mut || panic!("child probe after deadline")
+        )
+        .is_err());
+        assert!(tun_adapter_luid_with(
+            &runner,
+            "nextfo",
+            Duration::ZERO,
+            TUN_PROBE_INTERVAL,
+            &clock
+        )
+        .is_err());
+        assert!(runner.calls().is_empty());
+    }
+    #[test]
+    fn failed_luid_probe_cannot_supply_successful_evidence() {
+        let runner = FakeRunner::default();
+        runner.push(1, b"123", b"sensitive helper stderr");
+        runner.push(0, b"456", b"");
+        assert_eq!(
+            tun_adapter_luid_with(
+                &runner,
+                "nextfo",
+                Duration::from_secs(1),
+                TUN_PROBE_INTERVAL,
+                &no_sleep()
+            )
+            .unwrap(),
+            456
+        );
+        assert_eq!(runner.calls().len(), 2);
+    }
+    impl Runner for TimedRunner {
+        fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output> {
+            let context = crate::windows_helper::current_context();
+            self.remaining
+                .lock()
+                .unwrap()
+                .push(context.remaining_at(self.clock.now()).unwrap());
+            self.clock
+                .advance(self.costs.lock().unwrap().pop_front().unwrap_or_default());
+            self.outputs.run(program, args)
+        }
+    }
+    #[test]
+    fn readiness_rejects_late_success_and_child_checks_cannot_admit_a_late_probe() {
+        let clock = Arc::new(crate::test_clock::TestClock::default());
+        let runner = TimedRunner {
+            clock: clock.clone(),
+            outputs: FakeRunner::default(),
+            costs: Mutex::new([Duration::from_secs(2)].into()),
+            remaining: Mutex::new(Vec::new()),
+        };
+        runner
+            .outputs
+            .push(0, &readiness(true, true, true, true), b"");
+        assert!(wait_tun_ready_with(
+            &runner,
+            Duration::from_secs(1),
+            TUN_PROBE_INTERVAL,
+            clock.as_ref(),
+            &mut || Ok(())
+        )
+        .is_err());
+        assert_eq!(runner.outputs.calls().len(), 1);
+
+        let clock = crate::test_clock::TestClock::default();
+        let runner = FakeRunner::default();
+        assert!(wait_tun_ready_with(
+            &runner,
+            Duration::from_secs(1),
+            TUN_PROBE_INTERVAL,
+            &clock,
+            &mut || {
+                clock.advance(Duration::from_secs(2));
+                Ok(())
+            }
+        )
+        .is_err());
+        assert!(runner.calls().is_empty());
+    }
+    #[test]
+    fn luid_helper_receives_stage_remaining_instead_of_a_fresh_ten_seconds() {
+        let clock = Arc::new(crate::test_clock::TestClock::default());
+        let runner = TimedRunner {
+            clock: clock.clone(),
+            outputs: FakeRunner::default(),
+            costs: Mutex::new(
+                [
+                    Duration::from_secs(9),
+                    Duration::from_secs(4),
+                    Duration::ZERO,
+                ]
+                .into(),
+            ),
+            remaining: Mutex::new(Vec::new()),
+        };
+        runner.outputs.push(0, b"", b"");
+        runner.outputs.push(0, b"", b"");
+        runner.outputs.push(0, b"123", b"");
+        assert_eq!(
+            tun_adapter_luid_with(
+                &runner,
+                "nextfo",
+                Duration::from_secs(15),
+                TUN_PROBE_INTERVAL,
+                clock.as_ref()
+            )
+            .unwrap(),
+            123
+        );
+        assert_eq!(
+            *runner.remaining.lock().unwrap(),
+            [
+                Duration::from_secs(15),
+                Duration::from_millis(5500),
+                Duration::from_secs(1)
+            ]
+        );
+    }
+    #[test]
+    fn stop_during_child_check_prevents_the_helper_from_starting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let observed = stop.clone();
+        let _scope =
+            crate::windows_helper::enter_context(nextfo_core::operation::OperationContext::setup(
+                Arc::new(move || observed.load(Ordering::SeqCst)),
+            ));
+        let runner = FakeRunner::default();
+        let clock = crate::test_clock::TestClock::default();
+        assert!(wait_tun_ready_with(
+            &runner,
+            Duration::from_secs(1),
+            TUN_PROBE_INTERVAL,
+            &clock,
+            &mut || {
+                stop.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        )
+        .is_err());
+        assert!(runner.calls().is_empty());
     }
 
     fn chinese_nic(dhcp: bool, dns: Vec<IpAddr>) -> PhysicalNic {

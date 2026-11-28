@@ -607,6 +607,7 @@ fn run_connect_windows(
         return ExitCode::from(1);
     }
     if let Err(e) = guard.apply_physical_dns_hijack_target() {
+        let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
         eprintln!("nextfo-cli: {e}");
         let _ = dataplane.stop();
         if let Err(rest) = guard.restore() {
@@ -624,6 +625,7 @@ fn run_connect_windows(
             ExitCode::from(1)
         }
     };
+    let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
     if let Err(e) = dataplane.stop() {
         eprintln!("nextfo-cli: {e}");
         if let Err(rest) = guard.restore() {

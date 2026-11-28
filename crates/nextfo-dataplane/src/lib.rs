@@ -10,6 +10,8 @@
 pub mod clashrs_config;
 pub mod clashrs_sidecar;
 pub mod route_exceptions;
+#[cfg(test)]
+mod test_clock;
 #[cfg(windows)]
 pub mod tun_windows;
 #[cfg(windows)]

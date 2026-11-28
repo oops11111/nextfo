@@ -53,6 +53,19 @@ pub fn enter_cleanup() -> ContextScope {
     enter_context(context)
 }
 
+/// A failed startup may begin sidecar rollback before the enclosing TUN
+/// flow restores DNS/routes. Keep one cleanup deadline across those sequential
+/// phases until the enclosing setup scope exits. Never install a sticky
+/// context for an unscoped standalone caller.
+pub fn begin_scoped_cleanup() {
+    CONTEXT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|context| !context.is_cleanup()) {
+            *slot = Some(OperationContext::cleanup());
+        }
+    });
+}
+
 pub fn with_cleanup<T>(work: impl FnOnce() -> T) -> T {
     let context = CONTEXT
         .with(|c| c.borrow().as_ref().filter(|c| c.is_cleanup()).cloned())
@@ -525,6 +538,23 @@ mod tests {
             });
             assert!(current().remaining().is_err());
         });
+    }
+    #[test]
+    fn sequential_startup_rollback_and_routes_share_one_cleanup_deadline() {
+        assert!(CONTEXT.with(|slot| slot.borrow().is_none()));
+        begin_scoped_cleanup();
+        assert!(CONTEXT.with(|slot| slot.borrow().is_none()));
+        with_context(OperationContext::setup(Arc::new(|| true)), || {
+            begin_scoped_cleanup();
+            let first = current();
+            assert!(first.is_cleanup() && first.remaining().is_ok());
+            with_cleanup(|| assert_eq!(current().deadline(), first.deadline()));
+            // The first sidecar stop scope has returned; the next route
+            // restore must still inherit that exact deadline.
+            begin_scoped_cleanup();
+            with_cleanup(|| assert_eq!(current().deadline(), first.deadline()));
+        });
+        assert!(CONTEXT.with(|slot| slot.borrow().is_none()));
     }
 
     // Child fixtures run only under the explicit native parent below. They

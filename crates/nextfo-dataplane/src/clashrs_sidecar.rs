@@ -6,12 +6,12 @@
 //! profiles are written under the system temp directory (`nextfo-smoke/`) and
 //! are deleted in [`ClashRsSidecar::stop`].
 
+use nextfo_core::operation::{Clock, OperationContext, Stage, SystemClock, CLEANUP_BUDGET};
 use std::fs;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::clashrs_config::{render_clash_rs_config, render_with_tun_runtime};
 use crate::{ChainConfig, Dataplane, DataplaneError, DataplaneStatus, Inbound};
@@ -79,6 +79,8 @@ impl ClashRsSidecar {
     }
 
     fn rollback_start(&mut self, original: DataplaneError) -> DataplaneError {
+        #[cfg(windows)]
+        crate::windows_helper::begin_scoped_cleanup();
         match self.stop() {
             Ok(()) => original,
             Err(_) => {
@@ -268,13 +270,17 @@ impl Dataplane for ClashRsSidecar {
     }
 
     fn stop(&mut self) -> Result<(), DataplaneError> {
+        #[cfg(windows)]
+        let _cleanup = crate::windows_helper::enter_cleanup();
+        let context = cleanup_context();
         if let Some(child) = self.child.as_mut() {
-            terminate_retained(child)?;
+            terminate_with(child, &context, &SystemClock)?;
         }
         self.child.take();
         self.status = DataplaneStatus::Stopped;
 
         if let Some(dir) = self.workdir.as_ref() {
+            context.remaining().map_err(|_| cleanup_pending())?;
             match fs::remove_dir_all(dir) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -297,8 +303,64 @@ impl Dataplane for ClashRsSidecar {
 
 impl Drop for ClashRsSidecar {
     fn drop(&mut self) {
-        let _ = self.stop();
+        self.final_cleanup(&mut |category| {
+            use std::io::Write;
+            // Best effort fixed-category reporting; never panic in Drop or
+            // claim stderr is a persistent/durable service log.
+            let _ = writeln!(std::io::stderr().lock(), "nextfo: {category}");
+        });
     }
+}
+
+impl ClashRsSidecar {
+    fn final_cleanup(&mut self, report: &mut dyn FnMut(&'static str)) {
+        if let Some(child) = self.child.as_mut() {
+            // Last owner cannot abandon a live child. Exceptional OS failure
+            // can keep this stack waiting; ordinary stop remains bounded.
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    _ => {
+                        let _ = child.kill();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        self.child.take();
+        self.status = DataplaneStatus::Stopped;
+        if let Some(dir) = self.workdir.take() {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => report("cleanup_profile_pending"),
+            }
+        }
+    }
+}
+
+fn setup_context() -> OperationContext {
+    #[cfg(windows)]
+    {
+        crate::windows_helper::current_context()
+    }
+    #[cfg(not(windows))]
+    {
+        OperationContext::setup(std::sync::Arc::new(|| false))
+    }
+}
+fn cleanup_context() -> OperationContext {
+    #[cfg(windows)]
+    {
+        crate::windows_helper::current_context()
+    }
+    #[cfg(not(windows))]
+    {
+        OperationContext::cleanup()
+    }
+}
+fn cleanup_pending() -> DataplaneError {
+    DataplaneError::StopFailed("cannot confirm clash-rs cleanup; cleanup remains pending".into())
 }
 
 /// Writes a rendered clash-rs profile into `dir/config.yaml`.
@@ -459,57 +521,317 @@ fn wait_until_ready(
     child: &mut Child,
     timeout: Duration,
 ) -> Result<(), DataplaneError> {
-    let deadline = Instant::now() + timeout;
+    wait_socks_with(
+        &setup_context(),
+        &SystemClock,
+        timeout,
+        &mut || matches!(child.try_wait(), Ok(None)),
+        &mut |budget| TcpStream::connect_timeout(&addr, budget).is_ok(),
+    )
+}
+
+fn wait_socks_with(
+    context: &OperationContext,
+    clock: &dyn Clock,
+    timeout: Duration,
+    alive: &mut dyn FnMut() -> bool,
+    connect: &mut dyn FnMut(Duration) -> bool,
+) -> Result<(), DataplaneError> {
+    let stage = Stage::new(context.clone(), timeout, clock);
+    let budget_error =
+        || DataplaneError::StartFailed("clash-rs readiness cancelled or deadline exceeded".into());
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Err(DataplaneError::StartFailed(format!(
-                    "clash-rs exited before the socks port was ready (status {status})"
-                )));
-            }
-            Ok(None) => {}
-            Err(e) => {
-                return Err(DataplaneError::StartFailed(format!(
-                    "failed to poll clash-rs: {e}"
-                )));
-            }
+        stage.remaining().map_err(|_| budget_error())?;
+        if !alive() {
+            return Err(DataplaneError::StartFailed(
+                "clash-rs unavailable before readiness".into(),
+            ));
         }
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+        let remaining = stage.remaining().map_err(|_| budget_error())?;
+        let ready = connect(remaining.min(Duration::from_millis(100)));
+        stage.remaining().map_err(|_| budget_error())?;
+        if !alive() {
+            return Err(DataplaneError::StartFailed(
+                "clash-rs unavailable during readiness".into(),
+            ));
+        }
+        stage.remaining().map_err(|_| budget_error())?;
+        if ready {
             return Ok(());
         }
-        if Instant::now() >= deadline {
-            return Err(DataplaneError::StartFailed(format!(
-                "timed out waiting for socks listen on {addr}"
-            )));
-        }
-        thread::sleep(Duration::from_millis(50));
+        stage
+            .pause(Duration::from_millis(50))
+            .map_err(|_| budget_error())?;
     }
 }
 
-/// Stop and rollback retain Child on every error. Waiting is still
-/// synchronous here; its deadline is a later PR.
-fn terminate_retained(child: &mut Child) -> Result<(), DataplaneError> {
-    let failed = || {
-        DataplaneError::StopFailed(
-            "cannot confirm clash-rs child exit; cleanup remains pending".into(),
-        )
-    };
-    match child.try_wait() {
-        Ok(Some(_)) => return Ok(()),
-        Err(_) => return Err(failed()),
-        Ok(None) => {}
+trait ChildControl {
+    fn exited(&mut self) -> Result<bool, ()>;
+    fn kill(&mut self) -> Result<(), ()>;
+}
+impl ChildControl for Child {
+    fn exited(&mut self) -> Result<bool, ()> {
+        self.try_wait().map(|s| s.is_some()).map_err(|_| ())
+    }
+    fn kill(&mut self) -> Result<(), ()> {
+        Child::kill(self).map_err(|_| ())
+    }
+}
+fn terminate_with(
+    child: &mut dyn ChildControl,
+    context: &OperationContext,
+    clock: &dyn Clock,
+) -> Result<(), DataplaneError> {
+    let stage = Stage::new(context.clone(), CLEANUP_BUDGET, clock);
+    stage.remaining().map_err(|_| cleanup_pending())?;
+    if child.exited().map_err(|_| cleanup_pending())? {
+        return Ok(());
     }
     if child.kill().is_err() {
-        return match child.try_wait() {
-            Ok(Some(_)) => Ok(()),
-            _ => Err(failed()),
+        return if child.exited() == Ok(true) {
+            Ok(())
+        } else {
+            Err(cleanup_pending())
         };
     }
-    child.wait().map(|_| ()).map_err(|_| failed())
+    loop {
+        stage.remaining().map_err(|_| cleanup_pending())?;
+        if child.exited().map_err(|_| cleanup_pending())? {
+            return Ok(());
+        }
+        stage
+            .pause(Duration::from_millis(10))
+            .map_err(|_| cleanup_pending())?;
+    }
 }
-
 #[cfg(test)]
 mod tests {
+    use crate::test_clock::TestClock;
+    use nextfo_core::operation::{Clock, OperationContext};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "synthetic sleep-only test child; parent supplies local fixture flag"]
+    fn synthetic_wait_child() {
+        if std::env::var_os("NEXTFO_SIDECAR_WAIT_FIXTURE").is_some() {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit synthetic local child, no sidecar/network/system changes"]
+    fn native_child_budget_retains_owner_and_final_drop_confirms_exit() {
+        use super::*;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows_sys::Win32::Foundation::{
+            DuplicateHandle, DUPLICATE_SAME_ACCESS, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObject};
+        let spawn = || {
+            use std::os::windows::process::CommandExt;
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "clashrs_sidecar::tests::synthetic_wait_child",
+                    "--ignored",
+                ])
+                .env("NEXTFO_SIDECAR_WAIT_FIXTURE", "1")
+                .creation_flags(0x08000000)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        for final_drop in [false, true] {
+            let mut sidecar = ClashRsSidecar::new("unused");
+            sidecar.child = Some(spawn());
+            assert!(sidecar
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none());
+            let path = startup_fixture_path("native-stop-budget");
+            fs::create_dir(&path).unwrap();
+            sidecar.workdir = Some(path.clone());
+            let raw = sidecar.child.as_ref().unwrap().as_raw_handle();
+            let duplicate = unsafe {
+                let mut copy = std::ptr::null_mut();
+                assert_ne!(
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        raw,
+                        GetCurrentProcess(),
+                        &mut copy,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS
+                    ),
+                    0
+                );
+                std::fs::File::from_raw_handle(copy)
+            };
+            {
+                let context = OperationContext::cleanup().capped(std::time::Instant::now());
+                let _scope = crate::windows_helper::enter_context(context);
+                assert!(sidecar.stop().is_err());
+                assert!(sidecar.child.is_some() && sidecar.workdir.is_some());
+                assert!(sidecar
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_none());
+            }
+            if final_drop {
+                drop(sidecar);
+            } else {
+                sidecar.stop().unwrap();
+                assert!(!sidecar.has_cleanup_resources());
+            }
+            assert_eq!(
+                unsafe { WaitForSingleObject(duplicate.as_raw_handle(), 0) },
+                WAIT_OBJECT_0
+            );
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn socks_readiness_counts_probe_time_and_rechecks_child_before_connect() {
+        let clock = TestClock::default();
+        let context = OperationContext::setup(Arc::new(|| false));
+        assert!(super::wait_socks_with(
+            &context,
+            &clock,
+            std::time::Duration::from_millis(50),
+            &mut || true,
+            &mut |budget| {
+                assert_eq!(budget, std::time::Duration::from_millis(50));
+                clock.advance(std::time::Duration::from_millis(51));
+                true
+            }
+        )
+        .is_err());
+        let clock = TestClock::default();
+        let mut probes = 0;
+        assert!(super::wait_socks_with(
+            &context,
+            &clock,
+            std::time::Duration::from_millis(50),
+            &mut || {
+                clock.advance(std::time::Duration::from_millis(51));
+                true
+            },
+            &mut |_| {
+                probes += 1;
+                true
+            }
+        )
+        .is_err());
+        assert_eq!(probes, 0);
+    }
+    #[test]
+    fn socks_late_or_cancelled_second_child_check_cannot_report_ready() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for cancel in [false, true] {
+            let clock = TestClock::default();
+            let flag = Arc::new(AtomicBool::new(false));
+            let observe = flag.clone();
+            let context = OperationContext::setup(Arc::new(move || observe.load(Ordering::SeqCst)));
+            let mut checked = 0;
+            assert!(super::wait_socks_with(
+                &context,
+                &clock,
+                std::time::Duration::from_millis(50),
+                &mut || {
+                    checked += 1;
+                    if checked == 2 {
+                        if cancel {
+                            flag.store(true, Ordering::SeqCst);
+                        } else {
+                            clock.advance(std::time::Duration::from_millis(51));
+                        }
+                    }
+                    true
+                },
+                &mut |_| true
+            )
+            .is_err());
+            assert_eq!(checked, 2);
+        }
+    }
+    #[test]
+    fn stop_during_readiness_pause_prevents_another_connect_probe() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = Arc::new(AtomicBool::new(false));
+        let observed = flag.clone();
+        let context = OperationContext::setup(Arc::new(move || observed.load(Ordering::SeqCst)));
+        let clock = TestClock::new(|_| flag.store(true, Ordering::SeqCst));
+        let mut probes = 0;
+        assert!(super::wait_socks_with(
+            &context,
+            &clock,
+            std::time::Duration::from_secs(1),
+            &mut || true,
+            &mut |_| {
+                probes += 1;
+                false
+            }
+        )
+        .is_err());
+        assert_eq!(probes, 1);
+    }
+    struct FakeChild {
+        polls: usize,
+        killed: usize,
+        exit_at: usize,
+    }
+    impl super::ChildControl for FakeChild {
+        fn exited(&mut self) -> Result<bool, ()> {
+            self.polls += 1;
+            Ok(self.polls >= self.exit_at)
+        }
+        fn kill(&mut self) -> Result<(), ()> {
+            self.killed += 1;
+            Ok(())
+        }
+    }
+    #[test]
+    fn cleanup_timeout_keeps_the_same_child_for_a_later_budget() {
+        let clock = TestClock::default();
+        let context =
+            OperationContext::cleanup().capped(clock.now() + std::time::Duration::from_millis(25));
+        let mut child = FakeChild {
+            polls: 0,
+            killed: 0,
+            exit_at: usize::MAX,
+        };
+        assert!(super::terminate_with(&mut child, &context, &clock).is_err());
+        assert_eq!(child.killed, 1);
+        child.exit_at = child.polls + 1;
+        super::terminate_with(&mut child, &OperationContext::cleanup(), &clock).unwrap();
+        assert_eq!(child.killed, 1);
+    }
+    #[test]
+    fn final_profile_failure_is_reported_as_a_fixed_category_once() {
+        let path = startup_fixture_path("final-profile-failure");
+        std::fs::write(&path, b"synthetic non-directory").unwrap();
+        let mut sidecar = super::ClashRsSidecar::new("unused");
+        sidecar.workdir = Some(path.clone());
+        let mut notices = Vec::new();
+        sidecar.final_cleanup(&mut |category| notices.push(category));
+        assert_eq!(notices, ["cleanup_profile_pending"]);
+        assert!(path.is_file());
+        assert!(!sidecar.has_cleanup_resources());
+        drop(sidecar);
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn dns_reservation_uses_available_high_port_for_both_protocols() {
         let (tcp, udp) = super::reserve_dns_listener().unwrap();
