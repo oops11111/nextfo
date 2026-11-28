@@ -93,6 +93,9 @@ pub enum ConfigGenError {
     /// The front Shadowsocks cipher is not an accepted AEAD cipher.
     #[error("unsupported front shadowsocks cipher")]
     UnsupportedFrontCipher,
+    /// The selected adapter alias cannot be represented exactly in rule options.
+    #[error("physical outbound interface cannot be represented safely in clash-rs rules")]
+    InvalidOutboundInterface,
     /// YAML serialization failed.
     #[error("yaml serialization failed: {0}")]
     Serialize(String),
@@ -140,11 +143,13 @@ pub fn render_with_tun_runtime(
     if tun_mode {
         insert(&mut root, "tun", Value::Mapping(tun_inbound()));
         let dns_port = runtime.map_or(17891, |(_, port)| port);
-        if let Some((interface, _)) = runtime {
+        let interface = runtime.map(|(interface, _)| interface);
+        if let Some(interface) = interface {
+            validate_rule_interface(interface)?;
             insert(&mut root, "interface", s(interface));
         }
         insert(&mut root, "dns", Value::Mapping(tun_dns(dns_port)));
-        insert(&mut root, "rules", Value::Sequence(tun_rules()));
+        insert(&mut root, "rules", Value::Sequence(tun_rules(interface)));
     } else {
         insert(
             &mut root,
@@ -194,13 +199,31 @@ fn tun_dns(port: u16) -> Mapping {
     dns
 }
 
-fn tun_rules() -> Sequence {
+fn validate_rule_interface(interface: &str) -> Result<(), ConfigGenError> {
+    // Upstream splits comma-delimited options with parenthesis depth and
+    // trims each token. Refuse aliases that would change rule grammar or
+    // no longer refer to the exact preflight-selected adapter after trimming.
+    if interface.is_empty()
+        || interface.trim() != interface
+        || interface
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ',' | '(' | ')'))
+    {
+        return Err(ConfigGenError::InvalidOutboundInterface);
+    }
+    Ok(())
+}
+
+fn tun_rules(interface: Option<&str>) -> Sequence {
+    let binding = interface
+        .map(|name| format!(",interface={name}"))
+        .unwrap_or_default();
     vec![
         s(&format!(
-            "AND,((NETWORK,UDP),(DST-PORT,53)),{LANDING_PROXY_NAME}"
+            "AND,((NETWORK,UDP),(DST-PORT,53)),{LANDING_PROXY_NAME}{binding}"
         )),
         s("NETWORK,UDP,REJECT"),
-        s(&format!("MATCH,{LANDING_PROXY_NAME}")),
+        s(&format!("MATCH,{LANDING_PROXY_NAME}{binding}")),
     ]
 }
 
@@ -684,16 +707,69 @@ mod tests {
         let rules = get(&doc, "rules").as_sequence().unwrap();
         assert_eq!(
             rules[0].as_str(),
-            Some("AND,((NETWORK,UDP),(DST-PORT,53)),nextfo-landing")
+            Some("AND,((NETWORK,UDP),(DST-PORT,53)),nextfo-landing,interface=以太网")
         );
         assert_eq!(rules[1].as_str(), Some("NETWORK,UDP,REJECT"));
-        assert_eq!(rules[2].as_str(), Some("MATCH,nextfo-landing"));
+        assert_eq!(
+            rules[2].as_str(),
+            Some("MATCH,nextfo-landing,interface=以太网")
+        );
         assert_no_unsupported_tun_keys(&text);
         // Allowed addresses only: loopback, documentation landing, TUN net, public DNS anycast.
         assert!(text.contains("203.0.113.10"));
         assert!(text.contains("198.18.0.1/24"));
         assert!(text.contains("1.1.1.1"));
         assert!(!text.contains("auto-route"));
+    }
+
+    #[test]
+    fn runtime_rule_binding_preserves_space_and_unicode_aliases_and_targets() {
+        let mut chain = chain(exit_fixture("vless-reality-vision.yaml"), None);
+        chain.inbound = Inbound::tun_default();
+        for interface in ["以太网", "Ethernet 2", "网卡 家庭"] {
+            let doc = parse(&render_with_tun_runtime(&chain, Some((interface, 49152))).unwrap());
+            let rules = get(&doc, "rules").as_sequence().unwrap();
+            assert_eq!(
+                rules[0].as_str().unwrap(),
+                format!("AND,((NETWORK,UDP),(DST-PORT,53)),nextfo-landing,interface={interface}")
+            );
+            assert_eq!(rules[1].as_str().unwrap(), "NETWORK,UDP,REJECT");
+            assert_eq!(
+                rules[2].as_str().unwrap(),
+                format!("MATCH,nextfo-landing,interface={interface}")
+            );
+        }
+        // Offline/default fixtures keep their existing shape with no runtime NIC.
+        let doc = parse(&render_clash_rs_config(&chain).unwrap());
+        assert_eq!(
+            get(&doc, "rules").as_sequence().unwrap()[2].as_str(),
+            Some("MATCH,nextfo-landing")
+        );
+    }
+
+    #[test]
+    fn runtime_rule_binding_refuses_delimiters_controls_and_trimmed_aliases() {
+        let mut chain = chain(exit_fixture("vless-reality-vision.yaml"), None);
+        chain.inbound = Inbound::tun_default();
+        for interface in [
+            "",
+            " ",
+            " Ethernet",
+            "Ethernet ",
+            "Ethernet,interface=other",
+            "Ethernet\r\nMATCH,DIRECT",
+            "Ethernet\t2",
+            "Ethernet(foo",
+            "Ethernet)",
+        ] {
+            assert_eq!(
+                render_with_tun_runtime(&chain, Some((interface, 49152))),
+                Err(ConfigGenError::InvalidOutboundInterface)
+            );
+        }
+        assert!(!ConfigGenError::InvalidOutboundInterface
+            .to_string()
+            .contains("Ethernet"));
     }
 
     #[test]

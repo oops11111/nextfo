@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use nextfo_core::ProxyKind;
+use nextfo_dataplane::clashrs_config::render_with_tun_runtime;
 use nextfo_dataplane::{render_clash_rs_config, ChainConfig, Inbound};
 
 fn fixtures() -> PathBuf {
@@ -52,13 +53,31 @@ fn clash_rs_binary_accepts_generated_profiles() {
     fs::create_dir_all(&dir).unwrap();
 
     let cases = [
-        ("single-vless", "vless-reality-vision.yaml", false),
-        ("single-ss", "ss-aead-no-checkurl.yaml", false),
-        ("chain-ss-vless", "vless-reality-vision.yaml", true),
+        ("single-vless", "vless-reality-vision.yaml", false, None),
+        ("single-ss", "ss-aead-no-checkurl.yaml", false, None),
+        ("chain-ss-vless", "vless-reality-vision.yaml", true, None),
+        (
+            "tun-chinese-interface",
+            "vless-reality-vision.yaml",
+            false,
+            Some("以太网"),
+        ),
+        (
+            "tun-spaced-interface",
+            "ss-aead-no-checkurl.yaml",
+            true,
+            Some("Ethernet 2"),
+        ),
     ];
     let mut failures = Vec::new();
-    for (label, exit, with_front) in cases {
-        let profile = render_clash_rs_config(&chain(exit, with_front)).unwrap();
+    for (label, exit, with_front, interface) in cases {
+        let mut config = chain(exit, with_front);
+        let profile = if let Some(interface) = interface {
+            config.inbound = Inbound::tun_default();
+            render_with_tun_runtime(&config, Some((interface, 49152))).unwrap()
+        } else {
+            render_clash_rs_config(&config).unwrap()
+        };
         let path = dir.join(format!("{label}.yaml"));
         fs::write(&path, profile).unwrap();
         let out = Command::new(&bin)
