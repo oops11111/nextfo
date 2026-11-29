@@ -1420,12 +1420,29 @@ fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
     });
 }
 
+/// The list owns its experimental label once it is actually visible.
+/// Before that, keep the same warning in the existing optional badge.
+fn first_run_heading_badge(step: Step, lang: Lang, front_choices_visible: bool) -> Option<String> {
+    step.badge().map(|key| {
+        if step == Step::Accel && !front_choices_visible {
+            format!(
+                "[{} · {}]",
+                key.text(lang),
+                Key::AccelExperimental.text(lang)
+            )
+        } else {
+            format!("[{}]", key.text(lang))
+        }
+    })
+}
+
 /// Keep long translated headings inside the fixed first-run content width.
 /// A separate badge row cannot increase the title's horizontal minimum size.
 fn draw_first_run_heading(
     ui: &mut egui::Ui,
     lang: Lang,
     step: Step,
+    front_choices_visible: bool,
 ) -> (egui::Rect, Option<egui::Rect>) {
     let title = ui
         .add(
@@ -1438,21 +1455,14 @@ fn draw_first_run_heading(
             .wrap(),
         )
         .rect;
-    let badge = step.badge().map(|key| {
+    let badge = first_run_heading_badge(step, lang, front_choices_visible).map(|text| {
         let color = if step == Step::Guard {
             palette::OCHRE_RED
         } else {
             palette::MUTED
         };
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("[{}]", key.text(lang)))
-                    .size(12.0)
-                    .color(c(color)),
-            )
-            .wrap(),
-        )
-        .rect
+        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(c(color))).wrap())
+            .rect
     });
     (title, badge)
 }
@@ -1530,7 +1540,9 @@ impl NextfoApp {
             }
         });
         ui.add_space(10.0);
-        draw_first_run_heading(ui, lang, fr.step());
+        let front_choices_visible =
+            matches!(fr.accel(), Accel::Subscribed { .. }) && fr.busy() != Some(Busy::List);
+        draw_first_run_heading(ui, lang, fr.step(), front_choices_visible);
         ui.add_space(8.0);
 
         match fr.step() {
@@ -1628,7 +1640,7 @@ impl NextfoApp {
                         );
                     });
                     ui.add_space(4.0);
-                    if fr.busy() != Some(Busy::List) {
+                    if front_choices_visible {
                         let height = (ui.available_height() - 110.0).max(60.0);
                         if let Some(pick) =
                             front_radios(ui, lang, fr.fronts(), fr.chosen(), idle, height)
@@ -1840,6 +1852,52 @@ impl eframe::App for NextfoApp {
 mod diagnostic_layout_tests {
     use super::*;
     #[test]
+    fn acceleration_is_marked_experimental_before_choices_without_repeating_the_list_label() {
+        for lang in [Lang::Zh, Lang::En] {
+            let warning = Key::AccelExperimental.text(lang);
+            let before_choices = first_run_heading_badge(Step::Accel, lang, false).unwrap();
+            let with_choices = first_run_heading_badge(Step::Accel, lang, true).unwrap();
+            assert_eq!(before_choices.matches(warning).count(), 1);
+            assert!(before_choices.contains(Key::FrOptional.text(lang)));
+            assert!(!with_choices.contains(warning));
+            assert_eq!(with_choices, format!("[{}]", Key::FrOptional.text(lang)));
+            assert_eq!(
+                first_run_heading_badge(Step::Guard, lang, false),
+                first_run_heading_badge(Step::Guard, lang, true)
+            );
+            assert!(first_run_heading_badge(Step::Exit, lang, false).is_none());
+
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(380.0, 520.0));
+            let mut badges = Vec::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            for visible in [false, true] {
+                                let (title, badge) =
+                                    draw_first_run_heading(ui, lang, Step::Accel, visible);
+                                let badge = badge.unwrap();
+                                assert!(screen.contains_rect(title) && screen.contains_rect(badge));
+                                assert!(badge.right() <= 364.5);
+                                badges.push(badge);
+                            }
+                        });
+                },
+            );
+            output.textures_delta.clear();
+            // Both labels occupy the existing single badge row, not extra vertical chrome.
+            assert!((badges[0].height() - badges[1].height()).abs() <= 0.5);
+        }
+    }
+
+    #[test]
     fn first_run_guard_translations_wrap_without_expanding_fixed_window() {
         for lang in [Lang::Zh, Lang::En] {
             let ctx = egui::Context::default();
@@ -1858,7 +1916,7 @@ mod diagnostic_layout_tests {
                             let content_width = ui.available_width();
                             // Existing header + progress chrome; no native service or action.
                             ui.add_space(100.0);
-                            let heading = draw_first_run_heading(ui, lang, Step::Guard);
+                            let heading = draw_first_run_heading(ui, lang, Step::Guard, false);
                             ui.add_space(8.0);
                             let (clicked, content) = draw_first_run_guard(ui, lang, None, true);
                             assert!(!clicked);
