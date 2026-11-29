@@ -105,3 +105,5 @@ Windows PowerShell 5.1 的 37 项 pure 断言通过：包括实际 JSON 往返�
 独立只读 verifier SHA 238305ACF3B07F35B86AD7FFE07A04E4D618F5EE038BCC239DF76F3DD66CA01D 于 11:46:59.628 成功 read_complete：Status Idle / Clean，Diag Current Idle / 无待清理 / Clean、同网卡 DHCP、原全表路由 hash、github.com:443、服务运行、精确任务不存在，UI / sidecar / TUN / guardian / watchdog / limited 全零。11:47:43 主代理仅接受安全收尾；functional_case_pass=false、原部署失败保持不变。
 
 下一步依赖本 checkpoint 审查、Windows / Ubuntu 双 CI 与合并，只读比较 TaskScheduler 时间字段的来源，再提出有证据的独立验收 Plan。不得修改 OS 时钟或任务服务，不以容差降低既定部署 gate，不重跑冻结目录，不增加产品超时或新 UI 组；若时间来源仍缺证据则记录缺口并停止部署准备。D 仍 pending，E / F 及许可证分发 gate 不变。本次仅检查文档链接、隐私字面量与 diff，不重复产品测试或真机动作。
+
+后续只读历史查询、独立 noop 自然 SYSTEM 时间采证与精确安全退役见[任务时间 checkpoint](rust-hardening-d-task-timing.md)。只接受有限采证 / 安全收尾，原部署与 noop 合同仍失败；历史时间差异不据此归因，已安装 UI 仍为旧 856，D / E / F 及分发门槛不变。
