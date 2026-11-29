@@ -88,7 +88,7 @@ Windows PowerShell 5.1 的 37 项 pure 断言通过：包括实际 JSON 往返�
 | UTC / 阶段 | 已确认事实 |
 | --- | --- |
 | 11:25:18.929，受保护首失败 | code=deadline_boundary_mismatch，stage=first_system_proof，line=87；受保护 firstFailure 与 ledger ever_failed=true 一致 |
-| 首次 Arm 读回 | NextRun=11:35:35，而实际 trigger / control once boundary=11:35:18，严格相等校验失败；没有手动 Start，没有复制 UI，first / final proof 均未接受 |
+| 首次 Arm 读回 | NextRun=11:35:35，与所存 once boundary=11:35:18 不一致，严格相等校验失败；没有手动 Start，没有复制 UI，first / final proof 均未接受 |
 | 11:35:26.970，Safety proof | quiescent / safe，无 DNS 补偿或 SCM fallback；只作为安全事实，不补造部署 proof |
 | 11:35:30.472，父观察 | Task Ready / LastResult 0、native WD / 未知命令行计数零、NextRun Missing；所读 LastRun 转 UTC 为 11:35:35，晚于该观察时点；保留矛盾字段，不归因缓存、时钟或任务服务 |
 | 11:35:30.557，部署结果 | success=false / first_system_proof / line 87，copy=false、rollback=not_needed、persistenceGap=false；ledger ever_failed=true，只有 1 项 Safety，整组失败 |
