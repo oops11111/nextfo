@@ -24,7 +24,7 @@
 
 ## 验证与验收边界
 
-本地 UI 库默认测试 100 passed / 1 ignored / 0 failed；cargo fmt --all -- --check、邻接 include 测试文件的 Rust 2021 格式检查、UI all-target clippy（-D warnings）及 UI build 均通过；默认 ignored native 入口没有启动。文档相对链接、隐私字面量与 diff 空白另作检查。没有执行真实文件选择、服务连接、安装、Task、守卫、SCM 或网络修改。
+本地 UI 库默认测试 100 passed / 1 ignored / 0 failed；cargo fmt --all -- --check、邻接 include 测试文件的 Rust 2021 格式检查、UI all-target clippy（-D warnings）及 UI build 均通过；默认 ignored native 入口没有启动。文档相对链接、隐私字面量与 diff 空白另作检查。该代码验证阶段没有执行真实文件选择、服务连接、安装、Task、守卫、SCM 或网络修改；后续独立现场动作见下节及部署 checkpoint。
 
 初始交付要求主代理对同一 26 视图作 native 复核，特别检查底部完整按钮、英文更新行、长值与标签可见，以及 150 项尾部可到达；纯几何通过不能替代实际观察，随后结果见下节。旧产物 SHA 764F3675DE04B0092CF38C0081952BE73B18C0A97358991ED075E199B09171D6 已另存，旧现场记录不覆写，新 libtest 产物另行交审。
 
@@ -38,6 +38,44 @@
 
 双语错误反馈可见；Unlock / Cleanup 双语均见 Cancel 焦点和未勾选确认 disabled。本轮没有重放 checkbox / Cancel 动作，前次有限动作证据仍作为历史记录；这些是 synthetic 接线，不是实际 UAC 或服务控制。
 
-主代理接受本机、该尺度、该冻结产物的有限 synthetic native 布局 gate。原失败记录保留，不倒改；其他 DPI、完整真实首次运行 / UAC、并发及 D 其他 gate 仍 pending，E / F 继续等待。初始 head 的 [CI 46248556838](https://github.com/oops11111/nextfo/actions/runs/46248556838) Windows / Ubuntu 均成功；本次仅文档追加，源码与产物不变，最终追加 head 仍须双绿及主审 pin 后合并，没有部署安装或额外真机动作。
+主代理接受本机、该尺度、该冻结产物的有限 synthetic native 布局 gate。原失败记录保留，不倒改；其他 DPI、完整真实首次运行 / UAC、并发及 D 其他 gate 仍 pending，E / F 继续等待。初始 head 的 [CI 46248556838](https://github.com/oops11111/nextfo/actions/runs/46248556838) Windows / Ubuntu 均成功；随后文档追加未改变源码与产物。#60 最终 head 2ecaadce42cb8c2382e5e9e590601d460575a868 经主审及 [CI 46249576622](https://github.com/oops11111/nextfo/actions/runs/46249576622) Windows / Ubuntu 双绿后，pin 合并为 main b8e3d4ccc627ac5b6bc8073510942134ac8dde69。
 
-09:52:18.505 UTC 另行只读收尾核验确认守卫 clean / Idle、github.com:443 可达、服务运行、已安装 UI 与 fixture 进程均零；没有发送控制操作。ProgramFiles 未部署，已安装 UI 仍为 main 9f9 / SHA 85670993ACD94B10DF0D591EB655732AD10EC1C45CA62A6D7BC91E0AD6567A89，不能把新 synthetic 布局复核等同已安装 UI 更新或真实服务流程完成。
+09:52:18.505 UTC 另行只读收尾核验确认守卫 clean / Idle、github.com:443 可达、服务运行、已安装 UI 与 fixture 进程均零；没有发送控制操作。截至该时点 ProgramFiles 未部署，已安装 UI 仍为 main 9f9 / SHA 85670993ACD94B10DF0D591EB655732AD10EC1C45CA62A6D7BC91E0AD6567A89，不能把新 synthetic 布局复核等同已安装 UI 更新或真实服务流程完成。
+
+## 实际 main release 与 UI-only 部署失败 checkpoint
+
+以下时间均为 UTC。本 checkpoint 依赖 #60 合并，仅更新计划与本报告，不修改产品或冻结现场工具，不重跑部署。交付为失败、回滚、精确安全退役及独立核验事实；安全收尾通过与部署验收失败分开。
+
+在 tracked-clean main b8e3d4ccc627ac5b6bc8073510942134ac8dde69 正常执行 release UI build（--locked / --offline），9.81 秒成功，源码树与批准的最终 head 相同。独立保存产物与 manifest，未混用 debug A9D22D 或较早 release UI：
+
+| 项目 | 公开来源 / SHA / 大小 |
+| --- | --- |
+| 新 release UI 候选 | F1AB88070526B8BE42A3DD5AAC54640B56099A16FB3FBCB8903A02CBA7D93689，6596608 字节 |
+| 构建 manifest | AB0D06915482096A5D4B3D6A47352E79F5BF7953A4B2442FCB5A7E93BE0F0CC2，记录实际 b8 来源 / toolchain / lock；installation_performed=false 为构建时事实 |
+| Cargo.lock | F2D3F288A279588542E0A13623B37D974E9A9E5CEA4F4187E0B30752F40D2285 |
+| 部署 driver | 3875AAC2DBB0A56A0457AD5CEBCFB7A7A444CDB70D7158E5B51DD018C09B4487；源码 / 首失败 receipt 保留 |
+
+主代理在本轮现场授权下唯一手动 UAC 启动该候选。driver 曾将 F1 复制到 ProgramFiles，复制后快照的新 UI / CLI / clash / Wintun 四 hash 与当时预期匹配；随后失败并仅回滚 UI，不能写成「从未复制」。原 UI 856 的受保护备份保留，主代理另行核对 ProgramFiles 已恢复旧 856；CLI 04D、clash 35FB、Wintun E5DA 没有替换。
+
+| UTC / 阶段 | 事实与判定 |
+| --- | --- |
+| 10:19:44.508，首 SYSTEM proof | quiescent / success / safe，无 DNS 补偿、无 SCM fallback；被父校验接受，accepted proof 数为 1 |
+| 10:20:05.251，第二次手动触发后的新 proof | 当前执行标识的新 quiescent proof 出现，但 TaskInfo LastRun 未超过 armPrior；父校验没有确认本次执行，不能补造第二个 accepted proof |
+| 10:20:08.982，部署结果 | success=false，stage=final_system_proof，failure_line=67 / proof_without_actual_run；final proof 未接受，UI rollback=restored，整组部署失败 |
+| 10:26:47.303，只读快照 | 当前 proof 仍为 10:20:05；Task Ready / LastResult 0，LastRun 转 UTC 为 10:19:19、Kind=Local，与 armPrior 相等，runAdvanced=false；WD / 未知命令行计数均零 |
+| 10:29:29 / 10:29:55.102，既定 timer | 既定 scheduled tick 已介入，后续当前 proof quiescent / safe / noComp / noFallback；这是新的安全事实，不倒改失败部署 |
+| 10:32:31.853，首清理候选 | inspection_complete=false / task_inspect，snapshot=null、未删除任务、未作控制；当时没有异常类别，不把后来发现的 NextRun 空值断言为这次失败根因 |
+
+工作区失败 receipt 的 ledger 为 ever_failed=true / count 1，而受保护 ledger 仍为 false / count 1；父 catch 更新内存失败标志后没有把该失败持久化，是保留的工具证据缺口。不能用受保护 ledger 的 false 值声称部署成功。上述 Task 历史字段持续未前进的原因也未确定，没有先归因为缓存、延迟或产品问题。
+
+### 仅安全退役与独立最终核验
+
+后续独立候选保留首次清理源码及结果，只采固定身份布尔、类型、日期 / 时间、计数；不输出原命令行、SID 或配置，不启动 / 重置任务、解锁、断开、操作服务或复制安装文件。读取函数允许 actual NextRun 缺失并保留 null / type，在已严格核定的 once boundary 上作近时触发判断；历史 LastRun 是否推进只作证据，不能阻止其他严格安全门槛全部满足后的自有任务退役，更不能借此接受部署。
+
+Windows PowerShell 5.1 的 37 项 pure 断言通过：包括实际 JSON 往返、原 identity 函数对 fake Task 的同 UTC / missing / wrong boundary、两个真实读取函数面对 fake TaskInfo 的 null / empty NextRun 与过期 fallback。主代理独立复核同样通过；它们不是真实 Task 注册或部署测试。
+
+10:48:48.037，主代理唯一执行安全清理候选：inspection_complete=true / retired_safety_checked / retired=true。严格 identity 全部布尔通过、边界 UTC 相同；actual NextRun 为 Missing / null。Task LastRun 转 UTC 为 10:29:29、Kind=Local，已超过原 armPrior；matching 当前 proof 为 scheduled tick 后的 10:29:55.102。Ready / LastResult 0、有效 quiescent proof、原旧 UI 856 完整基线、native WD 与未知命令行计数零等门槛全部满足后，只注销该精确任务，再核四 hash / 同服务 PID 与 creation / 同网卡 DHCP / 原全表路由 / github.com:443 / 全资源与任务零。没有重写原 proof、ledger 或部署失败 receipt。
+
+10:52:08.315，另行只读核验 success / read_complete：Current Idle / 无待清理 / Clean、同网卡 DHCP、原全表路由 hash、github.com:443 可达、服务运行，UI / sidecar / TUN / guardian / 两类任务全零。两份安全结果均保留 functional_case_pass=false / original_deployment_failed=true。主代理只接受安全收尾，不接受部署；F1 仍是候选，ProgramFiles 为旧 856。
+
+下一阶段先只读审查新部署工具 Plan，优先保留两次 proof 而最终仅观察既定十分钟 scheduled tick，不再手动启动第二次；同时将 catch 失败标志立即持久化，保留所有前失败。这个方向尚未实施，须本 checkpoint 审查 / 双 CI / 合并及明确授权后再做独立新候选，不能重跑旧目录或降低部署门槛。D pending，E / F 继续等待；既有许可证分发缺口不变。本次文档只做相对链接、隐私字面量与 diff 检查，不重复产品或真机操作。
