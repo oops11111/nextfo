@@ -40,7 +40,7 @@ deadline 仍决定是否接受结果；迟到 snapshot 四项全 true 也只解�
 
 - 新三项 virtual-clock 组：partial 到期与 late-ready 均拒绝、准确 probe / elapsed / last bool；异常 helper 的 exit / invalid / timeout / I/O 固定分类和 Debug 隐私 sentinel；取消前零 probe、第二 child 检查取消与 late=false。
 - Windows dataplane tun_windows:: 最终 40 passed / 2 ignored，既有 readiness / ledger / ownership 回归保留；Ubuntu 不执行 Windows-only 组，不能冒称真实 API 证明。
-- UI lib 94、CLI bins 26 通过；workspace fmt / clippy -D warnings / build 均通过，最后最小回退后相关 clippy / workspace build 也通过。没有 CLI help 生产管道集成、真实 helper、连接或安装操作。
+- UI lib 94、CLI bins 26 通过；workspace fmt / clippy -D warnings / build 均通过，最后最小回退后相关 clippy / workspace build 也通过。本 PR 代码验证未额外执行 CLI help 生产管道集成、真实 helper、连接或安装操作；此前现场动作如上表。
 - CI 必须 Windows / Ubuntu 双绿后由主代理复审合并。
 
-本 PR 是诊断缺口修复，不是 readiness 竞态根因修复或现场通过。合并后仍需主代理决定下一有限实测并重核产物 / 救援任务；本轮没有安装开发产物或再次 real connect。若新诊断证明具体缺陷，再保留证据、补回归并单独最小行为修复；不得凭本 PR 增大 timeout、接受 partial / late-ready、改网络配置或越过 D。
+本 PR 是诊断缺口修复，不是 readiness 竞态根因修复或现场通过。合并后仍需主代理决定下一有限实测并重核产物 / 救援任务；尚未安装本 PR 诊断产物，代码验证期间没有再次 real connect。若新诊断证明具体缺陷，再保留证据、补回归并单独最小行为修复；不得凭本 PR 增大 timeout、接受 partial / late-ready、改网络配置或越过 D。
