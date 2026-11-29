@@ -69,6 +69,26 @@ main 19b4c44 的 release UI 构建用时 33.01 秒。05:12:03，仅 UI 部署通
 
 旧 UI 备份 SHA 为 16B52A34FB425A944375B158CAB82C363D41AC6C415AFBAB462C5978F316A0D1。CLI、clash-rs 和 Wintun 文件没有改动。该次安装没有读取或覆盖用户配置，也没有修改 Clash Verge。
 
+## U1：已安装服务的首次运行局部观察，整体未通过
+
+本轮 UI 使用隔离的每用户元数据目录；未修改服务安装配置或订阅，出口文件通过同内容受保护副本导入。已确认已安装服务应答后自动从守卫步骤进入承诺步骤；系统文件对话框取消后界面仍留在出口步骤；结合生产取消分支不会发起导入的代码证据确认取消路径，未新增导入计数审计；随后选择同内容受保护出口副本、跳过加速，默认直连 VPS。首次启用保护并连接成功，服务诊断为 Current / Active / Running，守卫 Blocking，TUN 计数为 1。UI 实际出口卡显示 matches_landing，不显示地址；国家码未知。
+
+06:05:15 重新设置十分钟救援期限后，在测试界面发起一次显式 Disconnect。断开后失去远程观测，恢复时 timer 已介入；未重发控制请求。这是观察缺口，不能把原因归到产品，也没有证明 transport 根因。最早可靠的断开后快照在救援之后，因而不能据此验收 UI 显式 Disconnect → keep-block 或自动恢复。
+
+06:15:21 的同次救援记录 directUnlock / finalUnlock 及 disconnectconfirmed 为真，随后 Current / Idle / 无待清理、DHCP、sidecar / TUN 零、服务运行、github.com:443 可达；没有 DNS 补偿或 SCM fallback。但是全机 IPv4 route hash 不匹配基线，因此 success 与 safe_recovered 均为假，必须保留为失败，不能以网络可达覆盖此差异。
+
+06:20:54 安全退役完成：守卫 clean、Current / Idle / 无待清理、同网卡 DHCP、服务运行、github.com:443 可达，UI / sidecar / TUN / guardian / watchdog / limited 计数均为零，精确已执行任务已删除。只读路由分类为全 IPv4 33 条、split-half 0、未知接口 0、物理网卡 NetMgmt + metric 1 的 host route 0。全表 hash 既不匹配本组旧基线，也不匹配较早服务停启组；没有修改路由、DNS 或 Clash Verge。
+
+基线仅保存全表 hash，没有逐条路由快照。这些固定计数与 hash 差异没有定位具体变化，也不能证明是 Nextfo 所留。服务清理只处理有所有权证据的精确路由；不能为消除全表差异而删除其他路由。U1 整体仍未通过，后续观察方案须独立审查，不能重写本次结果。
+
+### 本次触发的限定 UI 修复
+
+首次运行第 4 步空订阅页仅有「可选」，「实验」原本只在订阅成功的节点列表显示。根据两跳实验、默认关闭且界面标明实验的既定约束，本 PR 复用现有 AccelExperimental 中英文文案，在列表未显示前将同一 badge 行显示为「可选 · 实验」 / “Optional · Experimental”；列表已显示时标题仍为原可选 badge，实验标记由列表承担，不重复显示。列表加载期间也保持标题标记。
+
+范围仅为首次运行绘制及私有回归，不改变窗口尺寸、五步动作、默认节点、协议、路由或依赖。窗口实际 client 逻辑尺寸 / DPI 与约 380×520 的一致性仍待核实，截图物理尺寸不能替代此验收；本次不改窗口设置或规格正文。
+
+开发验证：UI 库 96 项测试通过；新增中英文 badge 唯一性与生产 heading 几何测试，复用已有字体路径，验证两种 badge 使用原单行高度且不越界。cargo build -p nextfo-ui、cargo fmt --all -- --check、cargo clippy -p nextfo-ui --all-targets -- -D warnings 及文档相对链接 / 敏感字面量 / diff 空白检查均通过。真窗标签复核、U1 完整断开观察及其他 D gate 仍待后续验收。
+
 ## 尚未验收及下一步
 
 - 已安装 UI 的完整首次运行：原五步顺序、管理员授权、系统文件对话框、文件与订阅配置、节点选择、首次受保护连接；局部布局不替代流程。
