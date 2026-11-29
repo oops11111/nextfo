@@ -326,6 +326,7 @@ fn run_service() -> windows_service::Result<()> {
         .with_audit_box(audit)
         .with_log_dir(log_dir),
     ));
+    let timing_publication = crate::service_timing::initialize();
     let mut pipe_worker = {
         let core = Arc::clone(&core);
         JoinOnStop {
@@ -389,6 +390,7 @@ fn run_service() -> windows_service::Result<()> {
             failed
         },
     );
+    crate::service_timing::publish(timing_publication, worker_joined, !cleanup_failed);
     // Stop the observer before publishing Stopped. A worker or cleanup
     // which has not finished leaves StopPending at its last checkpoint.
     drop(reporter);

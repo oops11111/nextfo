@@ -9,9 +9,13 @@ pub struct RealGuard;
 
 impl GuardBackend for RealGuard {
     fn status(&mut self) -> Result<GuardSummary, String> {
-        nextfo_guard::status()
-            .map(|s| GuardSummary::from(&s))
-            .map_err(|e| e.to_string())
+        crate::service_timing::guard(|| {
+            let result = nextfo_guard::status();
+            crate::service_timing::observe_native(&result);
+            result
+                .map(|s| GuardSummary::from(&s))
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn unlock(&mut self) -> Result<UnlockSummary, String> {

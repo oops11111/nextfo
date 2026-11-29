@@ -314,6 +314,28 @@ pub fn pin_verified_binary(path: &str, roots: &TrustRoots) -> Result<PinnedFile,
     pin_trusted_binary(&mut RealPinOps, path, roots)
 }
 
+/// Private diagnostic reader: caller supplies the strict pure trust predicate.
+pub(crate) fn timing_read(
+    path: &str,
+    max: u64,
+    trusted: impl Fn(&ObjectFacts) -> bool,
+) -> Option<(Vec<u8>, File)> {
+    let pin = open_pinned(path).ok()?;
+    if !trusted(&handle_facts(&pin.handle).ok()?) {
+        return None;
+    }
+    let mut file = pin.handle.into_file();
+    let mut out = Vec::new();
+    (&mut file).take(max + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= max).then_some((out, file))
+}
+
+pub(crate) fn timing_file_trusted(file: &File, trusted: impl Fn(&ObjectFacts) -> bool) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let borrowed = std::mem::ManuallyDrop::new(Handle(file.as_raw_handle() as _));
+    handle_facts(&borrowed).is_ok_and(|facts| trusted(&facts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
