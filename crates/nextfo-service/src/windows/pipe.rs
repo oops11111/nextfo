@@ -407,6 +407,7 @@ mod stop_tests;
 /// Query-only diagnostic snapshot. Never changes impersonation or privileges.
 pub(crate) fn timing_tokens() -> crate::service_timing::Tokens {
     use crate::service_timing::{Identity, ThreadState, Tokens};
+    use windows_sys::Win32::Security::{IsWellKnownSid, WinLocalSystemSid};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     fn error() -> Option<u32> {
         io::Error::last_os_error().raw_os_error().map(|v| v as u32)
@@ -432,15 +433,9 @@ pub(crate) fn timing_tokens() -> crate::service_timing::Tokens {
         }
         // SAFETY: successful TokenUser output starts with TOKEN_USER, potentially unaligned.
         let user: TOKEN_USER = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
-        let system = match sid_string(user.User.Sid) {
-            Ok(sid) => Some(sid == crate::fs_trust::SID_SYSTEM),
-            Err(e) => {
-                return Identity {
-                    error: e.raw_os_error().map(|v| v as u32),
-                    ..Identity::default()
-                }
-            }
-        };
+        // SAFETY: successful TOKEN_USER contains a valid SID. FALSE is a
+        // normal non-match, not a query failure or GetLastError condition.
+        let system = Some(unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) } != 0);
         let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
         // SAFETY: exact scalar output layout, no retained pointer.
         if unsafe {
