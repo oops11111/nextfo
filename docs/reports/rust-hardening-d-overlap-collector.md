@@ -16,7 +16,7 @@ QPC start 紧邻 `call_pipe` 前，end 紧邻 typed Result 返回后，分类、
 
 正常 worker 是独立连接的 Diagnose → Status，然后一秒 `POLL_INTERVAL` 等待；不是连同请求耗时在内保证精确 1Hz。安装 F1 不导出逐 poll telemetry，本入口记录 `ui_poll_count=not_measured`，不借用隔离 fixture 的周期数。主代理另留安装 hash、实际 UI 进程 / 页面、无控制操作及正常 backend 的现场证据；collector 本身不认证 UI 是否存在。
 
-真实管道操作仅由主代理以 `require_escalated` 绕过 sandbox 网络限制、保留普通交互用户 token 后执行。记录 token / 环境边界；不能把 sandbox 拒绝直接归因产品。入口不自行提权、注册任务、启动 UI、设置守卫或发控制命令。原现场安全恢复规则、同意边界与独立清理仍由主代理负责。
+真实管道操作仅由主代理在沙箱外以普通交互用户执行；工具 `require_escalated` 不代表 Windows RunAs。仅保留受限环境读取失败、沙箱外同一普通用户成功的环境差异，不推定具体网络 / ACL / token 原因，也不归因服务。入口不自行提权、注册任务、启动 UI、设置守卫或发控制命令。原现场安全恢复规则、同意边界与独立清理仍由主代理负责。
 
 ## 构建与唯一手动调用
 

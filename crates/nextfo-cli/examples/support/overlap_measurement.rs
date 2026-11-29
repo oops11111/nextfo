@@ -1,5 +1,5 @@
 //! Pure measurement/IPC contract. No pipe, GUI or process is opened here.
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 
 use nextfo_service::client::{ClientError, FailureKind, FailureStage};
 use nextfo_service::protocol::{ErrorCode, Response};
@@ -276,7 +276,7 @@ pub fn parse_wire(line: &str) -> Option<Wire> {
     }
 }
 
-/// Never allocates more than LINE_LIMIT bytes, including for a flooded line.
+/// Buffers at most LINE_LIMIT input bytes, including for a flooded line.
 pub fn bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     let mut out = Vec::new();
     loop {
@@ -305,6 +305,62 @@ pub fn bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
             return String::from_utf8(out)
                 .map(Some)
                 .map_err(|_| io::ErrorKind::InvalidData.into());
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Drain {
+    pub bytes: u64,
+    pub failed: bool,
+}
+pub fn drain(mut reader: impl Read) -> Drain {
+    let mut result = Drain::default();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return result,
+            Ok(n) => result.bytes = result.bytes.saturating_add(n as u64),
+            Err(_) => {
+                result.failed = true;
+                return result;
+            }
+        }
+    }
+}
+
+/// Same worker-output reader used by the OS owner; emitter failure cannot
+/// replace the sticky validity result returned to the joining owner.
+pub fn read_worker_output(
+    mut reader: impl BufRead,
+    mut emit: impl FnMut(Option<Wire>) -> bool,
+) -> Drain {
+    let mut messages = 0;
+    loop {
+        match bounded_line(&mut reader) {
+            Ok(Some(line)) => {
+                messages += 1;
+                if messages > 2 * ROUNDS + 1 {
+                    let _ = emit(None);
+                    let mut discarded = drain(reader);
+                    discarded.failed = true;
+                    return discarded;
+                }
+                let parsed = parse_wire(&line);
+                let valid = parsed.is_some();
+                if !emit(parsed) || !valid {
+                    let mut discarded = drain(reader);
+                    discarded.failed |= !valid;
+                    return discarded;
+                }
+            }
+            Ok(None) => return Drain::default(),
+            Err(_) => {
+                let _ = emit(None);
+                let mut discarded = drain(reader);
+                discarded.failed = true;
+                return discarded;
+            }
         }
     }
 }

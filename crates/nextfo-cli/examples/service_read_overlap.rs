@@ -32,7 +32,7 @@ fn main() -> std::process::ExitCode {
 mod manual {
     use super::measurement::{self as m, Role, Sample, Wire, ROUNDS};
     use std::fs::{File, OpenOptions};
-    use std::io::{self, BufReader, IsTerminal, Read, Write};
+    use std::io::{self, BufReader, IsTerminal, Write};
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver};
     use std::thread::{self, JoinHandle};
@@ -135,31 +135,12 @@ mod manual {
         send(&mut output, &format!("DONE 1 {}", role.text())).is_ok()
     }
 
-    #[derive(Default)]
-    struct Drain {
-        bytes: u64,
-        failed: bool,
-    }
-    fn drain(mut reader: impl Read) -> Drain {
-        let mut result = Drain::default();
-        let mut buffer = [0u8; 4096];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => return result,
-                Ok(n) => result.bytes = result.bytes.saturating_add(n as u64),
-                Err(_) => {
-                    result.failed = true;
-                    return result;
-                }
-            }
-        }
-    }
     struct Worker {
         child: Child,
         input: Option<ChildStdin>,
         rx: Option<Receiver<Option<Wire>>>,
-        stdout: Option<JoinHandle<Drain>>,
-        stderr: Option<JoinHandle<Drain>>,
+        stdout: Option<JoinHandle<m::Drain>>,
+        stderr: Option<JoinHandle<m::Drain>>,
         finished: bool,
     }
     impl Worker {
@@ -189,40 +170,14 @@ mod manual {
                 thread::Builder::new()
                     .name("overlap-output".into())
                     .spawn(move || {
-                        let mut reader = BufReader::new(stdout);
-                        let mut messages = 0;
-                        loop {
-                            match m::bounded_line(&mut reader) {
-                                Ok(Some(line)) => {
-                                    messages += 1;
-                                    if messages > 2 * ROUNDS + 1 {
-                                        let _ = tx.send(None);
-                                        let mut discarded = drain(reader);
-                                        discarded.failed = true;
-                                        return discarded;
-                                    }
-                                    let parsed = m::parse_wire(&line);
-                                    let valid = parsed.is_some();
-                                    if tx.send(parsed).is_err() || !valid {
-                                        let mut discarded = drain(reader);
-                                        discarded.failed |= !valid;
-                                        return discarded;
-                                    }
-                                }
-                                Ok(None) => return Drain::default(),
-                                Err(_) => {
-                                    let _ = tx.send(None);
-                                    return drain(reader);
-                                }
-                            }
-                        }
+                        m::read_worker_output(BufReader::new(stdout), |row| tx.send(row).is_ok())
                     })
                     .ok()?,
             );
             worker.stderr = Some(
                 thread::Builder::new()
                     .name("overlap-error-drain".into())
-                    .spawn(move || drain(stderr))
+                    .spawn(move || m::drain(stderr))
                     .ok()?,
             );
             Some(worker)

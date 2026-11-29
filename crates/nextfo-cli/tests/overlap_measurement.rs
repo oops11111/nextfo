@@ -197,3 +197,42 @@ fn distribution_is_derived_after_integer_interval_comparison() {
     assert_eq!(distribution(&mut [3, 1, 2]), Some((2, 3, 3)));
     assert_eq!(distribution(&mut []), None);
 }
+
+#[test]
+fn malformed_tail_after_done_stays_failed_when_notification_is_lost() {
+    let mut prefix = b"READY 1 A 1000\n".to_vec();
+    for round in 0..ROUNDS {
+        prefix.extend_from_slice(
+            sample_line(
+                Role::A,
+                sample(round, round as u64 * 200, round as u64 * 200 + 10),
+            )
+            .as_bytes(),
+        );
+        prefix.push(b'\n');
+        if round + 1 != ROUNDS {
+            prefix.extend_from_slice(b"READY 1 A 1000\n");
+        }
+    }
+    prefix.extend_from_slice(b"DONE 1 A\n");
+    for tail in [&[255, b'\n'][..], &b"partial-eof"[..]] {
+        let mut bytes = prefix.clone();
+        bytes.extend_from_slice(tail);
+        let mut frames = 0;
+        let mut done = false;
+        let report = read_worker_output(std::io::Cursor::new(bytes), |wire| match wire {
+            Some(w) => {
+                frames += 1;
+                done |= matches!(w, Wire::Done(Role::A));
+                true
+            }
+            None => {
+                assert!(done);
+                false
+            } // finish already dropped its receiver
+        });
+        assert_eq!(frames, 2 * ROUNDS + 1);
+        assert_eq!(report.bytes, 0); // the invalid tail was already consumed
+        assert!(report.failed);
+    }
+}
