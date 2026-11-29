@@ -4,7 +4,7 @@
 
 ## 触发证据与已安全收尾
 
-#50 的 CLI-only release 候选经主代理审查、操作员 UAC 后部署；UI / clash 保持原安装版本。诊断首样本（UTC 00:54:49）在 connect_m3 早退：exit 1 / dataplane_start，stdout 0、stderr 76 字节、readiness=null。任务已真实 idle 验证；恢复 success / safe_recovered=true、DHCP 无补偿、路由回基线、资源 0、网络正常。原 fixed receipt 保存在本地 m3-diagnostic-first.json，未做第二样本。
+#50 的 CLI-only release 候选经主代理审查、操作员 UAC 后部署；UI / clash 保持原安装版本。诊断首样本（UTC 00:54:49）在 connect_m3 早退：exit 1 / dataplane_start，stdout 0、stderr 76 字节、readiness=null。任务已真实 idle 验证；recovery.success=false / safe_recovered=true / graceful_exit=false：CLI 早退不能视为任务完整优雅成功，但安全基线已恢复，DHCP 无补偿、路由回基线、资源 0、网络正常。原 fixed receipt 保存在本地 m3-diagnostic-first.json，未做第二样本。
 
 76 字节恰好等于固定 DNS reservation exhausted 模板，但长度不是唯一匹配；后来 guardian 新增的 exact-line 类别只经合成验证，尚未用于真实 M3，不能倒推此次原错误。#41 曾有同函数 CI 失败，但缺 UDP OS error 证据；不能认定同一根因。
 
