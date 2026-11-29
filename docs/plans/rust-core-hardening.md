@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B、C 开发 gate 已验收。D 的 M3 / M4 有限组已验收，M5a 标准用户组、M5b1 服务数据面退出有限组及各自独立清理已通过；UI #54 已双绿合并、局部真窗布局及仅 UI 部署通过。M5b2 正常服务停启有限组及 05:27:58 独立清理已通过；U1 首次运行仅有局部观察，断开后观测丢失且恢复时 timer 已介入、全表路由 hash 差异未定位，整体未通过；第 4 步初始实验标记 #56 已完成开发与中英文有限真窗复核。U1b / v2 的原失败与安全恢复分开保留；v3 已取得救援前完整断开快照及 08:46:04 独立清理核验，主代理接受本次有限 UI–服务断开 / 恢复组。40 次只读调用无失败、无复核，不代表 100 次严格并发或复核分支实测。完整 UI / 长列表 / 错误 / 并发 / 网络变化等仍待验；睡眠 / 唤醒因硬件不支持未覆盖。D pending，E / F 不越过 D。日期：2026-11-29。当前文档基线：main `3d43311f9c71e73a59d1c12a7ef94d68bfd25074`；当前已安装 UI 产物来源仍为 main `9f9fd815c82154fc15284f7f981dfc8a9f80f5d3`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B、C 开发 gate 已验收。D 的 M3 / M4 有限组已验收，M5a 标准用户组、M5b1 服务数据面退出有限组及各自独立清理已通过；UI #54 已双绿合并、局部真窗布局及仅 UI 部署通过。M5b2 正常服务停启有限组及 05:27:58 独立清理已通过；U1 首次运行仅有局部观察，断开后观测丢失且恢复时 timer 已介入、全表路由 hash 差异未定位，整体未通过；第 4 步初始实验标记 #56 已完成开发与中英文有限真窗复核。U1b / v2 的原失败与安全恢复分开保留；v3 已取得救援前完整断开快照及 08:46:04 独立清理核验，主代理接受本次有限 UI–服务断开 / 恢复组。40 次只读调用无失败、无复核，不代表 100 次严格并发或复核分支实测。完整 UI / 长列表 / 错误 / 并发 / 网络变化等仍待验；睡眠 / 唤醒因硬件不支持未覆盖。D pending，E / F 不越过 D。日期：2026-11-29。当前文档基线：main `6264ce0b1eaf37f1b1cc4a0f1357760301b9545f`；当前已安装 UI 为 F1，产物实际来源 main `b8e3d4ccc627ac5b6bc8073510942134ac8dde69`（不是文档 main）。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -8,7 +8,7 @@
 
 ## 现状与范围
 
-限定工具 [D 原生布局 fixture](../reports/rust-hardening-d-native-layout-fixture.md) 经 #59 双绿合并，原 9 个缺陷视图保留；[固定窗口窄修复](../reports/rust-hardening-d-fixed-window-layout.md) 经 #60 双绿合并及 26 视图复核，本机 rounded logical 380×520、native / effective scale 1.25 的有限 synthetic 布局 gate 已接受。main b8 / release F1 的 UI-only 部署曾复制后因最终 proof 历史字段校验失败而回滚，部署仍失败；10:48 精确安全退役及 10:52 独立核验通过，不替代部署验收。已安装 UI 仍为旧 main 9f9 / 856。其他 DPI / 完整真实流程不由此通过；新 scheduled-final 工具的 91 项 pure 验证通过，但首 Arm 因 NextRun 与 once boundary 不同而在复制前失败；11:42:40 精确安全退役及 11:46:59 独立核验通过，只接受安全收尾。最终 scheduled 部署分支未触达；随后[任务时间采证](../reports/rust-hardening-d-task-timing.md)仅接受有限自然 SYSTEM 入口与 12:54:33 独立安全核验，原 noop 权限 / 定义合同仍失败，历史原因未定。下一真实 watchdog / UI 部署 Plan 须依赖本 checkpoint 合并后由主代理另审，不以 noop 代替真实恢复。默认测试仍不开窗，D 其他 gate 不变。
+限定工具 [D 原生布局 fixture](../reports/rust-hardening-d-native-layout-fixture.md) 经 #59 双绿合并，原 9 个缺陷视图保留；[固定窗口窄修复](../reports/rust-hardening-d-fixed-window-layout.md) 经 #60 双绿合并及 26 视图复核，本机 rounded logical 380×520、native / effective scale 1.25 的有限 synthetic 布局 gate 已接受。main b8 / release F1 的 UI-only 部署曾复制后因最终 proof 历史字段校验失败而回滚，该失败组保持失败；10:48 精确安全退役及 10:52 独立核验通过，不替代部署验收。该次回滚后安装 UI 为旧 main 9f9 / 856。其他 DPI / 完整真实流程不由此通过；新 scheduled-final 工具的 91 项 pure 验证通过，但首 Arm 因 NextRun 与 once boundary 不同而在复制前失败；11:42:40 精确安全退役及 11:46:59 独立核验通过，只接受安全收尾。最终 scheduled 部署分支未触达；随后[任务时间采证](../reports/rust-hardening-d-task-timing.md)仅接受有限自然 SYSTEM 入口与 12:54:33 独立安全核验，原 noop 权限 / 定义合同仍失败，历史原因未定。其后[两次自然 SYSTEM 救援与 UI-only 部署](../reports/rust-hardening-d-timed-ui-deployment.md)于 13:52:29 获主代理有限验收：原真实恢复体两次自然十分钟 quiescent proof、父完成及独立完整基线核验通过，仅 UI 从 856 更新到实际 b8 / F1，其余文件不变。当前已安装 F1；旧失败不倒改，noop 不替代真实恢复。默认测试仍不开窗，D 其他 gate 不变。
 
 M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服务未安装时的 UI 提权安装链路及常规窗口布局已经通过，证据见 [K93 验收记录](../reports/k93-live-2026-11-28.md)。这些项目保留为回归基线，不重新列为待开发功能。
 
@@ -71,7 +71,7 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | A：管道定位与最小修复 | accepted | 主代理依据 [A 逐项盘点与 100 严格区间](../reports/rust-hardening-a-overlap.md)、[#40](https://github.com/oops11111/nextfo/pull/40) 与 [CI 46159885662](https://github.com/oops11111/nextfo/actions/runs/46159885662) 双绿验收开发 / 隔离 gate；main `dba7050`，D 现场不在此 accepted 范围 |
 | B：安全诊断 | accepted | #41–#45 已合并；主代理据最终 diff / 测试 / 双 CI 验收开发 gate，main `62eb26d`；D 真实项不在此 accepted 范围 |
 | C：故障模拟 | accepted | 主代理验收 C1 + C2 开发 gate；#48 final `b844b8f` / run `46173977021` 双绿合并为 `9e05a8a`；HTTP 生成未命中边界保留，见 [固定场景记录](../reports/rust-hardening-c1.md) / [重放记录](../reports/rust-hardening-c2.md) |
-| D：M6 实机补验 | pending | #53 / #54 双绿合并；M3 / M4、M5a、M5b1 有限组及独立清理通过，UI 局部真窗 / 部署通过；[服务与 UI checkpoint](../reports/rust-hardening-d-service-checkpoint.md) 保留工具失败 / fallback 与未覆盖项，M5b2 正常停启有限组及独立清理已通过；U1 局部连接观察不替代断开 gate，timer 已介入且 route hash 差异未定位，整体未通过；初始实验标记 #56 开发 / 有限真窗已通过；U1b-v2 Status exit 1 的原失败保留；v3 救援前完整快照与 08:46:04 独立核验通过，仅接受有限 UI–服务断开 / 恢复组；40 次只读调用零失败 / 零复核不替代真实并发或复核路径；完整 UI / 并发 / 网络变化等未替代，睡眠硬件未覆盖，E / F 仍等待 D |
+| D：M6 实机补验 | pending | #53 / #54 双绿合并；M3 / M4、M5a、M5b1 有限组及独立清理通过，UI 局部真窗 / 部署通过；[服务与 UI checkpoint](../reports/rust-hardening-d-service-checkpoint.md) 保留工具失败 / fallback 与未覆盖项，M5b2 正常停启有限组及独立清理已通过；U1 局部连接观察不替代断开 gate，timer 已介入且 route hash 差异未定位，整体未通过；初始实验标记 #56 开发 / 有限真窗已通过；U1b-v2 Status exit 1 的原失败保留；v3 救援前完整快照与 08:46:04 独立核验通过，仅接受有限 UI–服务断开 / 恢复组；40 次只读调用零失败 / 零复核不替代真实并发或复核路径；真实定时救援 UI-only 部署及独立核验有限通过，当前安装 F1 / 实际 b8 来源；完整 UI / 并发 / 网络变化等未替代，睡眠硬件未覆盖，E / F 仍等待 D |
 | E：能力表 | pending | D 验收后实施 |
 | F：连接计划 | pending | E 验收后实施 |
 
