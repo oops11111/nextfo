@@ -436,7 +436,7 @@ pub fn wait_tun_ready(
     )
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TunReadiness {
     up: bool,
@@ -448,6 +448,57 @@ struct TunReadiness {
 impl TunReadiness {
     fn ready(&self) -> bool {
         self.up && self.address && self.lower_route && self.upper_route
+    }
+}
+
+#[derive(Default)]
+struct ReadinessProgress {
+    probes: u32,
+    snapshot: Option<TunReadiness>,
+    helper: &'static str,
+    late: bool,
+}
+
+impl ReadinessProgress {
+    fn observe(&mut self, result: &std::io::Result<Output>, late: bool) {
+        self.snapshot = None;
+        self.late = late;
+        self.helper = match result {
+            Ok(output) if !output.status.success() => "exit_failure",
+            Ok(output) => match serde_json::from_slice::<TunReadiness>(&output.stdout) {
+                Ok(snapshot) => {
+                    self.snapshot = Some(snapshot);
+                    "snapshot"
+                }
+                Err(_) => "invalid_output",
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => "timeout",
+            Err(_) => "io_failure",
+        };
+    }
+
+    fn failure(&self, failure: OperationFailure, elapsed: Duration) -> TunSessionError {
+        let reason = if failure == OperationFailure::Cancelled {
+            "cancelled"
+        } else {
+            "timeout"
+        };
+        let flag = |value: Option<bool>| match value {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        TunSessionError::Command(format!(
+            "Nextfo TUN readiness {reason}; probes={}; elapsed_ms={}; helper={}; late={}; up={}; address={}; lower_route={}; upper_route={}; physical DNS was not changed",
+            self.probes,
+            elapsed.as_millis(),
+            if self.helper.is_empty() { "not_run" } else { self.helper },
+            self.late,
+            flag(self.snapshot.map(|s| s.up)),
+            flag(self.snapshot.map(|s| s.address)),
+            flag(self.snapshot.map(|s| s.lower_route)),
+            flag(self.snapshot.map(|s| s.upper_route)),
+        ))
     }
 }
 
@@ -482,40 +533,40 @@ try {{
 exit 0
 "#
     );
+    let started = clock.now();
     let stage = Stage::new(crate::windows_helper::current_context(), timeout, clock);
-    let check_budget = || {
-        stage.remaining().map(|_| ()).map_err(|error| TunSessionError::Command(
-        if error == OperationFailure::Cancelled { "TUN readiness cancelled".into() }
-        else { "Nextfo TUN did not become operational with its configured address and both split routes; physical DNS was not changed".into() }
-    ))
+    let check_budget = |progress: &ReadinessProgress| {
+        stage.remaining().map(|_| ()).map_err(|error| {
+            progress.failure(error, clock.now().saturating_duration_since(started))
+        })
     };
+    let mut progress = ReadinessProgress::default();
     loop {
-        check_budget()?;
+        check_budget(&progress)?;
         child_alive().map_err(|_| {
             TunSessionError::Command(
                 "clash-rs exited or could not be inspected before the TUN was ready".into(),
             )
         })?;
-        check_budget()?;
+        check_budget(&progress)?;
+        progress.probes = progress.probes.saturating_add(1);
         let result = {
             let _stage = crate::windows_helper::enter_context(stage.context().clone());
             runner.run("powershell", &ps_args(&script))
         };
-        check_budget()?;
+        // A late snapshot may explain a rejected probe, but never makes it ready.
+        progress.observe(&result, clock.now() >= stage.context().deadline());
+        check_budget(&progress)?;
         let output = result
             .map_err(|_| TunSessionError::Command("cannot inspect Nextfo TUN readiness".into()))?;
-        if output.status.success()
-            && serde_json::from_slice::<TunReadiness>(&output.stdout)
-                .map(|s| s.ready())
-                .unwrap_or(false)
-        {
+        if output.status.success() && progress.snapshot.is_some_and(|s| s.ready()) {
             // Do not accept a snapshot after the child exited during the probe.
             child_alive().map_err(|_| {
                 TunSessionError::Command(
                     "clash-rs exited or could not be inspected before the TUN was ready".into(),
                 )
             })?;
-            check_budget()?;
+            check_budget(&progress)?;
             return Ok(());
         }
         let _ = stage.pause(interval);
