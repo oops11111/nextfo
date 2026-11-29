@@ -47,7 +47,7 @@ const ERROR_SUCCESS: u32 = 0;
 const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
 const FWP_E_PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
 const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
-const ENUM_BATCH: u32 = 256;
+const ENUM_BATCH: u32 = 1024;
 
 fn guid(g: Guid) -> GUID {
     GUID::from_u128(g.to_u128())
