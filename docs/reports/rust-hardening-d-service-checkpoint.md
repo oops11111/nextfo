@@ -60,7 +60,7 @@
 
 main 19b4c44 的 release UI 构建用时 33.01 秒。05:12:03，仅 UI 部署通过：保留唯一受保护旧 UI 备份，部署前后实际 SYSTEM proof 均通过，重新设置十分钟期限；只替换 UI 文件，不启停服务。独立核对四个安装文件 SHA 匹配，服务 PID 不变，守卫 / 同网卡 DHCP / 路由 / 网络正常，无 owner 或残留任务。
 
-| 安装文件 | 本轮 SHA-256 |
+| 05:12 安装文件（历史） | 当时 SHA-256 |
 | --- | --- |
 | nextfo-ui.exe | DB50ACCF799156DB5C406FC3A2533621120CB3CD3042E67577CBBAEEC7658855 |
 | nextfo-cli.exe | 04D69AA90FE00EFE26CC70BBB4CE72929E7BCCA43B5B081BDA65A505B8FC996A |
@@ -83,11 +83,68 @@ main 19b4c44 的 release UI 构建用时 33.01 秒。05:12:03，仅 UI 部署通
 
 ### 本次触发的限定 UI 修复
 
-首次运行第 4 步空订阅页仅有「可选」，「实验」原本只在订阅成功的节点列表显示。根据两跳实验、默认关闭且界面标明实验的既定约束，本 PR 复用现有 AccelExperimental 中英文文案，在列表未显示前将同一 badge 行显示为「可选 · 实验」 / “Optional · Experimental”；列表已显示时标题仍为原可选 badge，实验标记由列表承担，不重复显示。列表加载期间也保持标题标记。
+首次运行第 4 步空订阅页仅有「可选」，「实验」原本只在订阅成功的节点列表显示。根据两跳实验、默认关闭且界面标明实验的既定约束，#56 复用现有 AccelExperimental 中英文文案，在列表未显示前将同一 badge 行显示为「可选 · 实验」 / “Optional · Experimental”；列表已显示时标题仍为原可选 badge，实验标记由列表承担，不重复显示。列表加载期间也保持标题标记。
 
 范围仅为首次运行绘制及私有回归，不改变窗口尺寸、五步动作、默认节点、协议、路由或依赖。窗口实际 client 逻辑尺寸 / DPI 与约 380×520 的一致性仍待核实，截图物理尺寸不能替代此验收；本次不改窗口设置或规格正文。
 
-开发验证：UI 库 96 项测试通过；新增中英文 badge 唯一性与生产 heading 几何测试，复用已有字体路径，验证两种 badge 使用原单行高度且不越界。cargo build -p nextfo-ui、cargo fmt --all -- --check、cargo clippy -p nextfo-ui --all-targets -- -D warnings 及文档相对链接 / 敏感字面量 / diff 空白检查均通过。真窗标签复核、U1 完整断开观察及其他 D gate 仍待后续验收。
+开发验证：UI 库 96 项测试通过；新增中英文 badge 唯一性与生产 heading 几何测试，复用已有字体路径，验证两种 badge 使用原单行高度且不越界。cargo build -p nextfo-ui、cargo fmt --all -- --check、cargo clippy -p nextfo-ui --all-targets -- -D warnings 及文档相对链接 / 敏感字面量 / diff 空白检查均通过。真窗标签有限复核已经完成，见下节；U1 完整断开观察及其他 D gate 仍待后续验收。
+
+## #56 合并、实际 main UI 部署与有限标签复核
+
+[#56](https://github.com/oops11111/nextfo/pull/56) 最终 head f1e6146dfcae3f51eada69bab7c1cf29619bbc30，经主审及 [CI 46233470983](https://github.com/oops11111/nextfo/actions/runs/46233470983) 的 Windows / Ubuntu 双绿后，pin squash 合并为 main 9f9fd815c82154fc15284f7f981dfc8a9f80f5d3。实际 main 的独立 release UI SHA 为 85670993ACD94B10DF0D591EB655732AD10EC1C45CA62A6D7BC91E0AD6567A89，长度 6589440 字节；构建来源与较早批准 head 的候选产物分开保存，不能混称同一产物。
+
+06:43:36 UTC，仅 UI 部署通过：两次实际 SYSTEM proof 成功、同网卡 DHCP、本部署新鲜全表路由 hash、github.com:443 均通过；服务进程未更换，UI / sidecar / TUN / guardian / 会话 CLI / 两类任务均零，精确任务已删除，无 rollback、无 SCM 控制、未改服务安装配置或订阅。06:44:02 独立四个安装文件 hash 核对均匹配；CLI / clash-rs / Wintun 仍为前表的原 hash，只有 UI 更新为上述实际 main 产物。
+
+原 U1b 过程中，已安装 UI 的中英文空订阅页实际可见「可选 · 实验」 / “Optional · Experimental”，以及系统文件对话框取消路径的有限真窗证据已保存。主代理接受该安装 hash 下的局部标签复核；没有以此验收原生逻辑窗口尺寸 / DPI 或完整首次运行。
+
+## 原 U1b：预算工具失败、实际手动连接与独立恢复
+
+| 项目 | 保留的事实与限制 |
+| --- | --- |
+| 只读工具失败 | LoadCase / AssertBinaries 均通过，本地 common.ps1 的 UI-State 默认读取预算（当时第 37 行）在 Windows PowerShell 5.1 抛 MethodException；原表达式 Math.Min 的数值重载未显式指定双 double。各 inspect 结果为 false / observation null，尚无可靠完整采样 |
+| 实际会话来源 | 主代理自动化记录中的 NoConnectSent 只表示当时自动化意图；用户明确确认手动点过连接，实际 Status Connected / Current Active / Running、sidecar / TUN 各 1 的事实优先。不能据意图字段否认会话，也不归因 UI 自动连接 |
+| 原 watchdog 缺陷 | 07:00:24 的原 proof 中，session_started 意图标志为 false 时跳过实际会话观察和 Disconnect，仅先后解除守卫并补偿 DNS。07:01:18 检查仍为 Status Connected / Current Active / Running、guard clean、sidecar / TUN 各 1；实际会话未收尾、route hash 不匹配，success / safe_recovered 均假；保留为失败，不因 guard clean 或网络恢复改判 |
+| 独立恢复 | 新独立恢复记录以实际 Active 会话为前提，07:05:13 的一次 service Disconnect 与末次解除成功；07:05:23 父流程确认 Current Idle / 无待清理、守卫 clean、同网卡 DHCP、原 U1b 全表路由 hash 匹配、github.com:443、服务运行与全部资源 / 两类任务零。无 DNS 补偿、无 SCM fallback，精确旧任务与独立恢复任务均移除 |
+| 再次独立核验 | 07:08:17 另行只读确认上述基线、原 U1b 路由 hash 和全部资源 / 任务零；此证据与恢复父流程分开，不把原 case 改成通过 |
+
+## U1b-v2：工具修复通过纯测试，断开采样仍失败
+
+本地工具 v2 只修两项：实际嵌套 Read-Seconds 的 Math.Min 改为显式双 double；watchdog 无论意图标志真假都先观察实际 Current 状态及 owned 资源，只有确证 Current Idle / 无待清理 / 资源零才略过 Disconnect，实际 Active / CleanupPending 进行一次收尾，未知或不一致走安全 fallback、不重放控制。产品源码、协议、路由规则及安装文件未因此修改。
+
+Windows PowerShell 5.1 独立子进程执行新增 20 项预算 / 恢复合同断言及原 29 项 observer 合同断言，均 exit 0。预算断言调用真实 UI-State 及其实际嵌套 Read-Seconds，FixedCapture 和系统查询均为 fake。恢复选择断言覆盖意图 false / 实际 Active、Idle 但存在资源、Current Idle 零资源、unknown / marker 不重放；顺序静态检查保留先解除、清理、末次解除。它们是 pure 验证，不是 Active + 意图 false 的新真机恢复证明。
+
+本组由主代理单次发起 UI Connect 与 Disconnect。服务已确认 Current Active / Running / Blocking、sidecar / TUN 各 1；本地 observer ready 和原生 ready 检查通过。以下按 UTC 保留时间线：
+
+| 时点 | 事实 |
+| --- | --- |
+| 07:15:29 | 实际 SYSTEM prep proof：quiescent、无 DNS 补偿、无 SCM fallback |
+| 07:25:34 | observer ready；120 秒名义观察期限至 07:27:34，独立十分钟救援仍已登记 |
+| 07:27:12–07:27:19 | 本地 pre-rescue 采样持久化，结果 unconfirmed_snapshot，具体部分事实见下表 |
+| 07:27:31 | observer 在落盘后启动原 invocation 的 watchdog；proof success / safe_recovered 真，quiescent、无 DNS 补偿、无 SCM fallback |
+| 07:29:39 / 07:29:48 | 最终独立 cleanup proof 成功；finalizer 仍记 case_failed_safety_checked，精确任务移除、资源零 |
+| 07:31:54 | 另行只读核验成功：Current Idle / 无待清理、守卫 clean、同网卡 DHCP、本 v2 原全表 route hash 匹配、github.com:443、服务运行，UI / sidecar / TUN / guardian / watchdog / limited 全零 |
+
+| 救援前采样字段 | 实际结果 | 能证明及不能证明的边界 |
+| --- | --- | --- |
+| Status CLI | exit 1，unconfirmed，session / guard 未确认；原文按隐私规则没有留下 | 固定阶段 / 类型也被当时 parser 丢失，不能臆断 Busy、Timeout、pipe 或产品根因 |
+| Diagnose CLI | exit 0，Current / Idle / 无待清理 / Blocking | 是有效的部分诊断事实，不能填补 Status unknown 或将完整采样改判成功 |
+| 网卡 / DNS / 路由 | 同网卡、DHCP、本 v2 全表 route hash 精确匹配 | 不降低全表对照，也不解释更早 U1 的未定位 hash 差异 |
+| 资源 | owned sidecar / TUN 均零 | 仅为该时点的资源事实，不补造不可见的原生已阻断窗口观察 |
+
+本组的 prep、after-capture、final 三次 SYSTEM proof 均为 quiescent / noComp / noFallback；这是空闲路径及安全恢复的真实证明，不是新 watchdog 的 Active + 意图 false 路径实机回归。所有 cleanup 成功仍不改变原 pre-rescue 失败。没有实际目击原生 Blocked 页面，不能宣称其布局通过，也不能把单组读失败后恢复说成 100 次并发通过。
+
+Ready 到失败采样开始约 98 秒，结束约 105 秒；没有可靠的 GUI click start / end 本地时钟，无法把这些时间分成点击前准备与点击后的过渡等待，更不能凭文件 mtime 归因主代理、模型或网络延迟。该观察缺口须在下组前收口。
+
+### 下一 v3 最小计划，尚未实施
+
+依赖本 checkpoint 审查 / CI 和明确的工具实施授权，保留所有原 case 及失败证据。范围只限本地只读采集，不改产品协议、控制请求或超时策略：
+
+1. 白名单保留 A 现有固定 transport stage（Open / Hello / Write / Flush / Read / Decode）和 kind（Busy / Unreachable / Timeout / Protocol）、exit code、outcome_unknown；collector 自身启动 / 超时 / 限额另列固定类别。未知或拒绝保持 unclassified / rejected，不保存正文或片段。
+2. 只对已识别的只读 Busy / Timeout，在原 120 秒总预算内作有限新连接只读复核；初读加最多两次复核，总尝试不超过三次、额外复核子预算不超过六秒并取总剩余最小值，不续期，不重放 Connect / Disconnect / Unlock。未知、outcome_unknown=true、Protocol / Decode、owner / invocation 变化、救援介入或全表 route mismatch 不由此放宽。
+3. 每次失败先保存固定事实、时点、尝试 / 复核数。后成功须完整取得新的 Current Idle / 无待清理、Status Idle / Blocking、同网卡 DHCP、全表路由精确相等和资源零快照。保留 had_read_failures 与次数，不能宣称零失败或并发 gate 通过；旧 case 也不能靠新 parser 重标通过。
+4. GUI 目标和准备尽量在 observer ready 前完成；下一组记录可靠的本地 click intent / start / end 时点并明确时钟边界，不只靠 mtime。观察窗的具体锚定和执行顺序须主审后实施，不以增加预算或重复控制掩盖此次未知读失败。
+
+交付为限定工具差异、Windows PowerShell 5.1 pure 合同、固定输出 / 隐私 / 原预算验证及主代理唯一现场组。任何仍缺完整成功快照、提前 timer 或清理不完整都不记通过。当前没有实施 v3，没有重跑真机组，D 整体 pending。
 
 ## 尚未验收及下一步
 
@@ -97,4 +154,4 @@ main 19b4c44 的 release UI 构建用时 33.01 秒。05:12:03，仅 UI 部署通
 - 网络变化及相关恢复真机组。K93 的待机模式由固件不支持，休眠未启用；睡眠 / 唤醒为 not_covered_hardware，不能将其写为通过，也不擅自启用休眠或改电源设置。
 - 既有分发许可证证据缺口仍须在打包 / 外部分发前解决；本次没有引入依赖或扩大分发范围。
 
-D 整体继续 pending。完成余项后由主代理逐项审查原始本地证据和清理结果，再决定 gate；E / F 继续等待 D。此前服务 checkpoint 仅改文档，验证为相对链接、敏感字面量及 diff 空白检查；本次实验标识修复的 UI 测试、格式、clippy 和构建验证见上节，未重复真机组。
+D 整体继续 pending。完成余项后由主代理逐项审查原始本地证据和清理结果，再决定 gate；E / F 继续等待 D。此前服务 checkpoint 仅改文档，验证为相对链接、敏感字面量及 diff 空白检查；实验标识修复的 UI 测试、格式、clippy 和构建验证见上节；本次观察 checkpoint 仅改文档，验证相对链接、敏感字面量及 diff 空白，没有重复产品或真机测试。
