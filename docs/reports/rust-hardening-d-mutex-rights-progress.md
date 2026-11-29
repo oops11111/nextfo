@@ -7,7 +7,7 @@
 ## 3465：恢复读取拒绝，独立安全闭合
 
 progress发布 / RWD reader纠正后，首个十分钟未出现发布失败或 gap；父等待保持至当前 failed callback完成及 native / unknown0才终态，有 receipt。
-自然 SYSTEM entry=21:43:04.2251411、entry_clock=not_early，但 callback_main在 ReadRuntimeMutexFacts.GetAccessControl（line90）access_denied / HResult -2147024891，safe_recovered=false / Task result1。
+自然 SYSTEM entry=21:43:04.2251411、entry_clock=not_early，但 callback_main记录 access_denied / HResult -2147024891 / line90，safe_recovered=false / Task result1；结合源码该行与后文 Local对照定位到 ReadRuntimeMutexFacts.GetAccessControl路径，不补写原始堆栈。
 generic callback_clock_or_identity_failed不是独立时钟根因；candidate / UI / helper / corpus均未触达。
 
 21:45:11默认 verifier安全快照通过，但 Task计数1，所以整体 exit1。21:48:24另审精确退役 exit0；21:48:53.0625767独立固定 verifier exit0、task absent、system_changes=false，全基线 / 12类资源0，原04D同实例。
