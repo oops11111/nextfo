@@ -145,3 +145,81 @@ fn readiness_evidence_distinguishes_cancelled_from_late_and_unissued_probes() {
     let failure = wait_tun_ready_with(&timed, Duration::from_millis(60), Duration::from_millis(10), &clock, &mut || { checks += 1; if checks == 2 { cancelled.store(true, Ordering::SeqCst); } Ok(()) }).unwrap_err();
     assert!(failure.to_string().contains("readiness cancelled; probes=1; elapsed_ms=20; helper=snapshot; late=false; up=true"));
 }
+
+#[test]
+fn readiness_history_keeps_recorded_partial_separate_from_latest_failure() {
+    let clock = crate::test_clock::TestClock::default();
+    let runner = TimedReadiness {
+        clock: &clock,
+        outputs: Mutex::new([
+            out(0, &readiness(true, false, true, false), b""),
+            out(0, b"PRIVATE_INVALID_OUTPUT", b"PRIVATE_STDERR"),
+        ].into()),
+        cost: Duration::from_millis(20),
+        calls: Mutex::new(0),
+        deadlines: Mutex::new(Vec::new()),
+    };
+    let failure = wait_tun_ready_with(&runner, Duration::from_millis(60), Duration::from_millis(10), &clock, &mut || Ok(())).unwrap_err();
+    let text = failure.to_string();
+    assert!(text.contains("helper=invalid_output; late=false; up=unknown; address=unknown; lower_route=unknown; upper_route=unknown; evidence_version=2"));
+    assert!(text.contains("count_snapshot=1; count_exit_failure=0; count_invalid_output=1; count_timeout=0; count_cancelled=0; count_io_failure=0"));
+    assert!(text.contains("recorded=recorded; recorded_probe=1; recorded_elapsed_ms=20; recorded_age_ms=40; recorded_late=false; recorded_up=true; recorded_address=false; recorded_lower_route=true; recorded_upper_route=false"));
+    assert!(!format!("{failure:?}").contains("PRIVATE"));
+}
+#[test]
+fn readiness_history_all_invalid_has_no_recorded_snapshot_and_late_ready_is_rejected() {
+    for (late, cost) in [(false, 20), (true, 70)] {
+        let clock = crate::test_clock::TestClock::default();
+        let bytes = if late { readiness(true, true, true, true) } else { b"PRIVATE_INVALID_OUTPUT".to_vec() };
+        let runner = TimedReadiness { clock: &clock, outputs: Mutex::new([out(0, &bytes, b"PRIVATE_STDERR"), out(0, &bytes, b"")].into()), cost: Duration::from_millis(cost), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+        let failure = wait_tun_ready_with(&runner, Duration::from_millis(60), Duration::from_millis(10), &clock, &mut || Ok(())).unwrap_err();
+        let text = failure.to_string();
+        if late {
+            assert!(text.contains("count_snapshot=1;"));
+            assert!(text.contains("recorded=recorded; recorded_probe=1; recorded_elapsed_ms=70; recorded_age_ms=0; recorded_late=true; recorded_up=true; recorded_address=true"));
+        } else {
+            assert!(text.contains("count_snapshot=0; count_exit_failure=0; count_invalid_output=2;"));
+            assert!(text.contains("recorded=none; recorded_probe=unknown; recorded_elapsed_ms=unknown; recorded_age_ms=unknown; recorded_late=unknown; recorded_up=unknown"));
+        }
+        assert!(!text.contains("PRIVATE"));
+    }
+}
+#[test]
+fn readiness_history_cancelled_helper_has_own_count_and_recorded_cannot_authorize_ready() {
+    let mut progress = ReadinessProgress::default();
+    progress.begin_probe();
+    progress.observe(&Ok(out(0, &readiness(true, true, true, true), b"")), false, Duration::from_millis(10));
+    assert!(progress.current_ready());
+    progress.begin_probe();
+    progress.observe(&Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "PRIVATE_CANCEL_SENTINEL")), false, Duration::from_millis(20));
+    assert!(!progress.current_ready());
+    let failure = progress.failure(OperationFailure::Cancelled, Duration::from_millis(30));
+    let text = failure.to_string();
+    assert!(text.contains("readiness cancelled;"));
+    assert!(text.contains("helper=cancelled; late=false; up=unknown;"));
+    assert!(text.contains("count_cancelled=1;"));
+    assert!(text.contains("recorded_probe=1; recorded_elapsed_ms=10; recorded_age_ms=20;"));
+    assert!(!format!("{failure:?}").contains("PRIVATE"));
+}
+#[test]
+fn readiness_history_counters_saturate_and_fixed_format_remains_bounded() {
+    let mut progress = ReadinessProgress { probes: u32::MAX, counts: [u32::MAX; 6], ..Default::default() };
+    progress.begin_probe();
+    for result in [
+        Ok(out(0, &readiness(true, false, false, false), b"")),
+        Ok(out(1, b"PRIVATE", b"PRIVATE")),
+        Ok(out(0, b"PRIVATE", b"PRIVATE")),
+        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "PRIVATE")),
+        Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "PRIVATE")),
+        Err(std::io::Error::other("PRIVATE")),
+    ] {
+        progress.observe(&result, true, Duration::MAX);
+    }
+    assert_eq!(progress.probes, u32::MAX);
+    assert_eq!(progress.counts, [u32::MAX; 6]);
+    assert!(!progress.current_ready());
+    let failure = progress.failure(OperationFailure::Deadline, Duration::MAX);
+    let text = failure.to_string();
+    assert!(text.len() <= 1024);
+    assert!(!text.contains("PRIVATE"));
+}

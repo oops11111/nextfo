@@ -457,10 +457,28 @@ struct ReadinessProgress {
     snapshot: Option<TunReadiness>,
     helper: &'static str,
     late: bool,
+    counts: [u32; 6],
+    recorded: Option<RecordedReadiness>,
+}
+
+struct RecordedReadiness {
+    probe: u32,
+    elapsed: Duration,
+    late: bool,
+    snapshot: TunReadiness,
 }
 
 impl ReadinessProgress {
-    fn observe(&mut self, result: &std::io::Result<Output>, late: bool) {
+    fn begin_probe(&mut self) {
+        self.probes = self.probes.saturating_add(1);
+    }
+
+    fn current_ready(&self) -> bool {
+        // Payload-only predicate; the caller retains deadline and child admission checks.
+        self.snapshot.is_some_and(|s| s.ready())
+    }
+
+    fn observe(&mut self, result: &std::io::Result<Output>, late: bool, elapsed: Duration) {
         self.snapshot = None;
         self.late = late;
         self.helper = match result {
@@ -473,8 +491,26 @@ impl ReadinessProgress {
                 Err(_) => "invalid_output",
             },
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => "timeout",
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => "cancelled",
             Err(_) => "io_failure",
         };
+        let index = match self.helper {
+            "snapshot" => 0,
+            "exit_failure" => 1,
+            "invalid_output" => 2,
+            "timeout" => 3,
+            "cancelled" => 4,
+            _ => 5,
+        };
+        self.counts[index] = self.counts[index].saturating_add(1);
+        if let Some(snapshot) = self.snapshot {
+            self.recorded = Some(RecordedReadiness {
+                probe: self.probes,
+                elapsed,
+                late,
+                snapshot,
+            });
+        }
     }
 
     fn failure(&self, failure: OperationFailure, elapsed: Duration) -> TunSessionError {
@@ -488,8 +524,11 @@ impl ReadinessProgress {
             Some(false) => "false",
             None => "unknown",
         };
+        let recorded = self.recorded.as_ref();
+        let number =
+            |value: Option<u128>| value.map_or_else(|| "unknown".into(), |n| n.to_string());
         TunSessionError::Command(format!(
-            "Nextfo TUN readiness {reason}; probes={}; elapsed_ms={}; helper={}; late={}; up={}; address={}; lower_route={}; upper_route={}; physical DNS was not changed",
+            "Nextfo TUN readiness {reason}; probes={}; elapsed_ms={}; helper={}; late={}; up={}; address={}; lower_route={}; upper_route={}; evidence_version=2; count_snapshot={}; count_exit_failure={}; count_invalid_output={}; count_timeout={}; count_cancelled={}; count_io_failure={}; recorded={}; recorded_probe={}; recorded_elapsed_ms={}; recorded_age_ms={}; recorded_late={}; recorded_up={}; recorded_address={}; recorded_lower_route={}; recorded_upper_route={}; physical DNS was not changed",
             self.probes,
             elapsed.as_millis(),
             if self.helper.is_empty() { "not_run" } else { self.helper },
@@ -498,6 +537,21 @@ impl ReadinessProgress {
             flag(self.snapshot.map(|s| s.address)),
             flag(self.snapshot.map(|s| s.lower_route)),
             flag(self.snapshot.map(|s| s.upper_route)),
+            self.counts[0],
+            self.counts[1],
+            self.counts[2],
+            self.counts[3],
+            self.counts[4],
+            self.counts[5],
+            if recorded.is_some() { "recorded" } else { "none" },
+            number(recorded.map(|r| u128::from(r.probe))),
+            number(recorded.map(|r| r.elapsed.as_millis())),
+            number(recorded.map(|r| elapsed.saturating_sub(r.elapsed).as_millis())),
+            flag(recorded.map(|r| r.late)),
+            flag(recorded.map(|r| r.snapshot.up)),
+            flag(recorded.map(|r| r.snapshot.address)),
+            flag(recorded.map(|r| r.snapshot.lower_route)),
+            flag(recorded.map(|r| r.snapshot.upper_route)),
         ))
     }
 }
@@ -549,17 +603,21 @@ exit 0
             )
         })?;
         check_budget(&progress)?;
-        progress.probes = progress.probes.saturating_add(1);
+        progress.begin_probe();
         let result = {
             let _stage = crate::windows_helper::enter_context(stage.context().clone());
             runner.run("powershell", &ps_args(&script))
         };
         // A late snapshot may explain a rejected probe, but never makes it ready.
-        progress.observe(&result, clock.now() >= stage.context().deadline());
+        progress.observe(
+            &result,
+            clock.now() >= stage.context().deadline(),
+            clock.now().saturating_duration_since(started),
+        );
         check_budget(&progress)?;
         let output = result
             .map_err(|_| TunSessionError::Command("cannot inspect Nextfo TUN readiness".into()))?;
-        if output.status.success() && progress.snapshot.is_some_and(|s| s.ready()) {
+        if output.status.success() && progress.current_ready() {
             // Do not accept a snapshot after the child exited during the probe.
             child_alive().map_err(|_| {
                 TunSessionError::Command(

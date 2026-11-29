@@ -149,6 +149,9 @@ impl Drop for ProcessOwner {
 fn failure(message: &'static str) -> io::Error {
     io::Error::other(message)
 }
+fn helper_deadline_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "helper deadline exceeded")
+}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -432,7 +435,7 @@ fn run_observed(
             if error.is_none() {
                 error = context.remaining().err().map(context_error);
                 if error.is_none() && Instant::now() >= deadline {
-                    error = Some(failure("helper deadline exceeded"));
+                    error = Some(helper_deadline_error());
                 }
             }
             for stream in [&mut stdout, &mut stderr] {
@@ -500,10 +503,14 @@ fn run_observed(
 }
 
 fn context_error(error: OperationFailure) -> io::Error {
-    failure(match error {
-        OperationFailure::Cancelled => "helper cancelled",
-        OperationFailure::Deadline => "operation deadline exceeded",
-    })
+    match error {
+        OperationFailure::Cancelled => {
+            io::Error::new(io::ErrorKind::Interrupted, "helper cancelled")
+        }
+        OperationFailure::Deadline => {
+            io::Error::new(io::ErrorKind::TimedOut, "operation deadline exceeded")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -513,6 +520,23 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+
+    #[test]
+    fn known_operation_failures_preserve_fixed_messages_and_io_kinds() {
+        let deadline = context_error(OperationFailure::Deadline);
+        assert_eq!(deadline.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(deadline.to_string(), "operation deadline exceeded");
+        let cancelled = context_error(OperationFailure::Cancelled);
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(cancelled.to_string(), "helper cancelled");
+        let helper = helper_deadline_error();
+        assert_eq!(helper.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(helper.to_string(), "helper deadline exceeded");
+        assert_eq!(
+            failure("helper creation failed").kind(),
+            io::ErrorKind::Other
+        );
+    }
 
     #[test]
     fn quoting_and_fixed_system_allowlist() {
@@ -684,7 +708,10 @@ mod tests {
             std::env::set_var("NEXTFO_HELPER_FIXTURE", mode);
             let start = Instant::now();
             let op = OperationContext::with_budget(Duration::from_millis(400), Arc::new(|| false));
-            assert!(run_path(&exe, &args, &op).is_err());
+            assert_eq!(
+                run_path(&exe, &args, &op).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
             assert!(start.elapsed() < Duration::from_secs(5));
         }
 
@@ -699,10 +726,9 @@ mod tests {
             Duration::from_secs(5),
             Arc::new(move || cancelled.load(Ordering::SeqCst)),
         );
-        assert_eq!(
-            run_path(&exe, &args, &op).unwrap_err().to_string(),
-            "helper cancelled"
-        );
+        let failure = run_path(&exe, &args, &op).unwrap_err();
+        assert_eq!(failure.to_string(), "helper cancelled");
+        assert_eq!(failure.kind(), io::ErrorKind::Interrupted);
         trigger.join().unwrap();
 
         // Observe a real descendant before injecting a cancellation-callback
