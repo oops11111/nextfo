@@ -8,7 +8,7 @@
 
 ## 现状与范围
 
-下一限定工具为 [D 原生布局 fixture](../reports/rust-hardening-d-native-layout-fixture.md)：复用生产 viewport / renderer，test-only 副作用拒绝，13 子场景 × 中英文共 26 视图。默认测试不开窗；native 导航、尺度与布局由主代理另行批准和观察，工具 PR 不等于 D 布局验收。依赖 #58 合并基线，D 仍 pending。
+限定工具 [D 原生布局 fixture](../reports/rust-hardening-d-native-layout-fixture.md) 已由主代理独立完成 26 视图的导航 / 自报尺度 / 关闭有限 gate：本机 rounded logical 380×520、native / effective scale 1.25。实际发现首次加速按钮底裁、常驻英文订阅行越界、双语长文件名撑宽，共 9 个缺陷视图；产品布局 / D 未通过，待工具 PR 合并后执行窄修复 Plan。默认测试仍不开窗，工具验收不替代 D 其他 gate。
 
 M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服务未安装时的 UI 提权安装链路及常规窗口布局已经通过，证据见 [K93 验收记录](../reports/k93-live-2026-11-28.md)。这些项目保留为回归基线，不重新列为待开发功能。
 

@@ -54,6 +54,30 @@ F7 下一视图、F6 上一视图，可按生产控件滚动 / 点击；副作�
 
 ## 验收与停止条件
 
-当前手动窗口未运行，native 导航 / 关闭 / 实际尺度及各布局仍待主代理独立批准和观察。工具质量及双 CI 决定 fixture PR 是否合并；若暴露产品布局缺陷，保留 D 失败并另提窄修复，不在本工具 PR 顺带改布局。合成布局不代替真实 UAC、首次运行服务流程、控制交错或并发验收。
+初始提交时手动窗口未运行。随后主代理独立完成下述手动工具验收；工具质量及双 CI 决定 fixture PR 是否合并，产品布局缺陷仍保留为 D 失败并另提窄修复，不在本工具 PR 顺带改布局。合成布局不代替真实 UAC、首次运行服务流程、控制交错或并发验收。
 
 若发现 real-I/O 入口未封口、需要大量生产架构搬迁、新 package / feature 或产品行为变更，停止并重新限定 Plan。本轮没有安装、连接、启用守卫、启动 Task 或修改冻结现场工具。
+
+## 主代理手动工具验收与实际布局缺陷
+
+冻结源码 head 5b6633b9327344d2c2d022c91e7578400c3bcab6、libtest 产物 SHA 764F3675DE04B0092CF38C0081952BE73B18C0A97358991ED075E199B09171D6。主代理独立运行 ignored 项、查看全部 26 视图并关闭窗口；libtest 1 passed / 98 filtered、进程 exit 0，用时约 625 秒。09:13:58.682 UTC 再核 fixture 窗口零。工具的打开 / 导航 / 测量 / 关闭有限 gate 已接受；没有把测试退出成功误记为产品布局通过。
+
+26 项自报 metric 全部为 rounded logical 380×520，effective / native scale 均为 1250（即 1.25）；这是本次窗口自身的量化值，不是截图像素估算，也不推广到其他 DPI。F6 / F7 导航与列表滚动可用，150 项尾部 149 可到达；部分跨场景 scroll 位置被 egui 保留，未称每个场景都从顶部开始。
+
+| index / 场景 | 实际观察 |
+| --- | --- |
+| 2 / AccelFirst150 zh | 跳过加速按钮在固定窗口底部被裁 |
+| 3 / AccelFirst150 en | 继续与跳过加速均在底部被裁 |
+| 5 / AccelResident150 en | 更新订阅行按钮与后续内容向右越界 |
+| 6–11 / ExitFirstLong、ReadyLong、ExitResidentLong，双语 | 120 字符文件名撑宽横向布局，左标签 / 主按钮文字不可见 |
+| 其余 17 视图 | 本轮未见 principal actions 裁切；不据此宣布完整 D 通过 |
+
+Unlock 中文场景默认 Cancel、未勾选 disabled、Escape 可取消；英文默认 Cancel、未勾选 disabled、勾选后 enabled、Cancel 可关闭。Cleanup 双语均见 Cancel 焦点和未勾选 disabled。这些仅为合成确认接线，不是实际 UAC 接受 / 取消或真实解锁。
+
+上述 9 个缺陷视图使产品 layout / D gate 仍未通过。原 fixture 源码与产物保持冻结，只有本节追加事实；#59 初始 head 的 [CI 46245597583](https://github.com/oops11111/nextfo/actions/runs/46245597583) Windows / Ubuntu 均成功，文档追加 head 仍须重新双绿并 pin 审查。
+
+### 下一窄修复 Plan，待本 fixture PR 合并后实施
+
+依赖本 fixture 工具审查 / CI / 合并，限定 app.rs 的布局 helper、相邻 headless 几何回归及本计划 / 报告。优先修三个已证实的触发点：首次运行加速页预留实际按钮区高度；常驻英文订阅操作行按内容宽度换行；长文件名的 key/value 行约束值宽并换行，保留完整合成文字与动作入口。不改 viewport、字号规格、五步顺序、动作语义、协议、guard 或服务行为，不增加依赖。
+
+交付须把失败的 9 个视图映射到生产绘制几何断言，中文 / 英文均验证主动作与标签在 380×520 内容边界内，150 列表仍可滚动到尾部；运行 UI tests / fmt / clippy / build，主代理再用同一隔离 native fixture 复核。若修复需更改产品流程或扩大到其他布局，先停止并收窄 Plan；不能靠放大窗口或隐藏按钮消除失败。真实布局复核结果与工具 PR 质量分开记录，D 其他余项及 E / F gate 不变。
