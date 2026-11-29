@@ -78,4 +78,30 @@ Windows PowerShell 5.1 的 37 项 pure 断言通过：包括实际 JSON 往返�
 
 10:52:08.315，另行只读核验 success / read_complete：Current Idle / 无待清理 / Clean、同网卡 DHCP、原全表路由 hash、github.com:443 可达、服务运行，UI / sidecar / TUN / guardian / 两类任务全零。两份安全结果均保留 functional_case_pass=false / original_deployment_failed=true。主代理只接受安全收尾，不接受部署；F1 仍是候选，ProgramFiles 为旧 856。
 
-下一阶段先只读审查新部署工具 Plan，优先保留两次 proof 而最终仅观察既定十分钟 scheduled tick，不再手动启动第二次；同时将 catch 失败标志立即持久化，保留所有前失败。这个方向尚未实施，须本 checkpoint 审查 / 双 CI / 合并及明确授权后再做独立新候选，不能重跑旧目录或降低部署门槛。D pending，E / F 继续等待；既有许可证分发缺口不变。本次文档只做相对链接、隐私字面量与 diff 检查，不重复产品或真机操作。
+下一阶段先只读审查新部署工具 Plan，优先保留两次 proof 而最终仅观察既定十分钟 scheduled tick，不再手动启动第二次；同时将 catch 失败标志立即持久化，保留所有前失败。该方向随后获准实施，结果见下一节；原失败目录没有重跑，部署门槛没有降低。D pending，E / F 继续等待；既有许可证分发缺口不变。本次文档只做相对链接、隐私字面量与 diff 检查，不重复产品或真机操作。
+
+## Scheduled-final 候选：复制前失败与安全收尾
+
+本节依赖 #61 双绿合并后的 main 8f64081d8445b074d3f565214d74532e55068167，只记录独立新工具的有限事实。范围仍为 UI-only 部署准备；复用实际 b8 来源的 release F1 / manifest AB0D，不把文档 main 当作二进制来源。旧部署失败、回滚、清理失败及全部原 receipt 保持冻结。
+
+新 driver SHA 32D370CE85279774319F22666F397892FDBD2F3AC43015B74D3DF21B6FC189BF 经 Parser、Windows PowerShell 5.1 的 91 项 pure 断言及主代理独立复核后冻结。合同覆盖 scheduled 观察不启动任务、nullable NextRun、提前执行拒绝、失败先持久化及失败标志不被后续 proof 清洗；pure 不等于真实 Task / 部署覆盖。交付为失败 checkpoint、安全退役与独立核验，不修改产品或既定超时。
+
+| UTC / 阶段 | 已确认事实 |
+| --- | --- |
+| 11:25:18.929，受保护首失败 | code=deadline_boundary_mismatch，stage=first_system_proof，line=87；受保护 firstFailure 与 ledger ever_failed=true 一致 |
+| 首次 Arm 读回 | NextRun=11:35:35，与所存 once boundary=11:35:18 不一致，严格相等校验失败；没有手动 Start，没有复制 UI，first / final proof 均未接受 |
+| 11:35:26.970，Safety proof | quiescent / safe，无 DNS 补偿或 SCM fallback；只作为安全事实，不补造部署 proof |
+| 11:35:30.472，父观察 | Task Ready / LastResult 0、native WD / 未知命令行计数零、NextRun Missing；所读 LastRun 转 UTC 为 11:35:35，晚于该观察时点；保留矛盾字段，不归因缓存、时钟或任务服务 |
+| 11:35:30.557，部署结果 | success=false / first_system_proof / line 87，copy=false、rollback=not_needed、persistenceGap=false；ledger ever_failed=true，只有 1 项 Safety，整组失败 |
+
+本次未触达最终 Observe-ScheduledProof 部署分支，不能将 timer 后的 Safety proof 视为该分支实测覆盖。仅只读发现组草稿未运行。ProgramFiles 始终保持旧 UI 856；CLI 04D、clash 35FB、Wintun E5DA 不变。旧组曾复制后回滚的历史事实不因本次 copy=false 而改变。
+
+### 精确退役与独立核验：只接受安全收尾
+
+安全 reader SHA CC29B9CC51F2607E30977C160E6654D9D2EBAE64F74534416D5986AB3A467264 沿用已审读取 / identity / nullable NextRun / 无 owner 门槛，37 项 WinPS5 pure 断言通过。11:42:40.309，主代理执行后 inspection_complete=true / retired=true；全部身份布尔通过，trigger 与 control boundary 均为 11:35:18、String、同 UTC，LastRun 转 UTC 为 11:35:35、Kind=Local，actual NextRun Missing。严格 matching quiescent proof、Ready / LastResult 0、native WD / 未知命令行零及完整旧 UI 856 基线均通过后，仅注销该精确任务。
+
+退役前后四文件 hash、同服务 PID / creation、同网卡 DHCP、原全表路由 hash、github.com:443 均符合基线；退役后 CLI session / sidecar / UI / TUN / guardian / 两类任务 / native WD / 未知命令行计数全零。原 receipt、proof、ledger 没有被重写。
+
+独立只读 verifier SHA 238305ACF3B07F35B86AD7FFE07A04E4D618F5EE038BCC239DF76F3DD66CA01D 于 11:46:59.628 成功 read_complete：Status Idle / Clean，Diag Current Idle / 无待清理 / Clean、同网卡 DHCP、原全表路由 hash、github.com:443、服务运行、精确任务不存在，UI / sidecar / TUN / guardian / watchdog / limited 全零。11:47:43 主代理仅接受安全收尾；functional_case_pass=false、原部署失败保持不变。
+
+下一步依赖本 checkpoint 审查、Windows / Ubuntu 双 CI 与合并，只读比较 TaskScheduler 时间字段的来源，再提出有证据的独立验收 Plan。不得修改 OS 时钟或任务服务，不以容差降低既定部署 gate，不重跑冻结目录，不增加产品超时或新 UI 组；若时间来源仍缺证据则记录缺口并停止部署准备。D 仍 pending，E / F 及许可证分发 gate 不变。本次仅检查文档链接、隐私字面量与 diff，不重复产品测试或真机动作。
