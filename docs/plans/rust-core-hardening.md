@@ -8,7 +8,7 @@
 
 ## 现状与范围
 
-限定工具 [D 原生布局 fixture](../reports/rust-hardening-d-native-layout-fixture.md) 已由主代理独立完成 26 视图的导航 / 自报尺度 / 关闭有限 gate，并经 #59 双绿合并：本机 rounded logical 380×520、native / effective scale 1.25。原 9 个缺陷视图保留，现按 [固定窗口窄修复](../reports/rust-hardening-d-fixed-window-layout.md) 处理首次加速底部动作、常驻英文订阅行与长文件名有界换行；先红回归再修复，native 产品布局复核待主代理执行。默认测试仍不开窗，D 其他 gate 不变。
+限定工具 [D 原生布局 fixture](../reports/rust-hardening-d-native-layout-fixture.md) 经 #59 双绿合并，原 9 个缺陷视图保留；[固定窗口窄修复](../reports/rust-hardening-d-fixed-window-layout.md) 经先红回归再修复，主代理对冻结 e28b50c / A9D22D 产物完成 26 视图复核，本机 rounded logical 380×520、native / effective scale 1.25 的有限 synthetic 布局 gate 已接受。首次加速底部动作、常驻英文订阅行与完整长文件名无原缺陷复现；其他 DPI / 完整真实流程不由此通过。默认测试仍不开窗，D 其他 gate 不变。
 
 M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服务未安装时的 UI 提权安装链路及常规窗口布局已经通过，证据见 [K93 验收记录](../reports/k93-live-2026-11-28.md)。这些项目保留为回归基线，不重新列为待开发功能。
 

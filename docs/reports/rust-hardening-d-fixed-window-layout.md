@@ -26,6 +26,18 @@
 
 本地 UI 库默认测试 100 passed / 1 ignored / 0 failed；cargo fmt --all -- --check、邻接 include 测试文件的 Rust 2021 格式检查、UI all-target clippy（-D warnings）及 UI build 均通过；默认 ignored native 入口没有启动。文档相对链接、隐私字面量与 diff 空白另作检查。没有执行真实文件选择、服务连接、安装、Task、守卫、SCM 或网络修改。
 
-主代理须对同一 26 视图作 native 复核，特别检查底部完整按钮、英文更新行、长值与标签可见，以及 150 项尾部可到达；本次纯几何通过不能替代这些实际观察。旧产物 SHA 764F3675DE04B0092CF38C0081952BE73B18C0A97358991ED075E199B09171D6 已另存，旧现场记录不覆写，新 libtest 产物另行交审。
+初始交付要求主代理对同一 26 视图作 native 复核，特别检查底部完整按钮、英文更新行、长值与标签可见，以及 150 项尾部可到达；纯几何通过不能替代实际观察，随后结果见下节。旧产物 SHA 764F3675DE04B0092CF38C0081952BE73B18C0A97358991ED075E199B09171D6 已另存，旧现场记录不覆写，新 libtest 产物另行交审。
 
 若 native 再发现布局问题，保留失败并在同一窄范围修复；若需改变产品流程、字号规格或窗口大小，停止并重新限定 Plan。完整 UI / UAC、控制交错、并发、网络变化等 D 余项不因本次修复而通过；睡眠硬件缺口及 E / F 依赖不变。
+
+## 主代理 native 复核：有限布局 gate 通过
+
+主代理独立复核冻结源码 e28b50cf471807b8205c3d04e150b6f951f6b0d1、libtest SHA A9D22D673C89FD936E301764D944EB7C585E01EA8FF17733182E2D50A0DC9B0D。手动 ignored 项查看全部 26 视图，1 passed / 100 filtered、进程 exit 0，用时 620.87 秒；以 Alt+F4 关闭，09:51:07.516 UTC 再核 fixture 窗口零。本轮只实点 F7 逐页，未实点 F6。
+
+26 项自报 rounded logical 380×520，native / effective scale 均为 1250。原 9 个缺陷没有复现：全部 26 视图 principal actions 可见；6 个长文件名视图的完整值与 key 可见；first-run / resident 的 150 项列表双语均可滚到尾部 149；首次运行主体和内层列表滚动后 Continue / Skip 仍可见。中文直接连接默认项实际可见；英文未宣称本轮每个列表顶部都重新目击，默认 None 另由模型 / 绘制测试证明。
+
+双语错误反馈可见；Unlock / Cleanup 双语均见 Cancel 焦点和未勾选确认 disabled。本轮没有重放 checkbox / Cancel 动作，前次有限动作证据仍作为历史记录；这些是 synthetic 接线，不是实际 UAC 或服务控制。
+
+主代理接受本机、该尺度、该冻结产物的有限 synthetic native 布局 gate。原失败记录保留，不倒改；其他 DPI、完整真实首次运行 / UAC、并发及 D 其他 gate 仍 pending，E / F 继续等待。初始 head 的 [CI 46248556838](https://github.com/oops11111/nextfo/actions/runs/46248556838) Windows / Ubuntu 均成功；本次仅文档追加，源码与产物不变，最终追加 head 仍须双绿及主审 pin 后合并，没有部署安装或额外真机动作。
+
+09:52:18.505 UTC 另行只读收尾核验确认守卫 clean / Idle、github.com:443 可达、服务运行、已安装 UI 与 fixture 进程均零；没有发送控制操作。ProgramFiles 未部署，已安装 UI 仍为 main 9f9 / SHA 85670993ACD94B10DF0D591EB655732AD10EC1C45CA62A6D7BC91E0AD6567A89，不能把新 synthetic 布局复核等同已安装 UI 更新或真实服务流程完成。
