@@ -166,6 +166,9 @@ WFP 事务只保证其自身对象的提交边界，不保证与路由、DNS 跨
 
 ## D M6 与并发实机补验
 
+D 仍 pending。基于本机独立 synthetic 首次 route_setup 观察耗时 16096 ms，准备 [usable TUN 预算候选](../reports/rust-hardening-d-usable-readiness-candidate.md)：仅 Windows 完整可用阶段 15→30 秒，保 setup 120 秒及全部就绪 / 取消 / child 条件；先本地候选提交与独立产物，主审后仅一组 M3。不是根因确认，不先 push / PR / 安装，失败停止而不循环采样。
+
+
 只在操作员当场同意、十分钟恢复任务注册且实际验证后进行安装或阻断测试；测试后必须解除、验证网络并清理任务和 Nextfo 残留对象。UI 断开观察前刷新已验证的恢复任务，记录时间，避免再次将定时救援与被测操作混淆。
 
 **验收清单：**

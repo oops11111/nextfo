@@ -18,6 +18,10 @@ use crate::{ChainConfig, Dataplane, DataplaneError, DataplaneStatus, Inbound};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const TUN_READY_TIMEOUT: Duration = Duration::from_secs(45);
+// Usable TUN readiness is distinct from SOCKS readiness and adapter LUID lookup.
+// The parent setup deadline and cancellation still cap this Windows phase.
+#[cfg(windows)]
+pub(crate) const WINDOWS_USABLE_TUN_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CONFIG_FILE: &str = "config.yaml";
 
 /// A passive child observation; never terminates, restores or opens sockets.
@@ -276,7 +280,7 @@ impl Dataplane for ClashRsSidecar {
                 #[cfg(windows)]
                 if tun_mode {
                     crate::tun_windows::wait_tun_ready(
-                        Duration::from_secs(15),
+                        WINDOWS_USABLE_TUN_READY_TIMEOUT,
                         &mut || match child.try_wait() {
                             Ok(None) => Ok(()),
                             _ => Err("child unavailable".into()),

@@ -223,3 +223,59 @@ fn readiness_history_counters_saturate_and_fixed_format_remains_bounded() {
     assert!(text.len() <= 1024);
     assert!(!text.contains("PRIVATE"));
 }
+
+// Candidate budget exercises the production readiness loop with virtual time.
+#[test]
+fn candidate_usable_tun_budget_accepts_sixteen_second_partial_then_ready() {
+    let clock = crate::test_clock::TestClock::default();
+    let _scope = crate::windows_helper::enter_context(nextfo_core::operation::OperationContext::setup(Arc::new(|| false)));
+    let runner = TimedReadiness { clock: &clock, outputs: Mutex::new([out(0, &readiness(true, false, false, false), b""), out(0, &readiness(true, true, true, true), b"")].into()), cost: Duration::from_secs(8), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+    let started = clock.now();
+    assert!(wait_tun_ready_with(&runner, crate::clashrs_sidecar::WINDOWS_USABLE_TUN_READY_TIMEOUT, Duration::ZERO, &clock, &mut || Ok(())).is_ok());
+    assert_eq!(clock.now().duration_since(started), Duration::from_secs(16));
+    assert_eq!(*runner.calls.lock().unwrap(), 2);
+}
+#[test]
+fn candidate_usable_tun_budget_rejects_partial_at_thirty_seconds() {
+    let clock = crate::test_clock::TestClock::default();
+    let _scope = crate::windows_helper::enter_context(nextfo_core::operation::OperationContext::setup(Arc::new(|| false)));
+    let runner = TimedReadiness { clock: &clock, outputs: Mutex::new(VecDeque::new()), cost: Duration::from_secs(5), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+    let started = clock.now();
+    let error = wait_tun_ready_with(&runner, crate::clashrs_sidecar::WINDOWS_USABLE_TUN_READY_TIMEOUT, Duration::ZERO, &clock, &mut || Ok(())).unwrap_err();
+    assert!(error.to_string().contains("readiness timeout"));
+    assert_eq!(clock.now().duration_since(started), Duration::from_secs(30));
+    assert_eq!(*runner.calls.lock().unwrap(), 6);
+}
+#[test]
+fn candidate_usable_tun_budget_cannot_outlive_earlier_parent_deadline() {
+    let clock = crate::test_clock::TestClock::default();
+    let parent = nextfo_core::operation::OperationContext::with_budget(Duration::from_secs(15), Arc::new(|| false));
+    let parent_deadline = parent.deadline();
+    let _scope = crate::windows_helper::enter_context(parent);
+    let runner = TimedReadiness { clock: &clock, outputs: Mutex::new([out(0, &readiness(false, false, false, false), b""), out(0, &readiness(true, true, true, true), b"")].into()), cost: Duration::from_secs(8), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+    let error = wait_tun_ready_with(&runner, crate::clashrs_sidecar::WINDOWS_USABLE_TUN_READY_TIMEOUT, Duration::ZERO, &clock, &mut || Ok(())).unwrap_err();
+    assert!(error.to_string().contains("readiness timeout"));
+    assert!(runner.deadlines.lock().unwrap().iter().all(|d| *d == parent_deadline));
+}
+#[test]
+fn candidate_usable_tun_budget_cancellation_rejects_ready_snapshot() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let clock = crate::test_clock::TestClock::default();
+    let cancelled = Arc::new(AtomicBool::new(false)); let flag = cancelled.clone();
+    let _scope = crate::windows_helper::enter_context(nextfo_core::operation::OperationContext::setup(Arc::new(move || flag.load(Ordering::SeqCst))));
+    let runner = TimedReadiness { clock: &clock, outputs: Mutex::new([out(0, &readiness(true, true, true, true), b"")].into()), cost: Duration::from_secs(8), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+    let mut checks = 0;
+    let result = wait_tun_ready_with(&runner, crate::clashrs_sidecar::WINDOWS_USABLE_TUN_READY_TIMEOUT, Duration::ZERO, &clock, &mut || { checks += 1; if checks == 2 { cancelled.store(true, Ordering::SeqCst); } Ok(()) });
+    assert!(result.unwrap_err().to_string().contains("readiness cancelled"));
+    assert_eq!(*runner.calls.lock().unwrap(), 1);
+}
+#[test]
+fn candidate_usable_tun_budget_child_exit_rejects_ready_snapshot() {
+    let clock = crate::test_clock::TestClock::default();
+    let _scope = crate::windows_helper::enter_context(nextfo_core::operation::OperationContext::setup(Arc::new(|| false)));
+    let runner = TimedReadiness { clock: &clock, outputs: Mutex::new([out(0, &readiness(true, true, true, true), b"")].into()), cost: Duration::from_secs(8), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+    let mut checks = 0;
+    let result = wait_tun_ready_with(&runner, crate::clashrs_sidecar::WINDOWS_USABLE_TUN_READY_TIMEOUT, Duration::ZERO, &clock, &mut || { checks += 1; if checks == 2 { Err("fixed child exit".into()) } else { Ok(()) } });
+    assert!(result.is_err());
+    assert_eq!(*runner.calls.lock().unwrap(), 1);
+}
