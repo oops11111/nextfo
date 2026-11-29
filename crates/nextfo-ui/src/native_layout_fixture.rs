@@ -332,3 +332,5 @@ fn all_synthetic_scenes_use_production_draw_without_actions() {
         .iter()
         .all(|entry| entry.name.chars().count() == 48));
 }
+
+include!("fixed_layout_tests.rs");
