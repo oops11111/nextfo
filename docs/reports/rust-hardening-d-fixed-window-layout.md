@@ -79,6 +79,7 @@ Windows PowerShell 5.1 的 37 项 pure 断言通过：包括实际 JSON 往返�
 10:52:08.315，另行只读核验 success / read_complete：Current Idle / 无待清理 / Clean、同网卡 DHCP、原全表路由 hash、github.com:443 可达、服务运行，UI / sidecar / TUN / guardian / 两类任务全零。两份安全结果均保留 functional_case_pass=false / original_deployment_failed=true。主代理只接受安全收尾，不接受部署；F1 仍是候选，ProgramFiles 为旧 856。
 
 下一阶段先只读审查新部署工具 Plan，优先保留两次 proof 而最终仅观察既定十分钟 scheduled tick，不再手动启动第二次；同时将 catch 失败标志立即持久化，保留所有前失败。该方向随后获准实施，结果见下一节；原失败目录没有重跑，部署门槛没有降低。D pending，E / F 继续等待；既有许可证分发缺口不变。本次文档只做相对链接、隐私字面量与 diff 检查，不重复产品或真机操作。
+
 ## Scheduled-final 候选：复制前失败与安全收尾
 
 本节依赖 #61 双绿合并后的 main 8f64081d8445b074d3f565214d74532e55068167，只记录独立新工具的有限事实。范围仍为 UI-only 部署准备；复用实际 b8 来源的 release F1 / manifest AB0D，不把文档 main 当作二进制来源。旧部署失败、回滚、清理失败及全部原 receipt 保持冻结。
