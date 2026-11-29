@@ -8,7 +8,7 @@
 
 use nextfo_core::operation::{Clock, OperationContext, Stage, SystemClock, CLEANUP_BUDGET};
 use std::fs;
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -177,15 +177,15 @@ impl Dataplane for ClashRsSidecar {
         }
 
         let listen = control_socks_addr(&chain.inbound)?;
-        // Reserve both protocols while preparing the profile. Release immediately
-        // before spawn. There is a small bind race; TUN DNS hijack uses the
-        // in-process resolver and does not depend on this loopback listener.
+        // The scalar dns.listen config enables UDP only in pinned clash-rs.
+        // Reserve that protocol while preparing, then release before spawn.
+        // The existing bind race remains; TUN hijack uses the in-process resolver.
         let dns_reservation = if tun_mode {
             Some(reserve_dns_listener()?)
         } else {
             None
         };
-        let yaml = if let Some((tcp, _)) = &dns_reservation {
+        let yaml = if let Some(udp) = &dns_reservation {
             let interface = self
                 .outbound_interface
                 .as_deref()
@@ -195,7 +195,7 @@ impl Dataplane for ClashRsSidecar {
                         "physical outbound interface is required for TUN".into(),
                     )
                 })?;
-            let port = tcp
+            let port = udp
                 .local_addr()
                 .map_err(|_| DataplaneError::StartFailed("cannot read DNS listener port".into()))?
                 .port();
@@ -403,20 +403,18 @@ pub fn write_clash_rs_profile(chain: &ChainConfig, dir: &Path) -> Result<PathBuf
     Ok(path)
 }
 
-fn reserve_dns_listener() -> Result<(TcpListener, UdpSocket), DataplaneError> {
+fn reserve_dns_listener() -> Result<UdpSocket, DataplaneError> {
     for _ in 0..32 {
-        let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(|_| {
+        let udp = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(|_| {
             DataplaneError::StartFailed("cannot reserve loopback DNS listener".into())
         })?;
-        let addr = tcp
+        let addr = udp
             .local_addr()
             .map_err(|_| DataplaneError::StartFailed("cannot read DNS listener port".into()))?;
         if addr.port() < 1024 {
             continue;
         }
-        if let Ok(udp) = UdpSocket::bind(addr) {
-            return Ok((tcp, udp));
-        }
+        return Ok(udp);
     }
     Err(DataplaneError::StartFailed(
         "no available loopback DNS listener port".into(),
@@ -895,12 +893,39 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
     #[test]
-    fn dns_reservation_uses_available_high_port_for_both_protocols() {
-        let (tcp, udp) = super::reserve_dns_listener().unwrap();
-        let addr = tcp.local_addr().unwrap();
+    fn dns_reservation_holds_and_releases_the_actual_udp_listener_port() {
+        let udp = super::reserve_dns_listener().unwrap();
+        let addr = udp.local_addr().unwrap();
         assert!(addr.ip().is_loopback());
         assert!(addr.port() >= 1024);
-        assert_eq!(udp.local_addr().unwrap(), addr);
+        assert!(
+            UdpSocket::bind(addr).is_err(),
+            "UDP reservation must stay held before spawn"
+        );
+        drop(udp);
+        let rebound = UdpSocket::bind(addr);
+        assert!(rebound.is_ok(), "released UDP port must be bindable again");
+    }
+
+    #[test]
+    fn dns_reservation_port_matches_the_scalar_udp_runtime_config() {
+        let udp = super::reserve_dns_listener().unwrap();
+        let port = udp.local_addr().unwrap().port();
+        let text = render_with_tun_runtime(
+            &ss_chain(Inbound::tun_default()),
+            Some(("fixture-physical", port)),
+        )
+        .unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(yaml["interface"].as_str(), Some("fixture-physical"));
+        assert_eq!(
+            yaml["dns"]["listen"].as_str(),
+            Some(format!("127.0.0.1:{port}").as_str())
+        );
+        assert!(
+            yaml["dns"]["listen"].as_mapping().is_none(),
+            "no TCP listener is requested"
+        );
     }
 
     #[test]
