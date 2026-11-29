@@ -91,7 +91,7 @@ main 19b4c44 的 release UI 构建用时 33.01 秒。05:12:03，仅 UI 部署通
 
 ## #56 合并、实际 main UI 部署与有限标签复核
 
-#56 最终 head f1e6146dfcae3f51eada69bab7c1cf29619bbc30，经主审及 CI 46233470983 的 Windows / Ubuntu 双绿后，pin squash 合并为 main 9f9fd815c82154fc15284f7f981dfc8a9f80f5d3。实际 main 的独立 release UI SHA 为 85670993ACD94B10DF0D591EB655732AD10EC1C45CA62A6D7BC91E0AD6567A89，长度 6589440 字节；构建来源与较早批准 head 的候选产物分开保存，不能混称同一产物。
+[#56](https://github.com/oops11111/nextfo/pull/56) 最终 head f1e6146dfcae3f51eada69bab7c1cf29619bbc30，经主审及 [CI 46233470983](https://github.com/oops11111/nextfo/actions/runs/46233470983) 的 Windows / Ubuntu 双绿后，pin squash 合并为 main 9f9fd815c82154fc15284f7f981dfc8a9f80f5d3。实际 main 的独立 release UI SHA 为 85670993ACD94B10DF0D591EB655732AD10EC1C45CA62A6D7BC91E0AD6567A89，长度 6589440 字节；构建来源与较早批准 head 的候选产物分开保存，不能混称同一产物。
 
 06:43:36 UTC，仅 UI 部署通过：两次实际 SYSTEM proof 成功、同网卡 DHCP、本部署新鲜全表路由 hash、github.com:443 均通过；服务进程未更换，UI / sidecar / TUN / guardian / 会话 CLI / 两类任务均零，精确任务已删除，无 rollback、无 SCM 控制、未改服务安装配置或订阅。06:44:02 独立四个安装文件 hash 核对均匹配；CLI / clash-rs / Wintun 仍为前表的原 hash，只有 UI 更新为上述实际 main 产物。
 
@@ -140,7 +140,7 @@ Ready 到失败采样开始约 98 秒，结束约 105 秒；没有可靠的 GUI 
 依赖本 checkpoint 审查 / CI 和明确的工具实施授权，保留所有原 case 及失败证据。范围只限本地只读采集，不改产品协议、控制请求或超时策略：
 
 1. 白名单保留 A 现有固定 transport stage（Open / Hello / Write / Flush / Read / Decode）和 kind（Busy / Unreachable / Timeout / Protocol）、exit code、outcome_unknown；collector 自身启动 / 超时 / 限额另列固定类别。未知或拒绝保持 unclassified / rejected，不保存正文或片段。
-2. 只对已识别的只读 Busy / Timeout，在原 120 秒总预算内作有限新连接只读复核；初读加最多两次复核，总尝试不超过三次、额外复核子预算不超过六秒并取总剩余最小值，不续期，不重放 Connect / Disconnect / Unlock。未知、Protocol / Decode、owner / invocation 变化、救援介入或全表 route mismatch 不由此放宽。
+2. 只对已识别的只读 Busy / Timeout，在原 120 秒总预算内作有限新连接只读复核；初读加最多两次复核，总尝试不超过三次、额外复核子预算不超过六秒并取总剩余最小值，不续期，不重放 Connect / Disconnect / Unlock。未知、outcome_unknown=true、Protocol / Decode、owner / invocation 变化、救援介入或全表 route mismatch 不由此放宽。
 3. 每次失败先保存固定事实、时点、尝试 / 复核数。后成功须完整取得新的 Current Idle / 无待清理、Status Idle / Blocking、同网卡 DHCP、全表路由精确相等和资源零快照。保留 had_read_failures 与次数，不能宣称零失败或并发 gate 通过；旧 case 也不能靠新 parser 重标通过。
 4. GUI 目标和准备尽量在 observer ready 前完成；下一组记录可靠的本地 click intent / start / end 时点并明确时钟边界，不只靠 mtime。观察窗的具体锚定和执行顺序须主审后实施，不以增加预算或重复控制掩盖此次未知读失败。
 
