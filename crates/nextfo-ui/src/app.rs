@@ -59,21 +59,8 @@ fn c(rgb: Rgb) -> Color32 {
 /// Runs the UI until the tray「退出」 (or the window, when no tray could be
 /// created) closes it.
 pub fn run(backend: BackendChoice, force_first_run: bool) -> eframe::Result {
-    let icon = egui::IconData {
-        rgba: icons::render(Shape::SolidShield, 64),
-        width: 64,
-        height: 64,
-    };
-    let viewport = egui::ViewportBuilder::default()
-        .with_title(format!("{} {}", Key::TitleMain.zh(), Key::TitleSmall.zh()))
-        .with_inner_size(WINDOW_SIZE)
-        .with_min_inner_size(WINDOW_SIZE)
-        .with_max_inner_size(WINDOW_SIZE)
-        .with_resizable(false)
-        .with_maximize_button(false)
-        .with_icon(Arc::new(icon));
     let options = eframe::NativeOptions {
-        viewport,
+        viewport: window_viewport(),
         ..Default::default()
     };
     eframe::run_native(
@@ -81,6 +68,22 @@ pub fn run(backend: BackendChoice, force_first_run: bool) -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(NextfoApp::new(cc, backend, force_first_run)))),
     )
+}
+
+fn window_viewport() -> egui::ViewportBuilder {
+    let icon = egui::IconData {
+        rgba: icons::render(Shape::SolidShield, 64),
+        width: 64,
+        height: 64,
+    };
+    egui::ViewportBuilder::default()
+        .with_title(format!("{} {}", Key::TitleMain.zh(), Key::TitleSmall.zh()))
+        .with_inner_size(WINDOW_SIZE)
+        .with_min_inner_size(WINDOW_SIZE)
+        .with_max_inner_size(WINDOW_SIZE)
+        .with_resizable(false)
+        .with_maximize_button(false)
+        .with_icon(Arc::new(icon))
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -282,6 +285,8 @@ struct NextfoApp {
     sub_input: String,
     meta_path: Option<PathBuf>,
     saved_meta: Meta,
+    #[cfg(test)]
+    fixture_effects: Option<std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>>>,
 }
 
 impl NextfoApp {
@@ -383,10 +388,16 @@ impl NextfoApp {
             sub_input: String::new(),
             meta_path,
             saved_meta,
+            #[cfg(test)]
+            fixture_effects: None,
         }
     }
 
     fn persist_meta(&mut self) {
+        #[cfg(test)]
+        if self.suppress_fixture_effect("metadata") {
+            return;
+        }
         if self.vm.meta != self.saved_meta {
             save_meta(self.meta_path.as_deref(), &self.vm.meta);
             self.saved_meta = self.vm.meta.clone();
@@ -403,6 +414,10 @@ impl NextfoApp {
     }
 
     fn pick_file(&self, ctx: &egui::Context) {
+        #[cfg(test)]
+        if self.suppress_fixture_effect("file_dialog") {
+            return;
+        }
         let tx = self.side_tx.clone();
         let wake = ctx.clone();
         let lang = self.vm.lang;
@@ -420,6 +435,10 @@ impl NextfoApp {
 
     /// Performs what first run asked for.
     fn perform(&mut self, ctx: &egui::Context, action: Action) {
+        #[cfg(test)]
+        if self.suppress_fixture_effect("first_run_action") {
+            return;
+        }
         match action {
             Action::Install => {
                 let tx = self.side_tx.clone();
@@ -538,6 +557,10 @@ impl NextfoApp {
     }
 
     fn queue(&self, value: Job) -> Result<(), std::sync::mpsc::SendError<Ticketed<Job>>> {
+        #[cfg(test)]
+        if self.suppress_fixture_effect("job") {
+            return Ok(());
+        }
         self.jobs.send(Ticketed {
             ticket: self.vm.ticket(),
             value,
@@ -604,6 +627,10 @@ impl NextfoApp {
 
     fn handle_outcome(&mut self, outcome: Outcome) {
         if let Outcome::LogDir(path) = &outcome {
+            #[cfg(test)]
+            if self.suppress_fixture_effect("explorer") {
+                return;
+            }
             let p = std::path::Path::new(path);
             if p.is_absolute() && p.is_dir() {
                 let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
@@ -1213,6 +1240,10 @@ impl NextfoApp {
     }
 }
 
+#[cfg(test)]
+#[path = "native_layout_fixture.rs"]
+mod native_layout_fixture;
+
 #[derive(Clone, Copy)]
 enum DiagnosticAction {
     Refresh,
@@ -1789,6 +1820,12 @@ impl eframe::App for NextfoApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_ui(ui);
+    }
+}
+
+impl NextfoApp {
+    fn draw_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::Frame::new()
             .fill(c(palette::PAPER))
