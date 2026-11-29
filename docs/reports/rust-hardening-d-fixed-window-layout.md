@@ -1,0 +1,31 @@
+# D：固定窗口内容布局修复
+
+日期：2026-11-29。依赖 [#59](https://github.com/oops11111/nextfo/pull/59) 经主审及 CI 46246707330 的 Windows / Ubuntu 双绿后合并的 main 320e85067ab45465a07d8b23b9ddc2917affed2c。原 [native fixture 记录](rust-hardening-d-native-layout-fixture.md) 的 9 个缺陷视图保留；本次只修对应布局，D 整体仍 pending，E / F 不越过 D。
+
+## 触发、范围与行为
+
+原工具已证实 logical 380×520 / native scale 1.25 下，首次运行加速页底部继续 / 跳过按钮、常驻英文更新订阅行，以及双语 120 字符文件名存在裁切。本次没有修改窗口大小、字号、文案、五步顺序、默认不选加速、动作授权或协议，也没有改服务、路由或守卫逻辑。
+
+- 首次运行加速页将正文、统计、列表与 busy / error 提示放入有界滚动主体；继续 / 跳过保留在主体外。底部预算来自既有 40 / 36-point 按钮、间距及 item spacing，避免长内容挤掉动作。原列表仍可滚动，选择与点击分支不变。
+- 常驻订阅输入框与更新按钮分行，保留原 TextEdit / Button 与点击逻辑，不再用固定 96-point 假设英文按钮宽度。
+- key/value 行显式约束两列宽度，完整 value 换行并扩高。长文件名不截断，也不再撑宽父布局、挤出 key 或主动作文字。
+
+改动限 app.rs、邻接 cfg(test) 几何回归及计划 / 报告。fixture 只新增测试 include，不改变其原生场景、导航、metrics 或 effects guard。没有新增依赖或 package / feature / lock 变化。
+
+## 红回归与纯几何证据
+
+先在未修复产品代码上运行完整生产 draw_ui 回归，得到失败：AccelFirst150 双语、AccelResident150 英文、ExitFirstLong / ReadyLong / ExitResidentLong 双语，正好 9 个视图；其余 17 个视图的相关 principal 集通过。失败包含必要文字未绘制（matching_count=0）与已绘制但超出 screen / clip 两类，不靠过滤剩余 shapes 得到空集合通过。
+
+每场景先固定两帧 warm，再测第三帧，输入 native scale 1.25。必需动作 / key 的完整 galley 文本必须相等；仅 Ready 等组合值允许包含完整文件名。每个集合必须非空，文字必须存在，visual bounds 须同时在 screen 和 clip 内，允许 1.5 logical-point 的字体边缘误差。断言只针对相关 principal 文字，不把装饰 stroke 或有意滚出的列表项当作全局越界。
+
+修复后，26 视图的原完整 required 集通过。另增加同为 120 字符、没有空格或连字符的合法文件名（115 个 ASCII 字母加扩展名）变体，在三个长值场景、双语共 6 个变体上验证完整值、key 和动作；既有 egui wrap 可断长词，无需额外截断策略。每次绘制还断言未发出 job，front_ref / first-run chosen 仍为 None。
+
+新增错误提示断言曾把 fixture 的 Failure::Unconfirmed 误写成 StateUnconfirmed 对应文案；依据实际映射改为 ErrUnconfirmed，未修改产品错误语义，也未用这一测试期望错误充当产品缺陷证据。
+
+## 验证与验收边界
+
+本地 UI 库默认测试 100 passed / 1 ignored / 0 failed；cargo fmt --all -- --check、邻接 include 测试文件的 Rust 2021 格式检查、UI all-target clippy（-D warnings）及 UI build 均通过；默认 ignored native 入口没有启动。文档相对链接、隐私字面量与 diff 空白另作检查。没有执行真实文件选择、服务连接、安装、Task、守卫、SCM 或网络修改。
+
+主代理须对同一 26 视图作 native 复核，特别检查底部完整按钮、英文更新行、长值与标签可见，以及 150 项尾部可到达；本次纯几何通过不能替代这些实际观察。旧产物 SHA 764F3675DE04B0092CF38C0081952BE73B18C0A97358991ED075E199B09171D6 已另存，旧现场记录不覆写，新 libtest 产物另行交审。
+
+若 native 再发现布局问题，保留失败并在同一窄范围修复；若需改变产品流程、字号规格或窗口大小，停止并重新限定 Plan。完整 UI / UAC、控制交错、并发、网络变化等 D 余项不因本次修复而通过；睡眠硬件缺口及 E / F 依赖不变。

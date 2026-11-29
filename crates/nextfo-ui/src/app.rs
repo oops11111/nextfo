@@ -1060,19 +1060,15 @@ impl NextfoApp {
                 .size(11.0)
                 .color(c(palette::MUTED)),
         );
-        let mut update = false;
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 96.0).max(120.0);
-            ui.add_enabled(
-                idle,
-                egui::TextEdit::singleline(&mut self.sub_input)
-                    .password(true)
-                    .desired_width(width),
-            );
-            update = ui
-                .add_enabled(idle, egui::Button::new(t(Key::FrUpdateSub)))
-                .clicked();
-        });
+        ui.add_enabled(
+            idle,
+            egui::TextEdit::singleline(&mut self.sub_input)
+                .password(true)
+                .desired_width(ui.available_width()),
+        );
+        let update = ui
+            .add_enabled(idle, egui::Button::new(t(Key::FrUpdateSub)))
+            .clicked();
         if update {
             let input = std::mem::take(&mut self.sub_input);
             if let Some(url) = self.vm.panel_subscribe(&input) {
@@ -1443,11 +1439,24 @@ fn front_radios(
 }
 
 fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(key).color(c(palette::MUTED)));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value).color(c(palette::INK)));
-        });
+    let width = ui.available_width();
+    let key_width = (width * 0.35).min(100.0);
+    let value_width = (width - key_width - ui.spacing().item_spacing.x).max(0.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(key_width, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.add(egui::Label::new(RichText::new(key).color(c(palette::MUTED))).wrap());
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(value_width, 0.0),
+            Layout::top_down(Align::Max),
+            |ui| {
+                ui.add(egui::Label::new(RichText::new(value).color(c(palette::INK))).wrap());
+            },
+        );
     });
 }
 
@@ -1539,6 +1548,29 @@ fn draw_first_run_guard(
     }
     let button = ui.scope(|ui| wide_button(ui, Key::FrInstall.text(lang), palette::TEAL, idle));
     (button.inner, [gate, body, button.response.rect])
+}
+
+fn first_run_feedback(ui: &mut egui::Ui, fr: &FirstRun, lang: Lang) {
+    let t = |key: Key| key.text(lang);
+    if matches!(
+        fr.busy(),
+        Some(Busy::Import | Busy::Subscribe | Busy::Pick | Busy::List)
+    ) {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(t(Key::FrBusy))
+                .size(12.0)
+                .color(c(palette::MUTED)),
+        );
+    }
+    if let Some(p) = fr.problem() {
+        ui.add_space(6.0);
+        let text = match p.code() {
+            Some(code) => format!("{} ({code})", t(p.key())),
+            None => t(p.key()).to_string(),
+        };
+        ui.label(RichText::new(text).size(12.0).color(c(palette::OCHRE_RED)));
+    }
 }
 
 impl NextfoApp {
@@ -1636,57 +1668,74 @@ impl NextfoApp {
                 }
             }
             Step::Accel => {
-                ui.label(RichText::new(t(Key::FrAccelBody)).color(c(palette::INK)));
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(t(Key::FrSubUrlHint))
-                        .size(12.0)
-                        .color(c(palette::MUTED)),
-                );
-                let width = ui.available_width();
-                ui.add_enabled(
-                    idle,
-                    egui::TextEdit::singleline(&mut self.sub_input)
-                        .password(true)
-                        .desired_width(width),
-                );
-                ui.add_space(6.0);
-                if outline_button(
-                    ui,
-                    t(Key::FrUpdateSub),
-                    idle && !self.sub_input.trim().is_empty(),
-                ) {
-                    let url = self.sub_input.clone();
-                    action = self.first_run.as_mut().and_then(|f| f.subscribe(&url));
-                }
-                if let Accel::Subscribed { usable, skipped } = fr.accel() {
-                    ui.add_space(6.0);
-                    card(ui, |ui| {
-                        kv_row(ui, t(Key::FrSubUsable), &usable.to_string());
-                        kv_row(ui, t(Key::FrSubSkipped), &skipped.to_string());
+                // The optional step owns a scrollable body; its actions must
+                // remain reachable even when the list/header grows in English.
+                let subscribed = matches!(fr.accel(), Accel::Subscribed { .. });
+                // Same 40/36-point buttons as below, including normal item
+                // spacing after the body and each button (not just glyphs).
+                let footer_height = if subscribed { 40.0 + 6.0 + 36.0 } else { 36.0 }
+                    + ui.spacing().item_spacing.y * if subscribed { 3.0 } else { 2.0 };
+                let body_height = (ui.available_height() - footer_height - 6.0).max(0.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("first-run-accel-body")
+                    .max_height(body_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(t(Key::FrAccelBody)).color(c(palette::INK)));
+                        ui.add_space(8.0);
                         ui.label(
-                            RichText::new(t(Key::FrSubSaved))
+                            RichText::new(t(Key::FrSubUrlHint))
                                 .size(12.0)
                                 .color(c(palette::MUTED)),
                         );
-                    });
-                    ui.add_space(4.0);
-                    if front_choices_visible {
-                        let height = (ui.available_height() - 110.0).max(60.0);
-                        if let Some(pick) =
-                            front_radios(ui, lang, fr.fronts(), fr.chosen(), idle, height)
-                        {
-                            if let Some(f) = self.first_run.as_mut() {
-                                f.choose_front(pick);
+                        let width = ui.available_width();
+                        ui.add_enabled(
+                            idle,
+                            egui::TextEdit::singleline(&mut self.sub_input)
+                                .password(true)
+                                .desired_width(width),
+                        );
+                        ui.add_space(6.0);
+                        if outline_button(
+                            ui,
+                            t(Key::FrUpdateSub),
+                            idle && !self.sub_input.trim().is_empty(),
+                        ) {
+                            let url = self.sub_input.clone();
+                            action = self.first_run.as_mut().and_then(|f| f.subscribe(&url));
+                        }
+                        if let Accel::Subscribed { usable, skipped } = fr.accel() {
+                            ui.add_space(6.0);
+                            card(ui, |ui| {
+                                kv_row(ui, t(Key::FrSubUsable), &usable.to_string());
+                                kv_row(ui, t(Key::FrSubSkipped), &skipped.to_string());
+                                ui.label(
+                                    RichText::new(t(Key::FrSubSaved))
+                                        .size(12.0)
+                                        .color(c(palette::MUTED)),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            if front_choices_visible {
+                                let height = body_height;
+                                if let Some(pick) =
+                                    front_radios(ui, lang, fr.fronts(), fr.chosen(), idle, height)
+                                {
+                                    if let Some(f) = self.first_run.as_mut() {
+                                        f.choose_front(pick);
+                                    }
+                                }
                             }
                         }
-                    }
-                    ui.add_space(6.0);
+                        first_run_feedback(ui, &fr, lang);
+                    });
+                ui.add_space(6.0);
+                if subscribed {
                     if wide_button(ui, t(Key::FrContinue), palette::TEAL, idle) {
                         edit = Some(FirstRun::accel_continue);
                     }
+                    ui.add_space(6.0);
                 }
-                ui.add_space(6.0);
                 if outline_button(ui, t(Key::FrSkipAccel), idle) {
                     edit = Some(FirstRun::skip_accel);
                 }
@@ -1726,24 +1775,8 @@ impl NextfoApp {
             }
         }
 
-        if matches!(
-            fr.busy(),
-            Some(Busy::Import | Busy::Subscribe | Busy::Pick | Busy::List)
-        ) {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(t(Key::FrBusy))
-                    .size(12.0)
-                    .color(c(palette::MUTED)),
-            );
-        }
-        if let Some(p) = fr.problem() {
-            ui.add_space(6.0);
-            let text = match p.code() {
-                Some(code) => format!("{} ({code})", t(p.key())),
-                None => t(p.key()).to_string(),
-            };
-            ui.label(RichText::new(text).size(12.0).color(c(palette::OCHRE_RED)));
+        if fr.step() != Step::Accel {
+            first_run_feedback(ui, &fr, lang);
         }
 
         if let (Some(f), Some(fr)) = (edit, self.first_run.as_mut()) {
