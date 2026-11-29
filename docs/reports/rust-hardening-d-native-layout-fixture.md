@@ -60,9 +60,9 @@ F7 下一视图、F6 上一视图，可按生产控件滚动 / 点击；副作�
 
 ## 主代理手动工具验收与实际布局缺陷
 
-冻结源码 head 5b6633b9327344d2c2d022c91e7578400c3bcab6、libtest 产物 SHA 764F3675DE04B0092CF38C0081952BE73B18C0A97358991ED075E199B09171D6。主代理独立运行 ignored 项、查看全部 26 视图并关闭窗口；libtest 1 passed / 98 filtered、进程 exit 0，用时约 625 秒。09:13:58.682 UTC 再核 fixture 窗口零。工具的打开 / 导航 / 测量 / 关闭有限 gate 已接受；没有把测试退出成功误记为产品布局通过。
+冻结源码 head 5b6633b9327344d2c2d022c91e7578400c3bcab6、libtest 产物 SHA 764F3675DE04B0092CF38C0081952BE73B18C0A97358991ED075E199B09171D6。主代理独立运行 ignored 项、查看全部 26 视图并以 Alt+F4 关闭窗口；libtest 1 passed / 98 filtered、进程 exit 0，用时约 625 秒。09:13:58.682 UTC 再核 fixture 窗口零。工具的打开 / 导航 / 测量 / 关闭有限 gate 已接受；没有把测试退出成功误记为产品布局通过。
 
-26 项自报 metric 全部为 rounded logical 380×520，effective / native scale 均为 1250（即 1.25）；这是本次窗口自身的量化值，不是截图像素估算，也不推广到其他 DPI。F6 / F7 导航与列表滚动可用，150 项尾部 149 可到达；部分跨场景 scroll 位置被 egui 保留，未称每个场景都从顶部开始。
+26 项自报 metric 全部为 rounded logical 380×520，effective / native scale 均为 1250（即 1.25）；这是本次窗口自身的量化值，不是截图像素估算，也不推广到其他 DPI。F7 逐页导航与列表滚动实测可用；F6 反向导航本轮未实点。150 项尾部 149 可到达；部分跨场景 scroll 位置被 egui 保留，未称每个场景都从顶部开始。
 
 | index / 场景 | 实际观察 |
 | --- | --- |
