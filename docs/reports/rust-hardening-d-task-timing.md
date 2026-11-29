@@ -20,7 +20,7 @@ StartBoundary 是定义中的触发器激活时间，NextRunTime 是下次计划
 
 ## 单次自然 SYSTEM callback：有限采证，不接受原 probe 合同
 
-独立 noop parent SHA 23BD24D2D883BB06D89AC36B067354FF54A9D80FDEA286AEDD966CEA2C009210 经主审、Parser 与 WinPS5 实际子进程 53 项 pure 断言后冻结，由主代理唯一手动 UAC 启动。pure 没有注册真实任务或调用 CIM / COM。实际组只注册一个独立 SYSTEM / Highest once noop timer，不调用 Nextfo、CLI、守卫、DNS、路由、网络、服务、安装文件或 GUI；manual_trigger_count=0，没有 Start / Run / rearm。
+独立 noop parent SHA 23BD24D2D883BB06D89AC36B067354FF54A9D80FDEA286AEDD966CEA2C009210 经主审、Parser 与 WinPS5 实际子进程 53 项 pure 断言后冻结，由主代理单次通过 RunAs 发起提权，UAC 交操作员处理。pure 没有注册真实任务或调用 CIM / COM。实际组只注册一个独立 SYSTEM / Highest once noop timer，不调用 Nextfo、CLI、守卫、DNS、路由、网络、服务、安装文件或 GUI；manual_trigger_count=0，没有 Start / Run / rearm。
 
 原 due=12:40:15，以 arm 采样后的 UTC 加十分钟向上取整至整秒。保留 arm UTC / QPC 区间及正 frequency，使用保守 QPC 上界；要求 IsHighResolution=true、相同 frequency，跨线程 ±1 tick 的次序歧义只记 timing_unconfirmed，不作为允许提前的容差。QPC 用作同机间隔证据，不是外部 UTC 权威。[Microsoft QPC / Stopwatch 说明](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps)。
 
