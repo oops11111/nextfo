@@ -38,7 +38,7 @@ cargo build -p nextfo-cli --example service_read_overlap --locked --offline
 
 这是唯一 parent gate。worker 参数仅供同一 helper 的两个子进程使用，先经有界 stdin token handshake，未握手不发请求；token 只是协调标识，不是新增授权边界。Root 前后钉住 helper / source / lock；Rust helper **不实现自 hash**。不得冒称已安装 CLI 或 F1 内部 instrumentation。
 
-入口先 CreateNew `manual-overlap-result.txt`，存在即拒绝，不覆盖旧结果。逐样本只落固定数值 / enum 并 flush；不保留 StatusReport、guard_error、ProtocolError.message、原始 stdout / stderr、节点或 URL。stdout 每行最多 256 字节、有界 channel；最多正常协议行数，非法 / 额外行使采集失败，仍排空输出。stderr 只排空并计数；出现内容不展示原文、不把子进程异常当成功。
+入口先 CreateNew `manual-overlap-result.txt`，存在即拒绝，不覆盖旧结果。逐样本只落固定数值 / enum 并 flush；不保留 StatusReport、guard_error、ProtocolError.message、原始 stdout / stderr、节点或 URL。worker stdout IPC 行解析上限为 256 字节，使用有界 channel；parent SUMMARY 等固定输出行不受此 IPC 行长上限约束；最多正常协议行数，非法 / 额外行使采集失败，仍排空输出。stderr 只排空并计数；出现内容不展示原文、不把子进程异常当成功。
 
 两个 Child handle 从 spawn 后即归属父进程。失败只关闭自有 stdin、释放 reader 阻塞并等实际子进程退出、join drain threads；不 Kill、StopTask、停止服务或脱离未知 owner。若 OS 请求或退出确认挂起，仍持有原 owner 等待，不假报已完成或重新启动 corpus。
 
