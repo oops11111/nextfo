@@ -1420,6 +1420,86 @@ fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
     });
 }
 
+/// Keep long translated headings inside the fixed first-run content width.
+/// A separate badge row cannot increase the title's horizontal minimum size.
+fn draw_first_run_heading(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    step: Step,
+) -> (egui::Rect, Option<egui::Rect>) {
+    let title = ui
+        .add(
+            egui::Label::new(
+                RichText::new(step.title().text(lang))
+                    .size(17.0)
+                    .strong()
+                    .color(c(palette::INK)),
+            )
+            .wrap(),
+        )
+        .rect;
+    let badge = step.badge().map(|key| {
+        let color = if step == Step::Guard {
+            palette::OCHRE_RED
+        } else {
+            palette::MUTED
+        };
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("[{}]", key.text(lang)))
+                    .size(12.0)
+                    .color(c(color)),
+            )
+            .wrap(),
+        )
+        .rect
+    });
+    (title, badge)
+}
+
+/// Side-effect-free Guard content, shared with the fixed-window geometry regression.
+fn draw_first_run_guard(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    guard_line: Option<Key>,
+    idle: bool,
+) -> (bool, [egui::Rect; 3]) {
+    let gate = egui::Frame::new()
+        .fill(c(palette::OCHRE_LIGHT))
+        .stroke(Stroke::new(1.5, c(palette::OCHRE_RED)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(Key::FrGuardGate.text(lang))
+                        .strong()
+                        .color(c(palette::OCHRE_TEXT)),
+                )
+                .wrap(),
+            );
+        })
+        .response
+        .rect;
+    ui.add_space(8.0);
+    let body = ui
+        .add(
+            egui::Label::new(RichText::new(Key::FrGuardBody.text(lang)).color(c(palette::INK)))
+                .wrap(),
+        )
+        .rect;
+    ui.add_space(12.0);
+    if let Some(line) = guard_line {
+        ui.add(
+            egui::Label::new(RichText::new(line.text(lang)).color(c(palette::STEEL_BLUE))).wrap(),
+        );
+        ui.add_space(6.0);
+    }
+    let button = ui.scope(|ui| wide_button(ui, Key::FrInstall.text(lang), palette::TEAL, idle));
+    (button.inner, [gate, body, button.response.rect])
+}
+
 impl NextfoApp {
     /// The five first-run steps (spec §3). Only the current step's buttons
     /// are drawn; there is no way back and no skip except step 4's.
@@ -1450,52 +1530,12 @@ impl NextfoApp {
             }
         });
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(t(fr.step().title()))
-                    .size(17.0)
-                    .strong()
-                    .color(c(palette::INK)),
-            );
-            if let Some(badge) = fr.step().badge() {
-                let color = if fr.step() == Step::Guard {
-                    palette::OCHRE_RED
-                } else {
-                    palette::MUTED
-                };
-                ui.label(
-                    RichText::new(format!("[{}]", t(badge)))
-                        .size(12.0)
-                        .color(c(color)),
-                );
-            }
-        });
+        draw_first_run_heading(ui, lang, fr.step());
         ui.add_space(8.0);
 
         match fr.step() {
             Step::Guard => {
-                // Hard gate, more prominent than the other steps.
-                egui::Frame::new()
-                    .fill(c(palette::OCHRE_LIGHT))
-                    .stroke(Stroke::new(1.5, c(palette::OCHRE_RED)))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(t(Key::FrGuardGate))
-                                .strong()
-                                .color(c(palette::OCHRE_TEXT)),
-                        );
-                    });
-                ui.add_space(8.0);
-                ui.label(RichText::new(t(Key::FrGuardBody)).color(c(palette::INK)));
-                ui.add_space(12.0);
-                if let Some(line) = fr.guard_line() {
-                    ui.label(RichText::new(t(line)).color(c(palette::STEEL_BLUE)));
-                    ui.add_space(6.0);
-                }
-                if wide_button(ui, t(Key::FrInstall), palette::TEAL, idle) {
+                if draw_first_run_guard(ui, lang, fr.guard_line(), idle).0 {
                     action = self.first_run.as_mut().and_then(FirstRun::install);
                 }
             }
@@ -1799,6 +1839,56 @@ impl eframe::App for NextfoApp {
 #[cfg(test)]
 mod diagnostic_layout_tests {
     use super::*;
+    #[test]
+    fn first_run_guard_translations_wrap_without_expanding_fixed_window() {
+        for lang in [Lang::Zh, Lang::En] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(380.0, 520.0));
+            let mut measured = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            let content_width = ui.available_width();
+                            // Existing header + progress chrome; no native service or action.
+                            ui.add_space(100.0);
+                            let heading = draw_first_run_heading(ui, lang, Step::Guard);
+                            ui.add_space(8.0);
+                            let (clicked, content) = draw_first_run_guard(ui, lang, None, true);
+                            assert!(!clicked);
+                            measured = Some((content_width, heading, content, ui.min_rect()));
+                        });
+                },
+            );
+            output.textures_delta.clear();
+            let (width, (title, badge), content, allocated) = measured.unwrap();
+            let content_right = 380.0 - 16.0;
+            for rect in [Some(title), badge].into_iter().flatten().chain(content) {
+                assert!(
+                    screen.contains_rect(rect),
+                    "first-run geometry outside fixed screen"
+                );
+                assert!(rect.right() <= content_right + 0.5);
+                assert!(rect.width() <= width + 0.5);
+            }
+            assert!(allocated.right() <= content_right + 0.5);
+            assert!(badge.unwrap().top() >= title.bottom());
+            if lang == Lang::En {
+                assert!(
+                    title.height() > 25.0,
+                    "English heading must wrap at this width"
+                );
+            }
+            assert!(content[2].bottom() <= screen.bottom() - 16.0);
+        }
+    }
+
     #[test]
     fn offline_380_by_520_diagnostic_body_scrolls_and_actions_stay_inside() {
         for lang in [Lang::Zh, Lang::En] {
