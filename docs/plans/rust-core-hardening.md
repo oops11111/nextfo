@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B、C 开发 gate 已验收；D 的 usable TUN 预算 #53 已双绿合并。实际 main 产物的预安装及已安装 M3、M4 单组与独立清理核验已通过；这不等于完整稳定性或 D 验收。首次运行英文布局发现越界，正在限定修复；M5a 标准用户有限组已通过，服务数据面退出 / 停启及剩余 UI / 并发 / 生命周期项目仍须各自验收。D pending，E / F 不越过 D。日期：2026-11-29。当前阶段基线：main `425c7b0b9dd11cf24e63d8eab6b4e3d693cf2419`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B、C 开发 gate 已验收。D 的 M3 / M4 有限组已验收，M5a 标准用户组、M5b1 服务数据面退出有限组及各自独立清理已通过；UI #54 已双绿合并、局部真窗布局及仅 UI 部署通过。M5b2 正常服务停启有限组及 05:27:58 独立清理已通过；完整 UI / 长列表 / 错误 / 并发 / 网络变化等仍待验；睡眠 / 唤醒因硬件不支持未覆盖。D pending，E / F 不越过 D。日期：2026-11-29。当前文档基线：main `19b4c44c026dfacc02be8657aaff55298b42b1c1`。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -69,7 +69,7 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | A：管道定位与最小修复 | accepted | 主代理依据 [A 逐项盘点与 100 严格区间](../reports/rust-hardening-a-overlap.md)、[#40](https://github.com/oops11111/nextfo/pull/40) 与 [CI 46159885662](https://github.com/oops11111/nextfo/actions/runs/46159885662) 双绿验收开发 / 隔离 gate；main `dba7050`，D 现场不在此 accepted 范围 |
 | B：安全诊断 | accepted | #41–#45 已合并；主代理据最终 diff / 测试 / 双 CI 验收开发 gate，main `62eb26d`；D 真实项不在此 accepted 范围 |
 | C：故障模拟 | accepted | 主代理验收 C1 + C2 开发 gate；#48 final `b844b8f` / run `46173977021` 双绿合并为 `9e05a8a`；HTTP 生成未命中边界保留，见 [固定场景记录](../reports/rust-hardening-c1.md) / [重放记录](../reports/rust-hardening-c2.md) |
-| D：M6 实机补验 | pending | #53 已 pin `fcc20b9`、CI `46218151207` 双绿合并 main `425c7b0`；实际 main 产物预安装 / 已安装 M3、M4 单组和独立清理已通过，未替代其余 D gate。[首次运行英文布局修复](../reports/rust-hardening-d-first-run-layout.md) 正在开发；睡眠 / 唤醒因硬件不支持仍未覆盖，M5a 有限组已通过，服务数据面退出 / 停启、UI / 并发 / 生命周期等继续逐项验收，E / F 不越 gate |
+| D：M6 实机补验 | pending | #53 / #54 双绿合并；M3 / M4、M5a、M5b1 有限组及独立清理通过，UI 局部真窗 / 部署通过；[服务与 UI checkpoint](../reports/rust-hardening-d-service-checkpoint.md) 保留工具失败 / fallback 与未覆盖项，M5b2 正常停启有限组及独立清理已通过；完整 UI / 并发 / 网络变化等未替代，睡眠硬件未覆盖，E / F 仍等待 D |
 | E：能力表 | pending | D 验收后实施 |
 | F：连接计划 | pending | E 验收后实施 |
 
@@ -166,7 +166,7 @@ WFP 事务只保证其自身对象的提交边界，不保证与路由、DNS 跨
 
 ## D M6 与并发实机补验
 
-D 仍 pending。[usable TUN 预算调整](../reports/rust-hardening-d-usable-readiness-candidate.md) #53 已合并，仅 Windows 完整可用阶段 15→30 秒，保 setup 120 秒及全部就绪 / 取消 / child 条件。实际 main 产物预安装及已安装 M3、M4 单组通过，清理独立核验全零；支持启动窗口假设，非完整根因或稳定性确认。[英文首次运行布局](../reports/rust-hardening-d-first-run-layout.md) 有确定缺陷，修复及真窗复核单列；睡眠 / 唤醒记为硬件未覆盖，不转为通过。
+D 仍 pending。[usable TUN 预算调整](../reports/rust-hardening-d-usable-readiness-candidate.md) #53 及 [英文首次运行布局](../reports/rust-hardening-d-first-run-layout.md) #54 已双绿合并。M3 / M4、M5a 和 M5b1 的有限真机组及独立清理通过；UI 局部布局与仅 UI 部署通过，详见 [服务与 UI checkpoint](../reports/rust-hardening-d-service-checkpoint.md)。M5b2 正常停启有限组及独立清理已通过；其他实际组合、完整首次运行及硬件未覆盖项目保持各自验收门槛。
 
 只在操作员当场同意、十分钟恢复任务注册且实际验证后进行安装或阻断测试；测试后必须解除、验证网络并清理任务和 Nextfo 残留对象。UI 断开观察前刷新已验证的恢复任务，记录时间，避免再次将定时救援与被测操作混淆。
 
