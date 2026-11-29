@@ -12,6 +12,10 @@ nextfo-service = { path = "../nextfo-service" }
 [dev-dependencies]
 serde_json = { workspace = true }
 
+[target.'cfg(windows)'.dev-dependencies]
+# Already locked through eframe; test-thread event loop only. Apache-2.0.
+winit = { version = "=0.30.13", default-features = false }
+
 # Windowing and tray are Windows-only, so Linux builds (and the ubuntu CI
 # job) never compile egui / winit / tray-icon or need their system
 # libraries.

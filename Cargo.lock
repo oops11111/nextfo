@@ -1454,6 +1454,7 @@ dependencies = [
  "serde_json",
  "tray-icon",
  "windows-sys 0.61.2",
+ "winit",
 ]
 
 [[package]]
