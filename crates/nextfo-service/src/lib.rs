@@ -45,6 +45,7 @@ pub mod pipe_security;
 pub mod protocol;
 pub mod server;
 pub mod service_session;
+mod service_timing;
 
 #[cfg(windows)]
 pub mod windows;

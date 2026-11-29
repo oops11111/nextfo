@@ -53,11 +53,17 @@ where
     G: GuardBackend,
     S: SessionBackend,
 {
+    crate::service_timing::lock_wait();
     let mut core = core.lock().unwrap_or_else(|p| p.into_inner());
+    crate::service_timing::lock_acquired();
     if stopping() {
         return Err(io::ErrorKind::ConnectionAborted.into());
     }
-    Ok(action(&mut core))
+    let result = action(&mut core);
+    crate::service_timing::handler_end();
+    drop(core);
+    crate::service_timing::lock_released();
+    Ok(result)
 }
 
 /// Serves one client until it disconnects or a reply asks to close. The core
@@ -109,6 +115,7 @@ where
         }
     };
     let mut conn = Connection::new();
+    let mut timing_tag = crate::service_timing::ConnectionTag::default();
     let mut resolve = Some(resolve_caller);
     let mut buf = Vec::new();
     loop {
@@ -132,6 +139,7 @@ where
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
+        let mut timing_scope = None;
         let (line, close) = match decode_request(&buf) {
             Decoded::Reject { id, error, close } => {
                 if let Some(op) = audit_op_of(&buf) {
@@ -142,13 +150,23 @@ where
                 (ResponseLine::err(id, error), close)
             }
             Decoded::Request(req) => {
+                let hello_role = timing_tag.hello_candidate(&req.request, conn.caller());
+                timing_scope = timing_tag.status(&req.request);
                 let reply =
                     with_running_core(core, &stopping, |guard| guard.handle(&mut conn, req))?;
+                timing_tag.after_hello(hello_role, &reply.line);
                 (reply.line, reply.close)
             }
         };
         check_stop()?;
-        send(&mut writer, &line)?;
+        if let Some(scope) = &timing_scope {
+            scope.sending();
+        }
+        let sent = send(&mut writer, &line);
+        if let Some(scope) = timing_scope {
+            scope.finish(sent.is_ok());
+        }
+        sent?;
         if close {
             return Ok(());
         }

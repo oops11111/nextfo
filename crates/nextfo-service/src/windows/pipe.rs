@@ -404,6 +404,91 @@ impl Drop for PipeServer {
 #[path = "pipe_stop_tests.rs"]
 mod stop_tests;
 
+/// Query-only diagnostic snapshot. Never changes impersonation or privileges.
+pub(crate) fn timing_tokens() -> crate::service_timing::Tokens {
+    use crate::service_timing::{Identity, ThreadState, Tokens};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    fn error() -> Option<u32> {
+        io::Error::last_os_error().raw_os_error().map(|v| v as u32)
+    }
+    fn identity(token: &OwnedToken) -> Identity {
+        let mut buf = [0u8; 256];
+        let mut len = 0;
+        // SAFETY: valid owned token and bounded writable output buffer.
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut len,
+            )
+        } == 0
+        {
+            return Identity {
+                error: error(),
+                ..Identity::default()
+            };
+        }
+        // SAFETY: successful TokenUser output starts with TOKEN_USER, potentially unaligned.
+        let user: TOKEN_USER = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+        let system = match sid_string(user.User.Sid) {
+            Ok(sid) => Some(sid == crate::fs_trust::SID_SYSTEM),
+            Err(e) => {
+                return Identity {
+                    error: e.raw_os_error().map(|v| v as u32),
+                    ..Identity::default()
+                }
+            }
+        };
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        // SAFETY: exact scalar output layout, no retained pointer.
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+        } == 0
+        {
+            return Identity {
+                error: error(),
+                ..Identity::default()
+            };
+        }
+        Identity {
+            is_system: system,
+            elevated: Some(elevation.TokenIsElevated != 0),
+            error: None,
+        }
+    }
+    let mut result = Tokens::default();
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: query-only current process token; OwnedToken closes a successful handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } != 0 {
+        result.process = identity(&OwnedToken(handle));
+    } else {
+        result.process.error = error();
+    }
+    handle = std::ptr::null_mut();
+    // SAFETY: query-only current thread; TRUE selects access-check context, not a revert.
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut handle) } != 0 {
+        result.thread_state = ThreadState::Present;
+        result.thread = identity(&OwnedToken(handle));
+    } else {
+        let code = error();
+        if code == Some(1008) {
+            result.thread_state = ThreadState::None;
+        } else {
+            result.thread_state = ThreadState::QueryError;
+            result.thread_error = code;
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
