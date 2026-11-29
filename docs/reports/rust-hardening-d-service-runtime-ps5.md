@@ -22,7 +22,7 @@
 | UTC / 项目 | 固定事实与限制 |
 | --- | --- |
 | 启动 / 前检 | 显式 PS5普通 launcher通过此前启动点；实际 supervisor / parent身份与同启动唯一桥绑定成功，普通 host已预启动并输出 HOST_WAITING |
-| 21:02:25.6991411 | progress文件已存在但 Length0；约20ms后记录首失败。空文件不能单独证明哪个命令或具体写入阶段失败 |
+| 后来检查的文件元数据 | Length0、LastWriteTimeUtc=21:02:25.6991411，比首失败早约20ms；不是当时逐步写入观测，不能将空文件状态倒推到该瞬间或据此确定失败组件 |
 | 21:02:25.7196527 | parent不可变首失败 unclassified_error，stage=first_natural_proof，runtime-state line22；secondary=safety_observe / argument / HResult -2147024809 / line22 |
 | supervisor / launcher / host | 均 terminal exit1；launcher确认 bridge_bound=true、stdout0 / stderr0；parent有终态 receipt，不同于前次丢失终态的失败 |
 | 未触达 | candidate_started=false，CLI复制未触达、helper=false、UI launchCount0；无 corpus，不能补造服务 / guard时长或 token关联结果 |
