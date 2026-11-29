@@ -135,16 +135,44 @@ Windows PowerShell 5.1 独立子进程执行新增 20 项预算 / 恢复合同�
 
 Ready 到失败采样开始约 98 秒，结束约 105 秒；没有可靠的 GUI click start / end 本地时钟，无法把这些时间分成点击前准备与点击后的过渡等待，更不能凭文件 mtime 归因主代理、模型或网络延迟。该观察缺口须在下组前收口。
 
-### 下一 v3 最小计划，尚未实施
+## U1b-v3：有限 UI–服务断开 / 恢复组
 
-依赖本 checkpoint 审查 / CI 和明确的工具实施授权，保留所有原 case 及失败证据。范围只限本地只读采集，不改产品协议、控制请求或超时策略：
+依赖 [#57](https://github.com/oops11111/nextfo/pull/57) 双绿合并的文档基线 main 2eea67c7e3d7739e7e3503c528449a5035fe379f，以及前述已安装 main 9f9 / UI 856 产物。本组不更新安装文件，不改产品源码、协议、超时或规格正文；本 checkpoint 只交付计划与脱敏验收记录。原 U1、U1b 与 v2 的失败和各自恢复事实保持原判定，没有用新组覆盖旧组。
 
-1. 白名单保留 A 现有固定 transport stage（Open / Hello / Write / Flush / Read / Decode）和 kind（Busy / Unreachable / Timeout / Protocol）、exit code、outcome_unknown；collector 自身启动 / 超时 / 限额另列固定类别。未知或拒绝保持 unclassified / rejected，不保存正文或片段。
-2. 只对已识别的只读 Busy / Timeout，在原 120 秒总预算内作有限新连接只读复核；初读加最多两次复核，总尝试不超过三次、额外复核子预算不超过六秒并取总剩余最小值，不续期，不重放 Connect / Disconnect / Unlock。未知、outcome_unknown=true、Protocol / Decode、owner / invocation 变化、救援介入或全表 route mismatch 不由此放宽。
-3. 每次失败先保存固定事实、时点、尝试 / 复核数。后成功须完整取得新的 Current Idle / 无待清理、Status Idle / Blocking、同网卡 DHCP、全表路由精确相等和资源零快照。保留 had_read_failures 与次数，不能宣称零失败或并发 gate 通过；旧 case 也不能靠新 parser 重标通过。
-4. GUI 目标和准备尽量在 observer ready 前完成；下一组记录可靠的本地 click intent / start / end 时点并明确时钟边界，不只靠 mtime。观察窗的具体锚定和执行顺序须主审后实施，不以增加预算或重复控制掩盖此次未知读失败。
+### 实施范围与纯合同
 
-交付为限定工具差异、Windows PowerShell 5.1 pure 合同、固定输出 / 隐私 / 原预算验证及主代理唯一现场组。任何仍缺完整成功快照、提前 timer 或清理不完整都不记通过。当前没有实施 v3，没有重跑真机组，D 整体 pending。
+限定本地采集工具保留 A 的固定 stage / kind、只读 CLI exit code、UTC 与耗时，不留原文或片段；collector 启动 / 超时 / 输出限额与服务错误分开。只有已知可复核的只读 Open Busy 或非 Decode Timeout 可进入有限复核；拒绝、未知、Protocol / Decode、outcome_unknown=true、owner / invocation / abort 变化不复核。
+
+正常等待 Active 的轮询与失败复核段分开计数。首次可复核失败起只有一个不超过六秒、且不超过原 120 秒剩余的子窗，全局最多两次额外完整 Status / Diagnose pair；每次调用使用新连接，不续期，不重放控制。每败先持久化，失败 Status 在下一 Diagnose 前落盘；完整快照返回时仍查期限，返回过晚不合格。已确认的非读取不变量错误不能被 Busy 掩盖；最终仍要求同网卡 DHCP、全表路由精确相等、资源零及完整状态 / 诊断门槛。
+
+Windows PowerShell 5.1 三个真实子进程分别执行 553、20、29 项 pure 断言并 exit 0，主代理独立复核同样通过；覆盖白名单 / 隐私、逐败落盘、返回越界拒绝、全新快照门槛及原恢复顺序。这些是 fake 合同，不是实际服务争用或失败后复核的真机证明。
+
+### 本组实际时间线与救援前事实
+
+以下输入时钟来自已验证本机的输入 API 调用记录，代表 API 调用区间，不代表服务业务完成；没有用文件 mtime 或意图推导控制成功。主代理各发起一次 Connect 与 Disconnect，没有未知控制重放。
+
+| UTC 时点 | 事实 |
+| --- | --- |
+| 08:34:51.855 | 单次 UI Connect 输入调用记录；之后服务 Active / Running / Blocking 已确认 |
+| 08:38:51.897 | 单次 UI Disconnect 输入调用记录 |
+| 08:38:52.711–08:38:58.494 | 本地 pre-rescue 完整采样持久化，candidate_success；具体事实见下表 |
+| 08:39:11.318 | 采样落盘后的实际 SYSTEM proof success / safe_recovered 真，quiescent，无 DNS 补偿、无 SCM fallback |
+| 08:41:27.843 | 最终实际 SYSTEM proof success / safe_recovered 真，quiescent，无 DNS 补偿、无 SCM fallback；finalizer success / complete，精确任务已删除 |
+| 08:46:04.649 | 独立只读 verifier success / read_complete，主代理随后接受本次有限组 |
+
+| 救援前字段 | 实际结果 | 验收边界 |
+| --- | --- | --- |
+| Status | Idle / Blocking | 来自本次完整新采样，不借用救援后的状态 |
+| Diagnose | Current / Idle / 无待清理 / Blocking | 与 Status 共同满足门槛，不以单项代替完整快照 |
+| 网卡 / DNS / 路由 | 同网卡、DHCP、本 v3 全表 route hash 精确匹配 | 没有降低全表对照；不解释或改判原 U1 的历史 hash 差异 |
+| 资源 | owned sidecar / TUN 均零 | 在任何救援解锁之前保存 |
+| 读调用 | Status 20 次、Diagnose 20 次；失败 0、复核 0 | 是本组 40 次实际调用，不是 100 次严格并发；没有触发 KnownBusy / Timeout 复核真机分支 |
+
+独立 verifier 首次未能启动，Start-Process 报 0xc0000142，未生成 receipt，未得到验收证据；之后以同一已核 hash 重新启动 verifier，真实进程结束并取得上述独立结果，没有重跑连接组。其 functional_case_pass 字段故意为 null，表示核验只报告清理事实；有限功能组由主代理结合救援前证据另行接受。核验确认 Current Idle / 无待清理、守卫 clean、同网卡 DHCP、原 v3 全表路由 hash、github.com:443 可达、服务运行，UI / sidecar / TUN / guardian / watchdog / limited 全零。
+
+操作员明确答复看到了「已阻断」页面，作为独立的人眼目击证据保存；主代理截图没有捕获该页面，不能冒称已有截图几何证据。逻辑尺寸 / DPI、完整原生 Blocked 布局仍未验收。
+
+本组的停止条件仍是采样不完整、owner / abort 变化、超预算、全表路由不匹配或清理不完整即不通过；安全恢复不洗掉功能失败。当前仅接受 UI 发起断开的服务 / 恢复有限组。后续 fixture / 并发 / 布局项目须另行 Plan 与审查，本 PR 不实施下一阶段，D 仍 pending，E / F 继续等待。
 
 ## 尚未验收及下一步
 
