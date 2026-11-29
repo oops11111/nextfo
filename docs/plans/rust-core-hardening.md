@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B、C 开发 gate 已验收。D 的 M3 / M4 有限组已验收，M5a 标准用户组、M5b1 服务数据面退出有限组及各自独立清理已通过；UI #54 已双绿合并、局部真窗布局及仅 UI 部署通过。M5b2 正常服务停启有限组及 05:27:58 独立清理已通过；U1 首次运行仅有局部观察，断开后观测丢失且恢复时 timer 已介入、全表路由 hash 差异未定位，整体未通过；第 4 步初始实验标记正在限定修复。完整 UI / 长列表 / 错误 / 并发 / 网络变化等仍待验；睡眠 / 唤醒因硬件不支持未覆盖。D pending，E / F 不越过 D。日期：2026-11-29。当前文档基线：main `5573e0040040f8b4ef10dbab2edb961199faa711`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B、C 开发 gate 已验收。D 的 M3 / M4 有限组已验收，M5a 标准用户组、M5b1 服务数据面退出有限组及各自独立清理已通过；UI #54 已双绿合并、局部真窗布局及仅 UI 部署通过。M5b2 正常服务停启有限组及 05:27:58 独立清理已通过；U1 首次运行仅有局部观察，断开后观测丢失且恢复时 timer 已介入、全表路由 hash 差异未定位，整体未通过；第 4 步初始实验标记 #56 已完成开发与中英文有限真窗复核。U1b / v2 的读失败和安全恢复分开保留，完整断开快照仍未通过；v3 仅为下一步只读失败分类 / 原预算有限复核计划。完整 UI / 长列表 / 错误 / 并发 / 网络变化等仍待验；睡眠 / 唤醒因硬件不支持未覆盖。D pending，E / F 不越过 D。日期：2026-11-29。当前文档基线：main `9f9fd815c82154fc15284f7f981dfc8a9f80f5d3`。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -69,7 +69,7 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | A：管道定位与最小修复 | accepted | 主代理依据 [A 逐项盘点与 100 严格区间](../reports/rust-hardening-a-overlap.md)、[#40](https://github.com/oops11111/nextfo/pull/40) 与 [CI 46159885662](https://github.com/oops11111/nextfo/actions/runs/46159885662) 双绿验收开发 / 隔离 gate；main `dba7050`，D 现场不在此 accepted 范围 |
 | B：安全诊断 | accepted | #41–#45 已合并；主代理据最终 diff / 测试 / 双 CI 验收开发 gate，main `62eb26d`；D 真实项不在此 accepted 范围 |
 | C：故障模拟 | accepted | 主代理验收 C1 + C2 开发 gate；#48 final `b844b8f` / run `46173977021` 双绿合并为 `9e05a8a`；HTTP 生成未命中边界保留，见 [固定场景记录](../reports/rust-hardening-c1.md) / [重放记录](../reports/rust-hardening-c2.md) |
-| D：M6 实机补验 | pending | #53 / #54 双绿合并；M3 / M4、M5a、M5b1 有限组及独立清理通过，UI 局部真窗 / 部署通过；[服务与 UI checkpoint](../reports/rust-hardening-d-service-checkpoint.md) 保留工具失败 / fallback 与未覆盖项，M5b2 正常停启有限组及独立清理已通过；U1 局部连接观察不替代断开 gate，timer 已介入且 route hash 差异未定位，整体未通过；初始实验标记正在修复；完整 UI / 并发 / 网络变化等未替代，睡眠硬件未覆盖，E / F 仍等待 D |
+| D：M6 实机补验 | pending | #53 / #54 双绿合并；M3 / M4、M5a、M5b1 有限组及独立清理通过，UI 局部真窗 / 部署通过；[服务与 UI checkpoint](../reports/rust-hardening-d-service-checkpoint.md) 保留工具失败 / fallback 与未覆盖项，M5b2 正常停启有限组及独立清理已通过；U1 局部连接观察不替代断开 gate，timer 已介入且 route hash 差异未定位，整体未通过；初始实验标记 #56 开发 / 有限真窗已通过；U1b-v2 Status exit 1 仍使完整快照未通过，安全清理不改原结果；完整 UI / 并发 / 网络变化等未替代，睡眠硬件未覆盖，E / F 仍等待 D |
 | E：能力表 | pending | D 验收后实施 |
 | F：连接计划 | pending | E 验收后实施 |
 
