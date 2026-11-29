@@ -23,3 +23,11 @@ K93 在隔离 LOCALAPPDATA、--no-service --first-run 的已安装 UI 中确认�
 离线 egui 测试使用已有系统字体加载路径及既有 fallback，未启用 default_fonts，也未加入字体包。它证明当前逻辑尺寸下的布局边界，不能替代不同 DPI、真实字体字形、原生窗口或授权 / 文件对话框体验。
 
 主代理须在 required CI 双绿并审查后 pin 合并，再用已审构建隔离启动 UI，于 K93 复核中英标题、徽标、提示和按钮。实际授权、文件对话框、长列表、错误状态、保护 / 重试 / 断开、并发及生命周期分别保留验收门槛；睡眠 / 唤醒为硬件未覆盖。没有据此宣布 M6 或 D 完成，E / F 仍等待 D。
+
+## D 执行状态补充：M5a 有限组
+
+2026-11-29 04:39:07 UTC，K93 已安装 main 425c7b0 的 M5a 标准用户组通过。实际 Interactive Limited 任务证明同 SID、Medium、未提权且非管理员；仅使用既有存储出口，不导入或覆盖配置。连接后 TUN、物理网卡绑定、高端口 UDP DNS 监听及服务数据面归属已确认。生产 service check --egress 在 Connected / Blocking 时返回 matches_landing；国家码为未知，未补造国家码。前后只读诊断均 current / Active / Running / 无待清理。
+
+非提权 Unlock 被 forbidden_not_elevated_admin 拒绝，守卫仍阻断；显式 Disconnect 返回 keep-block，随后 Idle / 无待清理，DNS 和路由自动回到基线。三次独立 SYSTEM 恢复 proof 通过，没有 DNS 补偿或 SCM fallback；组内最终守卫、DHCP、路由、网络通过，两类任务与相关资源均归零。主代理接受此有限组；另行只读独立清理核验待执行，不将组内结果冒称独立核验。
+
+此前两次工具尝试在连接前分别被 ACL SID 类型及任务 Principal 规范化校验拦住；均无连接，保持安全基线，未改产品。修复仅在本地测试工具中完成。该记录不验收服务数据面被杀、服务停止 / 重启、并发、网络变化、完整 UI 流程或硬件不支持的睡眠 / 唤醒。此提交只补文档，UI 补丁及其 95 项测试结果不变。
