@@ -33,6 +33,10 @@ pub mod unlock;
 #[cfg(windows)]
 mod wfp_windows;
 
+// Test-only fixed timing capture; default tests never open the native engine.
+#[cfg(test)]
+mod native_status_timing;
+
 pub use engine::{
     apply, apply_acknowledged, apply_rules, cleanup, cleanup_acknowledged, emergency_unlock,
     status, ApplyReport, GuardError,
