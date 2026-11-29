@@ -37,7 +37,9 @@ measurement_accepted 仅接受这次测量合同，不代表所有请求成功�
 
 ## 安全收尾与 UI 局部观察
 
-14:47:33.4391077 postflight 成功：Status Idle / Clean，Diag Current Idle / 无待清理 / Clean、同网卡 DHCP、原全表 IPv4 路由 hash 相等、服务同 PID / creation、四个安装文件及 helper hash 未变、github.com:443 可达。UI / sidecar / TUN / watchdog / helper / guardian / CLI session 均零，原父 / 子进程已退出。没有配置或控制更改。安全收尾被接受，不将可用性改判通过。
+14:47:33.4391077 postflight 成功：Status Idle / Clean，Diag Current Idle / 无待清理 / Clean、同网卡 DHCP、原全表 IPv4 路由 hash 相等、服务同 PID / creation、四个安装文件及 helper hash 未变、github.com:443 可达。UI / sidecar / TUN / watchdog / helper / guardian 六类资源均零，该原快照没有单列 CLI session；原父 / 子进程已退出。没有配置或控制更改。安全收尾被接受，不将可用性改判通过。
+
+14:53:49.1422339 另一次独立新进程只读终核 success=true：Idle / Clean、Current Idle / 无待清理、同网卡 DHCP、原全表 IPv4 路由 hash 相等、服务同 PID / creation、四个安装文件及 helper hash 匹配、github.com:443 可达，七类资源（含 CLI session）均零，没有系统更改。这是新终核事实，不补写到 14:47 原快照。
 
 此前 14:10:02 的 F1 只读 UI 局部观察单独保留：已有服务进入 Promises，Promises / Exit 双语主要文字和操作可见；系统文件对话框初次取消点击因工具 coordinate_input_geometry_unavailable 失败，对话框仍存在，随后 Escape 取消，仍为 Step 3、Continue 禁用。没有导入配置、连接、订阅或安装；UI 自有进程已收尾。未独立测量 client rect / DPI，也未复核该小组全表路由，不能扩写为完整 UI、尺寸或恢复验收。
 
