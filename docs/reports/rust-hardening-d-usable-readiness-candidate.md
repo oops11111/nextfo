@@ -21,7 +21,7 @@
 | 02:34:32 | 无 routes 的独立 synthetic：观察到 route_setup，失败分类计数 0，未达到分类 cap | build_async 与名字可见性检查已走过；未采样完整四条件，不代表 M3 通过 |
 | 02:40:54 | 仅一条文档保留地址 /32 的 synthetic：首次 creating 59 ms、首次 route_setup 16096 ms；init failure 未观察到，失败分类 0、未 cap | 从 child spawn 起接收到 route_setup 已超过 15 秒，支持给予更长初始化机会的候选；不是产品 readiness 阶段的精确起点 |
 
-所有上述真实组最终 safe_recovered=true，DHCP 无补偿、路由 hash 回 baseline、Nextfo child / adapter 为 0、网络可用。失败 M3 的 recovery.success / graceful_exit 为 false，不能写成完整优雅成功。两次 synthetic 的 diagnostic owner 确认退出且 recovery.success=true；退出码为默认控制台退出，graceful_exit=false，绝不当成 CLI 优雅退出或 M3 成功。任务清理另由主代理依据独立 receipt 精确核验，未完成清理不视为通过，不宽泛删除。
+所有上述真实组最终 safe_recovered=true，DHCP 无补偿、路由 hash 回 baseline、Nextfo child / adapter 为 0、网络可用。失败 M3 的 recovery.success / graceful_exit 为 false，不能写成完整优雅成功。两次 synthetic 的 diagnostic owner 确认退出且 recovery.success=true；退出码为默认控制台退出，graceful_exit=false，绝不当成 CLI 优雅退出或 M3 成功。任务清理由主代理依据独立 receipt 精确核验；最新 synthetic-route 于 02:43:16.2757 UTC 确认 guard / DHCP / routes / 网络正常，child / guardian / adapter / watchdog 四计数均为 0，不宽泛删除。
 
 源码：clash-rs runner 的 route_setup 日志在 build_async 和名字可见性检查之后、maybe_add_routes 之前；route_all=false 且 routes 为空跳过显式 route / DNS 分支，单 /32 走相同 IPv4 add_route 入口。日志时间为 guardian 从 spawn 起观察到完整日志行的单调时钟时间，不是上游事件精确发生时间；排空、调度、配置差异及阶段起点不同均限制结论。不能仅凭 16096 ms 宣称延长期限必然修好。
 
