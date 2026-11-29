@@ -1,6 +1,6 @@
 # Nextfo Rust 核心加固开发计划
 
-状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B、C 开发 gate 已由主代理验收；D 仅完成安全准备，真实设备项仍 pending，E / F 不越过 D。日期：2026-11-29。当前阶段基线：main `9e05a8a`。
+状态：第二版执行计划，已合并两份审查意见；用户已授权按阶段实施。P、A、B、C 开发 gate 已验收；D 本轮已获当场同意并完成 D1 / D2，M3 四次尝试尚未通过，机器已安全解除 / 清理，当前补只读 readiness 诊断，D 验收仍 pending，E / F 不越过 D。日期：2026-11-29。当前阶段基线：main `d32600b`。
 
 目标是提高连接失败、服务争用和网络变化时的可诊断性与恢复可靠性。先完成管道问题定位、安全诊断、故障模拟和 M6 补验，再统一协议能力与连接计划。clash-rs 继续钉在 v0.10.12。
 
@@ -69,7 +69,7 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | A：管道定位与最小修复 | accepted | 主代理依据 [A 逐项盘点与 100 严格区间](../reports/rust-hardening-a-overlap.md)、[#40](https://github.com/oops11111/nextfo/pull/40) 与 [CI 46159885662](https://github.com/oops11111/nextfo/actions/runs/46159885662) 双绿验收开发 / 隔离 gate；main `dba7050`，D 现场不在此 accepted 范围 |
 | B：安全诊断 | accepted | #41–#45 已合并；主代理据最终 diff / 测试 / 双 CI 验收开发 gate，main `62eb26d`；D 真实项不在此 accepted 范围 |
 | C：故障模拟 | accepted | 主代理验收 C1 + C2 开发 gate；#48 final `b844b8f` / run `46173977021` 双绿合并为 `9e05a8a`；HTTP 生成未命中边界保留，见 [固定场景记录](../reports/rust-hardening-c1.md) / [重放记录](../reports/rust-hardening-c2.md) |
-| D：M6 实机补验 | pending | [安全准备与待填报告](../reports/rust-hardening-d-preparation.md) 已备；仍须操作员当场同意、点击授权并重新实际验证十分钟恢复任务 |
+| D：M6 实机补验 | pending | D1 / D2 成功、M3 四次尝试及安全收尾见 [实测 / 诊断记录](../reports/rust-hardening-d-readiness.md)；当前仅补固定诊断，未接受 M3 / D；再实测需主代理重核产物与恢复任务，M4 / M5 / UI 尚未开始 |
 | E：能力表 | pending | D 验收后实施 |
 | F：连接计划 | pending | E 验收后实施 |
 

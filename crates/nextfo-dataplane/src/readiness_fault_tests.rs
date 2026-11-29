@@ -57,3 +57,91 @@ fn fixed_fault_luid_late_appearance_counts_helper_cost_inside_the_same_stage() {
     require_ready(ReadyEvent::LateLuid, "exact-helper-count", *runner.calls.lock().unwrap() == 3);
     require_ready(ReadyEvent::LateLuid, "one-absolute-deadline", runner.deadlines.lock().unwrap().windows(2).all(|pair| pair[0] == pair[1]));
 }
+
+#[test]
+fn readiness_timeout_evidence_reports_partial_and_late_snapshots_without_accepting_them() {
+    for (cost, expected_probes, expected_late, expected_elapsed) in [
+        (20, 2, false, 60),
+        (70, 1, true, 70),
+    ] {
+        let clock = crate::test_clock::TestClock::default();
+        let all_ready = expected_late;
+        let runner = TimedReadiness {
+            clock: &clock,
+            outputs: Mutex::new([out(0, &readiness(true, all_ready, true, all_ready), b"PRIVATE_STDERR_SENTINEL")].into()),
+            cost: Duration::from_millis(cost),
+            calls: Mutex::new(0),
+            deadlines: Mutex::new(Vec::new()),
+        };
+        let result = wait_tun_ready_with(
+            &runner, Duration::from_millis(60), Duration::from_millis(10), &clock, &mut || Ok(()),
+        );
+        let failure = result.unwrap_err();
+        let text = failure.to_string();
+        assert!(text.contains("Nextfo TUN readiness timeout;"));
+        assert!(text.contains(&format!("probes={expected_probes}; elapsed_ms={expected_elapsed};")));
+        assert!(text.contains(&format!("helper=snapshot; late={expected_late}; up=true; address={all_ready}; lower_route=true; upper_route={all_ready}")));
+        assert!(!format!("{failure:?}").contains("PRIVATE_STDERR_SENTINEL"));
+        assert_eq!(*runner.calls.lock().unwrap(), expected_probes);
+    }
+}
+
+#[test]
+fn readiness_timeout_evidence_categorizes_untrusted_helper_results_without_echoing_them() {
+    use std::io;
+    struct Untrusted<'a> { clock: &'a crate::test_clock::TestClock, kind: u8 }
+    impl Runner for Untrusted<'_> {
+        fn run(&self, _: &str, _: &[&str]) -> io::Result<Output> {
+            self.clock.advance(Duration::from_millis(70));
+            match self.kind {
+                0 => Ok(out(7, b"PRIVATE_STDOUT_SENTINEL", b"PRIVATE_STDERR_SENTINEL")),
+                1 => Ok(out(0, b"PRIVATE_STDOUT_SENTINEL", b"PRIVATE_STDERR_SENTINEL")),
+                2 => Err(io::Error::new(io::ErrorKind::TimedOut, "PRIVATE_ERROR_SENTINEL")),
+                _ => Err(io::Error::other("PRIVATE_ERROR_SENTINEL")),
+            }
+        }
+    }
+    for (kind, label) in [(0, "exit_failure"), (1, "invalid_output"), (2, "timeout"), (3, "io_failure")] {
+        let clock = crate::test_clock::TestClock::default();
+        let failure = wait_tun_ready_with(
+            &Untrusted { clock: &clock, kind }, Duration::from_millis(60), Duration::from_millis(10), &clock, &mut || Ok(()),
+        ).unwrap_err();
+        let text = failure.to_string();
+        assert!(text.contains(&format!("helper={label}; late=true; up=unknown; address=unknown; lower_route=unknown; upper_route=unknown")));
+        assert!(!text.contains("PRIVATE"));
+        assert!(!format!("{failure:?}").contains("PRIVATE"));
+    }
+    // A newer failed probe must clear the previous valid partial snapshot.
+    let clock = crate::test_clock::TestClock::default();
+    let runner = TimedReadiness {
+        clock: &clock,
+        outputs: Mutex::new([
+            out(0, &readiness(true, false, true, false), b""),
+            out(0, b"PRIVATE_INVALID_OUTPUT", b"PRIVATE_STDERR_SENTINEL"),
+        ].into()),
+        cost: Duration::from_millis(20),
+        calls: Mutex::new(0),
+        deadlines: Mutex::new(Vec::new()),
+    };
+    let failure = wait_tun_ready_with(&runner, Duration::from_millis(60), Duration::from_millis(10), &clock, &mut || Ok(())).unwrap_err();
+    let text = failure.to_string();
+    assert!(text.contains("probes=2; elapsed_ms=60; helper=invalid_output; late=false; up=unknown; address=unknown; lower_route=unknown; upper_route=unknown"));
+    assert!(!format!("{failure:?}").contains("PRIVATE"));
+}
+
+#[test]
+fn readiness_evidence_distinguishes_cancelled_from_late_and_unissued_probes() {
+    use nextfo_core::operation::OperationContext;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancelled = Arc::new(AtomicBool::new(true)); let flag = cancelled.clone();
+    let _scope = crate::windows_helper::enter_context(OperationContext::setup(Arc::new(move || flag.load(Ordering::SeqCst))));
+    let clock = crate::test_clock::TestClock::default(); let runner = FakeRunner::default();
+    let failure = wait_tun_ready_with(&runner, Duration::from_millis(60), Duration::from_millis(10), &clock, &mut || Ok(())).unwrap_err();
+    assert!(failure.to_string().contains("readiness cancelled; probes=0; elapsed_ms=0; helper=not_run; late=false; up=unknown"));
+    assert!(runner.calls().is_empty());
+    cancelled.store(false, Ordering::SeqCst);
+    let timed = TimedReadiness { clock: &clock, outputs: Mutex::new([out(0, &readiness(true, true, true, true), b"")].into()), cost: Duration::from_millis(20), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+    let mut checks = 0;
+    let failure = wait_tun_ready_with(&timed, Duration::from_millis(60), Duration::from_millis(10), &clock, &mut || { checks += 1; if checks == 2 { cancelled.store(true, Ordering::SeqCst); } Ok(()) }).unwrap_err();
+    assert!(failure.to_string().contains("readiness cancelled; probes=1; elapsed_ms=20; helper=snapshot; late=false; up=true"));
+}
