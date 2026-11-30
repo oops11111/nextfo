@@ -41,3 +41,20 @@ logical4 attempt1在01:38:44.4764363记录精确1175，before / wake的 known / 
 本轮未取得native leaf成本或性能 / 根因证据；原[122 Ok / 78 ReadTimeout](rust-hardening-d-real-overlap.md)与[六次4 Ok / 2 ReadTimeout](rust-hardening-d-client-phases-live.md)的可用性拒绝保持，不以工具准备或安全清理洗掉。
 本 PR仅报告与计划链接 / 基线更新，进行相关链接 / 隐私 / diff / fmt检查，不改产品、规格、依赖或任何冻结资产，不重测 / 扩大查询。缺失证据保留unknown；下一步由Root另审，不在本阶段新增实现或现场。
 完整 UI / 真实UAC取消 / 订阅keep-old隔离 / 控制交错 / 网络变化 / IPv6 / 硬件与分发许可证等既有门槛不变；D pending，E / F仍等待。主代理审核最终head、Windows / Ubuntu CI全绿后才可pin合并。
+
+
+## 独立后继案例：outside-host 晚观察（2026-11-30 UTC）
+
+以下是独立失败案例，不重写上述未获窗口观察的记录。本节文档基线 main `1516c9fdaceab12f9c75b10c856945910809e969`；与实际构建源码01a46d7之间仅两份文档有差异，candidate / helper仍复用上述实际01a来源、manifest E3及冻结17源字节，未重标产物来源或修改预算。
+唯一已知调用差异是普通UIhost也在沙箱外执行；这不等于Windows提权，不证明它解释或修复了前次窗口问题。原60s UI hint / 120s capture / 2s client与helper_done30s保持。
+
+UI实际启动于 **03:17:45.497821**，Root到 **03:20:13** 才收到buffered UI_LAUNCHED cue；随后一次实际Sky截图看到了真实Pipe模式的 **Step::Promise / 承诺与非承诺**。这是晚观察，不是无窗，也不是在时限内通过。调度 / cue交付原因未知，不归因产品、Sky、沙箱或时钟。
+不可变首错为 **03:18:45.3768545，hint_deadline / await_root_ui / line207**。Root没有发送OBSERVED或CLOSED；helper未触达，没有请求corpus、selected native leaf样本或observer算术。不据缺样本声称实际native调用为零。
+Root验证唯一自有UI的路径 / 创建身份 / F1 hash并持有handle后，仅终止该UI一次，**03:23:14.6345652**确认真实退出；不是成功UI关闭握手，也没有终止服务 / helper / watchdog owner。
+
+parent仍保留 `cleanup_failed=true`，secondary为 **03:27:54.6682085，safety_observe / HResult -2146233087 / line94**；persistence_gap=false，parent receipt内exact_task_removed=false。不能用后续独立清理倒改这些失败。
+公共进度accepted_proofs=2仅记录接受计数，不据此宣称两个干净成功measurement proof或推断未读取的callback / fallback细节。现有自然恢复后，Root独立verifier仅因精确任务仍存在而exit1，其余安全基线通过、native / unknown owners均0。
+随后独立精确安全退役于 **03:29:39** 完成，最终receipt SHA256 `2F9AC5DB83E5D41B1350579CB95AE71F8A6D3845D62235F3304FCF0628A37631`：safety_cleanup_success=true、measurement_accepted=false、exact_task_absent=true、retired_safety_only=true、无secondary；guard clean / CurrentIdleNoPending、同NIC DHCP / 全表路由 / 网络、原04D服务运行与配置及四安装hash均通过，12类资源和native / unknown owners均0。安全退休与parent清理失败分列，整个S2测量仍失败。
+
+本次publisher为558次logical publication、native1175=0、complete=true / gap=false / overflow=false；不声称覆盖1175恢复分支。所有旧失败、[原78次Timeout](rust-hardening-d-real-overlap.md)及[后续2次Timeout](rust-hardening-d-client-phases-live.md)的可用性拒绝保持。
+下一步仅主审活工具内真实cue→只读Sky唯一窗口截图→交还Root视觉确认→独立ACK的最小调度方案；不自动ACK、不改变时限或协议、不启动新case，不能保证消除buffering或工具延迟。D pending、E / F等待，其他UI / 订阅 / 网络 / 硬件 / 许可证门槛不变。
