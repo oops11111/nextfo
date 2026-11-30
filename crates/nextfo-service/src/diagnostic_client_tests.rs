@@ -157,3 +157,53 @@ fn expired_transport_preserves_known_stage_and_clears_mutation_uncertainty() {
         assert!(matches!(run(&mut f), DiagnosticRead::Fallback { diagnostic_failure: ReadFailure::Transport(ClientFailure { stage: FailureStage::Write, kind: FailureKind::Timeout, outcome_unknown: false }), .. }));
     }
 }
+
+fn run_snapshot(f: &mut Factory) -> SnapshotRead { let clock=f.clock.clone(); snapshot_with(f,&clock,"fixture") }
+fn snapshot_reply() -> Response {
+    let Response::Status { status } = status() else { unreachable!() };
+    Response::Snapshot { diagnostic: report(), status }
+}
+#[test]
+fn snapshot_success_one_exchange_and_sanitized_both_views() {
+    let mut f = fixture(vec![Script::response(Ok(snapshot_reply()))]);
+    let read = run_snapshot(&mut f);
+    assert!(matches!(read.diagnostic, DiagnosticRead::Detailed(_)));
+    assert!(read.status.is_some()); assert!(read.snapshot_failure.is_none());
+    assert!(!format!("{read:?}").contains("SENSITIVE"));
+    assert!(matches!(&f.log.borrow()[..], [Event::Open(0, _), Event::Hello(0), Event::Request(0, PassiveRequest::ReadSnapshot), Event::Drop(0)]));
+}
+#[test]
+fn snapshot_stateless_fallback_preserves_failure_and_only_legacy_unsupported_label() {
+    for failure in [ReadFailure::Rejected(ErrorCode::BadRequest), ReadFailure::Rejected(ErrorCode::Unsupported), timeout(FailureStage::Read), protocol()] {
+        let mut f = fixture(vec![Script::response(Err(failure)), Script::response(Err(ReadFailure::Rejected(ErrorCode::BadRequest))), Script::response(Ok(status()))]);
+        let read = run_snapshot(&mut f);
+        assert_eq!(read.snapshot_failure, Some(failure)); assert!(read.status.is_none());
+        assert!(matches!(read.diagnostic, DiagnosticRead::Fallback { compatibility: Compatibility::Unconfirmed, status: Ok(_), .. }));
+        assert_eq!(f.count, 3);
+        // No capability latch: the same factory's next poll tries combined again.
+        f.scripts.push_back(Script::response(Ok(snapshot_reply())));
+        assert!(run_snapshot(&mut f).status.is_some());
+    }
+}
+#[test]
+fn snapshot_fallback_never_extends_original_diagnostic_total() {
+    let mut first = Script::response(Err(ReadFailure::Rejected(ErrorCode::BadRequest))); first.ms=[500,500,999];
+    let mut legacy = Script::response(Ok(Response::Diagnosed { report:report() })); legacy.ms=[500,500,1001];
+    let mut f=fixture(vec![first,legacy]); let began=f.clock.now();
+    let read=run_snapshot(&mut f);
+    assert!(matches!(read.diagnostic,DiagnosticRead::Fallback {status:Err(_),..}));
+    let opens:Vec<_>=f.log.borrow().iter().filter_map(|e|if let Event::Open(_,deadline)=e{Some(*deadline)}else{None}).collect();
+    assert_eq!(opens,[began+LOCAL_BUDGET,began+DIAGNOSTIC_BUDGET-Duration::from_millis(1)]);
+    assert_eq!(f.count,2); // Exhausted fallback cannot open a third connection.
+}
+#[test]
+fn snapshot_hello_failure_does_not_issue_combined_and_wrong_reply_is_not_capability() {
+    let mut first=Script::response(Ok(snapshot_reply())); first.hello=Some(ReadFailure::Rejected(ErrorCode::Unsupported));
+    for script in [first,Script::response(Ok(status()))] {
+        let mut f=fixture(vec![script,Script::response(Ok(Response::Diagnosed{report:report()}))]);
+        let read=run_snapshot(&mut f);
+        assert!(read.status.is_none()); assert!(read.snapshot_failure.is_some());
+        assert!(matches!(read.diagnostic,DiagnosticRead::Detailed(_)));
+        if f.log.borrow().iter().any(|e|matches!(e,Event::Request(0,_))){assert_eq!(read.snapshot_failure,Some(protocol()));}
+    }
+}

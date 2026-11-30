@@ -66,6 +66,7 @@ pub fn mutates(request: &Request) -> bool {
         Request::Hello { .. }
             | Request::Status
             | Request::Diagnose
+            | Request::ReadSnapshot
             | Request::Check { .. }
             | Request::OpenLogDir
             | Request::ListFronts
@@ -92,6 +93,7 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
         (Request::Hello { .. }, Response::Hello { .. })
             | (Request::Status, Response::Status { .. })
             | (Request::Diagnose, Response::Diagnosed { .. })
+            | (Request::ReadSnapshot, Response::Snapshot { .. })
             | (
                 Request::Connect { .. } | Request::Retry,
                 Response::Connected
@@ -609,5 +611,41 @@ mod tests {
             connect_pipe().unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
+    }
+    #[test]
+    fn snapshot_actual_client_codec_core_and_cursor_keep_readonly_contract() {
+        assert!(!mutates(&Request::ReadSnapshot));
+        assert_eq!(
+            request_budget(&Request::ReadSnapshot),
+            Duration::from_secs(2)
+        );
+        let (mut c, shared) = client(FakeGuard::default());
+        c.hello("fixture").unwrap();
+        let snapshot = c.call(Request::ReadSnapshot).unwrap();
+        assert!(matches!(snapshot, Response::Snapshot { .. }));
+        assert_eq!(shared.0.borrow().core.guard().status_calls, 1);
+        // Real Client<R,W> parsing, not a fake PassiveFactory returning Response.
+        let mut wire = encode_response(&ResponseLine::ok(
+            1,
+            Response::Hello {
+                version: PROTOCOL_VERSION,
+                server: "fixture".into(),
+            },
+        ));
+        wire += &encode_response(&ResponseLine::ok(2, snapshot));
+        let mut cursor = Client::new(io::Cursor::new(wire.into_bytes()), Vec::new());
+        cursor.hello("fixture").unwrap();
+        assert!(matches!(
+            cursor.call(Request::ReadSnapshot).unwrap(),
+            Response::Snapshot { .. }
+        ));
+        for wire in [
+            Vec::new(),
+            encode_response(&ResponseLine::ok(1, Response::Connected)).into_bytes(),
+        ] {
+            let mut cursor = Client::new(io::Cursor::new(wire), Vec::new());
+            let error = cursor.call(Request::ReadSnapshot).unwrap_err();
+            assert!(matches!(error,ClientError::Failed(f) if !f.outcome_unknown));
+        }
     }
 }

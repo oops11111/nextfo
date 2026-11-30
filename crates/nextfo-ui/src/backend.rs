@@ -72,6 +72,13 @@ pub trait Backend {
     fn diagnose(&mut self) -> DiagnosticRead {
         unavailable_diagnostic()
     }
+    fn snapshot(&mut self) -> nextfo_service::diagnostic_client::SnapshotRead {
+        nextfo_service::diagnostic_client::SnapshotRead {
+            diagnostic: self.diagnose(),
+            status: None,
+            snapshot_failure: None,
+        }
+    }
     /// Sends `request`, returns the reply.
     fn call(&mut self, request: Request) -> Result<Response, Failure>;
     /// Short read with a remaining recovery budget. Fakes complete inline.
@@ -87,6 +94,9 @@ pub trait Backend {
 pub struct PipeBackend;
 
 impl Backend for PipeBackend {
+    fn snapshot(&mut self) -> nextfo_service::diagnostic_client::SnapshotRead {
+        nextfo_service::diagnostic_client::snapshot(&client_name())
+    }
     fn diagnose(&mut self) -> DiagnosticRead {
         nextfo_service::diagnostic_client::diagnose(&client_name())
     }
@@ -416,8 +426,11 @@ pub fn run_worker(
             }
             continue;
         }
+        let mut captured_status = None;
         if recovery.is_none() {
-            let read = backend.diagnose();
+            let snapshot = backend.snapshot();
+            captured_status = snapshot.status;
+            let read = snapshot.diagnostic;
             if !publish(ticket, Update::Diagnostic(read)) {
                 return;
             }
@@ -436,7 +449,9 @@ pub fn run_worker(
             .as_ref()
             .map(|(start, _)| Duration::from_secs(6).saturating_sub(start.elapsed()))
             .unwrap_or(nextfo_service::client::LOCAL_BUDGET);
-        let status = if budget.is_zero() {
+        let status = if let Some(status) = captured_status {
+            Ok(sanitize_status(status))
+        } else if budget.is_zero() {
             Err(Failure::Timeout)
         } else {
             poll_with_budget(backend, budget.min(nextfo_service::client::LOCAL_BUDGET))
@@ -528,6 +543,7 @@ pub(crate) mod fake {
 mod tests {
     include!("cleanup_backend_tests.rs");
     include!("backend_diagnostic_tests.rs");
+    include!("backend_snapshot_tests.rs");
     fn tag(value: Job) -> Ticketed<Job> {
         Ticketed { ticket: 0, value }
     }

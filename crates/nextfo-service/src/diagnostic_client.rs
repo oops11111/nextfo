@@ -84,6 +84,7 @@ pub enum DiagnosticRead {
 /// Deliberately cannot express a mutation or active probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassiveRequest {
+    ReadSnapshot,
     Diagnose,
     Status,
 }
@@ -151,6 +152,15 @@ pub fn diagnose_with<F: PassiveFactory, C: Clock>(
     name: &str,
 ) -> DiagnosticRead {
     let deadline = clock.now() + DIAGNOSTIC_BUDGET;
+    diagnose_until(factory, clock, name, deadline)
+}
+
+fn diagnose_until<F: PassiveFactory, C: Clock>(
+    factory: &mut F,
+    clock: &C,
+    name: &str,
+    deadline: Instant,
+) -> DiagnosticRead {
     let failure = match exchange(factory, clock, deadline, name, PassiveRequest::Diagnose) {
         Ok(Response::Diagnosed { report }) => return DiagnosticRead::Detailed(report),
         Ok(_) => (protocol(), true),
@@ -171,6 +181,54 @@ pub fn diagnose_with<F: PassiveFactory, C: Clock>(
         diagnostic_failure: failure.0,
         status,
     }
+}
+
+/// One UI poll's two existing views. None status asks the worker to use its
+/// ordinary independent short Status path after its queued-control check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRead {
+    pub diagnostic: DiagnosticRead,
+    pub status: Option<StatusReport>,
+    /// Fixed evidence from the combined attempt, never remote error text.
+    pub snapshot_failure: Option<ReadFailure>,
+}
+
+pub fn snapshot_with<F: PassiveFactory, C: Clock>(
+    factory: &mut F,
+    clock: &C,
+    name: &str,
+) -> SnapshotRead {
+    let deadline = clock.now() + DIAGNOSTIC_BUDGET;
+    let failure = match exchange(factory, clock, deadline, name, PassiveRequest::ReadSnapshot) {
+        Ok(Response::Snapshot {
+            diagnostic,
+            mut status,
+        }) => {
+            // Keep the UI's existing no-raw-error boundary on this new path.
+            if status.guard_error.is_some() {
+                status.guard_error = Some("guard state unavailable".into());
+            }
+            return SnapshotRead {
+                diagnostic: DiagnosticRead::Detailed(diagnostic),
+                status: Some(status),
+                snapshot_failure: None,
+            };
+        }
+        Ok(_) => protocol(),
+        Err((error, _issued)) => error,
+    };
+    // Stateless passive fallback. The probe consumes the SAME original4s,
+    // including open/hello failures; BadRequest is never ExplicitUnsupported.
+    let diagnostic = diagnose_until(factory, clock, name, deadline);
+    SnapshotRead {
+        diagnostic,
+        status: None,
+        snapshot_failure: Some(failure),
+    }
+}
+
+pub fn snapshot(name: &str) -> SnapshotRead {
+    snapshot_with(&mut NativeFactory, &SystemClock, name)
 }
 
 struct NativeFactory;
@@ -195,6 +253,7 @@ impl PassiveConnection for crate::client::PipeClient {
     }
     fn request(&mut self, request: PassiveRequest) -> Result<Response, ReadFailure> {
         self.call(match request {
+            PassiveRequest::ReadSnapshot => Request::ReadSnapshot,
             PassiveRequest::Diagnose => Request::Diagnose,
             PassiveRequest::Status => Request::Status,
         })

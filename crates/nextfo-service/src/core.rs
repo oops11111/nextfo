@@ -351,7 +351,7 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::OpenLogDir => Some(AuditOp::OpenLogDir),
         Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
         Request::ListFronts => Some(AuditOp::ListFronts),
-        Request::Hello { .. } | Request::Status | Request::Diagnose => None,
+        Request::Hello { .. } | Request::Status | Request::Diagnose | Request::ReadSnapshot => None,
     }
 }
 
@@ -476,9 +476,13 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         (observation, belongs)
     }
     fn diagnose(&mut self) -> d::DiagnosticReport {
+        self.diagnose_capture().0
+    }
+    fn diagnose_capture(&mut self) -> (d::DiagnosticReport, Result<GuardSummary, String>) {
         let before = self.diagnostic_stamp();
         let (observation, belongs) = self.observe_owner();
-        let guard = match self.guard.status() {
+        let capture = self.guard.status();
+        let guard = match &capture {
             Ok(g) if g.is_clean() => d::GuardObservation::Clean,
             Ok(g) if g.block_filters > 0 => d::GuardObservation::Blocking,
             Ok(_) => d::GuardObservation::ObjectsPresent,
@@ -498,7 +502,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         };
         let current = freshness == d::Freshness::Current;
         let pending = self.session.cleanup_pending();
-        d::DiagnosticReport {
+        let report = d::DiagnosticReport {
             service: if self.audit.degraded() {
                 ServiceCheck::AuditDegraded
             } else {
@@ -533,6 +537,32 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 d::DnsEvidence::Unknown
             },
             last_failure: self.diagnostic_failure,
+        };
+        (report, capture)
+    }
+
+    fn status_report(&self, capture: Result<GuardSummary, String>) -> StatusReport {
+        let (guard, guard_error) = match capture {
+            Ok(g) => (Some(g), None),
+            Err(e) => (None, Some(e)),
+        };
+        let ui = derive_ui_state(
+            self.connecting,
+            self.effective_session(),
+            guard.as_ref().ok_or(()),
+            if self.session.cleanup_pending() {
+                Some(BlockReason::ConnectFailed)
+            } else {
+                self.block_reason
+            },
+        );
+        StatusReport {
+            session: self.effective_session(),
+            guard,
+            guard_error,
+            audit_degraded: self.audit.degraded(),
+            ui,
+            revision: self.revision,
         }
     }
 
@@ -698,29 +728,19 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             }
             _ if !conn.hello => err(ErrorCode::HelloRequired, "send hello first".into()),
             Request::Status => {
-                let (guard, guard_error) = match self.guard.status() {
-                    Ok(g) => (Some(g), None),
-                    Err(e) => (None, Some(e)),
-                };
-                let ui = derive_ui_state(
-                    self.connecting,
-                    self.effective_session(),
-                    guard.as_ref().ok_or(()),
-                    if self.session.cleanup_pending() {
-                        Some(BlockReason::ConnectFailed)
-                    } else {
-                        self.block_reason
-                    },
-                );
+                let capture = self.guard.status();
                 ok(Response::Status {
-                    status: StatusReport {
-                        session: self.effective_session(),
-                        guard,
-                        guard_error,
-                        audit_degraded: self.audit.degraded(),
-                        ui,
-                        revision: self.revision,
-                    },
+                    status: self.status_report(capture),
+                })
+            }
+            Request::ReadSnapshot => {
+                if let Err(e) = authorize(Op::Diagnose, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                let (diagnostic, capture) = self.diagnose_capture();
+                ok(Response::Snapshot {
+                    diagnostic,
+                    status: self.status_report(capture),
                 })
             }
             Request::Diagnose => {
@@ -1295,6 +1315,7 @@ mod tests {
     use crate::authz::fakes::{elevated_admin, filtered_admin, standard_user};
     use crate::protocol::{GuardSummary, UNLOCK_CONFIRM};
     include!("core_diagnostics_tests.rs");
+    include!("core_snapshot_tests.rs");
 
     type Core = ServiceCore<FakeGuard, FakeSession>;
 

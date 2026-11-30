@@ -922,6 +922,14 @@ mod tests {
         writer: &mut impl std::io::Write,
         calls: &Cell<usize>,
     ) -> std::io::Result<()> {
+        framed_request(role, Request::Status, writer, calls)
+    }
+    fn framed_request(
+        role: Option<&str>,
+        request: Request,
+        writer: &mut impl std::io::Write,
+        calls: &Cell<usize>,
+    ) -> std::io::Result<()> {
         use crate::core::{GuardBackend, ServiceCore, UnlockSummary};
         use crate::protocol::{encode_request, GuardSummary, RequestLine};
         struct Traced<'a>(&'a Cell<usize>);
@@ -960,7 +968,7 @@ mod tests {
                 version: crate::protocol::PROTOCOL_VERSION,
                 client: name,
             },
-        )) + &encode_request(&RequestLine::new(2, Request::Status));
+        )) + &encode_request(&RequestLine::new(2, request));
         let core = Mutex::new(ServiceCore::new(
             Traced(calls),
             crate::core::fakes::FakeSession::default(),
@@ -994,6 +1002,23 @@ mod tests {
                 assert_eq!(row["guard_calls"], 1);
                 assert_eq!(row["complete"], true);
             }
+        });
+    }
+    #[test]
+    fn combined_snapshot_is_unselected_even_after_marked_hello() {
+        scoped(|| {
+            let calls = Cell::new(0);
+            let mut output = Vec::new();
+            framed_request(Some("A"), Request::ReadSnapshot, &mut output, &calls).unwrap();
+            assert_eq!(calls.get(), 1);
+            assert_eq!(FAKE_TICK.with(Cell::get), 100);
+            assert_eq!(FAKE_TOKEN_CALLS.with(Cell::get), 0);
+            assert_eq!(update(|c| c.rows.iter().flatten().count()), Some(0));
+            // The same role is still available for an actual selected Status.
+            framed(Some("A"), &mut output, &calls).unwrap();
+            assert_eq!(calls.get(), 2);
+            assert_eq!(FAKE_TOKEN_CALLS.with(Cell::get), 2);
+            assert_eq!(update(|c| c.rows.iter().flatten().count()), Some(1));
         });
     }
     #[test]
