@@ -23,3 +23,5 @@
 - `cargo test --locked --offline -p nextfo-service --lib service_timing::`：10 passed（包含于上一套）；`... windows::service::tests`：6 passed / 1 ignored。
 - `cargo test --locked --offline -p nextfo-cli --bins`：26 passed；未运行可能访问已安装 pipe 的 help 集成测试。
 - `cargo build --locked --offline --release -p nextfo-cli`：通过，只编译；依赖 manifests / lock 未变，源码 diff 仅上述常量。
+
+后继：[实际有限比较与恢复256](rust-hardening-d-enum-batch-comparison.md)记录未达预设改善门槛；本候选说明保持准备时历史，不视为性能验收。
