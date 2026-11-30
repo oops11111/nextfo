@@ -278,3 +278,6 @@ K93 已安装服务时，本地排除会碰到真实管道的 CLI 集成测试�
 
 
 最新[combined snapshot只读100轮有限gate验收](../reports/rust-hardening-d-combined-snapshot-acceptance.md)在同一已审默认构建上仅更正Root关闭调度，真实前后Promise观察、显式双意图及真实exit后独立CLOSED在原60s内完成。唯一corpus严格 / certified100、200Ok、unknown / ambiguous0及冷却通过；本轮case measurement / coverage / availability / functional与两自然SYSTEM proof有效。06:44:53独立只读全基线、原04D恢复新实例、task / 12资源 / native及unknown零，system_changes=false。此前关闭超窗 / cleanup / 即时退役缺口与原78+2Timeout均保持原失败；本次只接受有限只读并发组，不代表完整UI、控制交错或整体D，D仍pending / E-F等待。
+
+
+最新[真实UAC取消有限组](../reports/rust-hardening-d-uac-cancel-live.md)未验收：实际Guard / 单次Install / busy已观察，用户已明确更正为完全没点过UAC，人工No未发生，先前No陈述及操作员实际Yes推断撤回；用户进一步确认本机UAC已关闭，真实取消属环境未覆盖，须在开启UAC的环境实际验收，不改Windows设置或模拟No；RunAs父启动不证明人工Yes；后截图为安装未完成exit1而非Cancelled；operator No hint超原60s，原因unknown，无Cancelled / CLOSED。parent hint_deadline及cleanup_failed保留；第二自然callback仅安全恢复原04D，SCM fallback / success=false。08:41:47独立精确退役与全基线 / task及12资源零通过，system_changes=true仅本task退役；measurement / functional / two_natural_valid均false。只接受独立安全收尾与有限观察，不改已接受只读100gate或任何旧失败；D仍pending / E-F等待，关闭UAC或exit1不算取消通过，exit1具体native原因仍unknown；token前检仅源准备后停止，未运行。后继仍须主审与适当环境，不预授权设置修改、复测或产品 / 预算变更。
