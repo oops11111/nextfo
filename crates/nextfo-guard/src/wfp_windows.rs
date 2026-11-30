@@ -73,12 +73,12 @@ impl Engine {
         let mut handle = HANDLE(null_mut());
         // No FWPM_SESSION0: the default session is non-dynamic, so objects
         // added through it are not removed when this handle closes.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "private-native-status-timing"))]
         let timing =
             crate::native_status_timing::begin(crate::native_status_timing::Stage::EngineOpen);
         let rc =
             unsafe { FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut handle) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "private-native-status-timing"))]
         timing.finish(Some(rc), 0);
         check("FwpmEngineOpen0", rc)?;
         Ok(Engine(handle))
@@ -88,11 +88,11 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "private-native-status-timing"))]
             let timing =
                 crate::native_status_timing::begin(crate::native_status_timing::Stage::EngineClose);
             let _rc = FwpmEngineClose0(self.0);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "private-native-status-timing"))]
             timing.finish(Some(_rc), 0);
         }
     }
@@ -178,10 +178,10 @@ struct EnumeratedFilter {
 
 fn enumerate_filters(engine: &Engine) -> Result<Vec<EnumeratedFilter>, GuardError> {
     let mut enum_handle = HANDLE(null_mut());
-    #[cfg(test)]
+    #[cfg(any(test, feature = "private-native-status-timing"))]
     let timing = crate::native_status_timing::begin(crate::native_status_timing::Stage::EnumCreate);
     let rc = unsafe { FwpmFilterCreateEnumHandle0(engine.0, None, &mut enum_handle) };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "private-native-status-timing"))]
     timing.finish(Some(rc), 0);
     check("FwpmFilterCreateEnumHandle0", rc)?;
     let mut out = Vec::new();
@@ -189,7 +189,7 @@ fn enumerate_filters(engine: &Engine) -> Result<Vec<EnumeratedFilter>, GuardErro
         loop {
             let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
             let mut returned: u32 = 0;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "private-native-status-timing"))]
             let timing =
                 crate::native_status_timing::begin(crate::native_status_timing::Stage::EnumBatches);
             let rc = unsafe {
@@ -201,11 +201,11 @@ fn enumerate_filters(engine: &Engine) -> Result<Vec<EnumeratedFilter>, GuardErro
                     &mut returned,
                 )
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "private-native-status-timing"))]
             timing.finish(Some(rc), u64::from(returned));
             check("FwpmFilterEnum0", rc)?;
             if let Some(list) = NonNull::new(entries) {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "private-native-status-timing"))]
                 let timing = crate::native_status_timing::begin(
                     crate::native_status_timing::Stage::FilterProjection,
                 );
@@ -213,15 +213,15 @@ fn enumerate_filters(engine: &Engine) -> Result<Vec<EnumeratedFilter>, GuardErro
                     let filter = unsafe { &**list.as_ptr().add(i) };
                     out.push(read_filter(filter));
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "private-native-status-timing"))]
                 timing.finish(None, u64::from(returned));
                 let mut raw = entries as *mut c_void;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "private-native-status-timing"))]
                 let timing = crate::native_status_timing::begin(
                     crate::native_status_timing::Stage::MemoryFree,
                 );
                 unsafe { FwpmFreeMemory0(&mut raw) };
-                #[cfg(test)]
+                #[cfg(any(test, feature = "private-native-status-timing"))]
                 timing.finish(None, 0);
             }
             if returned < ENUM_BATCH {
@@ -230,11 +230,11 @@ fn enumerate_filters(engine: &Engine) -> Result<Vec<EnumeratedFilter>, GuardErro
         }
     })();
     unsafe {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "private-native-status-timing"))]
         let timing =
             crate::native_status_timing::begin(crate::native_status_timing::Stage::EnumDestroy);
         let _rc = FwpmFilterDestroyEnumHandle0(engine.0, enum_handle);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "private-native-status-timing"))]
         timing.finish(Some(_rc), 0);
     }
     result.map(|()| out)
@@ -323,7 +323,7 @@ pub fn cleanup() -> Result<CleanupReport, GuardError> {
 }
 
 pub fn status() -> Result<GuardStatus, GuardError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "private-native-status-timing"))]
     let _total =
         crate::native_status_timing::begin(crate::native_status_timing::Stage::StatusTotal);
     let engine = Engine::open()?;
@@ -334,19 +334,19 @@ fn status_with(engine: &Engine) -> Result<GuardStatus, GuardError> {
     let provider_present = {
         let key = guid(PROVIDER_KEY);
         let mut out: *mut FWPM_PROVIDER0 = null_mut();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "private-native-status-timing"))]
         let timing =
             crate::native_status_timing::begin(crate::native_status_timing::Stage::ProviderLookup);
         let rc = unsafe { FwpmProviderGetByKey0(engine.0, &key, &mut out) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "private-native-status-timing"))]
         timing.finish(Some(rc), 0);
         if !out.is_null() {
             let mut raw = out as *mut c_void;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "private-native-status-timing"))]
             let timing =
                 crate::native_status_timing::begin(crate::native_status_timing::Stage::MemoryFree);
             unsafe { FwpmFreeMemory0(&mut raw) };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "private-native-status-timing"))]
             timing.finish(None, 0);
         }
         found_or_missing("FwpmProviderGetByKey0", rc, FWP_E_PROVIDER_NOT_FOUND)?
@@ -354,19 +354,19 @@ fn status_with(engine: &Engine) -> Result<GuardStatus, GuardError> {
     let sublayer_present = {
         let key = guid(SUBLAYER_KEY);
         let mut out: *mut FWPM_SUBLAYER0 = null_mut();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "private-native-status-timing"))]
         let timing =
             crate::native_status_timing::begin(crate::native_status_timing::Stage::SublayerLookup);
         let rc = unsafe { FwpmSubLayerGetByKey0(engine.0, &key, &mut out) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "private-native-status-timing"))]
         timing.finish(Some(rc), 0);
         if !out.is_null() {
             let mut raw = out as *mut c_void;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "private-native-status-timing"))]
             let timing =
                 crate::native_status_timing::begin(crate::native_status_timing::Stage::MemoryFree);
             unsafe { FwpmFreeMemory0(&mut raw) };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "private-native-status-timing"))]
             timing.finish(None, 0);
         }
         found_or_missing("FwpmSubLayerGetByKey0", rc, FWP_E_SUBLAYER_NOT_FOUND)?

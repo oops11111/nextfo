@@ -33,8 +33,8 @@ pub mod unlock;
 #[cfg(windows)]
 mod wfp_windows;
 
-// Test-only fixed timing capture; default tests never open the native engine.
-#[cfg(test)]
+// Fixed diagnostic capture; ordinary builds contain no native timing hooks.
+#[cfg(any(test, feature = "private-native-status-timing"))]
 mod native_status_timing;
 
 pub use engine::{
@@ -51,3 +51,19 @@ pub use unlock::{
     require_acknowledgement, require_apply_acknowledgement, AckRequired, ApplyAckRequired,
     CleanupReport, ACK_LINE, APPLY_ACK_LINE,
 };
+
+/// Internal, opt-in diagnostic contract. Not a stable user-facing API.
+#[cfg(feature = "private-native-status-timing")]
+pub mod private_native_status_timing {
+    pub use crate::native_status_timing::{StageTiming, StatusTiming, TimingFailure};
+
+    /// Exactly the original status call; the summary is taken after its RAII cleanup.
+    /// The supplied clock must be the same-thread service QPC clock, without a held
+    /// service capture lock. No tokens, formatting, or I/O are performed here.
+    pub fn status_once(
+        frequency: u64,
+        clock: fn() -> Option<u64>,
+    ) -> (Result<crate::GuardStatus, crate::GuardError>, StatusTiming) {
+        crate::native_status_timing::capture_call(frequency, clock, crate::status)
+    }
+}
