@@ -61,6 +61,16 @@ fn combined_snapshot_adds_only_new_v2_tags_and_roundtrips_original_dtos() {
     let reply = send(&mut c, &mut conn, Request::ReadSnapshot).line;
     let encoded = crate::protocol::encode_response(&reply);
     assert_eq!(crate::protocol::decode_response(encoded.trim().as_bytes()).unwrap(), reply);
+    let request = br#"{"v":2,"id":4,"request":{"type":"read_snapshot","unexpected":true}}"#;
+    assert!(matches!(crate::protocol::decode_request(request), crate::protocol::Decoded::Reject { error, .. } if error.code == ErrorCode::BadRequest));
+    let valid = serde_json::to_value(&reply).unwrap();
+    for path in [vec![], vec!["result"], vec!["result", "diagnostic"], vec!["result", "status"]] {
+        let mut unknown = valid.clone();
+        let mut target = &mut unknown;
+        for key in path { target = &mut target[key]; }
+        target.as_object_mut().unwrap().insert("unexpected".into(), serde_json::json!(true));
+        assert!(crate::protocol::decode_response(&serde_json::to_vec(&unknown).unwrap()).is_err());
+    }
     for (request, tag) in [(Request::Status,"status"),(Request::Diagnose,"diagnose"),(Request::ReadSnapshot,"read_snapshot")] {
         let value = serde_json::to_value(RequestLine::new(4,request.clone())).unwrap();
         assert_eq!(value, serde_json::json!({"v":2,"id":4,"request":{"type":tag}}));
