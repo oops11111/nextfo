@@ -1,0 +1,22 @@
+# D: manual control/read interval entry (not live acceptance)
+
+The new `nextfo-cli` example `service_control_interleave` supplies two fixed, explicit workers: ordinary `status` and elevated `unlock`. It does not spawn, elevate, listen, install, change service configuration or manage another process. Its future ordinary supervisor / elevated parent must own the actual workers, stdin and bounded drains through actual exit; that harness integration is not implemented or tested by this PR. Default/invalid arguments refuse before clocks, stdin or pipe access. Ordinary tests use only synthetic readers, writers, clocks and call closures.
+
+Windows-only live forms, **not authorization to execute**:
+
+```text
+service_control_interleave --run-live-control-interleave status <32-hex-token>
+service_control_interleave --run-live-control-interleave unlock <32-hex-token> --i-understand
+```
+
+Each requires piped stdin: exact `HELLO 1 <role> <token>`, then after its fixed READY row, exact `GO 1 <role>`. The token is a local coordination value, not an authorization credential, and is never output. Unlock uses the existing exact confirmation and production service caller authorization. Each worker issues exactly one production `call_pipe`; Status keeps its absolute2s local budget and Unlock keeps its existing business budget. An uncertain result is never replayed. No Connect, subscription, profile, URL or store input is accepted.
+
+A fixed SAMPLE row preserves typed reply/failure/outcome_unknown and QPC endpoints around open+Hello+the actual request/reply. Missing/zero frequency is refused before READY, and a missing start mark is refused before the call. Missing or reversed post-call end makes measurement uncertified independently of the business outcome; a known successful reply remains `ok`, even if the post-call clock fails. `outcome_unknown` reflects ClientError classification, not a claim that a failed measurement or wrong reply proves a mutation never occurred. All samples must remain visible, including failed ones. Input lines are ASCII and capped at128 bytes; this input cap does not apply to SAMPLE. Output has only READY and SAMPLE, each below512 bytes even at maximum numeric width (total below1024 bytes). The future external owners must bound both drains, preserve overflow failure and continue drainage through actual exit. No payload, raw error, token or Debug formatting is emitted.
+
+The pure `intersection` contract is clock geometry only: it requires positive identical frequency, known nonreversing endpoints and more than one tick of strict overlap. `Some(ticks)` can also describe failed calls; future functional acceptance separately requires both expected typed replies. GO ordering or process lifetimes do not prove this intersection; client overlap is not server parallelism, FIFO, queue-only time or a service execution timestamp. External future tooling must parse exact fixed rows, bind source/token roles/frequency and hold each actual owner; no such live collection is claimed here.
+
+The old read-only100 helper, grammar and workload remain unchanged. New compile outputs are compile checks only, not deployment provenance. A future artifact must be built from its own clean merged source with a fresh target and actual manifest. Installed04D remains actual source425; source comparison found identical call_pipe/request_budget/via_unlock/Core Unlock bodies versus main79d, but Core Status differs after combined snapshot, so this is not whole-server equivalence or proof the old artifact includes the example.
+
+Before any live group: separate reviewed runtime Plan, fresh default build and source pins, ordinary/elevated actual owner/identity gates, baseline/operator consent, first natural10min proof, fixed synthetic guard fixture and existing second-proof margin. The existing rescue, second natural proof, exact task retirement and independent full baseline/resources0 remain mandatory. Unknown control, missing/nonintersecting/one-tick timing, source drift or retained owner stops acceptance; no retry until green or budget change. D remains pending, E/F wait, and UAC-off / historical failures remain uncovered or failed as recorded.
+
+Local validation must exclude the existing installed-pipe CLI help integration suite; this new pure integration target never invokes the example executable or native QPC. Both CI platforms compile all targets; no new feature, dependency or CI matrix is required.
