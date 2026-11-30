@@ -17,7 +17,7 @@ service 只在短 capture lock 内拷 role / frequency，释放后才调用 guar
 
 仅 leaf feature + opt1 +可信控制激活路径产生私有 ready / final schema2、leaf_capture=true；schema1 的原顶层 / row 字段集合兼容测试保留。feature alone 不能用来启动采样。
 同一行保留原九 QPC 点、process instance、control digest、频率和 token before / after；新增 native_leaf 为固定十阶段摘要：engine_open / provider_lookup / sublayer_lookup / enum_create / enum_batches / filter_projection / enum_destroy / engine_close / memory_free / status_total。
-每阶段仅 calls / elapsed_ticks / returned_objects / invalid_clock / rc_samples / last_rc / first_nonzero_rc / saturated 与固定阶段名；同频率关联与 measurement_complete / failure / elapsed_interpretable 明示。没有调用时 elapsed=null，不伪造零耗时；invalid context 的原 ticks 即使保留也不可换算成合格时长。
+每阶段仅 calls / elapsed_ticks / returned_objects / invalid_clock / rc_samples / last_rc / first_nonzero_rc / saturated 与固定阶段名；calls 是已记录的 hook 观察计数：measurement_complete=false / 捕获不可用时，默认 slots 的 calls0 不证明实际 native 未执行或成本为零（原业务 status 仍恰一次）；只有有效完整捕获中的未执行阶段，才可将 calls0 + elapsednull 解释为未调用。同频率关联与 measurement_complete / failure / elapsed_interpretable 明示。没有调用时 elapsed=null，不伪造零耗时；invalid context 的原 ticks 即使保留也不可换算成合格时长。
 provider / sublayer 的正常 NOT_FOUND 也可能是非零码，first_nonzero_rc 不一律代表业务失败。elapsed_interpretable 只表示时长上下文，不是 cleanup 独立确认。
 cleanup_confirmation 始终 not_independently_confirmed；void free 的 rc=null，cleanup 非零码保留，不补独立成功。不同 span 有包含 / 重叠，不能相加当独占工作；guard-total 与 leaf 都含固定 bookkeeping，不扣估计 overhead。send_ok 仍仅原 encode / write / flush 返回，不等于 client 收到。
 无过滤器名 / GUID / 地址 / 条件 / 原始 Status / Error Debug / marker / SID；原 protected record 的 process / candidate / digest 绑定不变。guard 不序列化，service 逐字段白名单映射。
