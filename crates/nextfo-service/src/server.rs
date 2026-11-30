@@ -184,6 +184,7 @@ mod tests {
         PROTOCOL_VERSION, UNLOCK_CONFIRM,
     };
     use std::io::Cursor;
+    include!("server_snapshot_tests.rs");
 
     fn core() -> Mutex<ServiceCore<FakeGuard, FakeSession>> {
         Mutex::new(ServiceCore::new(

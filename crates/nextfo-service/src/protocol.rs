@@ -114,6 +114,8 @@ pub enum Request {
     Status,
     /// Optional additive v2 passive diagnostics; no network or system changes.
     Diagnose,
+    /// Same passive diagnostic and status views from one fresh guard capture.
+    ReadSnapshot,
     /// Start a guarded session.
     Connect {
         /// Session parameters.
@@ -497,6 +499,11 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    /// Additive v2 pair; the existing DTOs and reply shapes remain unchanged.
+    Snapshot {
+        diagnostic: crate::diagnostics::DiagnosticReport,
+        status: StatusReport,
+    },
     /// Dedicated payload; legacy status/check shapes are unchanged.
     Diagnosed {
         report: crate::diagnostics::DiagnosticReport,
