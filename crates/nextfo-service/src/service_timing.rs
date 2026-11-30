@@ -1200,8 +1200,8 @@ mod tests {
         c.window_ticks = u64::MAX;
         c.control_digest = "d".repeat(64);
         c.failure = Some(Failure::SelectionRejected);
-        for i in 0..2 {
-            c.rows[i] = Some(Row {
+        for (i, slot) in c.rows.iter_mut().enumerate() {
+            *slot = Some(Row {
                 role: i as u8,
                 points: [Some(u64::MAX); 9],
                 guard_calls: 1,
