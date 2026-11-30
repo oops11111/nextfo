@@ -272,3 +272,6 @@ K93 已安装服务时，本地排除会碰到真实管道的 CLI 集成测试�
 
 
 最新[实际服务native leaf有限采证](../reports/rust-hardening-d-native-leaf-live.md)在原60/120/2s与helper_done30s内取得真实Promise / 独立ACK、owned退出、两自然proof及04:06:35独立完整安全核验。测量有效但first_failure=send，A客户端Ok / B read timeout，functional=false；十stage中enum_create约506/500ms、各20batch/4897对象，仅有限成本证据，不推scope前间隔全为queue或timeout根因。默认batch256、actual build01a/E3与全部旧失败不变；D pending / E-F等待，后继方案仍须主审，不新增现场或服务变更。
+
+
+最新[combined snapshot默认100轮有限采证](../reports/rust-hardening-d-combined-snapshot-live.md)使用clean main622默认fresh CLI / workspace真实Pipe UI，原100严格交集、200Ok及冷却经Root独立复核；前后真实Promise已观察，但CLOSED超原60s，hint_deadline、parent cleanup_failed与secondary保留，整个case仍失败。第二自然安全恢复使用SCM fallback且proof success=false；精确退役即时absence未确认与06:05:26独立只读全基线 / task及12资源零分列。安装F1未改，原78+2Timeout不洗；本checkpoint不启动复测或改变预算，D pending / E-F等待。
