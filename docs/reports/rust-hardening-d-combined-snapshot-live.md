@@ -10,7 +10,9 @@ clean tracked source的233项输入、toolchain和lock前后相同；fresh isola
 
 第一自然恢复门槛于05:53:00到时。Root前Promise截图于05:53:50.035结束，05:54:04.536独立核对phase及UI age24.526s后发送OBSERVED。唯一corpus由两个OS helper各发100次Status，原绝对2s及完成后至少100ms冷却不变；UI生产poll继续，实际cycle数未测。helper_done于05:56:54.068记录exit0、streams与owners完成。
 
-后Promise截图于05:57:02.996结束，05:57:27.290完成post-observation ACK。Root随后显式精确终止owned UI并确认真实exit；独立CLOSED晚于原await_ui_exit60s，host于05:58:07以close_wrong_phase / line110退出1，closed=false。这不是正常tray Exit或完整UI流程验收。
+后Promise截图于05:57:02.996结束，于05:57:27.290核对phase，随后发送post-observation ACK并收到关闭提示。Root随后显式精确终止owned UI并确认真实exit；独立CLOSED晚于原await_ui_exit60s，host于05:58:07以close_wrong_phase / line110退出1，closed=false。这不是正常tray Exit或完整UI流程验收。
+
+时间依据Root实际工具输出汇总的observation trace，SHA256 `74023A8E92199A739945AA228BA576EF958E1B7EF68EE8615614ED0C816EA5D8`；该记录不是编排代码逐字节执行见证。
 
 ## 原100合同的独立算术
 
@@ -26,7 +28,7 @@ Root独立checker的8个fixture通过，唯一实际复核exit0；没有重跑co
 | B p50 / p95 / max | 1503.603 / 1548.199 / 1564.302ms |
 | 严格交集 p50 / p95 / max | 980.469 / 1003.936 / 1012.874ms |
 
-这些是本次客户端whole-call与严格区间结果，不是native leaf成本或一般性能保证。完整typed测量、coverage与200Ok分别成立，不能越过本次失败的编排 / 清理门槛，也不抹除原F1基线失败。
+这些是本次客户端whole-call与严格区间结果，不是native leaf成本或一般性能保证。就corpus自身而言，完整typed数据、coverage与200Ok分别成立，不能越过本次失败的编排 / 清理门槛，也不抹除原F1基线失败。
 
 ## 失败与独立安全闭合
 
