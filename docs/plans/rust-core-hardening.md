@@ -284,3 +284,6 @@ K93 已安装服务时，本地排除会碰到真实管道的 CLI 集成测试�
 
 
 最新[blocked-no-session有限组](../reports/rust-hardening-d-blocked-no-session-live.md)以原04D持续Running、固定合成阻断及一次普通CLI Some非法sentinel取得typed BlockedNoSession / exit1，两个自然SYSTEM proof、正常及最终unlock与所有owner终态通过。10:16:38独立完整基线 / task及12资源零、system_changes=false已接受；原verifier因2048 reader工具缺陷留下functional / measurement=false，不改原收据。新增固定4096离线checker绑定全部公开记录 / 源 / 实际终态并复用原谓词，独立补充接受finite functional gate。首次纯fixture失败41与修正后58通过、一次1175的82.3407ms attempt2 resolved均按有限证据保留；None仍source-only，无fetch / store实测计数，不覆盖真实订阅I/O或控制交错。UAC关闭环境gap与所有旧失败不变，D pending / E-F等待；本checkpoint不启动后继现场或产品更改。
+
+
+最新[原服务 / 新客户端有限控制交错](../reports/rust-hardening-d-control-interleave-live.md)使用原04D/425服务与实际f5c默认构建的新manual client，仅一次Status / acknowledged Unlock；两expected typed回复及严格0.4967668s客户端区间交集通过。11:47:53已在本次阻断后的直接救援或第二callback介入之前绑定Clean / Idle / 同服务实例快照；两自然SYSTEM proof与所有actor实际终态通过。11:59:24独立verify接受safety / measurement / functional，完整原hash / 配置 / DHCP / routes / 网络基线、task / 旧12资源及新worker matching / foreign / unknown全零，system_changes=false。仅接受finite original-service client interleave，不代表最新服务native / ReadSnapshot / UIcurrent或整体D；589 logical中1175为0不验证恢复分支，所有旧失败与UAC-off缺口不变。最新服务交错须另Plan与可逆部署当场门槛，本checkpoint不启动后继现场；D pending / E-F等待。
