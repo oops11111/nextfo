@@ -10,6 +10,12 @@ pub struct RealGuard;
 impl GuardBackend for RealGuard {
     fn status(&mut self) -> Result<GuardSummary, String> {
         crate::service_timing::guard(|| {
+            #[cfg(feature = "private-native-status-timing")]
+            let result = crate::service_timing::read_guard(
+                nextfo_guard::status,
+                nextfo_guard::private_native_status_timing::status_once,
+            );
+            #[cfg(not(feature = "private-native-status-timing"))]
             let result = nextfo_guard::status();
             crate::service_timing::observe_native(&result);
             result

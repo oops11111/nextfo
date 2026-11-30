@@ -51,6 +51,23 @@ jobs:
       - name: build
         run: cargo build --workspace
 
+      - name: private native timing feature clippy
+        run: >
+          cargo clippy --locked -p nextfo-guard -p nextfo-service -p nextfo-cli
+          --all-targets --features nextfo-service/private-native-status-timing -- -D warnings
+
+      - name: private native timing pure tests
+        run: >
+          cargo test --locked -p nextfo-guard -p nextfo-service --lib
+          --features nextfo-service/private-native-status-timing -- --skip windows::
+
+      - name: private native timing candidate compile (no run)
+        env:
+          NEXTFO_SERVICE_TIMING_CANDIDATE: "1"
+        run: >
+          cargo build --locked --release -p nextfo-cli --bin nextfo-cli
+          --features nextfo-service/private-native-status-timing
+
   linux-independent:
     name: ubuntu-latest (platform-independent crates)
     runs-on: ubuntu-latest
@@ -102,3 +119,21 @@ jobs:
           -p nextfo-cli
           -p nextfo-ui
           --all-targets
+
+
+      - name: private native timing feature clippy
+        run: >
+          cargo clippy --locked -p nextfo-guard -p nextfo-service -p nextfo-cli
+          --all-targets --features nextfo-service/private-native-status-timing -- -D warnings
+
+      - name: private native timing pure tests
+        run: >
+          cargo test --locked -p nextfo-guard -p nextfo-service --lib
+          --features nextfo-service/private-native-status-timing -- --skip windows::
+
+      - name: private native timing candidate compile (no run)
+        env:
+          NEXTFO_SERVICE_TIMING_CANDIDATE: "1"
+        run: >
+          cargo build --locked --release -p nextfo-cli --bin nextfo-cli
+          --features nextfo-service/private-native-status-timing

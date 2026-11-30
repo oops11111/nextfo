@@ -8,6 +8,8 @@ description = "User-mode WFP guard for Nextfo: fail-closed rules, persistent fil
 
 [features]
 default = []
+# Internal finite service diagnostic; no native work is activated by this feature alone.
+private-native-status-timing = []
 # Exposes `engine::apply_rules_with_fault` for the ignored real-WFP admin
 # tests. Off by default; never enabled in release builds.
 fault-injection = []

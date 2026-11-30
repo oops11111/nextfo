@@ -163,7 +163,11 @@ fn load() -> Option<Publication> {
     capture.process_id = std::process::id();
     capture.process_creation = Some(process_creation);
     capture.control_digest = format!("{:x}", Sha256::digest(&bytes));
-    let ready=serde_json::to_vec(&serde_json::json!({"schema":1,"ready":true,"process_id":capture.process_id,"process_creation":capture.process_creation,"candidate_build":true,"candidate_sha256":capture.control.candidate_sha256,"control_digest":capture.control_digest,"frequency":frequency,"start_qpc":start,"window_ticks":ticks,"utc_before_hash_ms":utc_before,"utc_after_hash_ms":utc_after,"qpc_after_utc":qpc_after,"source_pin":"external_root_evidence"})).ok()?;
+    let mut ready = serde_json::json!({"schema":capture.schema(),"ready":true,"process_id":capture.process_id,"process_creation":capture.process_creation,"candidate_build":true,"candidate_sha256":capture.control.candidate_sha256,"control_digest":capture.control_digest,"frequency":frequency,"start_qpc":start,"window_ticks":ticks,"utc_before_hash_ms":utc_before,"utc_after_hash_ms":utc_after,"qpc_after_utc":qpc_after,"source_pin":"external_root_evidence"});
+    if capture.schema() == 2 {
+        ready["leaf_capture"] = serde_json::json!(true);
+    }
+    let ready = serde_json::to_vec(&ready).ok()?;
     if !publish_ready(
         || save(&dir.join("ready.json"), &ready),
         || {

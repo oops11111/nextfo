@@ -1,4 +1,4 @@
-//! Private finite diagnostic. No runtime switch or wire/API is added.
+//! Private finite diagnostic. No runtime switch or pipe protocol change.
 #![cfg_attr(not(windows), allow(dead_code))]
 use crate::authz::CallerIdentity;
 use crate::protocol::{Request, Response, ResponseLine};
@@ -126,6 +126,102 @@ pub(crate) enum Failure {
     Publication,
     SelectionRejected,
     Poisoned,
+    #[cfg(feature = "private-native-status-timing")]
+    LeafMeasurement,
+}
+#[cfg(feature = "private-native-status-timing")]
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LeafFailure {
+    Busy,
+    Borrow,
+    Clock,
+    Incomplete,
+    FrequencyMismatch,
+}
+#[cfg(feature = "private-native-status-timing")]
+#[derive(Clone, Copy, Serialize)]
+struct LeafStage {
+    elapsed_interpretable: bool,
+    stage: &'static str,
+    calls: u64,
+    elapsed_ticks: Option<u64>,
+    invalid_clock: u64,
+    returned_objects: u64,
+    rc_samples: u64,
+    last_rc: Option<u32>,
+    first_nonzero_rc: Option<u32>,
+    saturated: bool,
+}
+#[cfg(feature = "private-native-status-timing")]
+#[derive(Clone, Copy, Serialize)]
+struct LeafReport {
+    frequency: u64,
+    frequency_matches: bool,
+    measurement_complete: bool,
+    failure: Option<LeafFailure>,
+    stages: [LeafStage; 10],
+    cleanup_nonzero_observed: bool,
+    cleanup_confirmation: &'static str,
+}
+#[cfg(feature = "private-native-status-timing")]
+impl LeafReport {
+    fn from_summary(
+        s: nextfo_guard::private_native_status_timing::StatusTiming,
+        frequency: u64,
+    ) -> Self {
+        use nextfo_guard::private_native_status_timing::TimingFailure;
+        const STAGES: [&str; 10] = [
+            "engine_open",
+            "provider_lookup",
+            "sublayer_lookup",
+            "enum_create",
+            "enum_batches",
+            "filter_projection",
+            "enum_destroy",
+            "engine_close",
+            "memory_free",
+            "status_total",
+        ];
+        let frequency_matches = frequency > 0 && s.frequency == frequency;
+        let failure = if !frequency_matches {
+            Some(LeafFailure::FrequencyMismatch)
+        } else {
+            s.failure.map(|f| match f {
+                TimingFailure::Busy => LeafFailure::Busy,
+                TimingFailure::Borrow => LeafFailure::Borrow,
+                TimingFailure::Clock => LeafFailure::Clock,
+                TimingFailure::Incomplete => LeafFailure::Incomplete,
+            })
+        };
+        let summary_complete = s.measurement_complete;
+        Self {
+            frequency: s.frequency,
+            frequency_matches,
+            measurement_complete: s.measurement_complete && frequency_matches && failure.is_none(),
+            failure,
+            stages: std::array::from_fn(|i| {
+                let s = s.stages[i];
+                LeafStage {
+                    stage: STAGES[i],
+                    calls: s.calls,
+                    elapsed_ticks: s.elapsed_ticks,
+                    elapsed_interpretable: frequency_matches
+                        && failure.is_none()
+                        && summary_complete
+                        && s.elapsed_ticks.is_some(),
+                    invalid_clock: s.invalid_clock,
+                    returned_objects: s.returned_objects,
+                    rc_samples: s.rc_samples,
+                    last_rc: s.last_rc,
+                    first_nonzero_rc: s.first_nonzero_rc,
+                    saturated: s.saturated,
+                }
+            }),
+            cleanup_nonzero_observed: s.cleanup_nonzero_observed,
+            cleanup_confirmation: "not_independently_confirmed",
+        }
+    }
 }
 #[derive(Clone, Default, Serialize)]
 struct Row {
@@ -140,10 +236,14 @@ struct Row {
     guard_ok: Option<bool>,
     send_ok: Option<bool>,
     complete: bool,
+    #[cfg(feature = "private-native-status-timing")]
+    native_leaf: Option<LeafReport>,
 }
 #[derive(Serialize)]
 struct Report {
     schema: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leaf_capture: Option<bool>,
     process_id: u32,
     process_creation: Option<u64>,
     start_qpc: u64,
@@ -168,6 +268,13 @@ pub(crate) struct Capture {
     failure: Option<Failure>,
 }
 impl Capture {
+    fn schema(&self) -> u8 {
+        if cfg!(feature = "private-native-status-timing") {
+            2
+        } else {
+            1
+        }
+    }
     pub fn new(control: Control, frequency: u64, start: u64, remaining_ms: u64) -> Option<Self> {
         let window_ticks = frequency.checked_mul(remaining_ms.min(120_000))? / 1000;
         (frequency > 0 && window_ticks > 0 && start.checked_add(window_ticks).is_some()).then_some(
@@ -245,8 +352,17 @@ impl Capture {
         }) {
             self.fail(Failure::Clock);
         }
+        #[cfg(feature = "private-native-status-timing")]
+        if self.rows.iter().flatten().any(|r| {
+            r.native_leaf
+                .as_ref()
+                .is_none_or(|s| !s.measurement_complete)
+        }) {
+            self.fail(Failure::LeafMeasurement);
+        }
         let bytes = serde_json::to_vec(&Report {
-            schema: 1,
+            schema: self.schema(),
+            leaf_capture: (self.schema() == 2).then_some(true),
             process_id: self.process_id,
             process_creation: self.process_creation,
             start_qpc: self.start,
@@ -471,6 +587,37 @@ pub(crate) fn guard<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, Str
             row.effective_after = after.effective_system();
             row.token_before = Some(before);
             row.token_after = Some(after);
+        }
+    });
+    result
+}
+/// Copies context under the short capture lock, then releases it before ANY native
+/// call/clock callback. Reacquires only after the guard session has been discharged.
+#[cfg(feature = "private-native-status-timing")]
+pub(crate) fn read_guard<T>(
+    plain: impl FnOnce() -> Result<T, nextfo_guard::GuardError>,
+    timed: impl FnOnce(
+        u64,
+        fn() -> Option<u64>,
+    ) -> (
+        Result<T, nextfo_guard::GuardError>,
+        nextfo_guard::private_native_status_timing::StatusTiming,
+    ),
+) -> Result<T, nextfo_guard::GuardError> {
+    let context = ROLE
+        .with(Cell::get)
+        .and_then(|role| update(|c| (role, c.frequency)));
+    let Some((role, frequency)) = context else {
+        return plain();
+    };
+    let (result, summary) = timed(frequency, now);
+    let leaf = LeafReport::from_summary(summary, frequency);
+    update(|c| {
+        if !leaf.measurement_complete {
+            c.fail(Failure::LeafMeasurement);
+        }
+        if let Some(row) = c.rows[role].as_mut() {
+            row.native_leaf = Some(leaf);
         }
     });
     result
@@ -748,6 +895,28 @@ mod tests {
         assert!(Capture::new(control(), u64::MAX, 100, 120_000).is_none());
         assert!(conservative_window(10000, 1, 2, u64::MAX, 0, 1000).is_none());
     }
+    #[cfg(feature = "private-native-status-timing")]
+    fn fake_leaf(
+        frequency: u64,
+        clock: fn() -> Option<u64>,
+    ) -> nextfo_guard::private_native_status_timing::StatusTiming {
+        use nextfo_guard::private_native_status_timing::{StageTiming, StatusTiming};
+        let start = clock();
+        let end = clock();
+        let mut stages = [StageTiming::default(); 10];
+        stages[9] = StageTiming {
+            calls: 1,
+            elapsed_ticks: start.zip(end).and_then(|(a, z)| z.checked_sub(a)),
+            ..StageTiming::default()
+        };
+        StatusTiming {
+            frequency,
+            measurement_complete: true,
+            failure: None,
+            stages,
+            cleanup_nonzero_observed: false,
+        }
+    }
     fn framed(
         role: Option<&str>,
         writer: &mut impl std::io::Write,
@@ -759,13 +928,22 @@ mod tests {
         impl GuardBackend for Traced<'_> {
             fn status(&mut self) -> Result<GuardSummary, String> {
                 guard(|| {
-                    self.0.set(self.0.get() + 1);
-                    Ok(GuardSummary {
-                        provider_present: false,
-                        sublayer_present: false,
-                        permit_filters: 0,
-                        block_filters: 0,
-                    })
+                    let run = || {
+                        self.0.set(self.0.get() + 1);
+                        Ok::<_, nextfo_guard::GuardError>(GuardSummary {
+                            provider_present: false,
+                            sublayer_present: false,
+                            permit_filters: 0,
+                            block_filters: 0,
+                        })
+                    };
+                    #[cfg(feature = "private-native-status-timing")]
+                    let result =
+                        read_guard(run, |frequency, clock| (run(), fake_leaf(frequency, clock)));
+                    #[cfg(not(feature = "private-native-status-timing"))]
+                    let result = run();
+                    observe_native(&result);
+                    result.map_err(|e| e.to_string())
                 })
             }
             fn unlock(&mut self) -> Result<UnlockSummary, String> {
@@ -849,5 +1027,204 @@ mod tests {
                 Some(Some(false))
             );
         });
+    }
+    #[test]
+    fn schema_one_compatibility_and_candidate_activation_are_explicit() {
+        let probes = Cell::new(0);
+        let result = startup_gate(candidate_build(), || {
+            probes.set(probes.get() + 1);
+            true
+        });
+        assert_eq!(probes.get(), usize::from(candidate_build()));
+        assert_eq!(result.is_some(), candidate_build());
+        scoped(|| {
+            let calls = Cell::new(0);
+            for role in ["A", "B"] {
+                framed(Some(role), &mut Vec::new(), &calls).unwrap();
+            }
+            let bytes = update(|c| c.output(true, true).unwrap()).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if cfg!(feature = "private-native-status-timing") {
+                assert_eq!(v["schema"], 2);
+                assert_eq!(v["leaf_capture"], true);
+                assert_eq!(v.as_object().unwrap().len(), 13);
+                for row in v["rows"].as_array().unwrap() {
+                    assert_eq!(row["native_leaf"]["stages"].as_array().unwrap().len(), 10);
+                    assert_eq!(
+                        row["native_leaf"]["stages"][8]["elapsed_ticks"],
+                        serde_json::Value::Null
+                    );
+                    assert_eq!(
+                        row["native_leaf"]["cleanup_confirmation"],
+                        "not_independently_confirmed"
+                    );
+                }
+            } else {
+                assert_eq!(v["schema"], 1);
+                assert!(v.get("leaf_capture").is_none());
+                assert_eq!(v.as_object().unwrap().len(), 12);
+                for row in v["rows"].as_array().unwrap() {
+                    assert_eq!(row.as_object().unwrap().len(), 11);
+                    assert!(row.get("native_leaf").is_none());
+                }
+            }
+        });
+    }
+    #[cfg(feature = "private-native-status-timing")]
+    #[test]
+    fn bridge_does_not_hold_service_lock_and_preserves_failed_native_result() {
+        scoped(|| {
+            let tag = tag("A");
+            let scope = tag.status(&Request::Status).unwrap();
+            lock_wait();
+            lock_acquired();
+            let calls = Cell::new(0);
+            let result = guard(|| {
+                let result = read_guard(
+                    || panic!("selected_never_uses_plain"),
+                    |frequency, clock| {
+                        calls.set(calls.get() + 1);
+                        // This actual update would deadlock/borrow-panic if bridge held its lock.
+                        assert_eq!(update(|c| c.frequency), Some(frequency));
+                        let summary = fake_leaf(frequency, clock);
+                        (
+                            Err::<(), _>(nextfo_guard::GuardError::Wfp {
+                                op: "PRIVATE_ERROR_SENTINEL",
+                                code: 5,
+                            }),
+                            summary,
+                        )
+                    },
+                );
+                observe_native(&result);
+                result.map_err(|_| "fixed_failure".into())
+            });
+            assert_eq!(result, Err("fixed_failure".into()));
+            assert_eq!(calls.get(), 1);
+            handler_end();
+            lock_released();
+            scope.sending();
+            scope.finish(true);
+            let row = update(|c| c.rows[0].clone().unwrap()).unwrap();
+            assert_eq!(row.native_rc, Some(5));
+            assert_eq!(row.guard_ok, Some(false));
+            assert!(row.native_leaf.unwrap().measurement_complete);
+            let before = FAKE_TICK.with(Cell::get);
+            let tokens = FAKE_TOKEN_CALLS.with(Cell::get);
+            framed(None, &mut Vec::new(), &calls).unwrap();
+            assert_eq!(FAKE_TICK.with(Cell::get), before);
+            assert_eq!(FAKE_TOKEN_CALLS.with(Cell::get), tokens);
+            assert_eq!(calls.get(), 2); // exactly one ordinary status, no extra query
+        });
+    }
+    #[cfg(feature = "private-native-status-timing")]
+    #[test]
+    fn invalid_leaf_does_not_change_business_result_or_leak_into_unmarked_request() {
+        for bad_frequency in [false, true] {
+            scoped(|| {
+                let tag = tag("A");
+                let scope = tag.status(&Request::Status).unwrap();
+                let result = guard(|| {
+                    read_guard(|| panic!("unexpected_plain"), |frequency, clock| {
+                        let mut summary = fake_leaf(frequency, clock);
+                        if bad_frequency { summary.frequency += 1; }
+                        else { summary.measurement_complete = false; summary.failure = Some(nextfo_guard::private_native_status_timing::TimingFailure::Borrow); }
+                        (Ok::<_, nextfo_guard::GuardError>(42), summary)
+                    }).map_err(|_| "unused".into())
+                });
+                assert_eq!(result, Ok(42));
+                drop(scope);
+                let leaf = update(|c| c.rows[0].as_ref().unwrap().native_leaf.unwrap()).unwrap();
+                assert!(!leaf.measurement_complete);
+                assert!(leaf.stages.iter().all(|s| !s.elapsed_interpretable));
+                assert!(matches!(
+                    update(|c| c.failure).flatten(),
+                    Some(Failure::LeafMeasurement)
+                ));
+                let before = FAKE_TICK.with(Cell::get);
+                let tokens = FAKE_TOKEN_CALLS.with(Cell::get);
+                let calls = Cell::new(0);
+                framed(None, &mut Vec::new(), &calls).unwrap();
+                assert_eq!(calls.get(), 1);
+                assert_eq!(FAKE_TICK.with(Cell::get), before);
+                assert_eq!(FAKE_TOKEN_CALLS.with(Cell::get), tokens);
+            });
+        }
+    }
+    #[cfg(feature = "private-native-status-timing")]
+    #[test]
+    fn fixed_leaf_worst_case_stays_bounded_and_private() {
+        use nextfo_guard::private_native_status_timing::{
+            StageTiming, StatusTiming, TimingFailure,
+        };
+        let stage = StageTiming {
+            calls: u64::MAX,
+            elapsed_ticks: Some(u64::MAX),
+            invalid_clock: u64::MAX,
+            returned_objects: u64::MAX,
+            rc_samples: u64::MAX,
+            last_rc: Some(u32::MAX),
+            first_nonzero_rc: Some(u32::MAX),
+            saturated: false,
+        };
+        let leaf = LeafReport::from_summary(
+            StatusTiming {
+                frequency: u64::MAX,
+                measurement_complete: false,
+                failure: Some(TimingFailure::Clock),
+                stages: [stage; 10],
+                cleanup_nonzero_observed: true,
+            },
+            u64::MAX - 1,
+        );
+        // Conservative width fixture, not a claim that this is an admissible live capture.
+        let token = Tokens {
+            process: Identity {
+                is_system: Some(false),
+                elevated: Some(false),
+                error: Some(u32::MAX),
+            },
+            thread_state: ThreadState::QueryError,
+            thread: Identity {
+                is_system: Some(false),
+                elevated: Some(false),
+                error: Some(u32::MAX),
+            },
+            thread_error: Some(u32::MAX),
+        };
+        let mut c = capture_fake();
+        c.process_id = u32::MAX;
+        c.process_creation = Some(u64::MAX);
+        c.frequency = u64::MAX - 1;
+        c.start = u64::MAX;
+        c.window_ticks = u64::MAX;
+        c.control_digest = "d".repeat(64);
+        c.failure = Some(Failure::SelectionRejected);
+        for i in 0..2 {
+            c.rows[i] = Some(Row {
+                role: i as u8,
+                points: [Some(u64::MAX); 9],
+                guard_calls: 1,
+                complete: false,
+                native_rc: Some(u32::MAX),
+                token_before: Some(token),
+                token_after: Some(token),
+                effective_before: Some(false),
+                effective_after: Some(false),
+                guard_ok: Some(false),
+                send_ok: Some(false),
+                native_leaf: Some(leaf),
+            });
+        }
+        let bytes = c.output(false, false).unwrap();
+        assert!(bytes.len() <= 16 * 1024);
+        let text = String::from_utf8(bytes).unwrap();
+        for private in [&c.control.marker, &c.control.caller_sid] {
+            assert!(!text.contains(private));
+        }
+        assert!(text.contains("not_independently_confirmed"));
+        assert!(!text.contains("PRIVATE_ERROR_SENTINEL"));
+        assert!(leaf.stages.iter().all(|s| !s.elapsed_interpretable));
+        assert!(matches!(c.failure, Some(Failure::SelectionRejected)));
     }
 }
