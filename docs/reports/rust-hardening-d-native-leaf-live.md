@@ -13,7 +13,7 @@ Root随后单独请求精确owned UI终止，确认真实OWNED_UI_EXITED再独�
 ## 同次原guard.status的十阶段
 
 ObservedFinal固定投影 SHA256 `F78A4A091F45BA4A8E237E4A3788051692EB8FC5C4D84057EF04429C783F720C`；Root只对已脱敏投影及固定客户端文本做离线检查，算术结果 SHA256 `C2B2A30D7B04515D5E4A1672319B9BD644E90571003B667973404FB093F1F63F`。13项合成actual-checker fixture通过后，唯一实际算术exit0，原numeric / source / shape / clock / token / cleanup规则未放宽；不改旧checker或projection。
-两role均为known process/effective SYSTEM，before / after thread_state=none且一致；同频QPC为10,000,000Hz，九点顺序、admission window、每role恰一次guard及十stage计量有效，measurement_complete=true / failure=null。不是独立native token清理观测；native叶计时有固定hook成本。
+两role均为known process/effective SYSTEM，before / after thread_state=none且一致；同频QPC为10,000,000Hz，九点顺序、admission window、每role恰一次guard及十stage计量有效，measurement_complete=true / failure=null。不是独立native token清理观测；记录包含计时hook成本，未单独标定或扣除。
 
 | 阶段 | A ms | B ms | calls A / B |
 | --- | ---: | ---: | --- |
@@ -28,7 +28,7 @@ ObservedFinal固定投影 SHA256 `F78A4A091F45BA4A8E237E4A3788051692EB8FC5C4D840
 | memory_free | 0.3320 | 0.2815 | 20 / 20 |
 | status_total | 552.1193 | 547.3120 | 1 / 1 |
 
-各role枚举返回4897对象；enum_create约占各自status_total的91.5786% / 91.3950%，仅这两条有限观测。outer guard为552.1337 / 547.3155ms，server scope为552.1807 / 547.3484ms，core-lock wait各0.0001ms；含服务hook / bookkeeping，不扣除观测成本。各stage有重叠，不能相加。
+各role枚举返回4897对象；enum_create约占各自status_total的91.5786% / 91.3950%，仅这两条有限观测。outer guard为552.1337 / 547.3155ms，server scope为552.1807 / 547.3484ms，core-lock wait各0.0001ms；含服务hook / bookkeeping，不扣除观测成本。总计覆盖子阶段，十行不能相加。
 provider / sublayer查找RC为2150760453 / 2150760455，即 `FWP_E_PROVIDER_NOT_FOUND` / `FWP_E_SUBLAYER_NOT_FOUND`；[Microsoft WFP错误码](https://learn.microsoft.com/en-us/windows/win32/fwp/wfp-error-codes)给出对应0x80320005 / 0x80320007。这是对象缺失，原算法允许该状态，不把所有非零RC解释成业务失败。enum_destroy / engine_close RC0、cleanup_nonzero_observed=false，但cleanup仍not_independently_confirmed；memory_free等void观察无RC，不补成功确认。
 
 ## 客户端与failed send分列
@@ -43,6 +43,6 @@ first_failure固定为 `send`：两row guard_ok / complete=true，A send_ok=true
 
 whole-call包括open / Hello / Status，没有本次phase分段。Status scope起点在服务解码Status后开启，不是kernel实际接收；B的scope前间隔不能全部叫queue，也不能推断UI轮询次数。服务源码串行accept / serve / drain / disconnect是上下文，不等于已经证明此次timeout因果；500ms小于2s同样不能排除或确认根因。服务send返回失败与客户端timeout并列，不混为同一测量。
 
-[Microsoft枚举文档](https://learn.microsoft.com/en-us/windows/win32/api/fwpmu/nf-fwpmu-fwpmfiltercreateenumhandle0)说明NULL template返回all filters，enumerator不是live；若要求其结果current，create与enum须在同一显式transaction内。这是文档边界，不是本报告新增事务或复用旧enumerator的优化授权。任何后继方案仍须保留provider OR sublayer OR keyprefix所有权与cleanup语义，不缩scope、缓存Current、加预算或改执行模型。
+[Microsoft枚举文档](https://learn.microsoft.com/en-us/windows/win32/api/fwpmu/nf-fwpmu-fwpmfiltercreateenumhandle0)说明NULL template返回all filters，enumerator不是live；若要求其结果current，create与enum须在同一显式transaction内。这是文档边界，不是本报告新增事务或复用旧enumerator的优化授权。本报告不授权枚举复用、缩scope、缓存Current或加预算；后继仍须保留provider OR sublayer OR keyprefix所有权与cleanup语义。若需调整执行模型，须另拆Plan及PR，经过完整回归和现场gate。
 
 原[122 Ok / 78 Timeout](rust-hardening-d-real-overlap.md)及[后续4 Ok / 2 Timeout](rust-hardening-d-client-phases-live.md)可用性失败不变；本次另有一次read timeout。D pending、E / F等待，其他UI / 订阅 / 网络 / IPv6 / 硬件与许可证门槛保持。此PR仅报告与计划链接，定向docs检查；不改产品、产物或旧报告，不运行新case。
