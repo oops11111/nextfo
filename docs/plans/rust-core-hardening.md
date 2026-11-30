@@ -275,3 +275,6 @@ K93 已安装服务时，本地排除会碰到真实管道的 CLI 集成测试�
 
 
 最新[combined snapshot默认100轮有限采证](../reports/rust-hardening-d-combined-snapshot-live.md)使用clean main622默认fresh CLI / workspace真实Pipe UI，原100严格交集、200Ok及冷却经Root独立复核；前后真实Promise已观察，但CLOSED超原60s，hint_deadline、parent cleanup_failed与secondary保留，整个case仍失败。第二自然安全恢复使用SCM fallback且proof success=false；精确退役即时absence未确认与06:05:26独立只读全基线 / task及12资源零分列。安装F1未改，原78+2Timeout不洗；本checkpoint不启动复测或改变预算，D pending / E-F等待。
+
+
+最新[combined snapshot只读100轮有限gate验收](../reports/rust-hardening-d-combined-snapshot-acceptance.md)在同一已审默认构建上仅更正Root关闭调度，真实前后Promise观察、显式双意图及真实exit后独立CLOSED在原60s内完成。唯一corpus严格 / certified100、200Ok、unknown / ambiguous0及冷却通过；本轮case measurement / coverage / availability / functional与两自然SYSTEM proof有效。06:44:53独立只读全基线、原04D恢复新实例、task / 12资源 / native及unknown零，system_changes=false。此前关闭超窗 / cleanup / 即时退役缺口与原78+2Timeout均保持原失败；本次只接受有限只读并发组，不代表完整UI、控制交错或整体D，D仍pending / E-F等待。
