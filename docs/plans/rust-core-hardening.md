@@ -281,3 +281,6 @@ K93 已安装服务时，本地排除会碰到真实管道的 CLI 集成测试�
 
 
 最新[真实UAC取消有限组](../reports/rust-hardening-d-uac-cancel-live.md)未验收：实际Guard / 单次Install / busy已观察，用户已明确更正为完全没点过UAC，人工No未发生，先前No陈述及操作员实际Yes推断撤回；用户进一步确认本机UAC已关闭，真实取消属环境未覆盖，须在开启UAC的环境实际验收，不改Windows设置或模拟No；RunAs父启动不证明人工Yes；后截图为安装未完成exit1而非Cancelled；operator No hint超原60s，原因unknown，无Cancelled / CLOSED。parent hint_deadline及cleanup_failed保留；第二自然callback仅安全恢复原04D，SCM fallback / success=false。08:41:47独立精确退役与全基线 / task及12资源零通过，system_changes=true仅本task退役；measurement / functional / two_natural_valid均false。只接受独立安全收尾与有限观察，不改已接受只读100gate或任何旧失败；D仍pending / E-F等待，关闭UAC或exit1不算取消通过，exit1具体native原因仍unknown；token前检仅源准备后停止，未运行。后继仍须主审与适当环境，不预授权设置修改、复测或产品 / 预算变更。
+
+
+最新[blocked-no-session有限组](../reports/rust-hardening-d-blocked-no-session-live.md)以原04D持续Running、固定合成阻断及一次普通CLI Some非法sentinel取得typed BlockedNoSession / exit1，两个自然SYSTEM proof、正常及最终unlock与所有owner终态通过。10:16:38独立完整基线 / task及12资源零、system_changes=false已接受；原verifier因2048 reader工具缺陷留下functional / measurement=false，不改原收据。新增固定4096离线checker绑定全部公开记录 / 源 / 实际终态并复用原谓词，独立补充接受finite functional gate。首次纯fixture失败41与修正后58通过、一次1175的82.3407ms attempt2 resolved均按有限证据保留；None仍source-only，无fetch / store实测计数，不覆盖真实订阅I/O或控制交错。UAC关闭环境gap与所有旧失败不变，D pending / E-F等待；本checkpoint不启动后继现场或产品更改。
