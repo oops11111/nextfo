@@ -5,8 +5,12 @@ use crate::fs_trust::MAX_CLIENT_FILE_BYTES;
 use crate::service_session::StoreItem;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+#[cfg(any(windows, test))]
+use std::fs::OpenOptions;
+use std::io::Read;
+#[cfg(any(windows, test))]
+use std::io::Write;
 use std::path::PathBuf;
 
 const JOURNAL_LIMIT: u64 = MAX_CLIENT_FILE_BYTES * 4 + 4096;
@@ -15,12 +19,14 @@ const NEXT: &str = "subscription.transaction.next";
 type Pair = (Option<Vec<u8>>, Option<Vec<u8>>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
+    #[cfg(any(windows, test))]
     Failed,
     Unconfirmed,
 }
 impl Error {
     pub(super) fn message(self) -> &'static str {
         match self {
+            #[cfg(any(windows, test))]
             Self::Failed => "subscription update failed; previous copy and URL retained",
             Self::Unconfirmed => {
                 "subscription storage outcome unconfirmed; stored values unavailable"
@@ -30,19 +36,32 @@ impl Error {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
+    #[cfg(any(windows, test))]
     PrepareWrite,
+    #[cfg(any(windows, test))]
     PrepareRename,
     JournalRead,
+    #[cfg(any(windows, test))]
     WriteUrl,
+    #[cfg(any(windows, test))]
     WriteCopy,
+    #[cfg(any(windows, test))]
     CommitWrite,
+    #[cfg(any(windows, test))]
     CommitRename,
+    #[cfg(any(windows, test))]
     CommitRead,
+    #[cfg(any(windows, test))]
     RollbackUrl,
+    #[cfg(any(windows, test))]
     RollbackCopy,
+    #[cfg(any(windows, test))]
     RemoveUrl,
+    #[cfg(any(windows, test))]
     RemoveCopy,
+    #[cfg(any(windows, test))]
     Cleanup,
+    #[cfg(any(windows, test))]
     RestoreReadback,
 }
 fn fault(store: &ConfigStore, point: Fault) -> Result<(), Error> {
@@ -70,6 +89,7 @@ struct Blob {
     sha256: String,
 }
 impl Blob {
+    #[cfg(any(windows, test))]
     fn new(bytes: &[u8]) -> Self {
         Self {
             hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
@@ -182,6 +202,7 @@ fn load(store: &ConfigStore, sid: &str) -> Result<Option<Journal>, Error> {
     }
     Ok(Some(j))
 }
+#[cfg(any(windows, test))]
 fn publish(store: &ConfigStore, sid: &str, journal: Journal) -> Result<String, Error> {
     let (path, next) = paths(store, sid, true)?;
     let committed = journal.phase == Phase::Committed;
@@ -222,6 +243,7 @@ fn publish(store: &ConfigStore, sid: &str, journal: Journal) -> Result<String, E
     fs::rename(next, path).map_err(|_| Error::Unconfirmed)?;
     Ok(digest)
 }
+#[cfg(any(windows, test))]
 fn read_published(store: &ConfigStore, sid: &str, expected: &str) -> Result<Journal, Error> {
     let journal = load(store, sid)?.ok_or(Error::Unconfirmed)?;
     if hash(&serde_json::to_vec(&journal).map_err(|_| Error::Unconfirmed)?) != expected {
@@ -242,6 +264,7 @@ fn expected_new(store: &ConfigStore, sid: &str, j: &Journal) -> Result<Pair, Err
     }
     Ok((Some(copy), url))
 }
+#[cfg(any(windows, test))]
 fn remove_if_present(path: &std::path::Path) -> Result<(), Error> {
     refuse_link(path).map_err(|_| Error::Unconfirmed)?;
     match fs::remove_file(path) {
@@ -250,6 +273,7 @@ fn remove_if_present(path: &std::path::Path) -> Result<(), Error> {
         Err(_) => Err(Error::Unconfirmed),
     }
 }
+#[cfg(any(windows, test))]
 fn cleanup(store: &ConfigStore, sid: &str) -> Result<(), Error> {
     fault(store, Fault::Cleanup)?;
     let (path, next) = paths(store, sid, false)?;
@@ -257,6 +281,7 @@ fn cleanup(store: &ConfigStore, sid: &str) -> Result<(), Error> {
     remove_if_present(&next)?;
     remove_if_present(&path)
 }
+#[cfg(any(windows, test))]
 fn old_pair_matches(store: &ConfigStore, sid: &str, j: &Journal) -> Result<(), Error> {
     let actual_copy = store
         .read_legacy(sid, StoreItem::SubscriptionCopy)
@@ -271,6 +296,7 @@ fn old_pair_matches(store: &ConfigStore, sid: &str, j: &Journal) -> Result<(), E
     }
     Ok(())
 }
+#[cfg(any(windows, test))]
 fn failure_outcome(
     store: &ConfigStore,
     sid: &str,
@@ -289,6 +315,7 @@ fn failure_outcome(
         _ => Error::Unconfirmed,
     }
 }
+#[cfg(any(windows, test))]
 fn restore(store: &ConfigStore, sid: &str, j: &Journal) -> Result<(), Error> {
     for (item, old, write_fault, remove_fault) in [
         (
@@ -355,6 +382,7 @@ pub(super) fn require_legacy_write(store: &ConfigStore, sid: &str) -> Result<(),
     }
     Ok(())
 }
+#[cfg(any(windows, test))]
 pub(super) fn save(
     store: &ConfigStore,
     sid: &str,

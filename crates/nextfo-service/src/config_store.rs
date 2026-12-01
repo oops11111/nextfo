@@ -117,6 +117,7 @@ impl ConfigStore {
         self.read_legacy(sid, item)
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn write_subscription(
         &self,
         sid: &str,
