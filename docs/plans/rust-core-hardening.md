@@ -169,6 +169,8 @@ WFP 事务只保证其自身对象的提交边界，不保证与路由、DNS 跨
 
 ## D M6 与并发实机补验
 
+最新有限接受、历史失败与剩余原六项的对应关系见 [D 验收证据索引](../reports/rust-hardening-d-acceptance-index.md)；只读100轮与当前服务控制 / Status有限组已接受，不改旧失败或整体D pending。
+
 D 仍 pending。[usable TUN 预算调整](../reports/rust-hardening-d-usable-readiness-candidate.md) #53 及 [英文首次运行布局](../reports/rust-hardening-d-first-run-layout.md) #54 已双绿合并。M3 / M4、M5a 和 M5b1 的有限真机组及独立清理通过；UI 局部布局与仅 UI 部署通过，详见 [服务与 UI checkpoint](../reports/rust-hardening-d-service-checkpoint.md)。M5b2 正常停启有限组及独立清理已通过；其他实际组合、完整首次运行及硬件未覆盖项目保持各自验收门槛。
 
 只在操作员当场同意、十分钟恢复任务注册且实际验证后进行安装或阻断测试；测试后必须解除、验证网络并清理任务和 Nextfo 残留对象。UI 断开观察前刷新已验证的恢复任务，记录时间，避免再次将定时救援与被测操作混淆。
