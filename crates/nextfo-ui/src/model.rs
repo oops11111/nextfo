@@ -1176,14 +1176,8 @@ impl ViewModel {
                 }
                 None
             }
-            // The service has no usable stored copy for this user: nothing
-            // to choose from, so a remembered choice goes back to direct.
-            Err(Failure::Rejected(ErrorCode::Failed)) => {
-                self.fronts = None;
-                self.meta.sub_usable = None;
-                self.meta.front_ref.take().map(|_| None)
-            }
-            // Not reachable / unreadable reply: keep what is known.
+            // Failed also includes an unreadable store, not proof of no copy.
+            // Only a successful list may invalidate the remembered selection.
             Err(f) => {
                 if self.view == View::AccelPanel {
                     self.panel_problem = Some(PanelProblem::Service(f));
@@ -1612,6 +1606,7 @@ pub(crate) mod tests {
     use super::*;
     include!("cleanup_model_tests.rs");
     include!("model_diagnostic_tests.rs");
+    include!("model_subscription_tests.rs");
     use nextfo_service::protocol::SessionState;
 
     pub(crate) fn stamp(seed: u8, generation: u64) -> nextfo_service::diagnostics::SnapshotStamp {
@@ -2150,12 +2145,14 @@ pub(crate) mod tests {
         // Service unreachable: keep the choice.
         assert_eq!(vm.apply_fronts(Err(Failure::Unreachable)), None);
         assert!(vm.meta.front_ref.is_some());
-        // No stored copy for this user: back to direct.
+        // A failed read must not silently select direct.
+        let previous = vm.fronts().cloned();
         assert_eq!(
             vm.apply_fronts(Err(Failure::Rejected(ErrorCode::Failed))),
-            Some(None)
+            None
         );
-        assert_eq!(vm.fronts(), None);
+        assert_eq!(vm.fronts(), previous.as_ref());
+        assert!(vm.meta.front_ref.is_some());
         // No choice while a command runs.
         vm.apply_fronts(Ok(fronts(2)));
         vm.start(Command::Connect);

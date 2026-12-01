@@ -1,0 +1,467 @@
+//! Subscription-only journal. Secret bytes never implement Debug or enter error text.
+//! Serialized by the existing ServiceCore lock; not a general concurrent store/ACID API.
+use super::{refuse_link, ConfigStore};
+use crate::fs_trust::MAX_CLIENT_FILE_BYTES;
+use crate::service_session::StoreItem;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+#[cfg(any(windows, test))]
+use std::fs::OpenOptions;
+use std::io::Read;
+#[cfg(any(windows, test))]
+use std::io::Write;
+use std::path::PathBuf;
+
+const JOURNAL_LIMIT: u64 = MAX_CLIENT_FILE_BYTES * 4 + 4096;
+const JOURNAL: &str = "subscription.transaction";
+const NEXT: &str = "subscription.transaction.next";
+type Pair = (Option<Vec<u8>>, Option<Vec<u8>>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Error {
+    #[cfg(any(windows, test))]
+    Failed,
+    Unconfirmed,
+}
+impl Error {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            #[cfg(any(windows, test))]
+            Self::Failed => "subscription update failed; previous copy and URL retained",
+            Self::Unconfirmed => {
+                "subscription storage outcome unconfirmed; stored values unavailable"
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    #[cfg(any(windows, test))]
+    PrepareWrite,
+    #[cfg(any(windows, test))]
+    PrepareRename,
+    JournalRead,
+    #[cfg(any(windows, test))]
+    WriteUrl,
+    #[cfg(any(windows, test))]
+    WriteCopy,
+    #[cfg(any(windows, test))]
+    CommitWrite,
+    #[cfg(any(windows, test))]
+    CommitRename,
+    #[cfg(any(windows, test))]
+    CommitRead,
+    #[cfg(any(windows, test))]
+    RollbackUrl,
+    #[cfg(any(windows, test))]
+    RollbackCopy,
+    #[cfg(any(windows, test))]
+    RemoveUrl,
+    #[cfg(any(windows, test))]
+    RemoveCopy,
+    #[cfg(any(windows, test))]
+    Cleanup,
+    #[cfg(any(windows, test))]
+    RestoreReadback,
+}
+fn fault(store: &ConfigStore, point: Fault) -> Result<(), Error> {
+    #[cfg(test)]
+    {
+        let mut queue = store.subscription_faults.lock().unwrap();
+        if queue.front() == Some(&point) {
+            queue.pop_front();
+            return Err(Error::Unconfirmed);
+        }
+    }
+    let _ = (store, point);
+    Ok(())
+}
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Prepared,
+    Committed,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Blob {
+    hex: String,
+    sha256: String,
+}
+impl Blob {
+    #[cfg(any(windows, test))]
+    fn new(bytes: &[u8]) -> Self {
+        Self {
+            hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            sha256: hash(bytes),
+        }
+    }
+    fn bytes(&self) -> Result<Vec<u8>, Error> {
+        if self.hex.len() as u64 > MAX_CLIENT_FILE_BYTES * 2 || !self.hex.len().is_multiple_of(2) {
+            return Err(Error::Unconfirmed);
+        }
+        let bytes = self
+            .hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| {
+                let digit = |b| match b {
+                    b'0'..=b'9' => Ok(b - b'0'),
+                    b'a'..=b'f' => Ok(b - b'a' + 10),
+                    _ => Err(Error::Unconfirmed),
+                };
+                Ok((digit(p[0])? << 4) | digit(p[1])?)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        if hash(&bytes) != self.sha256 {
+            return Err(Error::Unconfirmed);
+        }
+        Ok(bytes)
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    version: u32,
+    sid: String,
+    phase: Phase,
+    old_copy: Option<Blob>,
+    old_url: Option<Blob>,
+    new_copy_sha256: String,
+    new_url_sha256: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    journal: Journal,
+    sha256: String,
+}
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn digest_shape(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn paths(store: &ConfigStore, sid: &str, create: bool) -> Result<(PathBuf, PathBuf), Error> {
+    let path = store
+        .item_path(sid, StoreItem::SubscriptionCopy, create)
+        .map_err(|_| Error::Unconfirmed)?;
+    let dir = path.parent().ok_or(Error::Unconfirmed)?;
+    let journal = dir.join(JOURNAL);
+    let next = dir.join(NEXT);
+    refuse_link(&journal)
+        .and_then(|_| refuse_link(&next))
+        .map_err(|_| Error::Unconfirmed)?;
+    Ok((journal, next))
+}
+fn load(store: &ConfigStore, sid: &str) -> Result<Option<Journal>, Error> {
+    let (path, next) = paths(store, sid, false)?;
+    fault(store, Fault::JournalRead)?;
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(next) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(Error::Unconfirmed),
+            };
+        }
+        Err(_) => return Err(Error::Unconfirmed),
+    };
+    if file.metadata().map_err(|_| Error::Unconfirmed)?.len() > JOURNAL_LIMIT {
+        return Err(Error::Unconfirmed);
+    }
+    let mut bytes = Vec::new();
+    file.take(JOURNAL_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Unconfirmed)?;
+    if bytes.len() as u64 > JOURNAL_LIMIT {
+        return Err(Error::Unconfirmed);
+    }
+    let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| Error::Unconfirmed)?;
+    let j = envelope.journal;
+    if j.version != 1
+        || j.sid != sid
+        || !digest_shape(&j.new_copy_sha256)
+        || j.new_url_sha256
+            .as_deref()
+            .is_some_and(|s| !digest_shape(s))
+        || hash(&serde_json::to_vec(&j).map_err(|_| Error::Unconfirmed)?) != envelope.sha256
+    {
+        return Err(Error::Unconfirmed);
+    }
+    if let Some(b) = &j.old_copy {
+        b.bytes()?;
+    }
+    if let Some(b) = &j.old_url {
+        b.bytes()?;
+    }
+    Ok(Some(j))
+}
+#[cfg(any(windows, test))]
+fn publish(store: &ConfigStore, sid: &str, journal: Journal) -> Result<String, Error> {
+    let (path, next) = paths(store, sid, true)?;
+    let committed = journal.phase == Phase::Committed;
+    fault(
+        store,
+        if committed {
+            Fault::CommitWrite
+        } else {
+            Fault::PrepareWrite
+        },
+    )?;
+    let digest = hash(&serde_json::to_vec(&journal).map_err(|_| Error::Unconfirmed)?);
+    let bytes = serde_json::to_vec(&Envelope {
+        journal,
+        sha256: digest.clone(),
+    })
+    .map_err(|_| Error::Unconfirmed)?;
+    if bytes.len() as u64 > JOURNAL_LIMIT {
+        return Err(Error::Unconfirmed);
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&next)
+        .map_err(|_| Error::Unconfirmed)?;
+    file.write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| Error::Unconfirmed)?;
+    drop(file);
+    fault(
+        store,
+        if committed {
+            Fault::CommitRename
+        } else {
+            Fault::PrepareRename
+        },
+    )?;
+    fs::rename(next, path).map_err(|_| Error::Unconfirmed)?;
+    Ok(digest)
+}
+#[cfg(any(windows, test))]
+fn read_published(store: &ConfigStore, sid: &str, expected: &str) -> Result<Journal, Error> {
+    let journal = load(store, sid)?.ok_or(Error::Unconfirmed)?;
+    if hash(&serde_json::to_vec(&journal).map_err(|_| Error::Unconfirmed)?) != expected {
+        return Err(Error::Unconfirmed);
+    }
+    Ok(journal)
+}
+fn expected_new(store: &ConfigStore, sid: &str, j: &Journal) -> Result<Pair, Error> {
+    let copy = store
+        .read_legacy(sid, StoreItem::SubscriptionCopy)
+        .map_err(|_| Error::Unconfirmed)?
+        .ok_or(Error::Unconfirmed)?;
+    let url = store
+        .read_legacy(sid, StoreItem::SubscriptionUrl)
+        .map_err(|_| Error::Unconfirmed)?;
+    if hash(&copy) != j.new_copy_sha256 || url.as_deref().map(hash) != j.new_url_sha256 {
+        return Err(Error::Unconfirmed);
+    }
+    Ok((Some(copy), url))
+}
+#[cfg(any(windows, test))]
+fn remove_if_present(path: &std::path::Path) -> Result<(), Error> {
+    refuse_link(path).map_err(|_| Error::Unconfirmed)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Error::Unconfirmed),
+    }
+}
+#[cfg(any(windows, test))]
+fn cleanup(store: &ConfigStore, sid: &str) -> Result<(), Error> {
+    fault(store, Fault::Cleanup)?;
+    let (path, next) = paths(store, sid, false)?;
+    // Never remove the trusted view before an incomplete next record is removed.
+    remove_if_present(&next)?;
+    remove_if_present(&path)
+}
+#[cfg(any(windows, test))]
+fn old_pair_matches(store: &ConfigStore, sid: &str, j: &Journal) -> Result<(), Error> {
+    let actual_copy = store
+        .read_legacy(sid, StoreItem::SubscriptionCopy)
+        .map_err(|_| Error::Unconfirmed)?;
+    let actual_url = store
+        .read_legacy(sid, StoreItem::SubscriptionUrl)
+        .map_err(|_| Error::Unconfirmed)?;
+    if actual_copy != j.old_copy.as_ref().map(Blob::bytes).transpose()?
+        || actual_url != j.old_url.as_ref().map(Blob::bytes).transpose()?
+    {
+        return Err(Error::Unconfirmed);
+    }
+    Ok(())
+}
+#[cfg(any(windows, test))]
+fn failure_outcome(
+    store: &ConfigStore,
+    sid: &str,
+    j: &Journal,
+    expected: &str,
+    restored: bool,
+) -> Error {
+    match load(store, sid) {
+        Ok(Some(saved)) if saved.phase == Phase::Prepared => {
+            match read_published(store, sid, expected) {
+                Ok(current) if current.phase == Phase::Prepared => Error::Failed,
+                _ => Error::Unconfirmed,
+            }
+        }
+        Ok(None) if restored || old_pair_matches(store, sid, j).is_ok() => Error::Failed,
+        _ => Error::Unconfirmed,
+    }
+}
+#[cfg(any(windows, test))]
+fn restore(store: &ConfigStore, sid: &str, j: &Journal) -> Result<(), Error> {
+    for (item, old, write_fault, remove_fault) in [
+        (
+            StoreItem::SubscriptionUrl,
+            &j.old_url,
+            Fault::RollbackUrl,
+            Fault::RemoveUrl,
+        ),
+        (
+            StoreItem::SubscriptionCopy,
+            &j.old_copy,
+            Fault::RollbackCopy,
+            Fault::RemoveCopy,
+        ),
+    ] {
+        match old {
+            Some(blob) => {
+                fault(store, write_fault)?;
+                store
+                    .write_legacy(sid, item, &blob.bytes()?)
+                    .map_err(|_| Error::Unconfirmed)?;
+            }
+            None => {
+                fault(store, remove_fault)?;
+                remove_if_present(
+                    &store
+                        .item_path(sid, item, false)
+                        .map_err(|_| Error::Unconfirmed)?,
+                )?;
+            }
+        }
+    }
+    fault(store, Fault::RestoreReadback)?;
+    old_pair_matches(store, sid, j)?;
+    cleanup(store, sid)
+}
+pub(super) fn read_view(
+    store: &ConfigStore,
+    sid: &str,
+    item: StoreItem,
+) -> Result<Option<Option<Vec<u8>>>, Error> {
+    let Some(j) = load(store, sid)? else {
+        return Ok(None);
+    };
+    match j.phase {
+        Phase::Prepared => Ok(Some(match item {
+            StoreItem::SubscriptionCopy => j.old_copy.as_ref().map(Blob::bytes).transpose()?,
+            StoreItem::SubscriptionUrl => j.old_url.as_ref().map(Blob::bytes).transpose()?,
+            StoreItem::Landing => return Err(Error::Unconfirmed),
+        })),
+        Phase::Committed => {
+            let (copy, url) = expected_new(store, sid, &j)?;
+            Ok(Some(match item {
+                StoreItem::SubscriptionCopy => copy,
+                StoreItem::SubscriptionUrl => url,
+                StoreItem::Landing => return Err(Error::Unconfirmed),
+            }))
+        }
+    }
+}
+pub(super) fn require_legacy_write(store: &ConfigStore, sid: &str) -> Result<(), Error> {
+    if load(store, sid)?.is_some() {
+        return Err(Error::Unconfirmed);
+    }
+    Ok(())
+}
+#[cfg(any(windows, test))]
+pub(super) fn save(
+    store: &ConfigStore,
+    sid: &str,
+    copy: &[u8],
+    new_url: Option<&[u8]>,
+) -> Result<(), Error> {
+    if copy.len() as u64 > MAX_CLIENT_FILE_BYTES
+        || new_url.is_some_and(|u| u.len() as u64 > MAX_CLIENT_FILE_BYTES)
+    {
+        return Err(Error::Failed);
+    }
+    // A restarted process must settle its existing protected record before a new update.
+    if let Some(j) = load(store, sid)? {
+        match j.phase {
+            Phase::Prepared => {
+                if restore(store, sid, &j).is_err() {
+                    return Err(Error::Failed);
+                }
+            }
+            Phase::Committed => {
+                expected_new(store, sid, &j)?;
+                if cleanup(store, sid).is_err() {
+                    return Err(Error::Failed);
+                }
+            }
+        }
+    }
+    let old_copy = store
+        .read_legacy(sid, StoreItem::SubscriptionCopy)
+        .map_err(|_| Error::Unconfirmed)?;
+    let old_url = store
+        .read_legacy(sid, StoreItem::SubscriptionUrl)
+        .map_err(|_| Error::Unconfirmed)?;
+    let url = new_url.map(|u| u.to_vec()).or_else(|| old_url.clone());
+    let mut j = Journal {
+        version: 1,
+        sid: sid.into(),
+        phase: Phase::Prepared,
+        old_copy: old_copy.as_deref().map(Blob::new),
+        old_url: old_url.as_deref().map(Blob::new),
+        new_copy_sha256: hash(copy),
+        new_url_sha256: url.as_deref().map(hash),
+    };
+    let prepared_digest = publish(store, sid, j)?;
+    j = read_published(store, sid, &prepared_digest)?;
+    if j.phase != Phase::Prepared {
+        return Err(Error::Unconfirmed);
+    }
+    let writes = (|| {
+        if let Some(u) = new_url {
+            fault(store, Fault::WriteUrl)?;
+            store
+                .write_legacy(sid, StoreItem::SubscriptionUrl, u)
+                .map_err(|_| Error::Unconfirmed)?;
+        }
+        fault(store, Fault::WriteCopy)?;
+        store
+            .write_legacy(sid, StoreItem::SubscriptionCopy, copy)
+            .map_err(|_| Error::Unconfirmed)?;
+        expected_new(store, sid, &j)
+    })();
+    if writes.is_err() {
+        // Known failure requires THIS old view, or confirmed restoration of THIS pair.
+        let restored = restore(store, sid, &j).is_ok();
+        return Err(failure_outcome(store, sid, &j, &prepared_digest, restored));
+    }
+    j.phase = Phase::Committed;
+    // Error/unknown at the only commit point must not be called confirmed rollback.
+    let committed_digest = publish(store, sid, j)?;
+    fault(store, Fault::CommitRead)?;
+    let committed = read_published(store, sid, &committed_digest)?;
+    if committed.phase != Phase::Committed {
+        return Err(Error::Unconfirmed);
+    }
+    expected_new(store, sid, &committed)?;
+    // Cleanup is housekeeping AFTER confirmed commit: never turn it into ordinary Failed.
+    let _ = cleanup(store, sid);
+    Ok(())
+}
+#[cfg(test)]
+#[path = "subscription_store_tests.rs"]
+mod tests;

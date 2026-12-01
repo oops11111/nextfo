@@ -296,3 +296,6 @@ K93 已安装服务时，本地排除会碰到真实管道的 CLI 集成测试�
 
 
 最新[真实确认框与本机人工输入有限验收](../reports/rust-hardening-d-ui-confirmation-live.md)聚合保留0E10两次Unprotected但采集时序未知、7F聊天TIMEOUT及BE1D5本机TIMEOUT；不推缓存bug或覆写旧失败。R2仅两路径 / wrapper一字面量变化、其余22源 / 7资产同，复用已审pure而不累计新断言，launcher自身prefix先于启动。操作员在可见console本机按1，整体operator_report PASS / on_time与前后Blocking / 同实例 / 无救援干预门槛通过，不是Root逐帧观察；actual owned UI / host退出后自动drain、rescue及原04D新实例恢复，首次实际自然10min仍在测试前，正常闭合精确退役免第二自然等待，twoNatural=false如实。06:56:02独立A5C核验接受safety / functional / operator_report / first natural，原hash / 配置 / 网络、task与旧12及worker资源零、system_changes=false。仅接受focus / checkbox / Cancel有限组，不代表完整UIcurrentness / M6或整体D；UAC-off真实取消环境缺口及所有旧失败不变，D pending / E-F等待。本checkpoint不启动后继实现或现场。
+
+
+最新[订阅失败保留状态的离线修复](../reports/rust-hardening-d-subscription-retention.md)保留两个先失败回归：URL第二项写失败已变更copy，以及ListFronts Failed隐式清选择。订阅专用Prepared / Committed journal与实际ConfigStore故障测试提供双值旧视图 / 提交验证 / 重启恢复，异常记录明确拒绝；UI读取错误保留列表及front_ref，仅成功新列表缺ref时清None。协议 / HTTPS / WFP与默认选择不变，未部署新服务或UI，不把temp文件 / fakeHTTP等同WinHTTP、生产ACL或D实机通过；旧失败、UAC-off缺口及D pending / E-F等待保留。

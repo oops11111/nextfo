@@ -317,6 +317,15 @@ impl SessionHost for WindowsHost {
         self.store()?.read(sid, item)
     }
 
+    fn store_subscription(
+        &mut self,
+        sid: &str,
+        copy: &[u8],
+        new_url: Option<&[u8]>,
+    ) -> Result<(), String> {
+        self.store()?.write_subscription(sid, copy, new_url)
+    }
+
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
         let context = self.http_context();
         if context.is_cleanup() {
