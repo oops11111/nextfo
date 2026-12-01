@@ -14,6 +14,11 @@
 //! Tests use a temp base and a plain directory maker; they never touch
 //! the real `%ProgramData%`.
 
+#[path = "subscription_store.rs"]
+mod subscription;
+#[cfg(test)]
+pub(crate) use subscription::Fault as SubscriptionFault;
+
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +39,9 @@ pub fn plain_dir(p: &Path) -> io::Result<()> {
 pub struct ConfigStore {
     base: PathBuf,
     make_dir: DirMaker,
+    #[cfg(test)]
+    subscription_faults:
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<subscription::Fault>>>,
 }
 
 fn refuse_link(p: &Path) -> Result<(), String> {
@@ -47,7 +55,12 @@ fn refuse_link(p: &Path) -> Result<(), String> {
 impl ConfigStore {
     /// A store under `base` (which must already exist and be protected).
     pub fn new(base: PathBuf, make_dir: DirMaker) -> Self {
-        Self { base, make_dir }
+        Self {
+            base,
+            make_dir,
+            #[cfg(test)]
+            subscription_faults: Default::default(),
+        }
     }
 
     /// The base directory.
@@ -69,8 +82,15 @@ impl ConfigStore {
         Ok(path)
     }
 
-    /// Replaces `item` for `sid`.
+    /// Replaces `item` for `sid`. Subscription pairs use the private journal.
     pub fn write(&self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
+        if item != StoreItem::Landing {
+            subscription::require_legacy_write(self, sid).map_err(|e| e.message().to_string())?;
+        }
+        self.write_legacy(sid, item, bytes)
+    }
+
+    fn write_legacy(&self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() as u64 > MAX_CLIENT_FILE_BYTES {
             return Err("item too large".into());
         }
@@ -87,6 +107,42 @@ impl ConfigStore {
 
     /// Reads `item` for `sid`; `Ok(None)` if it was never written.
     pub fn read(&self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
+        if item != StoreItem::Landing {
+            if let Some(view) =
+                subscription::read_view(self, sid, item).map_err(|e| e.message().to_string())?
+            {
+                return Ok(view);
+            }
+        }
+        self.read_legacy(sid, item)
+    }
+
+    pub(crate) fn write_subscription(
+        &self,
+        sid: &str,
+        copy: &[u8],
+        new_url: Option<&[u8]>,
+    ) -> Result<(), String> {
+        subscription::save(self, sid, copy, new_url).map_err(|e| e.message().to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_subscription_faults(&self, faults: &[SubscriptionFault]) {
+        self.subscription_faults
+            .lock()
+            .unwrap()
+            .extend(faults.iter().copied());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_subscription_faults_consumed(&self) {
+        assert!(
+            self.subscription_faults.lock().unwrap().is_empty(),
+            "subscription fault point was not reached"
+        );
+    }
+
+    fn read_legacy(&self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
         let path = self.item_path(sid, item, false)?;
         match std::fs::metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

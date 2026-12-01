@@ -1,0 +1,310 @@
+use super::*;
+const SID: &str = "S-1-5-21-1000000001-1000000002-1000000003-1001";
+const OTHER: &str = "S-1-5-21-1000000001-1000000002-1000000003-1002";
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let p = std::env::temp_dir().join(format!(
+            "nextfo-subscription-store-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&p).unwrap();
+        Self(p)
+    }
+    fn store(&self) -> ConfigStore {
+        ConfigStore::new(self.0.clone(), super::super::plain_dir)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let r = fs::remove_dir_all(&self.0);
+        if !std::thread::panicking() {
+            assert!(r.is_ok(), "temp cleanup failed");
+        }
+    }
+}
+fn checked_save(s: &ConfigStore, sid: &str, copy: &[u8], url: Option<&[u8]>) -> Result<(), Error> {
+    let result = save(s, sid, copy, url);
+    s.assert_subscription_faults_consumed();
+    result
+}
+fn seed(s: &ConfigStore) {
+    s.write(SID, StoreItem::SubscriptionCopy, b"old-copy")
+        .unwrap();
+    s.write(SID, StoreItem::SubscriptionUrl, b"old-url")
+        .unwrap();
+}
+fn old_view(s: &ConfigStore) {
+    assert!(s.read(SID, StoreItem::SubscriptionCopy).unwrap().as_deref() == Some(b"old-copy"));
+    assert!(s.read(SID, StoreItem::SubscriptionUrl).unwrap().as_deref() == Some(b"old-url"));
+}
+fn new_view(s: &ConfigStore) {
+    assert!(s.read(SID, StoreItem::SubscriptionCopy).unwrap().as_deref() == Some(b"new-copy"));
+    assert!(s.read(SID, StoreItem::SubscriptionUrl).unwrap().as_deref() == Some(b"new-url"));
+}
+#[test]
+fn subscription_store_success_and_legacy_compatibility() {
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    old_view(&s);
+    assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_ok());
+    new_view(&s);
+    assert!(load(&s, SID).unwrap().is_none());
+    assert!(
+        s.read_legacy(SID, StoreItem::SubscriptionCopy)
+            .unwrap()
+            .as_deref()
+            == Some(b"new-copy")
+    );
+    assert!(checked_save(&s, SID, b"next-copy", None).is_ok());
+    assert!(s.read(SID, StoreItem::SubscriptionUrl).unwrap().as_deref() == Some(b"new-url"));
+}
+#[test]
+fn subscription_store_prepare_and_item_faults_never_expose_partial_pair() {
+    for point in [
+        Fault::PrepareWrite,
+        Fault::PrepareRename,
+        Fault::WriteUrl,
+        Fault::WriteCopy,
+    ] {
+        let t = Temp::new();
+        let s = t.store();
+        seed(&s);
+        s.inject_subscription_faults(&[point]);
+        assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_err());
+        if point == Fault::PrepareRename {
+            assert!(s.read(SID, StoreItem::SubscriptionCopy).is_err());
+            assert!(s.read(SID, StoreItem::SubscriptionUrl).is_err());
+            // Journal was not admitted: canonical values have not been touched.
+            assert!(
+                s.read_legacy(SID, StoreItem::SubscriptionCopy)
+                    .unwrap()
+                    .as_deref()
+                    == Some(b"old-copy")
+            );
+        } else {
+            old_view(&s);
+        }
+    }
+}
+#[test]
+fn subscription_store_commit_failure_keeps_old_view_across_restart() {
+    for point in [Fault::CommitWrite, Fault::CommitRename] {
+        let t = Temp::new();
+        let s = t.store();
+        seed(&s);
+        s.inject_subscription_faults(&[point]);
+        assert_eq!(
+            checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+            Err(Error::Unconfirmed)
+        );
+        old_view(&s);
+        let restarted = t.store();
+        old_view(&restarted);
+        assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
+        new_view(&restarted);
+    }
+}
+#[test]
+fn subscription_store_restore_second_failure_retains_trusted_old_snapshot() {
+    for rollback in [Fault::RollbackUrl, Fault::RollbackCopy] {
+        let t = Temp::new();
+        let s = t.store();
+        seed(&s);
+        s.inject_subscription_faults(&[Fault::WriteCopy, rollback]);
+        assert_eq!(
+            checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+            Err(Error::Failed)
+        );
+        old_view(&s);
+        let restarted = t.store();
+        old_view(&restarted);
+        assert!(load(&restarted, SID).unwrap().is_some());
+        assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
+        new_view(&restarted);
+    }
+}
+#[test]
+fn subscription_store_none_snapshot_and_failed_removal_stay_none() {
+    for remove in [Fault::RemoveUrl, Fault::RemoveCopy] {
+        let t = Temp::new();
+        let s = t.store();
+        s.inject_subscription_faults(&[Fault::WriteCopy, remove]);
+        assert_eq!(
+            checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+            Err(Error::Failed)
+        );
+        let restarted = t.store();
+        assert!(restarted
+            .read(SID, StoreItem::SubscriptionCopy)
+            .unwrap()
+            .is_none());
+        assert!(restarted
+            .read(SID, StoreItem::SubscriptionUrl)
+            .unwrap()
+            .is_none());
+        assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
+        new_view(&restarted);
+    }
+}
+#[test]
+fn subscription_store_confirmed_commit_cleanup_failure_is_success_not_failed() {
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    s.inject_subscription_faults(&[Fault::Cleanup]);
+    assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_ok());
+    new_view(&s);
+    let restarted = t.store();
+    new_view(&restarted);
+    assert!(load(&restarted, SID).unwrap().is_some());
+    assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
+    new_view(&restarted);
+}
+#[test]
+fn subscription_store_unknown_post_commit_read_is_not_confirmed_rollback() {
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    s.inject_subscription_faults(&[Fault::CommitRead]);
+    assert_eq!(
+        checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+        Err(Error::Unconfirmed)
+    );
+    // Once the committed marker is readable, only the complete verified new pair is visible.
+    let restarted = t.store();
+    new_view(&restarted);
+    fs::write(
+        restarted
+            .item_path(SID, StoreItem::SubscriptionCopy, false)
+            .unwrap(),
+        b"partial",
+    )
+    .unwrap();
+    assert!(restarted.read(SID, StoreItem::SubscriptionUrl).is_err());
+    assert!(restarted.read(SID, StoreItem::SubscriptionCopy).is_err());
+}
+#[test]
+fn subscription_store_corruption_size_and_wrong_caller_never_fall_back() {
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    s.inject_subscription_faults(&[Fault::WriteCopy, Fault::RollbackUrl]);
+    assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_err());
+    let (journal, _) = paths(&s, SID, false).unwrap();
+    let bytes = fs::read(&journal).unwrap();
+    s.write(OTHER, StoreItem::SubscriptionCopy, b"other")
+        .unwrap();
+    let (foreign, _) = paths(&s, OTHER, false).unwrap();
+    fs::write(&foreign, &bytes).unwrap();
+    assert!(s.read(OTHER, StoreItem::SubscriptionCopy).is_err());
+    old_view(&s);
+    fs::write(&journal, b"malformed").unwrap();
+    assert!(s.read(SID, StoreItem::SubscriptionCopy).is_err());
+    assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_err());
+    let oversized = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&journal)
+        .unwrap();
+    oversized.set_len(JOURNAL_LIMIT + 1).unwrap();
+    drop(oversized);
+    assert!(s.read(SID, StoreItem::SubscriptionCopy).is_err());
+}
+#[test]
+fn subscription_store_inaccessible_journal_and_legacy_writes_refuse() {
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    s.inject_subscription_faults(&[Fault::WriteCopy, Fault::RollbackUrl]);
+    assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_err());
+    assert!(s.write(SID, StoreItem::SubscriptionUrl, b"bypass").is_err());
+    s.inject_subscription_faults(&[Fault::JournalRead]);
+    assert!(s.read(SID, StoreItem::SubscriptionCopy).is_err());
+    s.assert_subscription_faults_consumed();
+    old_view(&s);
+}
+
+#[test]
+fn subscription_store_restore_readback_failure_preserves_journal() {
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    s.inject_subscription_faults(&[Fault::WriteCopy, Fault::RestoreReadback]);
+    assert_eq!(
+        checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+        Err(Error::Failed)
+    );
+    old_view(&s);
+    assert!(load(&s, SID).unwrap().is_some());
+    let restarted = t.store();
+    old_view(&restarted);
+    assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
+}
+#[test]
+fn subscription_store_readback_binds_this_exact_published_record() {
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    let j = |old: &[u8]| Journal {
+        version: 1,
+        sid: SID.into(),
+        phase: Phase::Prepared,
+        old_copy: Some(Blob::new(old)),
+        old_url: Some(Blob::new(b"old-url")),
+        new_copy_sha256: hash(b"new-copy"),
+        new_url_sha256: Some(hash(b"new-url")),
+    };
+    let expected = publish(&s, SID, j(b"old-copy")).unwrap();
+    let different = publish(&s, SID, j(b"other-self-consistent-copy")).unwrap();
+    assert!(read_published(&s, SID, &expected).is_err());
+    assert!(read_published(&s, SID, &different).is_ok());
+    let original = j(b"old-copy");
+    assert_eq!(
+        failure_outcome(&s, SID, &original, &expected, false),
+        Error::Unconfirmed
+    );
+    cleanup(&s, SID).unwrap();
+    assert_eq!(
+        failure_outcome(&s, SID, &original, &expected, false),
+        Error::Failed
+    );
+    s.write_legacy(SID, StoreItem::SubscriptionCopy, b"unconfirmed-partial")
+        .unwrap();
+    assert_eq!(
+        failure_outcome(&s, SID, &original, &expected, false),
+        Error::Unconfirmed
+    );
+}
+#[test]
+fn subscription_store_pending_none_recovery_removal_failure_masks_existing_new_files() {
+    for remove in [Fault::RemoveUrl, Fault::RemoveCopy] {
+        let t = Temp::new();
+        let s = t.store();
+        s.inject_subscription_faults(&[Fault::CommitRename]);
+        assert_eq!(
+            checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+            Err(Error::Unconfirmed)
+        );
+        assert!(s
+            .read_legacy(SID, StoreItem::SubscriptionCopy)
+            .unwrap()
+            .is_some());
+        let restarted = t.store();
+        restarted.inject_subscription_faults(&[remove]);
+        assert!(checked_save(&restarted, SID, b"next-copy", Some(b"next-url")).is_err());
+        assert!(restarted
+            .read(SID, StoreItem::SubscriptionCopy)
+            .unwrap()
+            .is_none());
+        assert!(restarted
+            .read(SID, StoreItem::SubscriptionUrl)
+            .unwrap()
+            .is_none());
+        assert!(load(&restarted, SID).unwrap().is_some());
+        assert!(checked_save(&t.store(), SID, b"new-copy", Some(b"new-url")).is_ok());
+    }
+}

@@ -250,6 +250,14 @@ pub trait SessionHost {
     fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String>;
     /// Reads `item` for `sid`; `Ok(None)` when it was never stored.
     fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String>;
+    /// Saves the subscription pair with a protected last-committed read view.
+    /// Errors are fixed text; unconfirmed storage must never expose a partial pair.
+    fn store_subscription(
+        &mut self,
+        sid: &str,
+        copy: &[u8],
+        new_url: Option<&[u8]>,
+    ) -> Result<(), String>;
     /// HTTP GET of `url` (no proxy, routing table decides; at most
     /// `max_bytes`; status 200 only). Never opens a WFP permit.
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError>;
@@ -719,23 +727,8 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             ));
         }
         self.host
-            .store_write(dir, StoreItem::SubscriptionCopy, &bytes)
-            .map_err(|e| {
-                failed(redact(
-                    &format!("could not store the subscription: {e}"),
-                    &secrets,
-                ))
-            })?;
-        if is_new {
-            self.host
-                .store_write(dir, StoreItem::SubscriptionUrl, url.as_bytes())
-                .map_err(|e| {
-                    failed(redact(
-                        &format!("could not store the subscription URL: {e}"),
-                        &secrets,
-                    ))
-                })?;
-        }
+            .store_subscription(dir, &bytes, is_new.then_some(url.as_bytes()))
+            .map_err(|e| failed(redact(&e, &secrets)))?;
         Ok(SubscriptionSummary {
             usable_fronts: usable.len(),
             skipped: skipped.len(),
@@ -827,6 +820,7 @@ mod tests {
     include!("service_fixed_fault_tests.rs");
     include!("service_seed_tests.rs");
     include!("service_session_diagnostics_tests.rs");
+    include!("service_subscription_contract_tests.rs");
     use crate::authz::fakes::{elevated_admin, standard_user};
     use std::collections::BTreeMap;
 
@@ -848,6 +842,7 @@ mod tests {
         started: Vec<(String, Option<String>, String, String, usize)>,
         live_pins: std::rc::Rc<std::cell::Cell<usize>>,
         store: BTreeMap<(String, &'static str), Vec<u8>>,
+        store_write_error_once: Option<StoreItem>,
         /// Fake HTTP: URL → answer. Unknown URLs fail with `Network`.
         http: BTreeMap<String, Result<Vec<u8>, FetchError>>,
         fetched: Vec<String>,
@@ -1023,9 +1018,57 @@ mod tests {
         }
         fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
             self.log.push(format!("store_write {}", item.file_name()));
+            if self.store_write_error_once == Some(item) {
+                self.store_write_error_once = None;
+                return Err("fixed one-shot store failure".into());
+            }
             self.store
                 .insert((sid.to_string(), item.file_name()), bytes.to_vec());
             Ok(())
+        }
+        fn store_subscription(
+            &mut self,
+            sid: &str,
+            copy: &[u8],
+            new_url: Option<&[u8]>,
+        ) -> Result<(), String> {
+            // All pair-save contract tests execute the production ConfigStore algorithm.
+            let root = SubscriptionTestRoot::new();
+            let store = crate::config_store::ConfigStore::new(
+                root.0.clone(),
+                crate::config_store::plain_dir,
+            );
+            for item in [StoreItem::SubscriptionCopy, StoreItem::SubscriptionUrl] {
+                if let Some(value) = self.store.get(&(sid.to_string(), item.file_name())) {
+                    store.write(sid, item, value)?;
+                }
+            }
+            if let Some(item) = self.store_write_error_once.take() {
+                let fault = match item {
+                    StoreItem::SubscriptionCopy => {
+                        crate::config_store::SubscriptionFault::WriteCopy
+                    }
+                    StoreItem::SubscriptionUrl => crate::config_store::SubscriptionFault::WriteUrl,
+                    StoreItem::Landing => {
+                        return Err("fixed invalid subscription test fault".into())
+                    }
+                };
+                store.inject_subscription_faults(&[fault]);
+            }
+            let result = store.write_subscription(sid, copy, new_url);
+            store.assert_subscription_faults_consumed();
+            for item in [StoreItem::SubscriptionCopy, StoreItem::SubscriptionUrl] {
+                let key = (sid.to_string(), item.file_name());
+                match store.read(sid, item)? {
+                    Some(bytes) => {
+                        self.store.insert(key, bytes);
+                    }
+                    None => {
+                        self.store.remove(&key);
+                    }
+                }
+            }
+            result
         }
         fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
             #[cfg(windows)]
