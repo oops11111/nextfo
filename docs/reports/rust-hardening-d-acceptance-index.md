@@ -6,8 +6,8 @@
 
 - **有限接受：** [服务与 UI checkpoint](rust-hardening-d-service-checkpoint.md)的 U1b-v3：实际 UI 发起断开后，在救援前取得 Idle / Blocking、Current Idle / 无 pending、同网卡 DHCP / 全表路由与 sidecar / TUN 零；操作员目击已阻断（Root未截图该页，不是截图几何证据），08:46:04.649 独立安全核验后由主代理接受有限 UI–服务断开 / 恢复组。40 次只读调用不是并发100轮；独立 verifier 的功能字段为 null，不改写为其自行证明功能。
 - **有限接受：** [确认层 R2](rust-hardening-d-ui-confirmation-live.md)为真实 production Pipe UI、本机操作员一次 PASS 报告：默认 Cancel 焦点、未勾禁用、勾选启用、取消勾选禁用、Cancel 返回 Blocked；机器另核救援前 post-Cancel Blocking / Idle / UI1及实际 owned exit。不是逐帧 RootObserved，也没有解除提交。独立 A5C 清理仅证明该组当时闭合。
-- **本次解除提交未执行：** [03b workspace尝试](rust-hardening-d-ui-confirmation-live.md#2026-12-01workspace解除提交准备与未执行尝试)仅预检 / guard setup及解除后late capture，无overlay / Submit；到期callback路由基线失败，15:40独立guard / 网络 / 资源清洁但full_original_baseline=false，不覆写R2 PASS，解除提交仍缺。
-- **仍缺：** 原清单要求的重连 / Retry、阻断原因区分、UI确认层的解除提交及完整业务流程不能由上述 Cancel-only 或布局替代。完整首次运行没有因此通过；不另造每种控制×每种状态穷举要求。
+- **有限接受解除提交：** [e9c own-window组](rust-hardening-d-ui-confirmation-live.md#2026-12-01own-window确认解除submit有限验收)在真实普通token UI / production worker / Pipe与固定相邻CLI runas路径中完成一次Submit，1 pass / 0 fail；Root恢复后审阅四张实际viewport图，保留未勾图处于淡入帧的视觉限制。救援前Clean / Idle、首自然恢复及正常精确退役、22:16独立完整原基线通过。此前03b尝试未Submit / callback路由失败不改；后验3FA恢复不洗历史失败，不把两组快照拼接。
+- **仍缺：** 原清单要求的重连 / Retry、阻断原因区分及完整业务流程不能由上述有限组或布局替代。完整首次运行没有因此通过；不另造每种控制×每种状态穷举要求。
 - **环境边界：** [UAC 取消组](rust-hardening-d-uac-cancel-live.md)失败保留；用户更正为没有点击 UAC，且 UAC 已关闭。真实 No 未覆盖，exit1原因未知；不改 Windows 设置、不模拟拒绝、不把 RunAs 成功当用户点 Yes。
 
 ## 2. 订阅成功、失败保留、阻断拒绝与 stale ref

@@ -306,3 +306,5 @@ K93 已安装服务时，本地排除会碰到真实管道的 CLI 集成测试�
 最新[固定HTTPS / TEMP订阅有限实测](../reports/rust-hardening-d-subscription-native-live.md)仅一次三GET，真实成功、HTTP200解析失败保留、None稳定刷新及旧ref拒绝通过，1 pass / 0 fail / TEMP清理；首自然恢复proof及正常精确退役通过，twoNatural=false。13:50:35独立最终安全复核通过；前检工具失败保留，不等同生产ACL / 实际pipe / UI或传输失败验收，D pending / E-F等待。
 
 最新[03b workspace UI解除尝试](../reports/rust-hardening-d-ui-confirmation-live.md#2026-12-01workspace解除提交准备与未执行尝试)未打开确认层或Submit；仅guard setup及自动解除后的late capture，原Arm失败与callback routes_baseline=false保留。15:40独立guard / 网络 / 资源清洁、task零，但same_routes / full_original_baseline=false，非FullSafety PASS；原R2有限PASS不改，后继仅离线方法设计，D pending / E-F等待。
+
+最新[e9c own-window确认解除Submit有限验收](../reports/rust-hardening-d-ui-confirmation-live.md#2026-12-01own-window确认解除submit有限验收)仅一次真实widget / worker / Pipe / 相邻CLI runas，1 pass / 0 fail，Root恢复后审阅四张viewport图并保留淡入帧限制；救援前Clean / Idle、fresh首自然proof、正常精确退役与22:16独立完整原基线通过，twoNatural=false。旧Arm / callback失败及未知路由差异原因不改，后验原3FA恢复不洗历史；仅接受有限Submit，真实UAC No / Retry / 重连 / 完整首次运行及整体D未因此通过，D pending / E-F等待。
