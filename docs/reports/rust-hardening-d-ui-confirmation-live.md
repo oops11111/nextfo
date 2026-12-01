@@ -32,3 +32,22 @@ Parent于 **06:54:54.525** complete：operator / normal closure / functional / f
 **06:56:02.342** 独立receipt `A5C480C5F5D1B695E695E8B0B2B334164953FFC6F3EB83A87C8130C9F38D19F4` 接受safety / functional / operator_report / first natural：原hash和配置、guard Clean / Idle、同NIC DHCP、完整routes、网络及原服务Running均有效；task absent、watchdog unknown0、旧12类和worker资源全零、secondary空、system_changes=false。
 
 仅接受本次有限人工确认层与机器闭合，未验证解除提交、真实UAC拒绝、完整首次运行、所有重连 / Retry或UI currentness。原78+2Timeout、其他旧失败和硬件 / IPv6边界不变；后续原D门槛须另行映射与主审，本checkpoint不启动新实现、现场或打包准入。
+
+
+## 2026-12-01：workspace解除提交准备与未执行尝试
+
+本段不改变上述R2 Cancel-only有限PASS。PR100 / main `03b2c8d53160b3d1e114548d805bfb3e41c6a958`修复普通UI的确认解除权限协调：确认后固定相邻CLI runas，服务authz不放宽、无ordinary pipe fallback，pending不可假取消，未知结果不自动重放。离线两配置UI各114通过 / 1手动native忽略、严格clippy通过；这不是原生Submit证据。
+
+实际默认release候选为workspace UI `B9DAF6BBF1CEE2669657E6A24E14A9D544DA56784671D3D219CC32C1B3AC34A0` /6608384 B与同目录CLI `F703C5C0DFBBB19E418B3E1FAF2214E31A031002E2033BE759DE0F193E88B17D` /3614720 B，均来源03b。未替换安装目录；原04D服务与F1安装UI仍分别标原来源。只读候选窗口预检及再次实际token检查确认creation绑定 / 同用户 / 非提权；不声称exact Medium或真实UAC取消。
+
+原Arm source `780DA2C733F776A18213A3B25AD3DF8AC28818C86B372E521EDC05CE068574B1`实际exit1，first_natural读取到非0后提前报错，原值没有捕获，不能补猜具体TaskScheduler代码。独立后验观察取得同任务Ready / result0、nonce匹配及安全proof：原arm14:48:09.5419301 UTC、due14:58:09.5419301、proof14:58:14.3270529；TaskInfo LastRun14:58:58在proof之后。两者仅在允许原窗口内核验，不能用于精确耗时或解释原非0原因；原Arm失败不改。
+
+已审continuation source `F3F9B0927EC90515B8EDBA032DC2BFA71142ED9F994C0BC60EABAD4A223F504A`实际Resume exit0，仅对同一已完成任务rearm，未来due15:17:16.643 UTC，没有新首轮自然等待。Root单次固定synthetic guard apply实际exit0，15:09:45.047确认服务Idle / WFP Blocking。未执行订阅None请求、Connect或Retry。
+
+**本次没有执行Submit：** 两张实际capture UTC为15:08:07.875（apply前Unprotected）和15:17:37.121（自动恢复后Unprotected）。远控/模型链路未在阻断区间取得可用Blocked截图；尝试标签不是目击证据。没有打开确认层、勾选、Submit或启动elevated Unlock helper。因此不判UI功能通过或失败，不推断缓存 / 产品缺陷，也不伪造RootObserved或CLI终态。
+
+到期callback实际result1 / proof success=false：guard_clean / direct_unlock / DHCP / sameNIC / network=true，routes_baseline=false，sidecar / TUN / guardian零。守卫已解除，但整callback仍失败，不计成功第二proof。Root随后对实际owned UI精确单次终止并确认exit−1；15:29:50对已到期失败任务精确disable / unregister及双absence成功，不能称正常early Retire。
+
+路由hash差异尚未定位。Root只在RAM中分别排除当前任一 / 任两行后计算hash，未匹配原基线；没有确认哪些行新增，也没有修改路由或ClashVerge。该有限比对不证明差异来源，不以guard / 网络部分恢复替代完整基线。
+
+**15:40:47.999133 UTC独立verifier实际exit0，仅部分安全状态通过：** 收据SHA-256 `A9079D84A2CDF0D83AD223DF686356EFE5CFB4A669AA546FA6F49EE53EAF85A3`。guard / DHCP / sameNIC、同Running服务身份及SCM二进制路径 / 启动方式 / 服务账户、Idle / 无pending、四项安装hash与Github443均true；任务零及COM absence、UI / sidecar / guardian / inspector / TUN / native owner / extra CLI均零。`guard_network_and_resources_clean=true`，但当前33条路由与原hash不匹配，`same_routes=false`、`full_original_baseline=false`；不能称FullSafety PASS，exit0也不改变这一false。未读取或hash真实用户配置。 后续仅允许离线方法可行性研究；任何新实测须先解决当前安全基线差异并另经具体审查。原R2 PASS、所有TIMEOUT、UAC-off真实No环境缺口与旧78+2Timeout不变，D仍pending / E-F等待。
