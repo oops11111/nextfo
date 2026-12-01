@@ -821,6 +821,10 @@ mod tests {
     include!("service_seed_tests.rs");
     include!("service_session_diagnostics_tests.rs");
     include!("service_subscription_contract_tests.rs");
+    #[cfg(windows)]
+    mod subscription_native {
+        include!("service_subscription_native_tests.rs");
+    }
     use crate::authz::fakes::{elevated_admin, standard_user};
     use std::collections::BTreeMap;
 

@@ -2,7 +2,8 @@
 //!
 //! The service makes exactly two kinds of HTTP request, both through
 //! [`crate::service_session::SessionHost::http_get`] (WinHTTP on Windows,
-//! a fake in tests; no test reaches the network):
+//! a fake in default/offline tests; a separately acknowledged, ignored Windows
+//! subscription test can use fixed public HTTPS fixtures):
 //!
 //! - `update_subscription`: GET of the caller's front subscription URL
 //!   (https only);
