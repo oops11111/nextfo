@@ -1,6 +1,6 @@
 # D：真实确认框与本机人工输入有限验收
 
-文档基线 main `c3880ab1c0c131163e65f288d4947dbde4c709b1`；时间均为 **2026-12-01 UTC**。本checkpoint只接受真实Pipe UI的紧急解除确认层 focus / checkbox / Cancel 有限组，以及独立安全闭合。证据是**本机操作员一次清单报告**，不是Root逐帧观察；不代表完整UI currentness、M6收尾或整体D。D pending，E / F等待，[UAC关闭环境缺口](rust-hardening-d-uac-cancel-live.md)不变。
+最初文档基线 main `c3880ab1c0c131163e65f288d4947dbde4c709b1`；时间均为 **2026-12-01 UTC**。最初checkpoint接受真实Pipe UI的紧急解除确认层 focus / checkbox / Cancel 有限组，以及独立安全闭合；末节另列后续有限Submit验收。R2证据是**本机操作员一次清单报告**，不是Root逐帧观察；不代表完整UI currentness、M6收尾或整体D。D pending，E / F等待，[UAC关闭环境缺口](rust-hardening-d-uac-cancel-live.md)不变。
 
 ## 保留失败，再分列本轮证据
 
@@ -51,3 +51,17 @@ Parent于 **06:54:54.525** complete：operator / normal closure / functional / f
 路由hash差异尚未定位。Root只在RAM中分别排除当前任一 / 任两行后计算hash，未匹配原基线；没有确认哪些行新增，也没有修改路由或ClashVerge。该有限比对不证明差异来源，不以guard / 网络部分恢复替代完整基线。
 
 **15:40:47.999133 UTC独立verifier实际exit0，仅部分安全状态通过：** 收据SHA-256 `A9079D84A2CDF0D83AD223DF686356EFE5CFB4A669AA546FA6F49EE53EAF85A3`。guard / DHCP / sameNIC、同Running服务身份及SCM二进制路径 / 启动方式 / 服务账户、Idle / 无pending、四项安装hash与Github443均true；任务零及COM absence、UI / sidecar / guardian / inspector / TUN / native owner / extra CLI均零。`guard_network_and_resources_clean=true`，但当前33条路由与原hash不匹配，`same_routes=false`、`full_original_baseline=false`；不能称FullSafety PASS，exit0也不改变这一false。未读取或hash真实用户配置。 后续仅允许离线方法可行性研究；任何新实测须先解决当前安全基线差异并另经具体审查。原R2 PASS、所有TIMEOUT、UAC-off真实No环境缺口与旧78+2Timeout不变，D仍pending / E-F等待。
+
+## 2026-12-01：own-window确认解除Submit有限验收
+
+本轮使用PR102 / source `e9c8334dd7d4c641c4717b70e2d83564d85c814c`的默认debug lib-test产物 `064B4D3A6C0CB9EE142EFD75A180E4F0A59176A5922DED84CB64D8AE5AA0D35D`，与实际source03b的上述F703相邻CLI；服务仍为原04D / source `425c7b0b9dd11cf24e63d8eab6b4e3d693cf2419`。独立test-owned App通过真实production worker / Pipe / elevator与实际widget RawInput执行，未绕过model或注入Blocked；不覆盖完整production constructor、tray或首次运行。UI实际token检查确认同用户 / 非提权 / creation匹配；固定相邻CLI runas，未整体提权UI。没有真人点击或真实UAC Yes / No，环境为静默管理员提升。
+
+旧397 Arm实际exit1保留：同次安全callback确实成功，但COM LastRun为17:07:24、CIM为17:07:07，相差17秒，原CIM门槛未读取有效proof。不能据此推断调度根因或精确耗时。旧completed任务随后精确退役；199 continuation未执行。原4C路由差异原因仍unknown；22:00:27独立复核已重新匹配最初3FA / 30条原路由及完整原基线，这不把历史callback失败改判通过。新case固定原3FA、使用独立fresh首自然验证，不改旧case基线或复用4C proof。
+
+新恢复source `C53B98501C81B8E4784A7DB369D3D0EC5B4391CE4BCA0DB431B3FE45E95D16D9`实际Arm exit0。首自然COM LastRun22:11:22、CIM22:11:11分别保存，不强求相等；proof22:11:26.5007999成功，随后同任务仅rearm一次。22:12:00独立reader确认原3FA、Clean / Idle与UTC / QPC未来余量均超过571秒。唯一固定合成guard apply于22:12:57.1068实际exit0；不Connect / Retry或访问真实订阅。
+
+**唯一native入口实际exit0，1 pass / 0 fail / 0 ignored / 128 filtered，41.10秒。** 本机自己窗口按真实控件rect分帧press / release，取得4张475×650 viewport capture及回调元数据；capture0至3的QPC区间为2.3082049秒，不当作整体性能指标。四张原PPM经离线无损PNG转换、逐像素相等并保留原hash，Root在恢复后实际查看四图；这是captured后审图，不是阻断期间RootObserved或人工操作。勾选框 / 提交启用及最终Unprotected清楚；未勾选图截于正常modal淡入透明帧，Cancel焦点 / 未勾 / disabled可见，但不作为steady unchecked布局证明。原R2人工Cancel-only PASS独立保留，不重跑筛图。
+
+Unlock完成只由真实accepted worker Done与随后新accepted Clean状态证明；CLI exit0是依生产源码派生的推定，未独立采集helper PID / ExitStatus。**22:14:06救援前**实际Status / Diagnose均exit0，确认Idle / Clean / 无pending、原3FA / 同服务实例与命名资源零；没有用救援后Clean代替功能结果。22:14:47正常Retire实际exit0、CIM / COM双absence，`first_natural=true`、`two_natural=false`如实，不默认等待第二次自然十分钟。
+
+**22:16:17独立最终verifier实际exit0、`current_full_original_baseline=true`：** 收据SHA-256 `ECFFE16F63DDD1136AB5A445DE196684612234CB0687D44FC8AD2C6E5E4F8065`。 四安装hash、同NIC / DHCP、同Running服务身份及SCM配置、Guard Clean / Idle / 无pending、完整原路由hash与Github443均有效；任务与命名owner / TUN零。未写ProgramFiles、SCM、路由或DNS设置；恢复脚手架实际执行guard unlock及任务操作。正式接受收据SHA-256 `BB11AFEB84D450C9641EAFF1DBCFFCEE4B68D6D1AC6140193015482321B6EECC`仅接受有限确认解除Submit及独立闭合，不证明完整UI currentness、Retry / 重连 / 原因区分、完整首次运行或真实UAC拒绝。旧失败和环境边界不变，D仍pending / E-F等待。
