@@ -302,7 +302,7 @@ impl Flow {
 fn gate(ack: Option<&str>) -> bool {
     ack == Some(ACK)
 }
-fn ppm(image: &egui::ColorImage) -> Result<Vec<u8>, ()> {
+pub(super) fn ppm(image: &egui::ColorImage) -> Result<Vec<u8>, ()> {
     let [w, h] = image.size;
     if w == 0 || h == 0 || w > 2048 || h > 2048 || w.checked_mul(h) != Some(image.pixels.len()) {
         return Err(());
@@ -316,13 +316,13 @@ fn ppm(image: &egui::ColorImage) -> Result<Vec<u8>, ()> {
 }
 
 #[derive(Clone, Copy)]
-struct Stamp {
-    utc_ns: u128,
-    qpc: i64,
-    frequency: i64,
+pub(super) struct Stamp {
+    pub(super) utc_ns: u128,
+    pub(super) qpc: i64,
+    pub(super) frequency: i64,
 }
 // Test-only clock, used only by the explicitly gated native entry/callback.
-fn stamp() -> Option<Stamp> {
+pub(super) fn stamp() -> Option<Stamp> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn QueryPerformanceCounter(value: *mut i64) -> i32;
@@ -518,13 +518,13 @@ impl eframe::App for OwnWindow {
 
 // Own the real worker through success, error and unwinding. Sending Stop is
 // not exit proof; a receiver already closed is normal, actual join is required.
-struct WorkerOwner {
-    jobs: Sender<Ticketed<Job>>,
-    handle: Option<std::thread::JoinHandle<()>>,
-    stop_attempted: bool,
+pub(super) struct WorkerOwner {
+    pub(super) jobs: Sender<Ticketed<Job>>,
+    pub(super) handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) stop_attempted: bool,
 }
 impl WorkerOwner {
-    fn finish(&mut self) -> bool {
+    pub(super) fn finish(&mut self) -> bool {
         if !self.stop_attempted {
             self.stop_attempted = true;
             let _ = self.jobs.send(Ticketed {
@@ -540,7 +540,10 @@ impl Drop for WorkerOwner {
         let _ = self.finish();
     }
 }
-fn own_app(jobs: Sender<Ticketed<Job>>, updates: Receiver<Ticketed<Update>>) -> NextfoApp {
+pub(super) fn own_app(
+    jobs: Sender<Ticketed<Job>>,
+    updates: Receiver<Ticketed<Update>>,
+) -> NextfoApp {
     let (side_tx, side_rx) = mpsc::channel();
     let (_, tray_rx) = mpsc::channel();
     NextfoApp {

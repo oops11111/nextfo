@@ -842,7 +842,10 @@ impl NextfoApp {
             .stroke(stroke)
             .corner_radius(CornerRadius::same(8))
             .min_size(Vec2::new(width, 44.0));
-        if ui.add_enabled(self.vm.main_enabled(), button).clicked() {
+        let response = ui.add_enabled(self.vm.main_enabled(), button);
+        #[cfg(test)]
+        ui_reconnect_integration_tests::record_hit(ui, &response);
+        if response.clicked() {
             match b.action {
                 MainAction::Send(cmd) => self.send(cmd),
                 MainAction::Refresh => self.refresh(),
@@ -1832,6 +1835,8 @@ impl eframe::App for NextfoApp {
             }
             #[cfg(test)]
             ui_submit_integration_tests::record_update(ctx, ticket, &update);
+            #[cfg(test)]
+            ui_reconnect_integration_tests::record_update(ctx, ticket, &update);
             match update {
                 Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
                 Update::Status(s) => {
@@ -2101,3 +2106,7 @@ mod diagnostic_layout_tests {
 #[cfg(test)]
 #[path = "ui_submit_integration_tests.rs"]
 mod ui_submit_integration_tests;
+
+#[cfg(test)]
+#[path = "ui_reconnect_integration_tests.rs"]
+mod ui_reconnect_integration_tests;
