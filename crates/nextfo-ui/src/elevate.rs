@@ -1,8 +1,8 @@
-//! First-run step 1: install the guard service with administrator rights.
+//! Explicit adjacent-CLI elevation for installation and confirmed emergency unlock.
 //!
 //! The UI never runs elevated itself. It asks Windows to start
-//! `nextfo-cli.exe service install --i-understand` (the `nextfo-cli.exe`
-//! next to the UI, which the service then runs as `nextfo-cli.exe service
+//! a fixed install or explicitly confirmed unlock command (the `nextfo-cli.exe`
+//! next to the UI; installation registers it as `nextfo-cli.exe service
 //! run`) through `ShellExecuteExW` with the `runas` verb, so the user sees
 //! the normal UAC prompt and can decline it.
 //!
@@ -18,6 +18,9 @@ pub const CLI_FILE_NAME: &str = "nextfo-cli.exe";
 /// (`nextfo-cli.exe service run`); `install` registers and starts it.
 pub const INSTALL_PARAMETERS: &str = "service install --i-understand";
 
+/// Only the explicitly confirmed emergency action uses this command.
+pub const UNLOCK_PARAMETERS: &str = "guard unlock --i-understand --via-service";
+
 /// Why an elevated start did not happen or did not succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElevateError {
@@ -25,6 +28,8 @@ pub enum ElevateError {
     Cancelled,
     /// Windows could not start the program (Win32 error code).
     Os(u32),
+    /// A child may have started, but its actual completion is unconfirmed.
+    StartedUnknown,
 }
 
 /// Starts a program elevated and waits for it.
@@ -45,6 +50,8 @@ pub enum InstallError {
     Os(u32),
     /// The CLI ran and exited with this code.
     ExitCode(u32),
+    /// A started install has no confirmed terminal result.
+    StartedUnknown,
 }
 
 impl InstallError {
@@ -53,7 +60,9 @@ impl InstallError {
         match self {
             InstallError::Os(c) => Some(format!("os {c}")),
             InstallError::ExitCode(c) => Some(format!("exit {c}")),
-            InstallError::Cancelled | InstallError::CliMissing => None,
+            InstallError::Cancelled | InstallError::CliMissing | InstallError::StartedUnknown => {
+                None
+            }
         }
     }
 }
@@ -79,7 +88,43 @@ pub fn install_guard(
         Ok(code) => Err(InstallError::ExitCode(code)),
         Err(ElevateError::Cancelled) => Err(InstallError::Cancelled),
         Err(ElevateError::Os(c)) => Err(InstallError::Os(c)),
+        Err(ElevateError::StartedUnknown) => Err(InstallError::StartedUnknown),
     }
+}
+
+/// Runs exactly one confirmed unlock. It never falls back to the ordinary pipe.
+pub fn unlock_guard(
+    elevator: &dyn Elevator,
+    ui_exe: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Result<(), crate::model::Failure> {
+    use crate::model::Failure;
+    let cli = cli_next_to(ui_exe)
+        .filter(|p| p.is_absolute() && exists(p))
+        .ok_or(Failure::ElevationFailed)?;
+    match elevator.run_elevated(&cli, UNLOCK_PARAMETERS) {
+        Ok(0) => Ok(()),
+        // A nonzero CLI exit may follow an issued service mutation.
+        Ok(_) | Err(ElevateError::StartedUnknown) => Err(Failure::Unknown),
+        Err(ElevateError::Cancelled) => Err(Failure::ElevationCancelled),
+        Err(ElevateError::Os(_)) => Err(Failure::ElevationFailed),
+    }
+}
+
+#[cfg(any(windows, test))]
+trait StartedProcess {
+    fn wait(&mut self) -> bool;
+    fn exit_code(&self) -> Option<u32>;
+}
+
+// Consumes the exact owner; its Drop closes the handle once on every path.
+#[cfg(any(windows, test))]
+fn finish_started_process(mut child: Option<impl StartedProcess>) -> Result<u32, ElevateError> {
+    let child = child.as_mut().ok_or(ElevateError::StartedUnknown)?;
+    if !child.wait() {
+        return Err(ElevateError::StartedUnknown);
+    }
+    child.exit_code().ok_or(ElevateError::StartedUnknown)
 }
 
 /// The real elevation: `ShellExecuteExW` with the `runas` verb (UAC
@@ -92,7 +137,9 @@ pub struct ShellRunas;
 impl Elevator for ShellRunas {
     fn run_elevated(&self, program: &Path, parameters: &str) -> Result<u32, ElevateError> {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0,
+        };
         use windows_sys::Win32::System::Threading::{
             GetExitCodeProcess, WaitForSingleObject, INFINITE,
         };
@@ -128,24 +175,33 @@ impl Elevator for ShellRunas {
                 ElevateError::Os(err)
             });
         }
-        if info.hProcess.is_null() {
-            // Started without a process handle (should not happen for an
-            // .exe); nothing to wait for.
-            return Ok(0);
+        struct Child(HANDLE);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                // SAFETY: this exact non-null process handle is owned once.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
         }
-        let mut code: u32 = 0;
-        // SAFETY: hProcess is a valid process handle we own until
-        // CloseHandle.
-        let got = unsafe {
-            WaitForSingleObject(info.hProcess, INFINITE);
-            let got = GetExitCodeProcess(info.hProcess, &mut code);
-            CloseHandle(info.hProcess);
-            got
+        impl StartedProcess for Child {
+            fn wait(&mut self) -> bool {
+                // SAFETY: the owned handle remains open throughout the wait.
+                unsafe { WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0 }
+            }
+            fn exit_code(&self) -> Option<u32> {
+                let mut code = 0;
+                // SAFETY: the process was successfully waited and the handle is owned.
+                let got = unsafe { GetExitCodeProcess(self.0, &mut code) };
+                (got != 0).then_some(code)
+            }
+        }
+        let child = if info.hProcess.is_null() {
+            None
+        } else {
+            Some(Child(info.hProcess))
         };
-        if got == 0 {
-            return Err(ElevateError::Os(0));
-        }
-        Ok(code)
+        finish_started_process(child)
     }
 }
 
@@ -189,6 +245,88 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_unlock_has_fixed_adjacent_command_and_no_retry() {
+        use crate::model::Failure;
+        for (result, expected) in [
+            (Ok(0), Ok(())),
+            (Ok(1), Err(Failure::Unknown)),
+            (
+                Err(ElevateError::Cancelled),
+                Err(Failure::ElevationCancelled),
+            ),
+            (Err(ElevateError::Os(5)), Err(Failure::ElevationFailed)),
+            (Err(ElevateError::StartedUnknown), Err(Failure::Unknown)),
+        ] {
+            let fake = FakeElevator::new(result);
+            assert_eq!(unlock_guard(&fake, &ui_exe(), &|_| true), expected);
+            let calls = fake.calls.borrow();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, ui_exe().parent().unwrap().join(CLI_FILE_NAME));
+            assert_eq!(calls[0].1, "guard unlock --i-understand --via-service");
+        }
+        let fake = FakeElevator::new(Ok(0));
+        assert_eq!(
+            unlock_guard(&fake, &ui_exe(), &|_| false),
+            Err(Failure::ElevationFailed)
+        );
+        assert_eq!(
+            unlock_guard(&fake, Path::new("nextfo-ui.exe"), &|_| true),
+            Err(Failure::ElevationFailed)
+        );
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn started_process_unknown_never_becomes_success_or_no_start() {
+        use std::cell::Cell;
+        struct Child<'a> {
+            wait_ok: bool,
+            exit: Option<u32>,
+            waits: &'a Cell<u32>,
+            reads: &'a Cell<u32>,
+            closes: &'a Cell<u32>,
+        }
+        impl StartedProcess for Child<'_> {
+            fn wait(&mut self) -> bool {
+                self.waits.set(self.waits.get() + 1);
+                self.wait_ok
+            }
+            fn exit_code(&self) -> Option<u32> {
+                self.reads.set(self.reads.get() + 1);
+                self.exit
+            }
+        }
+        impl Drop for Child<'_> {
+            fn drop(&mut self) {
+                self.closes.set(self.closes.get() + 1);
+            }
+        }
+        assert_eq!(
+            finish_started_process(None::<Child<'_>>),
+            Err(ElevateError::StartedUnknown)
+        );
+        for (wait_ok, exit, expected, read_count) in [
+            (true, Some(0), Ok(0), 1),
+            (true, Some(2), Ok(2), 1),
+            (false, Some(0), Err(ElevateError::StartedUnknown), 0),
+            (true, None, Err(ElevateError::StartedUnknown), 1),
+        ] {
+            let (waits, reads, closes) = (Cell::new(0), Cell::new(0), Cell::new(0));
+            assert_eq!(
+                finish_started_process(Some(Child {
+                    wait_ok,
+                    exit,
+                    waits: &waits,
+                    reads: &reads,
+                    closes: &closes
+                })),
+                expected
+            );
+            assert_eq!((waits.get(), reads.get(), closes.get()), (1, read_count, 1));
+        }
+    }
+
+    #[test]
     fn installs_the_cli_next_to_the_ui_through_the_elevator() {
         let fake = FakeElevator::new(Ok(0));
         assert_eq!(install_guard(&fake, &ui_exe(), &|_| true), Ok(()));
@@ -207,6 +345,10 @@ mod tests {
             (Err(ElevateError::Cancelled), InstallError::Cancelled),
             (Err(ElevateError::Os(5)), InstallError::Os(5)),
             (Ok(2), InstallError::ExitCode(2)),
+            (
+                Err(ElevateError::StartedUnknown),
+                InstallError::StartedUnknown,
+            ),
         ] {
             let fake = FakeElevator::new(result);
             assert_eq!(install_guard(&fake, &ui_exe(), &|_| true), Err(want));

@@ -1096,6 +1096,8 @@ impl NextfoApp {
         let lang = self.vm.lang;
         let tex = self.texture(ctx, Shape::WarningTriangle);
         let failure = self.vm.last_failure();
+        let waiting = self.vm.unlock_waiting();
+        let cancel_key = self.vm.unlock_cancel_key();
         let mut cancel = false;
         let mut confirm = false;
         let modal = egui::Modal::new(Id::unique("nextfo-unlock"))
@@ -1115,16 +1117,18 @@ impl NextfoApp {
                 });
                 ui.label(Key::UnlockBody.text(lang));
                 ui.add_space(6.0);
-                ui.checkbox(overlay.acknowledged_mut(), Key::UnlockAck.text(lang));
+                ui.add_enabled_ui(!waiting, |ui| {
+                    ui.checkbox(overlay.acknowledged_mut(), Key::UnlockAck.text(lang));
+                });
                 ui.add_space(6.0);
-                let enabled = overlay.confirm_enabled();
+                let enabled = !waiting && overlay.confirm_enabled();
                 ui.horizontal(|ui| {
                     let cancel_btn = egui::Button::new(
-                        RichText::new(Key::UnlockCancel.text(lang)).color(Color32::WHITE),
+                        RichText::new(cancel_key.text(lang)).color(Color32::WHITE),
                     )
                     .fill(c(palette::INK))
                     .min_size(Vec2::new(140.0, 34.0));
-                    let cancel_resp = ui.add(cancel_btn);
+                    let cancel_resp = ui.add_enabled(!waiting, cancel_btn);
                     if overlay.take_initial_focus()
                         && overlay.default_focus() == OverlayButton::Cancel
                     {
@@ -1158,7 +1162,11 @@ impl NextfoApp {
                         confirm = true;
                     }
                 });
-                if let Some(hint) = overlay.hint() {
+                if let Some(hint) = if waiting {
+                    Some(Key::UnlockWaiting)
+                } else {
+                    overlay.hint()
+                } {
                     ui.label(
                         RichText::new(hint.text(lang))
                             .size(11.0)

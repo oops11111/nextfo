@@ -189,7 +189,11 @@ copy_table! {
     UnlockBody => "解除后，公网不再经你的 VPS，直接走普通网络，直到你再次连接。", "After unlocking, public traffic no longer goes through your VPS; it uses your normal network until you connect again.";
     UnlockAck => "我知道此时公网不再经 VPS，保护已关闭", "I understand public traffic no longer goes through the VPS and protection is off";
     UnlockCancel => "取消，保持阻断", "Cancel, keep the block";
+    UnlockClose => "关闭", "Close";
+    UnlockWaiting => "等待授权或解除结果", "Waiting for authorization or unlock result";
     UnlockConfirm => "解除保护", "Turn off protection";
+    ErrUnlockCancelled => "已取消管理员授权，未发送解除请求", "Administrator authorization cancelled; no unlock request sent";
+    ErrUnlockStart => "无法启动解除程序，保护状态未确认", "Could not start the unlock helper; protection state is unconfirmed";
     UnlockNeedAck => "请先勾选上方确认，才能解除保护", "Tick the confirmation above before turning off protection";
 
     // Tray menu and the small lines under its items.

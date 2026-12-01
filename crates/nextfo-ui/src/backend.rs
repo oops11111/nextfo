@@ -81,6 +81,13 @@ pub trait Backend {
     }
     /// Sends `request`, returns the reply.
     fn call(&mut self, request: Request) -> Result<Response, Failure>;
+    /// Explicit confirmed unlock; production supplies an elevated adjacent CLI.
+    fn unlock(&mut self) -> Result<(), Failure> {
+        match self.call(request_for(Command::Unlock, None))? {
+            Response::Unlocked { .. } => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
     /// Short read with a remaining recovery budget. Fakes complete inline.
     fn status(&mut self, _budget: Duration) -> Result<Response, Failure> {
         self.call(Request::Status)
@@ -101,7 +108,24 @@ impl Backend for PipeBackend {
         nextfo_service::diagnostic_client::diagnose(&client_name())
     }
     fn call(&mut self, request: Request) -> Result<Response, Failure> {
+        // Confirmed UI Unlock has a separate privileged dispatch, never an
+        // ordinary-token attempt (including after elevation fails).
+        if matches!(request, Request::Unlock { .. }) {
+            return Err(Failure::Protocol);
+        }
         nextfo_service::client::call_pipe(request, &client_name()).map_err(failure_of)
+    }
+
+    fn unlock(&mut self) -> Result<(), Failure> {
+        #[cfg(windows)]
+        {
+            let exe = std::env::current_exe().map_err(|_| Failure::ElevationFailed)?;
+            crate::elevate::unlock_guard(&crate::elevate::ShellRunas, &exe, &|p| p.is_file())
+        }
+        #[cfg(not(windows))]
+        {
+            Err(Failure::ElevationFailed)
+        }
     }
 
     fn status(&mut self, budget: Duration) -> Result<Response, Failure> {
@@ -171,6 +195,12 @@ fn run_command_observed(
     front: Option<&str>,
     observed: &mut dyn FnMut(DiagnosticRead) -> bool,
 ) -> Outcome {
+    if cmd == Command::Unlock {
+        return match backend.unlock() {
+            Ok(()) => Outcome::Done(cmd),
+            Err(f) => Outcome::Failed(cmd, f),
+        };
+    }
     let before = if cmd == Command::Check {
         let read = backend.diagnose();
         let stamp = eligible_stamp(&read);
@@ -544,6 +574,7 @@ mod tests {
     include!("cleanup_backend_tests.rs");
     include!("backend_diagnostic_tests.rs");
     include!("backend_snapshot_tests.rs");
+    include!("backend_unlock_tests.rs");
     fn tag(value: Job) -> Ticketed<Job> {
         Ticketed { ticket: 0, value }
     }
