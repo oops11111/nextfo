@@ -302,3 +302,5 @@ K93 已安装服务时，本地排除会碰到真实管道的 CLI 集成测试�
 
 
 最新[订阅失败保留状态的离线修复](../reports/rust-hardening-d-subscription-retention.md)保留两个先失败回归：URL第二项写失败已变更copy，以及ListFronts Failed隐式清选择。订阅专用Prepared / Committed journal与实际ConfigStore故障测试提供双值旧视图 / 提交验证 / 重启恢复，异常记录明确拒绝；UI读取错误保留列表及front_ref，仅成功新列表缺ref时清None。协议 / HTTPS / WFP与默认选择不变，未部署新服务或UI，不把temp文件 / fakeHTTP等同WinHTTP、生产ACL或D实机通过；旧失败、UAC-off缺口及D pending / E-F等待保留。
+
+最新[固定HTTPS / TEMP订阅有限实测](../reports/rust-hardening-d-subscription-native-live.md)仅一次三GET，真实成功、HTTP200解析失败保留、None稳定刷新及旧ref拒绝通过，1 pass / 0 fail / TEMP清理；首自然恢复proof及正常精确退役通过，twoNatural=false。13:50:35独立最终安全复核通过；前检工具失败保留，不等同生产ACL / 实际pipe / UI或传输失败验收，D pending / E-F等待。

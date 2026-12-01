@@ -1,6 +1,6 @@
 # D 原六项验收证据索引
 
-文档基线 main `115db55c5cd4aac7e8e6697ee6dccf5aae8a4225`。本索引只整理[原 D 六条清单](../plans/rust-core-hardening.md#d-m6-与并发实机补验)的最新有限证据，不执行产品或现场操作，不改历史失败。**D 整体 pending，E / F 仍等 D。** 当前选择继续离线工作；历史在场许可、恢复任务或清理快照不是本轮新许可或当前 OS 基线。
+文档基线 main `44b572c7927f7067d2213f0c48224d4ee6999791`。本索引只整理[原 D 六条清单](../plans/rust-core-hardening.md#d-m6-与并发实机补验)的最新有限证据，不执行产品或现场操作，不改历史失败。**D 整体 pending，E / F 仍等 D。** 各组历史许可、恢复任务或清理快照不是下一组许可或当前 OS 基线。
 
 ## 1. UI 断开、重试 / 原因与解除确认
 
@@ -13,7 +13,7 @@
 
 - **有限接受：** [BlockedNoSession 组](rust-hardening-d-blocked-no-session-live.md)在原04D / source `425c7b0b9dd11cf24e63d8eab6b4e3d693cf2419`上，用一次非法 Some sentinel 请求取得固定拒绝；正常解除、两自然 proof及独立安全通过。原 verifier2455的 functional / measurement=false保留，新 C6CE 离线补充验收另列，不冒称原 verifier通过。该实机组未执行 None入口，未记录实测fetch/store计数；现有离线用例不替代这一实机证据。
 - **离线修复已合并：** [失败保留报告](rust-hardening-d-subscription-retention.md)及 PR95 / main `e5de7bf20ff26667b93a063941be2d33025e0096`：真实 ConfigStore TEMP journal故障测试与 Core/framing证明失败旧视图 / URL保留、成功刷新旧ref拒绝；UI读取 Failed保留已有选择。它们不证明真实 WinHTTP、生产 protected ACL或修复已部署。
-- **source / offline入口已合并：** PR96 / main `8fe0a334610df48739f2f40b0f928c2ee4bdd78c`的[隔离订阅入口](../subscription-native-isolation.md)：固定公开 anytls / broken，真实 Core / framing + TEMP ConfigStore，默认 fakeHTTP，三次固定GET设计及无任意数据面的 hard-deny。**ignored native入口 NOT EXECUTED**；真实成功、HTTP200无效内容后保留、None稳定刷新、旧seed ref拒绝仍需该组单独验收。普通 TEMP / synthetic caller不替代 SYSTEM、protected ACL、实际 pipe身份或 UI反映。
+- **固定HTTPS / TEMP有限功能通过：** PR96 / source `8fe0a334610df48739f2f40b0f928c2ee4bdd78c`的[唯一三GET实测](rust-hardening-d-subscription-native-live.md)取得真实成功、HTTP200无效内容后保留、None稳定刷新及旧seed ref拒绝，1 pass / 0 fail、TEMP清理通过；13:50:35独立最终安全复核通过。普通 TEMP / synthetic caller不替代 SYSTEM、protected ACL、实际 pipe身份、UI或传输失败证据。
 
 ## 3. 150节点、长名 / 文件名、错误及双语固定窗口
 
@@ -38,8 +38,6 @@
 
 ## 真正下一步与停止点
 
-最近的具体准备项是第2条固定匿名HTTPS + TEMP订阅单组，不新增benchmark或重跑第4条。PR96已编译no-run的默认测试exe来源8fe；SHA256 `5A68A8B8DE85DE4A3E561A29592E69579618F7D6CC6C3D0B477A2F9E6DAF6980` /8885248B。Root已只读重核该hash相同、8fe至115db Rust / lock diff0；仍不是执行证据或当前安装产物。未来运行前必须再次核实际exe及来源，并按[开发入口门槛](../subscription-native-isolation.md)逐项审查。
-
-本轮用户选择离线；当前onsite授权与该轮已实际验证的十分钟恢复门槛未取得，不以旧A5C、历史在场或本索引替代，不执行原生/HTTP/安装。后续UI与网络组也须各自限定入口、真实owner与收尾门槛；未知即停，不扩大账号、配置、默认加速选择或产品范围。
+第2条固定匿名HTTPS + TEMP单组已完成唯一native执行及正常精确退役，13:50:35独立最终安全复核通过，详见[有限报告](rust-hardening-d-subscription-native-live.md)。后续UI与网络组仍须各自限定入口、真实owner与收尾门槛；未知即停，不扩大账号、配置、默认加速选择或产品范围。
 
 质量分档L1文档与其未来L2/L3、P0 / N阶段独立于A–F，不倒加为原D完成条件。本索引仅纠正对有限read/control已覆盖范围的理解；剩余原D项和环境边界保持明确，整体D未验收。
