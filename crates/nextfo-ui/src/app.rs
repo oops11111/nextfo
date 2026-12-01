@@ -885,7 +885,16 @@ impl NextfoApp {
                 let button =
                     egui::Button::new(RichText::new(s.label.text(lang)).size(12.0).color(color))
                         .frame(false);
-                if ui.add_enabled(s.enabled, button).clicked() {
+                let response = ui.add_enabled(s.enabled, button);
+                #[cfg(test)]
+                if s.action == SecondaryAction::OpenUnlock {
+                    ui_submit_integration_tests::record_hit(
+                        ui,
+                        ui_submit_integration_tests::Control::Open,
+                        &response,
+                    );
+                }
+                if response.clicked() {
                     clicked = Some(s.action);
                 }
             }
@@ -1117,9 +1126,16 @@ impl NextfoApp {
                 });
                 ui.label(Key::UnlockBody.text(lang));
                 ui.add_space(6.0);
-                ui.add_enabled_ui(!waiting, |ui| {
-                    ui.checkbox(overlay.acknowledged_mut(), Key::UnlockAck.text(lang));
+                let ack_response = ui.add_enabled_ui(!waiting, |ui| {
+                    ui.checkbox(overlay.acknowledged_mut(), Key::UnlockAck.text(lang))
                 });
+                #[cfg(test)]
+                ui_submit_integration_tests::record_hit(
+                    ui,
+                    ui_submit_integration_tests::Control::Ack,
+                    &ack_response.inner,
+                );
+                let _ = ack_response;
                 ui.add_space(6.0);
                 let enabled = !waiting && overlay.confirm_enabled();
                 ui.horizontal(|ui| {
@@ -1158,7 +1174,14 @@ impl NextfoApp {
                         Color32::from_rgb(0xE6, 0xE2, 0xDA)
                     })
                     .min_size(Vec2::new(120.0, 34.0));
-                    if ui.add_enabled(enabled, confirm_btn).clicked() {
+                    let response = ui.add_enabled(enabled, confirm_btn);
+                    #[cfg(test)]
+                    ui_submit_integration_tests::record_hit(
+                        ui,
+                        ui_submit_integration_tests::Control::Submit,
+                        &response,
+                    );
+                    if response.clicked() {
                         confirm = true;
                     }
                 });
@@ -1807,6 +1830,8 @@ impl eframe::App for NextfoApp {
             if !self.vm.accepts_ticket(ticket) {
                 continue;
             }
+            #[cfg(test)]
+            ui_submit_integration_tests::record_update(ctx, ticket, &update);
             match update {
                 Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
                 Update::Status(s) => {
@@ -2072,3 +2097,7 @@ mod diagnostic_layout_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ui_submit_integration_tests.rs"]
+mod ui_submit_integration_tests;
