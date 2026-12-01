@@ -24,6 +24,9 @@ Status:
   `check --egress`; see "Subscription update and egress probe (PR-e2)".
 - M6 PR-c: read-only `list_fronts` and `connect.params.front_ref`, both
   additive to v2; see "Front list (M6 PR-c)".
+- Front quality: approved future specification (2026-12-01 pidan); see
+  [Front quality](#front-quality-measure_fronts--front_quality). L1 is documentation
+  only; new requests, task handling and UI are not implemented.
 
 **No service has been installed and no pipe server has been run on K93 or in
 CI.** The real install test is `#[ignore]`.
@@ -627,6 +630,11 @@ routing table and the WFP filters decide where it goes:
 | No Nextfo block installed (`guard: clean`), no session | Direct, over the normal default route. |
 | Block installed (`blocking` / `partial`) or `guard: unreadable`, and no session | **Refused** with `blocked_no_session` before any network call. The service does not try a request that would leak if a filter were missing, and does not open a hole. |
 
+The future quality probe sidecar is the only `WINHTTP_ACCESS_TYPE_NAMED_PROXY`
+path: its proxy points only to the service's own randomly selected loopback
+port, never a system/user proxy. Subscription fetching and the egress probe
+remain `NO_PROXY`; this future probe-path exception is not implemented by L1.
+
 **No WFP permit is ever added for subscription fetching.** The permits are
 unchanged from the M4 guard policy (pinned first hop, tunnel adapter and the
 other documented M4 exceptions); this PR does not touch `nextfo-guard`. To refresh the subscription while blocked, connect
@@ -713,6 +721,127 @@ omitted when absent / zero).
   (no server / node id in the entries, stable ids, stale and malformed
   references refused), `service_session::tests::long_front_names_are_cut`,
   `protocol::tests::fronts_reply_round_trips_and_refuses_extra_fields`.
+
+The future `front_quality` response uses these same opaque ids. A changed
+subscription revision invalidates all quality results; `list_fronts` request,
+reply, ordering, read-only availability in every state and id semantics stay unchanged.
+
+## Front quality (measure_fronts / front_quality)
+
+**Approved future specification, not current behavior.** On 2026-12-01 pidan
+approved the [front-quality design](../design/front-quality-ranking.md).
+This L1 changes documentation only. L2 may add strict v2 types but must not
+connect the new requests to decoding/Core: `measure_fronts` and `front_quality`
+still receive `bad_request` until later integration. L3 is pure scoring/gating,
+without I/O, clocks or processes. N1–N4 need D acceptance, both P0 validations
+and separate authorization. This feature is independent of A–F and does not
+add a prerequisite to completing the original D gates.
+
+### Meaning, target and state gates
+
+Quality measures the complete front → own VPS landing → exit-file `check_url`
+path: success rate (HTTP 2xx/3xx plus first byte), TTFB and jitter. Direct VPS
+uses the same target. Only the exit file's `check_url` is permitted; absent
+means disabled / `no_check_url`, never a third-party fallback. Raw timings and
+samples stay internal; read at most 4 KiB of response body, with no egress-address
+classification by this feature. Existing subscription/egress semantics do not change.
+
+| Guard / session | Future measurement admission |
+| --- | --- |
+| Clean, no session (unprotected) | All candidates plus direct VPS, within the round budget, over the physical path. |
+| Connected and blocking (protected) | Current path only, through the existing tunnel, under the egress gate; other results are historical/stale. |
+| Blocking/partial without session, or guard unreadable | `blocked_no_session`, no measurement or WFP exception. |
+| Connecting | No measurement; cancel an existing task before connection preparation. |
+
+Only a user's explicit acceleration-panel action starts a round. No periodic,
+startup, first-run, post-subscription-update or post-connect auto measurement;
+the existing automatic egress check does not collect quality samples.
+
+### Mutual exclusion, probe process and path
+
+Before `connect` / `retry` calls `nextfo_session::windows::prepare`, cancel the
+quality task, terminate and wait for every owned probe sidecar to exit.
+Bounded-wait failure rejects connection before installing WFP; established
+probe TCP flows must not survive a later guard installation. `disconnect`,
+`unlock` and service stop also cancel first. Stop must not delay fail-closed
+handling: cancellation is best-effort plus owned-process termination and never
+unlocks the guard. Before each sample, recheck guard status; blocking without
+a session aborts the round. Unknown/unreadable state cannot admit measurement.
+
+For clean-path candidates, future N2 uses the pinned clash-rs v0.10.12 protected
+copy, one temporary probe sidecar per chain, loopback-only HTTP/mixed input,
+no TUN, DNS section, DNS hijack or external controller. Hop names are resolved
+before the guard using existing pinning rules. WinHTTP NAMED_PROXY targets only
+this owned listener; it does not read system/user proxy settings. Protected
+current-path samples use the existing tunnel/NO_PROXY path. No new WFP permit,
+NIC DNS change or port 53 listener is introduced.
+
+Choose a service-owned random loopback port in 49152–65535, excluding 7890–7899,
+17890 and current session ports; do not reuse known ports or touch Clash Verge.
+P0 must validate v0.10.12 HTTP/mixed/HTTPS CONNECT support and read-only physical
+path/interception detection. No Clash Verge configuration, process, port or
+proxy-setting access is permitted. A nonphysical default route gives
+`path_not_direct`, no tier. P0 fallback/metric limits remain as specified in
+the frozen design; they are not evidence of HTTP/TLS support or permission to
+start N2 now. Probe configs use a separate protected SYSTEM/Administrators
+directory and are deleted; stdout/stderr are not persisted or logged.
+
+### Round budget and tiers
+
+| Item | Approved initial budget |
+| --- | --- |
+| Candidates | At most 24 fronts, plus direct VPS and the current selection; rotate never-measured before oldest. |
+| Probe concurrency | 4 sidecars. |
+| Samples | 3 per node, 300 ms apart. |
+| Ready / sample | Ready 3 s; sample connect 3 s / aggregate 6 s. |
+| Round / manual cooldown | 90 s aggregate ceiling; 60 s cooldown. |
+| Retention | Latest 3 rounds of one revision; after 30 min or network change / wake, mark stale. |
+
+These are future feature budgets, not changes to existing connect/pipe budgets.
+Internal scoring follows design §3: success rate, successful-sample median,
+max−min jitter (p90−p50 with at least 5 samples), then
+`score = p50 * (1 + 2 * (1 - ok_rate)) + 0.5 * jitter`.
+Tiers are `good` (100% success and score ≤ 250 ms), `fair` (≥ 67% and score ≤ 600 ms),
+`poor` (other successful window), `failed` (zero successes), `unmeasured`, `stale`.
+No millisecond field or sample is serialized, shown in UI/CLI or audited.
+Within one tier, score difference < 20% or fewer than 2 rounds keeps subscription
+order. Recompute only at round completion; the UI freezes order during a round
+and applies new ordering only on explicit user action. Failed entries remain
+selectable and sort last; two consecutive failed rounds lower rotation priority.
+Direct VPS is always first, outside positional sorting, never automatically selected
+or switched to. Two-hop remains experimental and off by default.
+
+### Future v2 interface, memory and audit
+
+Both new operations are open to the interactive caller, without a privilege
+exemption for any other command. Types use `deny_unknown_fields`; absent optional
+fields are omitted. `list_fronts` is unchanged.
+
+- `measure_fronts`: register a background task and immediately return
+  `measure_started {revision, planned}`; no network work while holding Core's
+  lock. Fixed rejections: `blocked_no_session`, future `measure_busy`,
+  `no_check_url` (representation to align with existing NoCheckUrl), or existing
+  `failed` for no stored subscription. Protected state plans one current path.
+- `front_quality`: read-only polling returns `revision`, `job`
+  (`idle/running/done/aborted`), `path` (`direct/through_session/path_not_direct`),
+  done/planned counts, direct tier/age/rounds and at most 150 fronts with existing
+  opaque id, tier, optional rank/age/rounds and failure reason. Rank begins at 1;
+  ties share rank; rounds 0–3, age fresh/stale. Optional `why` appears only
+  for failed entries. Failure reasons are fixed
+  `start_failed/timeout/connect_failed/http_status/aborted/path_not_direct`.
+- Revision mismatch discards all results and refreshes `list_fronts`. Results
+  and raw computation data remain per-SID service memory only; restart clears
+  them. No result persistence, node names, addresses, hosts, ports, check target,
+  raw timing, arbitrary error or sample output.
+- Audit `measure_fronts` start/error and one
+  `measure_finished {measured, failed, aborted}` count record; do not audit
+  `front_quality` polling. No ids, nodes, tiers or timings in audit/service logs.
+  Existing fixed-error and redaction protections apply.
+
+The panel displays only badges/ranks/counts, manual measurement and a default-off
+sort switch. Direct stays first; no automatic choice/switch/reconnect. Neither
+the main window nor first-run flow gains quality information. See design §5
+for copy/layout and future N3 checks; L1 is not UI implementation or acceptance.
 
 ## Deferred after PR-e2
 
