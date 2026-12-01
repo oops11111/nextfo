@@ -1407,9 +1407,10 @@ impl ViewModel {
                     BlockKind::LinkFailed | BlockKind::GuardUnreadable => {
                         (Key::BtnRetry, Command::Retry)
                     }
-                    BlockKind::UserDisconnected | BlockKind::FoundAtStartup => {
-                        (Key::BtnReconnect, Command::Retry)
-                    }
+                    BlockKind::UserDisconnected => (Key::BtnReconnect, Command::Retry),
+                    // A cold service has no earlier parameters for Retry.
+                    // This explicit click uses the UI's imported landing and selection.
+                    BlockKind::FoundAtStartup => (Key::BtnReconnect, Command::Connect),
                 };
                 MainButton {
                     label,
@@ -1734,6 +1735,45 @@ pub(crate) mod tests {
                 Some(Resident::Blocked(kind))
             );
         }
+    }
+
+    #[test]
+    fn startup_reconnect_uses_connect_without_changing_other_blocked_actions() {
+        for (reason, label, command) in [
+            (
+                BlockReason::FoundAtStartup,
+                Key::BtnReconnect,
+                Command::Connect,
+            ),
+            (
+                BlockReason::KeptAfterDisconnect,
+                Key::BtnReconnect,
+                Command::Retry,
+            ),
+            (BlockReason::ConnectFailed, Key::BtnRetry, Command::Retry),
+            (BlockReason::GuardUnreadable, Key::BtnRetry, Command::Retry),
+        ] {
+            let mut vm = vm_in(blocked(reason));
+            let button = vm.main_button();
+            assert_eq!(button.label, label);
+            assert_eq!(button.style, ButtonStyle::Solid(palette::OCHRE_RED));
+            assert_eq!(button.action, MainAction::Send(command));
+            assert!(vm.main_enabled());
+            assert_eq!(vm.on_tray(TrayId::Primary), TrayEffect::Send(command));
+            vm.start(command);
+            assert!(!vm.main_enabled());
+            assert_eq!(vm.on_tray(TrayId::Primary), TrayEffect::None);
+        }
+    }
+
+    #[test]
+    fn startup_reconnect_respects_the_existing_connect_cleanup_gate() {
+        let mut vm = vm_in(blocked(BlockReason::FoundAtStartup));
+        vm.apply_diagnostic(vm.ticket(), pending_diagnostic(true));
+        assert!(vm.cleanup_may_be_pending());
+        assert_eq!(vm.main_button().action, MainAction::Send(Command::Connect));
+        assert!(!vm.main_enabled());
+        assert_eq!(vm.on_tray(TrayId::Primary), TrayEffect::None);
     }
 
     #[test]
