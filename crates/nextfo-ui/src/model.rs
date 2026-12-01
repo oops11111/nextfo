@@ -343,6 +343,10 @@ impl CheckLine {
 /// never shown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
+    /// The explicit administrator prompt was declined before a child started.
+    ElevationCancelled,
+    /// The adjacent privileged CLI could not be started.
+    ElevationFailed,
     /// Pipe not reachable.
     Unreachable,
     /// Pipe remained busy before the request was sent.
@@ -365,6 +369,8 @@ impl Failure {
     /// Text.
     pub fn key(self) -> Key {
         match self {
+            Failure::ElevationCancelled => Key::ErrUnlockCancelled,
+            Failure::ElevationFailed => Key::ErrUnlockStart,
             Failure::Unreachable => Key::ErrUnreachable,
             Failure::Busy => Key::ErrBusy,
             Failure::Timeout => Key::ErrTimeout,
@@ -1496,18 +1502,33 @@ impl ViewModel {
         self.overlay.as_mut()
     }
 
-    /// 「取消，保持阻断」.
+    /// Dismiss only when no command is pending; this never cancels a child.
     pub fn cancel_unlock(&mut self) {
-        self.overlay = None;
+        if self.pending.is_none() {
+            self.overlay = None;
+        }
+    }
+
+    pub fn unlock_waiting(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn unlock_cancel_key(&self) -> Key {
+        if matches!(
+            self.last_failure,
+            Some(Failure::Unknown | Failure::Unconfirmed)
+        ) {
+            Key::UnlockClose
+        } else {
+            Key::UnlockCancel
+        }
     }
 
     /// 「解除保护」: returns the unlock command only when the overlay is open
     /// and the checkbox is ticked.
     pub fn confirm_unlock(&mut self) -> Option<Command> {
-        match &self.overlay {
-            Some(o) if o.confirm_enabled() && self.pending.is_none() => Some(Command::Unlock),
-            _ => None,
-        }
+        (!self.unlock_waiting() && self.overlay.as_ref().is_some_and(|o| o.confirm_enabled()))
+            .then_some(Command::Unlock)
     }
 
     /// Footer of the protected window.
@@ -1607,6 +1628,7 @@ pub(crate) mod tests {
     include!("cleanup_model_tests.rs");
     include!("model_diagnostic_tests.rs");
     include!("model_subscription_tests.rs");
+    include!("model_unlock_tests.rs");
     use nextfo_service::protocol::SessionState;
 
     pub(crate) fn stamp(seed: u8, generation: u64) -> nextfo_service::diagnostics::SnapshotStamp {
