@@ -298,8 +298,69 @@ pub fn get_with_context(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) const SUBSCRIPTION_ACK: &str = "fixed-public-corpus-temp-only-v1";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum SubscriptionCorpus {
+        Anytls,
+        Broken,
+    }
+    impl SubscriptionCorpus {
+        pub(crate) fn url(self) -> &'static str {
+            match self {
+                Self::Anytls => "https://raw.githubusercontent.com/oops11111/nextfo/60b1bb190323ea6d1043855bba9e8c96af1c128a/fixtures/sub/clash-anytls-fronts.yaml",
+                Self::Broken => "https://raw.githubusercontent.com/oops11111/nextfo/60b1bb190323ea6d1043855bba9e8c96af1c128a/fixtures/sub/broken.yaml",
+            }
+        }
+        pub(crate) fn from_url(url: &str) -> Result<Self, FetchError> {
+            [Self::Anytls, Self::Broken]
+                .into_iter()
+                .find(|corpus| corpus.url() == url)
+                .ok_or(FetchError::InvalidUrl)
+        }
+    }
+
+    // No arbitrary URL entry; caller and bridge both require explicit acknowledgment.
+    pub(crate) fn subscription_get_no_redirect(
+        corpus: SubscriptionCorpus,
+        acknowledgment: &str,
+        max_bytes: usize,
+        context: &OperationContext,
+    ) -> Result<Vec<u8>, FetchError> {
+        if acknowledgment != SUBSCRIPTION_ACK
+            || max_bytes != crate::fs_trust::MAX_CLIENT_FILE_BYTES as usize
+        {
+            return Err(FetchError::InvalidUrl);
+        }
+        let owner = Native::open_with_hook(corpus.url(), context, |phase, owner| {
+            if phase == InitPhase::RequestReady {
+                // Request-only test restriction; production open retains its noop hook.
+                let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+                let result = unsafe {
+                    WinHttpSetOption(
+                        owner.request,
+                        WINHTTP_OPTION_REDIRECT_POLICY,
+                        (&policy as *const u32).cast(),
+                        std::mem::size_of_val(&policy) as u32,
+                    )
+                };
+                if result == 0 {
+                    return Err(FetchError::Network);
+                }
+            }
+            Ok(())
+        })?;
+        let token = owner.token;
+        let result = machine::execute(owner, context, &SystemClock, max_bytes);
+        // Only our token: other tests may own unrelated requests concurrently.
+        if machine::lookup(token).is_some() {
+            return Err(FetchError::Network);
+        }
+        result
+    }
 
     #[test]
     fn actual_callback_rejects_invalid_read_shapes_and_secure_failures() {
