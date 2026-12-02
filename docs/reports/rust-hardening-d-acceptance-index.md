@@ -10,6 +10,7 @@
 - **仍缺：** 原清单要求的重连 / Retry、阻断原因区分及完整业务流程不能由上述有限组或布局替代。完整首次运行没有因此通过；不另造每种控制×每种状态穷举要求。
 - **冷启动协调离线修复：** [FoundAtStartup显式Connect](rust-hardening-d-startup-reconnect-offline.md)修正「重新连接」误发无缓存Retry；其他原因Retry / 服务缓存 / 鉴权不变。两项实际red后UI两配置各129 pass / 2 ignored，但没有真实重连接受。
 - **重连有限证据，整组失败：** [5f6固定UI四动作组](rust-hardening-d-reconnect-native-checkpoint.md)唯一native退出101，仅三图支持冷启动显式Connect成功及首次断开后Kept页面；typed audit另有Retry / Connected，不能归为服务Retry失败。Retry后Protected确认及最终UI断开未闭环，首因未证；Root显式回调、安全专用精确退役与00:13:59独立安全核验通过，不洗功能失败。首自然成功、twoNatural=false；test-owned空metadata窗口不覆盖生产constructor / 托盘 / 完整首次运行。
+- **后续固定期限组仍失败：** [bfad阶段摘要组](rust-hardening-d-reconnect-deadline-checkpoint.md)native101，首错为原60 s窗口的deadline；Retry Done但后续新Status / 诊断未记录、第四动作未准备，仅三capture。显式回调因session helper旧候选pin在barrier拒绝而退出1，不是callback safe；Root单次显式Disconnect0、manual safety-only退役0及01:08:12独立完整安全0另列。首自然成功、twoNatural=false；不推定产品Timeout / 慢段，不洗失败或接受完整重连。
 - **环境边界：** [UAC 取消组](rust-hardening-d-uac-cancel-live.md)失败保留；用户更正为没有点击 UAC，且 UAC 已关闭。真实 No 未覆盖，exit1原因未知；不改 Windows 设置、不模拟拒绝、不把 RunAs 成功当用户点 Yes。
 
 ## 2. 订阅成功、失败保留、阻断拒绝与 stale ref
