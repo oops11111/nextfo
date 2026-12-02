@@ -44,6 +44,65 @@ struct Probe {
     done: Option<(u64, Command, u64)>,
     unknown: bool,
     rejected: bool,
+    outcome: Option<(u64, Command, OutcomeClass, u64)>,
+    diagnostic_serial: u64,
+}
+#[derive(Clone, Copy)]
+enum OutcomeClass {
+    Done,
+    Failed,
+    Unknown,
+}
+impl OutcomeClass {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum FirstFailure {
+    Deadline,
+    Outcome,
+    Unknown,
+    Instance,
+    Generation,
+    Hit,
+    Clock,
+    Capture,
+    ExternalClose,
+    Window,
+    WorkerJoin,
+}
+impl FirstFailure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Deadline => "deadline",
+            Self::Outcome => "rejected_outcome",
+            Self::Unknown => "unknown_outcome",
+            Self::Instance => "instance_changed",
+            Self::Generation => "generation_reversed",
+            Self::Hit => "hit_geometry_or_enabled",
+            Self::Clock => "clock",
+            Self::Capture => "capture",
+            Self::ExternalClose => "external_close",
+            Self::Window => "window_return_error",
+            Self::WorkerJoin => "worker_join_unconfirmed",
+        }
+    }
+}
+#[derive(Clone, Default)]
+struct Phase {
+    press_ms: Option<u64>,
+    release_ms: Option<u64>,
+    post_draw: Option<(u64, bool)>,
+    pending_observed: bool,
+    outcome: Option<(u64, OutcomeClass)>,
+    fresh_post_status: bool,
+    fresh_post_diagnostic: bool,
+    snapshot: Option<serde_json::Value>,
 }
 fn key() -> Id {
     Id::unique("own-reconnect-only")
@@ -112,6 +171,7 @@ pub(super) fn record_update(ctx: &egui::Context, ticket: u64, update: &Update) {
             Update::Diagnostic(DiagnosticRead::Detailed(r))
                 if r.freshness == d::Freshness::Current && !r.cleanup_pending =>
             {
+                p.diagnostic_serial = p.diagnostic_serial.saturating_add(1);
                 p.diagnostic = r
                     .stamp
                     .clone()
@@ -119,18 +179,29 @@ pub(super) fn record_update(ctx: &egui::Context, ticket: u64, update: &Update) {
             }
             Update::Diagnostic(_) => p.diagnostic = None,
             Update::Outcome(Outcome::Done(c)) => {
-                p.done = Some((ticket, *c, p.status.as_ref().map_or(0, |s| s.serial)))
+                p.done = Some((ticket, *c, p.status.as_ref().map_or(0, |s| s.serial)));
+                p.outcome = Some((ticket, *c, OutcomeClass::Done, p.diagnostic_serial));
             }
-            Update::Outcome(Outcome::Failed(_, f)) => {
+            Update::Outcome(Outcome::Failed(c, f)) => {
                 p.unknown |= matches!(f, Failure::Unknown | Failure::Unconfirmed);
                 p.rejected = true;
+                p.outcome = Some((
+                    ticket,
+                    *c,
+                    if matches!(f, Failure::Unknown | Failure::Unconfirmed) {
+                        OutcomeClass::Unknown
+                    } else {
+                        OutcomeClass::Failed
+                    },
+                    p.diagnostic_serial,
+                ));
             }
             _ => {}
         }
         v.insert_temp(key(), p);
     });
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Flow {
     ready: bool,
     instance: Option<d::InstanceId>,
@@ -144,6 +215,9 @@ struct Flow {
     manual: bool,
     accepted: bool,
     closing: bool,
+    phases: [Phase; 4],
+    first_failure: Option<(FirstFailure, u64)>,
+    observed_ms: u64,
 }
 const ACTIONS: [Command; 4] = [
     Command::Connect,
@@ -152,9 +226,89 @@ const ACTIONS: [Command; 4] = [
     Command::Disconnect,
 ];
 impl Flow {
+    fn after_return(&mut self, window_ok: bool, joined: bool) {
+        if !window_ok {
+            self.fail(FirstFailure::Window, self.observed_ms);
+        }
+        if !joined {
+            self.fail(FirstFailure::WorkerJoin, self.observed_ms);
+        }
+    }
+    fn fail(&mut self, kind: FirstFailure, ms: u64) {
+        self.first_failure.get_or_insert((kind, ms));
+        self.failed = true;
+        self.accepted = false;
+    }
+    fn after_draw(&mut self, ticket: u64, pending: bool) {
+        if let Some(index) = self.action.checked_sub(1).filter(|i| *i < 4) {
+            let phase = &mut self.phases[index];
+            if phase.release_ms.is_some() {
+                phase.post_draw.get_or_insert((ticket, pending));
+                phase.pending_observed |= pending;
+            }
+        }
+    }
+    fn observe_phase(&mut self, p: &Probe, ms: u64) {
+        let Some(index) = self.action.checked_sub(1).filter(|i| *i < 4) else {
+            return;
+        };
+        let expected = self.ticket;
+        let instance = self.instance.as_ref();
+        let phase = &mut self.phases[index];
+        if let Some((ticket, command, outcome, _)) = p.outcome {
+            if Some(ticket) == expected && command == ACTIONS[index] {
+                phase.outcome = Some((ticket, outcome));
+            }
+        }
+        let status = p.status.as_ref().map(|s| {
+            let age = ms.checked_sub(s.ms);
+            if let Some((ticket, command, serial)) = p.done {
+                phase.fresh_post_status |= Some(ticket) == expected && command == ACTIONS[index]
+                    && s.ticket == ticket && s.serial > serial && s.valid
+                    && age.is_some_and(|a| a <= 2000);
+            }
+            let state = match s.ui { UiState::Unprotected => "unprotected", UiState::Protected => "protected", UiState::Blocked { .. } => "blocked", _ => "other" };
+            serde_json::json!({"ticket":s.ticket,"serial":s.serial,"valid":s.valid,"state":state,"age_ms":age})
+        });
+        let diagnostic = p.diagnostic.as_ref().map(|(ticket, stamp, session, guard, at)| {
+            let same = instance.is_some_and(|i| i == &stamp.instance);
+            let age = ms.checked_sub(*at);
+            // Accepted Detailed here already means Current and !cleanup_pending.
+            phase.fresh_post_diagnostic |= phase.outcome.is_some_and(|(t, o)| Some(t) == expected && matches!(o, OutcomeClass::Done))
+                && p.outcome.is_some_and(|(_,_,_,serial)| p.diagnostic_serial > serial)
+                && Some(*ticket) == expected && same && age.is_some_and(|a| a <= 2000);
+            let session = match session { d::DiagnosticSession::Idle => "idle", d::DiagnosticSession::Active => "active", _ => "other" };
+            let guard = match guard { d::GuardObservation::Clean => "clean", d::GuardObservation::Blocking => "blocking", _ => "other" };
+            serde_json::json!({"ticket":ticket,"generation":stamp.generation,"instance_same":same,"current_no_pending":true,"session":session,"guard":guard,"age_ms":age})
+        });
+        phase.snapshot = Some(serde_json::json!({"status":status,"diagnostic":diagnostic}));
+    }
+    fn summary(&self, joined: bool, returned: bool) -> serde_json::Value {
+        let phases: Vec<_> = self.phases.iter().enumerate().map(|(i,p)| serde_json::json!({
+            "action":match ACTIONS[i] {Command::Connect=>"connect",Command::Retry=>"retry",_=>"disconnect"},
+            "press_prepared_ms":p.press_ms,"release_prepared_ms":p.release_ms,
+            "post_draw_ticket":p.post_draw.map(|v|v.0),"post_draw_pending":p.post_draw.map(|v|v.1),
+            "pending_observed":p.pending_observed,"accepted_outcome_ticket":p.outcome.map(|v|v.0),
+            "accepted_outcome":p.outcome.map(|v|v.1.label()),"fresh_post_status_observed":p.fresh_post_status,
+            "fresh_post_diagnostic_observed":p.fresh_post_diagnostic,"last_observation":p.snapshot
+        })).collect();
+        serde_json::json!({"schema":1,"class":"fixed_reconnect_phase_summary","actions_prepared":self.action,
+            "captures":self.captures,"capture_pending":self.in_capture,"failed":self.failed,"accepted":self.accepted,
+            "first_failure":self.first_failure.map(|v|v.0.label()),"first_failure_ms":self.first_failure.map(|v|v.1),
+            "elapsed_observed_ms":self.observed_ms,"manual_boundary":self.manual,"window_returned":returned,
+            "worker_joined":joined && !self.manual,"phases":phases})
+    }
     fn check(&mut self, p: &Probe, ms: u64) {
+        self.observed_ms = ms;
+        self.observe_phase(p, ms);
         self.manual |= p.unknown;
-        self.failed |= p.rejected || self.manual || ms > LIMIT;
+        if self.manual {
+            self.fail(FirstFailure::Unknown, ms);
+        } else if p.rejected {
+            self.fail(FirstFailure::Outcome, ms);
+        } else if ms > LIMIT {
+            self.fail(FirstFailure::Deadline, ms);
+        }
         if self.failed {
             self.accepted = false;
             return;
@@ -163,8 +317,14 @@ impl Flow {
             if self.instance.as_ref().is_some_and(|i| i != &s.instance)
                 || s.generation < self.generation
             {
-                self.failed = true;
-                self.accepted = false;
+                self.fail(
+                    if self.instance.as_ref().is_some_and(|i| i != &s.instance) {
+                        FirstFailure::Instance
+                    } else {
+                        FirstFailure::Generation
+                    },
+                    ms,
+                );
                 return;
             }
             if ms >= *at && ms - *at <= 2000 {
@@ -276,30 +436,32 @@ impl Flow {
             || viewport != egui::ViewportId::ROOT
             || h.viewport != viewport
         {
-            self.failed = true;
+            self.fail(FirstFailure::Hit, ms);
             return None;
         }
         if let Some(held) = self.pressed.take() {
             if held.rect != h.rect || h.frame <= held.frame {
-                self.failed = true;
+                self.fail(FirstFailure::Hit, ms);
                 return None;
             }
             self.ticket = ticket.checked_add(1);
             if self.ticket.is_none() {
-                self.failed = true;
+                self.fail(FirstFailure::Hit, ms);
                 return None;
             }
             self.action += 1;
+            self.phases[self.action - 1].release_ms = Some(ms);
             Some((held.rect.center(), false))
         } else {
             self.pressed = Some(h);
+            self.phases[self.action].press_ms.get_or_insert(ms);
             Some((h.rect.center(), true))
         }
     }
     fn close(&mut self, external: bool, pending: bool) -> bool {
         let own_close = self.closing;
         if external && !self.accepted {
-            self.failed = true
+            self.fail(FirstFailure::ExternalClose, self.observed_ms)
         }
         if pending || self.manual && (!external || own_close) {
             self.closing = false;
@@ -358,6 +520,14 @@ struct Window {
     result: Arc<std::sync::atomic::AtomicBool>,
     manual_announced: bool,
     ready_announced: bool,
+    summary: Arc<std::sync::Mutex<Option<Flow>>>,
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        if let Ok(mut summary) = self.summary.lock() {
+            *summary = Some(self.flow.clone());
+        }
+    }
 }
 impl Window {
     fn ms(&self) -> u64 {
@@ -425,11 +595,11 @@ impl eframe::App for Window {
             {
                 self.last = Some(now)
             }
-            _ => self.flow.failed = true,
+            _ => self.flow.fail(FirstFailure::Clock, self.ms()),
         }
         while let Ok(s) = self.shots.try_recv() {
             if self.save_capture(&s).is_err() || !self.flow.captured(s.index) {
-                self.flow.failed = true
+                self.flow.fail(FirstFailure::Capture, self.ms())
             }
         }
         self.flow.check(&probe(ctx), self.ms());
@@ -455,6 +625,8 @@ impl eframe::App for Window {
         p.hit = None;
         ctx.data_mut(|v| v.insert_temp(key(), p));
         eframe::App::ui(&mut self.app, ui, frame);
+        self.flow
+            .after_draw(self.app.vm.ticket(), self.app.vm.pending().is_some());
         let external = ctx.input(|i| i.viewport().close_requested());
         if self.flow.manual && !self.manual_announced {
             println!("manual_boundary=true retain owner; no replay");
@@ -474,7 +646,7 @@ impl eframe::App for Window {
                 .capture(&probe(&ctx), self.ms(), self.app.vm.pending().is_some())
         {
             let Some(request) = stamp() else {
-                self.flow.failed = true;
+                self.flow.fail(FirstFailure::Clock, self.ms());
                 return;
             };
             let tx = self.tx.clone();
@@ -498,6 +670,13 @@ fn with_ack(ack: Option<&str>, body: impl FnOnce() -> Result<(), ()>) -> Result<
         return Err(());
     }
     body()
+}
+fn summary_bytes(flow: &Flow, joined: bool, returned: bool) -> Result<Vec<u8>, ()> {
+    let bytes = serde_json::to_vec(&flow.summary(joined, returned)).map_err(|_| ())?;
+    if bytes.len() > 16_384 {
+        return Err(());
+    }
+    Ok(bytes)
 }
 fn native() -> Result<(), ()> {
     use winit::platform::windows::EventLoopBuilderExtWindows;
@@ -536,6 +715,9 @@ fn native() -> Result<(), ()> {
         ..Default::default()
     };
     let terminal = directory.join("terminal.json");
+    let summary_path = directory.join("phase-summary.json");
+    let summary = Arc::new(std::sync::Mutex::new(None));
+    let window_summary = summary.clone();
     let window = eframe::run_native(
         "own-viewport-reconnect",
         options,
@@ -555,10 +737,28 @@ fn native() -> Result<(), ()> {
                 result,
                 manual_announced: false,
                 ready_announced: false,
+                summary: window_summary,
             }))
         }),
     );
+    // First actual Stop/join, never a second finish() with an already empty handle.
     let joined = owner.finish();
+    let mut flow = summary.lock().map_err(|_| ())?.take().unwrap_or_default();
+    flow.after_return(window.is_ok(), joined);
+    let summary_saved = (|| {
+        let bytes = summary_bytes(&flow, joined, true)?;
+        let mut file = std::fs::File::create_new(summary_path).map_err(|_| ())?;
+        file.write_all(&bytes).map_err(|_| ())?;
+        file.sync_all().map_err(|_| ())
+    })();
+    if summary_saved.is_err() {
+        // Do not replace an earlier phase failure with a write error or dump I/O details.
+        println!(
+            "phase_summary_write_failed first_failure={}",
+            flow.first_failure.map_or("unrecorded", |v| v.0.label())
+        );
+        return Err(());
+    }
     if window.is_ok() && joined && accepted.load(std::sync::atomic::Ordering::SeqCst) {
         let mut file = std::fs::File::create_new(terminal).map_err(|_| ())?;
         file.write_all(br#"{"class":"fixed_reconnect_complete","actions":4,"captures":4,"final_idle_blocking":true,"cleanup_pending":false,"accepted_same_instance":true,"worker_joined":true,"selection_none":true,"root_observed":false}"#).map_err(|_| ())?;
@@ -642,6 +842,142 @@ fn late_unknown_generation_capture_and_close_boundaries() {
     assert_eq!(f.captures, 0);
     f.check(&Probe::default(), LIMIT + 1);
     assert!(!f.captured(0));
+}
+
+#[test]
+fn summary_preserves_first_failure_and_only_fixed_private_projection() {
+    let mut flow = Flow {
+        action: 1,
+        ticket: Some(7),
+        instance: Some(d::InstanceId::from_bytes([9; 16])),
+        ..Default::default()
+    };
+    flow.phases[0].release_ms = Some(10);
+    assert!(
+        flow.phases[0].post_draw.is_none(),
+        "prepared input is not an observed pending"
+    );
+    flow.after_draw(7, true);
+    let p = Probe {
+        status: Some(Seen {
+            serial: 2,
+            ticket: 7,
+            ui: UiState::Protected,
+            valid: true,
+            ms: 11,
+        }),
+        diagnostic: Some((
+            7,
+            crate::model::tests::stamp(9, 4),
+            d::DiagnosticSession::Active,
+            d::GuardObservation::Blocking,
+            11,
+        )),
+        diagnostic_serial: 2,
+        outcome: Some((7, Command::Connect, OutcomeClass::Done, 1)),
+        done: Some((7, Command::Connect, 1)),
+        ..Default::default()
+    };
+    flow.observe_phase(&p, 12);
+    flow.fail(FirstFailure::Capture, 13);
+    flow.after_return(true, false);
+    flow.check(
+        &Probe {
+            unknown: true,
+            ..p.clone()
+        },
+        LIMIT + 1,
+    );
+    let bytes = summary_bytes(&flow, true, true).unwrap();
+    assert!(bytes.len() <= 16_384);
+    let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(row["first_failure"], "capture");
+    assert_eq!(row["first_failure_ms"], 13);
+    assert_eq!(row["worker_joined"], false);
+    assert_eq!(row["manual_boundary"], true);
+    assert_eq!(row["phases"][0]["post_draw_ticket"], 7);
+    assert_eq!(row["phases"][0]["post_draw_pending"], true);
+    assert_eq!(row["phases"][0]["accepted_outcome"], "done");
+    assert!(row["phases"][0]["last_observation"]["diagnostic"]["instance_same"].is_boolean());
+    let allowed_keys = [
+        "schema",
+        "class",
+        "actions_prepared",
+        "captures",
+        "capture_pending",
+        "failed",
+        "accepted",
+        "first_failure",
+        "first_failure_ms",
+        "elapsed_observed_ms",
+        "manual_boundary",
+        "window_returned",
+        "worker_joined",
+        "phases",
+        "action",
+        "press_prepared_ms",
+        "release_prepared_ms",
+        "post_draw_ticket",
+        "post_draw_pending",
+        "pending_observed",
+        "accepted_outcome_ticket",
+        "accepted_outcome",
+        "fresh_post_status_observed",
+        "fresh_post_diagnostic_observed",
+        "last_observation",
+        "status",
+        "diagnostic",
+        "ticket",
+        "serial",
+        "valid",
+        "state",
+        "age_ms",
+        "generation",
+        "instance_same",
+        "current_no_pending",
+        "session",
+        "guard",
+    ];
+    let allowed_values = [
+        "fixed_reconnect_phase_summary",
+        "connect",
+        "disconnect",
+        "retry",
+        "done",
+        "capture",
+        "protected",
+        "active",
+        "blocking",
+    ];
+    fn audit(v: &serde_json::Value, keys: &[&str], values: &[&str]) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    assert!(keys.contains(&key.as_str()), "unexpected summary key");
+                    audit(value, keys, values)
+                }
+            }
+            serde_json::Value::Array(rows) => {
+                for row in rows {
+                    audit(row, keys, values)
+                }
+            }
+            serde_json::Value::String(s) => {
+                assert!(values.contains(&s.as_str()), "unexpected summary string")
+            }
+            _ => {}
+        }
+    }
+    audit(&row, &allowed_keys, &allowed_values);
+    let mut isolated = Flow {
+        accepted: true,
+        ..Default::default()
+    };
+    isolated.after_return(true, false);
+    let row = isolated.summary(false, true);
+    assert_eq!(row["first_failure"], "worker_join_unconfirmed");
+    assert_eq!(row["failed"], true);
+    assert_eq!(row["accepted"], false);
 }
 
 fn pointer_run(deadline_release: bool) {
@@ -776,6 +1112,12 @@ fn pointer_run(deadline_release: bool) {
         if race {
             flow.check(&probe(&ctx), LIMIT + 1);
         }
+        if matches!(input, Some((_, false))) {
+            assert!(
+                flow.phases[flow.action - 1].post_draw.is_none(),
+                "prepared release cannot predict VM application"
+            );
+        }
         let events = input.map_or_else(Vec::new, |(pos, pressed)| {
             vec![
                 egui::Event::PointerMoved(pos),
@@ -804,8 +1146,10 @@ fn pointer_run(deadline_release: bool) {
             |ui| app.draw_ui(ui),
         );
         output.textures_delta.clear();
+        flow.after_draw(app.vm.ticket(), app.vm.pending().is_some());
         if race {
             assert!(app.vm.pending().is_some());
+            assert_eq!(flow.phases[0].post_draw, Some((app.vm.ticket(), true)));
             assert!(!flow.close(false, true));
             raced = true;
             break;
@@ -831,6 +1175,16 @@ fn pointer_run(deadline_release: bool) {
         );
         assert_eq!(data.1, ACTIONS);
         assert_eq!(shots, [0, 1, 2, 3]);
+        for phase in &flow.phases {
+            assert!(phase.post_draw.is_some_and(|(_, pending)| pending));
+            assert!(
+                phase.pending_observed
+                    && phase
+                        .outcome
+                        .is_some_and(|(_, o)| matches!(o, OutcomeClass::Done))
+            );
+            assert!(phase.fresh_post_status && phase.fresh_post_diagnostic);
+        }
         assert!(flow.close(false, false));
     }
 }
