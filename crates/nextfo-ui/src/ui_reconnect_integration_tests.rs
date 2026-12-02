@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 const ACK: &str = "own-viewport-fixed-reconnect-v1";
-const LIMIT: u64 = 60_000;
+const LIMIT: u64 = 120_000;
 #[derive(Clone, Copy)]
 struct Hit {
     rect: egui::Rect,
@@ -980,7 +980,7 @@ fn summary_preserves_first_failure_and_only_fixed_private_projection() {
     assert_eq!(row["accepted"], false);
 }
 
-fn pointer_run(deadline_release: bool) {
+fn pointer_run(deadline_release: bool, late_result: bool) {
     use nextfo_service::{Request, Response};
     use std::sync::Mutex;
     struct Fake(Arc<Mutex<(u8, Vec<Command>)>>);
@@ -1077,13 +1077,36 @@ fn pointer_run(deadline_release: bool) {
     let mut flow = Flow::default();
     let mut shots = Vec::new();
     let mut raced = false;
+    let mut virtual_offset = 0;
+    let mut delayed_reads = Vec::new();
+    let mut late_done_without_reads = false;
     for frame in 0..300 {
-        let ms = frame * 16;
+        // Virtual elapsed time only: no wall-clock wait for a slow command.
+        if late_result && flow.action == 3 {
+            virtual_offset = 70_000;
+        }
+        let ms = frame * 16 + virtual_offset;
         let mut p = probe(&ctx);
         p.now = ms;
         ctx.data_mut(|v| v.insert_temp(key(), p));
-        while let Ok(Ticketed { ticket, value }) = app.updates.try_recv() {
+        let mut batch: Vec<_> = app.updates.try_iter().collect();
+        if late_done_without_reads {
+            let mut held = std::mem::take(&mut delayed_reads);
+            held.append(&mut batch);
+            batch = held;
+        }
+        for Ticketed { ticket, value } in batch {
             if !app.vm.accepts_ticket(ticket) {
+                continue;
+            }
+            // Hold actual fake-worker post-reads for one further draw frame;
+            // do not manufacture VM state, a reply, or a production receiver hook.
+            if late_result
+                && ticket == 3
+                && !late_done_without_reads
+                && matches!(value, Update::Status(_) | Update::Diagnostic(_))
+            {
+                delayed_reads.push(Ticketed { ticket, value });
                 continue;
             }
             record_update(&ctx, ticket, &value);
@@ -1098,6 +1121,23 @@ fn pointer_run(deadline_release: bool) {
             };
         }
         flow.check(&probe(&ctx), ms);
+        if late_result
+            && !late_done_without_reads
+            && !delayed_reads.is_empty()
+            && flow.phases[2]
+                .outcome
+                .is_some_and(|(_, o)| matches!(o, OutcomeClass::Done))
+        {
+            assert!(ms > 60_000 && ms < 120_000);
+            assert!(app.vm.pending().is_none());
+            assert!(
+                !flow.stage(&probe(&ctx), ms),
+                "Done alone cannot confirm the new Protected state"
+            );
+            assert!(flow.capture(&probe(&ctx), ms, false).is_none());
+            assert_eq!(shots, [0, 1, 2]);
+            late_done_without_reads = true;
+        }
         if flow.ready && state.lock().unwrap().0 == 0 {
             state.lock().unwrap().0 = 1;
         }
@@ -1170,6 +1210,10 @@ fn pointer_run(deadline_release: bool) {
         assert_eq!(data.1, [Command::Connect]);
     } else {
         assert!(
+            !late_result || late_done_without_reads,
+            "late accepted result and deferred real post-reads were not observed"
+        );
+        assert!(
             !flow.failed && flow.accepted,
             "fixed fake pointer sequence did not complete"
         );
@@ -1190,9 +1234,13 @@ fn pointer_run(deadline_release: bool) {
 }
 #[test]
 fn actual_primary_pointer_frames_drive_four_production_requests() {
-    pointer_run(false)
+    pointer_run(false, false)
 }
 #[test]
 fn queued_release_deadline_draws_pending_before_close_without_replay() {
-    pointer_run(true)
+    pointer_run(true, false)
+}
+#[test]
+fn virtual_late_retry_still_needs_real_post_reads_before_next_pointer() {
+    pointer_run(false, true)
 }
