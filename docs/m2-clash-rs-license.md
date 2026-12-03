@@ -20,6 +20,8 @@
 
 **结论：在下述 feature 约束下，未发现 GPL / LGPL / AGPL / MPL 等需要本仓改许可证的依赖；有一个待处理缺口（`sock2proc` 无许可证声明），需协调方决定。**
 
+**发行现况（2026-12-03）：上句及下文早期统计是历史依赖元数据结论，不是逐段源码授权证明。PR #121 仅在固定补丁构建中移除了 `sock2proc`，不改变未打补丁的源码或既有二进制。§2.7 的 Windows TUN 辅助实现来源仍待澄清，完整 TUN 包发行保持 HOLD。**
+
 ### 2.1 clash-rs 本身
 
 - 仓库根 `LICENSE` 为 Apache License 2.0。`clash-lib` / `clash-rs` 的 `Cargo.toml` 没有 `license` 字段，以仓库 `LICENSE` 为准。
@@ -107,6 +109,48 @@ tun-rs 在运行时动态加载该 DLL，本次不拷贝或分发 DLL。
 本补丁是另行标识的本地 sidecar 构建方案，不是既有二进制已移除依赖的证据，
 也不是分发许可。原审计、构建及实机记录仍对应原产物。后继部署须固定补丁、
 实际依赖图和新产物哈希；第三方声明、Wintun、签名及现场安装另审。
+
+### 2.7 Windows TUN 辅助实现来源：发行 HOLD（2026-12-03）
+
+固定图中的 crates.io `tun-rs` 为 **2.8.16**，包 checksum 为
+`280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aae86e8b9d0b45dcd43`，
+VCS 提交为 `97eeaedbb76a9149d7445ec82de96ddbeffc9f9a`。包声明 Apache-2.0，
+但该元数据不能独立证明所有源码片段的来源或授权。
+
+只读完整文件历史显示，`tun/adapter.rs` 与 `tun/adapter_win7.rs` 均由
+luofei 的 [提交 `319409c70675d889505d067b840036d3bc852166`](https://github.com/tun-rs/tun-rs/commit/319409c70675d889505d067b840036d3bc852166)
+引入，经 [PR #34](https://github.com/tun-rs/tun-rs/pull/34) 合并。其说明为孤儿
+适配器处理；已检查的提交说明、PR 正文及两条评论未给出 Wintun 实现来源说明或
+额外许可。到固定包提交的后续修改是 Windows bindings 导入、clippy 和非对齐
+读取修正，未发现对这两文件的来源或许可补充。
+
+可核对的结构对应包括：
+
+- Rust [`adapter.rs:24–100`](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter.rs#L24-L100)
+  的私有设备属性键及枚举/状态检查，与 Wintun 0.14.1
+  [`api/adapter.c:129–184`](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter.c#L129-L184)
+  对应；Rust 返回匹配结果，未照搬 C 的互斥锁及删除动作。
+- Rust [`adapter_win7.rs:19–124`](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter_win7.rs#L19-L124)
+  与 Wintun [`api/adapter_win7.h:253–317`](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter_win7.h#L253-L317)
+  具有相同的 owning-process 数据布局、属性读取及进程时间检查顺序；最终时间比较
+  条件存在差异，并非语义完全相同。两份 Wintun 实现文件首行均标 GPL-2.0。
+
+这些对应是需要澄清改写来源的证据，**不是法律认定**；标准 Windows API 调用
+本身也不证明复制。Wintun [提交 `6af568d1e0edaa6809d99e7be5e13825c5e8bee6`](https://github.com/WireGuard/wintun/commit/6af568d1e0edaa6809d99e7be5e13825c5e8bee6)
+只把 `api/wintun.h` 改为 `GPL-2.0 OR MIT`，没有授予上述实现文件 MIT 许可。
+公共头的双许可和官方 DLL 的独立预编译许可不能自动外推到这些 Rust 辅助实现；
+DLL 条款及声明要求另见 [M3 审计](m3-wintun.md)。
+
+升级版本本身也不解除该门槛：`tun-rs` **2.8.20** 的 tag 对应提交
+[`2214eb2bf07361bc325f007a201e2d75608b358b`](https://github.com/tun-rs/tun-rs/tree/2214eb2bf07361bc325f007a201e2d75608b358b)，
+其中 [`adapter.rs`](https://github.com/tun-rs/tun-rs/blob/2214eb2bf07361bc325f007a201e2d75608b358b/src/platform/windows/tun/adapter.rs)
+和 [`adapter_win7.rs`](https://github.com/tun-rs/tun-rs/blob/2214eb2bf07361bc325f007a201e2d75608b358b/src/platform/windows/tun/adapter_win7.rs)
+分别仍是相同 Git blob `4a05ae81a947fc02d9f978d42d9738aff3b9cf4e`、
+`be33ec2f6e91b16a90e5cdbed84fb817006810e0`，与 2.8.16 固定源码逐字节相同。
+
+在取得可核验的来源/授权澄清，或另审合法的移除/替换方案以前，**完整 Windows
+TUN 包发行保持 HOLD**。补充 NOTICE 或通过构建/运行不能替代该门槛；本次仅更新
+文档，未更换依赖、产物或许可，也未联系上游。
 
 ## 3. 两种集成方式的编译尝试（DESKTOP-K93N3P8，Windows 10/11 x64，MSVC）
 
