@@ -57,8 +57,8 @@
 - 来源：`https://github.com/Watfaq/sock2proc.git` @ `9f9e630`（仓库已移到 `Watfaq-legacy/sock2proc`）。
 - `clash-lib` 在 Linux / macOS / **Windows** 上无条件依赖它（`[target.'cfg(any(target_os="linux", target_os="macos", target_os="windows"))'.dependencies]`），用于按进程匹配规则。库模式试验与 sidecar 二进制都会编进它。
 - 该仓库 **没有根 LICENSE 文件，`Cargo.toml` 也没有 `license` 字段**。后续逐文件复核发现 Windows / Linux 平台文件有 MIT SPDX 标记，但公共 `lib.rs` / `utils.rs` 等未发现整包授权声明；不能据平台文件标记认定整个包已获 MIT 授权。
-- 这不是「必须整仓改 GPL」那种不兼容，但也不能算已确认兼容。本仓库默认构建不引入它；审查后也不再以可选 feature 引入 `clash-lib`。`cargo tree -p nextfo-dataplane` 只有 `nextfo-core`、`serde_yaml`、`thiserror`。sidecar 构建图仍包含 `sock2proc`。
-- 建议协调方二选一：(a) 请上游 Watfaq 为 `sock2proc` 补许可证（与 clash-rs 同为 Apache-2.0 即可）；(b) 分发前用补丁替换或移除该依赖。在此之前不要分发含 clash-rs 的二进制。
+- 这不是「必须整仓改 GPL」那种不兼容，但也不能算已确认兼容。本仓库默认构建不引入它；审查后也不再以可选 feature 引入 `clash-lib`。`cargo tree -p nextfo-dataplane` 只有 `nextfo-core`、`serde_yaml`、`thiserror`。未打补丁的上游 sidecar 构建图仍包含 `sock2proc`。
+- 对未打补丁的上游构建，原建议为：(a) 请上游 Watfaq 为 `sock2proc` 补许可证；(b) 分发前用补丁替换或移除该依赖。方案 (b) 的本地移除配方现已按 §2.6 验证，但不构成分发许可；未解除其余许可与打包门槛前，不分发相关二进制。
 
 ### 2.4 TUN feature 增量审查（2026-11-28）
 
