@@ -1,0 +1,48 @@
+name: MSI source audit (no build)
+
+on:
+  pull_request:
+    paths:
+      - tools/msi-source-audit/**
+      - .github/workflows/msi-source-audit.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_NET_OFFLINE: "false"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve sources only, then seal lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir audit-output
+          cargo --version > audit-output/toolchain.txt
+          rustc --version >> audit-output/toolchain.txt
+          cargo metadata --locked --manifest-path tools/msi-source-audit/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc > audit-output/metadata.json 2> audit-output/metadata.stderr
+          sha256sum tools/msi-source-audit/Cargo.lock > audit-output/lock-before.sha256
+          cargo tree --locked --manifest-path tools/msi-source-audit/Cargo.toml --target x86_64-pc-windows-msvc -e normal,build,features > audit-output/tree.txt 2> audit-output/tree.stderr
+          sha256sum --check audit-output/lock-before.sha256
+          git diff --exit-code -- Cargo.toml Cargo.lock
+      - name: Summarize selected graph and preserve license material
+        shell: pwsh
+        run: |
+          ./tools/msi-source-audit/test-summarize.ps1
+          ./tools/msi-source-audit/summarize.ps1 -Run -OutputRoot audit-output
+      - name: Preserve evidence even on resolution failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msi-source-resolution
+          path: audit-output/
+          if-no-files-found: error
+          retention-days: 14
