@@ -1103,7 +1103,7 @@ mod tests {
         use crate::audit::AuditOp;
         // Over-long: the type sits in the readable head, the tail is padding.
         let mut line = br#"{"v":2,"id":1,"request":{"type":"unlock","confirm":"#.to_vec();
-        line.extend(std::iter::repeat(b'x').take(MAX_LINE_BYTES));
+        line.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES));
         assert_eq!(audit_op_of(&line), Some(AuditOp::Unlock));
         // Truncated mid-object: no closing braces, parse fails, head is intact.
         assert_eq!(
@@ -1112,7 +1112,7 @@ mod tests {
         );
         // No identifiable type in the head: still nothing.
         let mut untyped = br#"{"v":2,"id":1,"request":{"params":{"#.to_vec();
-        untyped.extend(std::iter::repeat(b'x').take(MAX_LINE_BYTES));
+        untyped.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES));
         assert_eq!(audit_op_of(&untyped), None);
         assert_eq!(audit_op_of(b"{\"v\":2,\"id\":1,\"request\":{"), None);
     }

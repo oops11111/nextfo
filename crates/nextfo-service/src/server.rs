@@ -418,7 +418,7 @@ mod tests {
             .with_audit(sink.clone()),
         );
         let mut input = br#"{"v":2,"id":1,"request":{"type":"unlock","confirm":"#.to_vec();
-        input.extend(std::iter::repeat(b'x').take(MAX_LINE_BYTES));
+        input.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES));
         input.extend_from_slice(b"\"}}\n");
         let out = run_as(&c, &input, Some(standard_user()));
         assert_eq!(out.len(), 1);

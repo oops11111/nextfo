@@ -64,7 +64,7 @@ pub fn decode(input: &str) -> Result<Vec<u8>, Base64Error> {
 
     let len = symbols.len();
     if padding > 0 {
-        if (len + padding) % 4 != 0 {
+        if !(len + padding).is_multiple_of(4) {
             return Err(Base64Error::Invalid);
         }
         if (padding == 1 && len % 4 != 3) || (padding == 2 && len % 4 != 2) {

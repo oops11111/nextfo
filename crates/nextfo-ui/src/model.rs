@@ -2420,12 +2420,11 @@ pub(crate) mod tests {
         assert_eq!(vm.meta.check_url_present, Some(false));
         // The Check action is greyed out in the main window and the tray.
         assert!(
-            vm.secondary()
+            !vm.secondary()
                 .iter()
                 .find(|s| s.label == Key::ActCheck)
                 .unwrap()
                 .enabled
-                == false
         );
         assert!(vm.tray_entries().iter().any(|e| matches!(
             e,
