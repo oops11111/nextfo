@@ -70,6 +70,7 @@ fn fake() -> Fake {
                 if_type: 6,
                 tunnel_type: 0,
                 up: true,
+                os_reported_flags: OsReportedFlags::from_bits(0),
             }],
             count: 1,
             error: None,
@@ -235,4 +236,32 @@ fn prefix_projection_retains_only_kind_and_rejects_malformed_host_bits() {
     assert_eq!(project_prefix(&[0; 4], 33), Err(Unknown::Malformed));
     assert_eq!(project_prefix(&[0; 3], 0), Err(Unknown::Malformed));
     assert_eq!(project_prefix(&[0, 0, 0, 1], 24), Err(Unknown::Malformed));
+}
+
+#[test]
+fn os_reported_bits_preserve_zero_each_bit_and_all_combinations() {
+    for bits in 0..=u8::MAX {
+        let flags = OsReportedFlags::from_bits(bits);
+        let observed = [
+            flags.hardware_interface,
+            flags.filter_interface,
+            flags.connector_present,
+            flags.not_authenticated,
+            flags.not_media_connected,
+            flags.paused,
+            flags.low_power,
+            flags.end_point_interface,
+        ];
+        for (bit, value) in observed.into_iter().enumerate() {
+            assert_eq!(value, bits & (1 << bit) != 0);
+        }
+        let fact = InterfaceFact {
+            identity: Identity { luid: 7, index: 2 },
+            if_type: 6,
+            tunnel_type: 0,
+            up: true,
+            os_reported_flags: flags,
+        };
+        assert!(fact.physical().is_none());
+    }
 }
