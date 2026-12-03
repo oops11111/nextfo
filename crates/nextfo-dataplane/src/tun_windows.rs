@@ -191,6 +191,10 @@ pub struct DefaultRouteRow {
 pub struct WindowsTunGuard {
     runner: Arc<dyn Runner>,
     nic: PhysicalNic,
+    /// Other physical NICs holding an IPv4 default route, snapshotted
+    /// when DNS is hijacked so their DNS is hijacked and restored too.
+    /// Empty until the first DNS hijack (single-NIC setups stay empty).
+    extra_dns_nics: Vec<PhysicalNic>,
     added: Vec<AddedRoute>,
     dns_changed: bool,
     dns_applied: bool,
@@ -704,6 +708,7 @@ impl WindowsTunGuard {
         Self {
             runner: Arc::new(SystemRunner),
             nic,
+            extra_dns_nics: Vec::new(),
             added: Vec::new(),
             dns_changed: false,
             dns_applied: false,
@@ -767,6 +772,15 @@ impl WindowsTunGuard {
         if self.dns_applied {
             return Ok(());
         }
+        // Snapshot every other physical NIC holding an IPv4 default route
+        // BEFORE mutating anything: with two live NICs, hijacking only
+        // the primary NIC leaves the second NIC's DNS resolvable
+        // off-tunnel (in the unguarded mode the WFP block does not cover
+        // it). A snapshot failure refuses visibly instead of starting
+        // with a known DNS leak. Bypass routes and LAN exceptions still
+        // use the primary NIC only; a NIC appearing mid-session is not
+        // picked up.
+        let extras = snapshot_other_default_nics(self.runner.as_ref(), self.nic.index)?;
         // A failed helper may already have changed DNS. Keep the original
         // snapshot recoverable even if no success reply is received.
         self.dns_changed = true;
@@ -774,19 +788,21 @@ impl WindowsTunGuard {
         // By interface index, never by alias: a non-ASCII alias such as
         // 「以太网」 broke the netsh name= form.
         let hijack = policy.physical_target();
-        set_dns(
-            self.runner.as_ref(),
-            self.nic.index,
-            DnsTarget::Static(&[hijack]),
-        )
-        .map_err(|detail| {
-            TunSessionError::Command(format!(
-                "failed to set physical NIC DNS to the hijack target 1.1.1.1 (interface index {}): {detail}",
-                self.nic.index
-            ))
-        })?;
+        self.set_nic_dns(self.nic.index, DnsTarget::Static(&[hijack]))?;
+        for extra in &extras {
+            self.set_nic_dns(extra.index, DnsTarget::Static(&[hijack]))?;
+        }
+        self.extra_dns_nics = extras;
         self.dns_applied = true;
         Ok(())
+    }
+
+    fn set_nic_dns(&self, index: u32, target: DnsTarget<'_>) -> Result<(), TunSessionError> {
+        set_dns(self.runner.as_ref(), index, target).map_err(|detail| {
+            TunSessionError::Command(format!(
+                "failed to set physical NIC DNS to the hijack target 1.1.1.1 (interface index {index}): {detail}"
+            ))
+        })
     }
 
     /// Restores routes and DNS. Idempotent. Always attempts every step.
@@ -927,25 +943,37 @@ impl WindowsTunGuard {
     }
 
     fn restore_dns(&self) -> Result<(), TunSessionError> {
-        let idx = self.nic.index;
-        if self.nic.dns_v4_dhcp || self.nic.dns_v4.is_empty() {
-            return set_dns(self.runner.as_ref(), idx, DnsTarget::Dhcp).map_err(|detail| {
-                TunSessionError::Command(format!(
-                    "failed to restore physical NIC DNS to DHCP (interface index {idx}): {detail}"
-                ))
-            });
+        // Restore every NIC whose DNS was hijacked, not just the primary:
+        // a failure on one NIC must not skip the rest.
+        let mut errors = Vec::new();
+        for nic in std::iter::once(&self.nic).chain(self.extra_dns_nics.iter()) {
+            if let Err(e) = restore_one_dns(self.runner.as_ref(), nic) {
+                errors.push(e.to_string());
+            }
         }
-        set_dns(
-            self.runner.as_ref(),
-            idx,
-            DnsTarget::Static(&self.nic.dns_v4),
-        )
-        .map_err(|detail| {
-            TunSessionError::Command(format!(
-                "failed to restore physical NIC DNS (interface index {idx}): {detail}"
-            ))
-        })
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(TunSessionError::Command(errors.join("; ")))
+        }
     }
+}
+
+/// Restores one NIC's DNS from its own snapshot.
+fn restore_one_dns(runner: &dyn Runner, nic: &PhysicalNic) -> Result<(), TunSessionError> {
+    let idx = nic.index;
+    if nic.dns_v4_dhcp || nic.dns_v4.is_empty() {
+        return set_dns(runner, idx, DnsTarget::Dhcp).map_err(|detail| {
+            TunSessionError::Command(format!(
+                "failed to restore physical NIC DNS to DHCP (interface index {idx}): {detail}"
+            ))
+        });
+    }
+    set_dns(runner, idx, DnsTarget::Static(&nic.dns_v4)).map_err(|detail| {
+        TunSessionError::Command(format!(
+            "failed to restore physical NIC DNS (interface index {idx}): {detail}"
+        ))
+    })
 }
 
 /// What to set the IPv4 DNS servers of an interface to.
@@ -1010,6 +1038,10 @@ impl Drop for WindowsTunGuard {
 }
 
 fn list_default_routes() -> Result<Vec<DefaultRouteRow>, TunSessionError> {
+    list_default_routes_with(&SystemRunner)
+}
+
+fn list_default_routes_with(runner: &dyn Runner) -> Result<Vec<DefaultRouteRow>, TunSessionError> {
     let script = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
@@ -1033,7 +1065,7 @@ ConvertTo-Json -Compress -InputObject @($out)
 # route on a non-adapter interface) must not leak into the exit code.
 exit 0
 "#;
-    let text = powershell(&SystemRunner, script)?;
+    let text = powershell(runner, script)?;
     parse_default_route_json(&text)
 }
 
@@ -1080,6 +1112,37 @@ fn parse_rows_serde(trimmed: &str) -> Result<Vec<DefaultRouteRow>, TunSessionErr
 }
 
 pub fn read_physical_nic(index: u32, alias: &str) -> Result<PhysicalNic, TunSessionError> {
+    read_physical_nic_with(&SystemRunner, index, alias)
+}
+
+/// Snapshots every physical NIC other than `primary_index` that holds an
+/// IPv4 default route (`0.0.0.0/0`), so the DNS hijack/restore can cover
+/// all of them. Read-only; any snapshot failure is an error, so a
+/// multi-NIC machine never starts with a known DNS leak on one NIC.
+fn snapshot_other_default_nics(
+    runner: &dyn Runner,
+    primary_index: u32,
+) -> Result<Vec<PhysicalNic>, TunSessionError> {
+    let mut nics = Vec::new();
+    for row in list_default_routes_with(runner)? {
+        if row.destination != "0.0.0.0/0"
+            || !row.physical
+            || row.if_index == primary_index
+            || is_foreign_tun_adapter(&row)
+            || nics.iter().any(|n: &PhysicalNic| n.index == row.if_index)
+        {
+            continue;
+        }
+        nics.push(read_physical_nic_with(runner, row.if_index, &row.alias)?);
+    }
+    Ok(nics)
+}
+
+fn read_physical_nic_with(
+    runner: &dyn Runner,
+    index: u32,
+    alias: &str,
+) -> Result<PhysicalNic, TunSessionError> {
     let script = format!(
         r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1117,7 +1180,7 @@ if ($dns) {{
 exit 0
 "#
     );
-    let text = powershell(&SystemRunner, &script)?;
+    let text = powershell(runner, &script)?;
     parse_nic_json(index, alias, text.trim())
 }
 
@@ -1614,6 +1677,7 @@ mod tests {
         WindowsTunGuard {
             runner: fake,
             nic,
+            extra_dns_nics: Vec::new(),
             added: Vec::new(),
             dns_changed: false,
             dns_applied: false,
@@ -1842,6 +1906,80 @@ mod tests {
         assert!(
             restore.contains("-InterfaceIndex 12 -ServerAddresses @('192.168.1.1','192.168.1.2')"),
             "{restore}"
+        );
+    }
+
+    #[test]
+    fn dns_hijack_and_restore_cover_every_default_route_nic() {
+        let fake = Arc::new(FakeRunner::default());
+        // Two physical NICs hold 0.0.0.0/0; the second is snapshotted
+        // before any DNS change. Queued outputs are consumed in call
+        // order: route listing, second-NIC snapshot, then DNS writes.
+        fake.push(
+            0,
+            br#"[{"physical":true,"metric":10,"destination":"0.0.0.0/0","ifIndex":12,"alias":"Ethernet","description":"Realtek PCIe GbE Family Controller","mediaType":"802.3"},{"physical":true,"metric":20,"destination":"0.0.0.0/0","ifIndex":13,"alias":"Wi-Fi","description":"Intel Wireless","mediaType":"802.11"}]"#,
+            b"",
+        );
+        fake.push(
+            0,
+            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dhcpDns":true}"#,
+            b"",
+        );
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        g.apply_physical_dns_hijack_target().unwrap();
+        g.restore().unwrap();
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 6, "list + snapshot + 2 hijacks + 2 restores");
+        let apply12 = script_of(&calls[2]);
+        assert!(
+            apply12.contains(
+                "Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses @('1.1.1.1')"
+            ),
+            "{apply12}"
+        );
+        let apply13 = script_of(&calls[3]);
+        assert!(
+            apply13.contains(
+                "Set-DnsClientServerAddress -InterfaceIndex 13 -ServerAddresses @('1.1.1.1')"
+            ),
+            "{apply13}"
+        );
+        assert!(
+            script_of(&calls[4])
+                .contains("Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses"),
+            "primary DNS restored"
+        );
+        assert!(
+            script_of(&calls[5])
+                .contains("Set-DnsClientServerAddress -InterfaceIndex 13 -ResetServerAddresses"),
+            "second NIC DNS restored"
+        );
+        for (_, args) in &calls {
+            for a in args {
+                assert!(!a.contains("Wi-Fi"), "no alias in any command: {a}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_nic_snapshot_failure_refuses_before_any_dns_change() {
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(
+            0,
+            br#"[{"physical":true,"metric":10,"destination":"0.0.0.0/0","ifIndex":12,"alias":"Ethernet","description":"Realtek","mediaType":"802.3"},{"physical":true,"metric":20,"destination":"0.0.0.0/0","ifIndex":13,"alias":"Wi-Fi","description":"Intel Wireless","mediaType":"802.11"}]"#,
+            b"",
+        );
+        fake.push(0, b"not json", b"");
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        assert!(g.apply_physical_dns_hijack_target().is_err());
+        assert!(!g.dns_changed, "no mutation was attempted");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "only the listing and the failed snapshot");
+        assert!(
+            !calls.iter().any(|(_, args)| args
+                .iter()
+                .any(|a| a.contains("Set-DnsClientServerAddress"))),
+            "no DNS write happened"
         );
     }
 

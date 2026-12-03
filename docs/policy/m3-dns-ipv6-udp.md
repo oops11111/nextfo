@@ -30,6 +30,12 @@ All application DNS must go through the tunnel.
   well, so `Resolve-DnsName` follows the split default route into the TUN
   and is hijacked. The original NIC DNS servers (DHCP or static) are
   snapshotted and restored on stop.
+- Every physical NIC holding an IPv4 default route gets the same
+  treatment: the DNS hijack/restore covers all of them, snapshotted
+  before any DNS change (a snapshot failure refuses the connection
+  instead of starting with a DNS leak on one NIC). Bypass routes and
+  LAN exceptions still use the primary (lowest-metric) NIC only, and a
+  NIC that appears mid-session is not picked up.
 - Landing and front hostnames are resolved **before** TUN is up, using the
   system resolver. After TUN is up, nextfo never falls back to system DNS
   for those hosts.
