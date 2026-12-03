@@ -13,13 +13,13 @@ use nextfo_dataplane::route_exceptions::{classify_host, HostLiteral};
 use nextfo_dataplane::tun_windows::{
     preflight_default_route, resolve_before_tun, tun_adapter_luid, PhysicalNic, WindowsTunGuard,
 };
-use nextfo_dataplane::{ChainConfig, ClashRsSidecar, Dataplane, Inbound};
+use nextfo_dataplane::{ClashRsSidecar, Dataplane};
 use nextfo_guard::{ApplyReport, CleanupReport, FirstHopInput, GuardError, GuardPolicy};
 
 use crate::first_hop_cache::{resolution_failed_hint, resolve_with_cache, BlockPresence, HopCache};
 use crate::flow::{GuardOps, TunSteps};
-use crate::hop::{first_hop_input, pin_front, pin_landing};
 use crate::lan::{select_lan, AdapterDetector, AdapterLan, LanSelection, StaticLan};
+use crate::plan::{ConnectionPlan, PhysicalEgress, PlanTicket, SourceRevision};
 
 /// The real engine.
 pub struct RealGuard;
@@ -65,29 +65,43 @@ pub fn resolve_host_quietly(
 pub struct Prepared {
     /// The default-route physical NIC.
     pub nic: PhysicalNic,
-    /// The first hop the guard permits.
-    pub first_hop: FirstHopInput,
-    /// LAN exception.
-    pub lan: LanSelection,
-    /// Landing addresses resolved before the guard.
-    pub landing_resolved: Vec<IpAddr>,
-    /// Front addresses resolved before the guard (empty in single-hop).
-    pub front_resolved: Vec<IpAddr>,
-    /// clash-rs chain with hop hosts pinned to the resolved addresses.
-    pub chain: ChainConfig,
+    pub plan: ConnectionPlan,
+}
+
+pub struct PrepareRequest<'a> {
+    pub landing: &'a LandingConfig,
+    pub front: Option<&'a ProxyNode>,
+    pub control_socks: String,
+    pub ticket: PlanTicket,
+    pub revision: SourceRevision,
+}
+
+fn egress(nic: &PhysicalNic) -> PhysicalEgress {
+    PhysicalEgress {
+        index: nic.index,
+        identity: nic.identity.clone(),
+        alias: nic.alias.clone(),
+        gateway: nic.gateway_v4,
+        subnets: nic.subnets.clone(),
+    }
 }
 
 /// Preflight + resolution (with the first-hop cache) + LAN selection +
 /// pinned chain. Nothing is changed on the system.
 pub fn prepare(
-    landing: &LandingConfig,
-    front: Option<&ProxyNode>,
-    control_socks: String,
+    request: PrepareRequest<'_>,
     cache: &mut dyn HopCache,
     block: &dyn BlockPresence,
     say: &mut dyn FnMut(String),
     warn: &mut dyn FnMut(String),
 ) -> Result<Prepared, String> {
+    let PrepareRequest {
+        landing,
+        front,
+        control_socks,
+        ticket,
+        revision,
+    } = request;
     let nic = preflight_default_route().map_err(|e| e.to_string())?;
 
     let resolve_one = |host: &str,
@@ -136,42 +150,30 @@ pub fn prepare(
         lan.accepted.len(),
         lan.skipped
     ));
-    let first_hop = first_hop_input(
+    let plan = ConnectionPlan::build(
+        ticket,
+        revision,
+        egress(&nic),
         landing,
+        front,
         &landing_resolved,
-        front.map(|f| (f, front_resolved.as_slice())),
-    );
-
-    // clash-rs must not need system DNS for the hops once the guard is on.
-    let mut pinned_landing = landing.clone();
-    pin_landing(&mut pinned_landing, &landing_resolved);
-    let mut pinned_front = front.cloned();
-    if let Some(f) = pinned_front.as_mut() {
-        pin_front(f, &front_resolved);
-    }
-    let chain = ChainConfig {
-        landing: pinned_landing,
-        front: pinned_front,
-        inbound: Inbound::Tun { control_socks },
-    };
-    Ok(Prepared {
-        nic,
-        first_hop,
+        &front_resolved,
         lan,
-        landing_resolved,
-        front_resolved,
-        chain,
-    })
+        control_socks,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Prepared { nic, plan })
 }
 
 /// Real TUN steps: bypass routes, clash-rs TUN sidecar, DNS hijack target.
 pub struct WindowsTunSteps {
     nic: Option<PhysicalNic>,
-    landing_host: String,
-    front_host: Option<String>,
-    landing_resolved: Vec<IpAddr>,
-    front_resolved: Vec<IpAddr>,
-    chain: ChainConfig,
+    plan: ConnectionPlan,
+    source_check: Box<dyn Fn() -> Result<SourceRevision, String> + Send>,
+    refresh_ticket: Option<PlanTicket>,
+    invalidated: bool,
+    #[cfg(test)]
+    physical_fixture: Option<PhysicalEgress>,
     dataplane: ClashRsSidecar,
     routes: Option<WindowsTunGuard>,
     running: bool,
@@ -189,42 +191,121 @@ pub struct PassiveTunObservation {
 }
 
 impl WindowsTunSteps {
+    fn validate_refresh_input(&mut self, policy: Option<&GuardPolicy>) -> Result<(), String> {
+        let result = (|| {
+            let selected = self.plan.egress();
+            let current = nextfo_dataplane::tun_windows::read_selected_physical_nic(
+                selected.index,
+                &selected.alias,
+            )
+            .map_err(|_| "connection plan physical adapter unavailable".to_string())?;
+            self.plan
+                .validate_refresh(
+                    &(self.source_check)()?,
+                    &egress(&current),
+                    self.refresh_ticket
+                        .as_ref()
+                        .ok_or("connection plan refresh unavailable")?,
+                )
+                .map_err(|e| e.to_string())?;
+            if let Some(policy) = policy {
+                self.plan
+                    .validate_refreshed_lan(policy, &egress(&current))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.invalidated = true;
+        }
+        result
+    }
+    /// Same route/sidecar owner for the explicitly unguarded CLI mode.
+    /// Does not apply WFP or invent a TUN permit/LUID.
+    pub fn start_unguarded(&mut self) -> Result<(), String> {
+        self.start_dataplane()?;
+        self.recorded_tun_ready = true;
+        Ok(())
+    }
+    fn start_dataplane(&mut self) -> Result<(), String> {
+        self.validate_current()?;
+        let nic = self
+            .nic
+            .take()
+            .ok_or_else(|| "TUN session already started".to_string())?;
+        self.routes = Some(WindowsTunGuard::new(nic));
+        self.routes
+            .as_mut()
+            .expect("route owner")
+            .apply_planned_routes(self.plan.bypass())
+            .map_err(|e| e.to_string())?;
+        self.validate_current()?;
+        self.dataplane
+            .start(self.plan.chain())
+            .map_err(|e| e.to_string())?;
+        self.running = true;
+        Ok(())
+    }
     /// Steps for `prepared`. `landing_host` / `front_host` are the original
     /// (unpinned) hosts, used for the bypass routes. `clash_bin` must already
     /// have passed the caller's binary policy.
     pub fn new(
         prepared: Prepared,
-        landing_host: String,
-        front_host: Option<String>,
         clash_bin: PathBuf,
         wintun_dll: PathBuf,
+        source_check: Box<dyn Fn() -> Result<SourceRevision, String> + Send>,
     ) -> (Self, FirstHopInput, LanSelection, u32) {
         let mut dataplane = ClashRsSidecar::new(clash_bin);
         dataplane.set_wintun_dll(wintun_dll);
-        dataplane.set_outbound_interface(prepared.nic.alias.clone());
+        dataplane.set_outbound_interface(prepared.plan.egress().alias.clone());
+        dataplane.set_dns_policy(prepared.plan.dns());
         let if_index = prepared.nic.index;
+        let hop = prepared.plan.first_hop().clone();
+        let lan = prepared.plan.lan().clone();
         (
             Self {
                 nic: Some(prepared.nic),
-                landing_host,
-                front_host,
-                landing_resolved: prepared.landing_resolved,
-                front_resolved: prepared.front_resolved,
-                chain: prepared.chain,
+                source_check,
+                refresh_ticket: None,
+                invalidated: false,
+                #[cfg(test)]
+                physical_fixture: None,
+                plan: prepared.plan,
                 dataplane,
                 routes: None,
                 running: false,
                 recorded_tun_ready: false,
                 recorded_dns_applied: false,
             },
-            prepared.first_hop,
-            prepared.lan,
+            hop,
+            lan,
             if_index,
         )
     }
 }
 
 impl WindowsTunSteps {
+    pub fn invalidated(&self) -> bool {
+        self.invalidated
+    }
+    fn validate_current(&self) -> Result<(), String> {
+        let selected = self.plan.egress();
+        #[cfg(test)]
+        if let Some(current) = &self.physical_fixture {
+            return self
+                .plan
+                .validate(&(self.source_check)()?, current)
+                .map_err(|e| e.to_string());
+        }
+        let current = nextfo_dataplane::tun_windows::read_selected_physical_nic(
+            selected.index,
+            &selected.alias,
+        )
+        .map_err(|_| "connection plan physical adapter unavailable".to_string())?;
+        self.plan
+            .validate(&(self.source_check)()?, &egress(&current))
+            .map_err(|e| e.to_string())
+    }
     /// Recorded completion and dirty ledger only; never live NIC/DNS health.
     pub fn passive_observation(&mut self) -> PassiveTunObservation {
         use nextfo_dataplane::clashrs_sidecar::ChildObservation as C;
@@ -260,26 +341,27 @@ impl WindowsTunSteps {
 }
 
 impl TunSteps for WindowsTunSteps {
+    fn network_event(&mut self) {
+        self.plan.network_event();
+    }
+    fn begin_refresh(&mut self) -> Result<(), String> {
+        self.refresh_ticket = Some(self.plan.refresh_ticket().map_err(|e| e.to_string())?);
+        self.validate_refresh()
+    }
+    fn validate_refresh(&mut self) -> Result<(), String> {
+        self.validate_refresh_input(None)
+    }
+    fn validate_refresh_policy(&mut self, policy: &GuardPolicy) -> Result<(), String> {
+        self.validate_refresh_input(Some(policy))
+    }
+    fn validate_plan(&mut self, hop: &FirstHopInput, lan: &LanSelection) -> Result<(), String> {
+        self.plan
+            .validate_policy(hop, lan)
+            .map_err(|e| e.to_string())?;
+        self.validate_current()
+    }
     fn start_tun(&mut self) -> Result<u64, String> {
-        let nic = self
-            .nic
-            .take()
-            .ok_or_else(|| "TUN session already started".to_string())?;
-        self.routes = Some(WindowsTunGuard::new(nic));
-        self.routes
-            .as_mut()
-            .expect("route owner")
-            .apply_routes(
-                &self.landing_host,
-                &self.landing_resolved,
-                self.front_host.as_deref(),
-                &self.front_resolved,
-            )
-            .map_err(|e| e.to_string())?;
-        self.dataplane
-            .start(&self.chain)
-            .map_err(|e| e.to_string())?;
-        self.running = true;
+        self.start_dataplane()?;
         let luid = tun_adapter_luid(TUN_ADAPTER_NAME, Duration::from_secs(15))
             .map_err(|e| e.to_string())?;
         self.recorded_tun_ready = true;
@@ -287,13 +369,17 @@ impl TunSteps for WindowsTunSteps {
     }
 
     fn check_dataplane(&mut self) -> Result<(), String> {
+        if self.invalidated {
+            return Err("connection plan invalidated; cleanup required".into());
+        }
         self.dataplane.check_running()
     }
 
     fn finish_setup(&mut self) -> Result<(), String> {
+        self.validate_current()?;
         let result = match self.routes.as_mut() {
             Some(r) => r
-                .apply_physical_dns_hijack_target()
+                .apply_planned_dns(self.plan.dns())
                 .map_err(|e| e.to_string()),
             None => Err("routes were not set up".into()),
         };
@@ -315,7 +401,15 @@ impl TunSteps for WindowsTunSteps {
             Err(e) => errors.push(e.to_string()),
         }
         if let Some(routes) = self.routes.as_mut() {
-            if let Err(e) = routes.restore() {
+            let selected = self.plan.egress();
+            let same_owner =
+                nextfo_dataplane::tun_windows::read_physical_nic(selected.index, &selected.alias)
+                    .is_ok_and(|current| self.plan.owns_egress(&egress(&current)));
+            if !same_owner {
+                errors.push(
+                    "physical adapter cleanup identity unconfirmed; resources retained".into(),
+                );
+            } else if let Err(e) = routes.restore() {
                 errors.push(e.to_string());
             }
         }
@@ -344,34 +438,41 @@ mod tests {
         }
         let landing = crate::hop::fixtures::landing("fixture.invalid");
         let addresses = vec![IpAddr::from([192, 0, 2, 9])];
-        let hop = first_hop_input(&landing, &addresses, None);
         let lan = select_lan(&StaticLan(Vec::new()));
-        let prepared = Prepared {
-            nic: PhysicalNic {
-                index: 12,
-                alias: "fixture".into(),
-                gateway_v4: None,
-                subnets: Vec::new(),
-                dns_v4: Vec::new(),
-                dns_v4_dhcp: true,
-            },
-            first_hop: hop.clone(),
-            lan: lan.clone(),
-            landing_resolved: addresses,
-            front_resolved: Vec::new(),
-            chain: ChainConfig {
-                landing,
-                front: None,
-                inbound: Inbound::tun_default(),
-            },
+        let nic = PhysicalNic {
+            index: 12,
+            identity: "fixture-guid".into(),
+            alias: "fixture".into(),
+            gateway_v4: Some(IpAddr::from([192, 168, 1, 1])),
+            subnets: Vec::new(),
+            dns_v4: Vec::new(),
+            dns_v4_dhcp: true,
         };
+        let revision = SourceRevision {
+            landing: [1; 32],
+            subscription: None,
+        };
+        let plan = ConnectionPlan::build(
+            crate::plan::PlanAuthority::default().ticket().unwrap(),
+            revision.clone(),
+            egress(&nic),
+            &landing,
+            None,
+            &addresses,
+            &[],
+            lan,
+            "127.0.0.1:17890".into(),
+        )
+        .unwrap();
+        let physical = egress(&nic);
+        let prepared = Prepared { nic, plan };
         let (mut steps, hop, lan, _) = WindowsTunSteps::new(
             prepared,
-            "fixture.invalid".into(),
-            None,
             PathBuf::from("must-not-execute"),
             PathBuf::from("must-not-read"),
+            Box::new(move || Ok(revision.clone())),
         );
+        steps.physical_fixture = Some(physical);
         let outcome = crate::start(
             &mut Reject,
             &mut steps,

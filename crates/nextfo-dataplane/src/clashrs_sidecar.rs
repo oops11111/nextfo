@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::clashrs_config::{render_clash_rs_config, render_with_tun_runtime};
+use crate::clashrs_config::render_clash_rs_config;
+#[cfg(test)]
+use crate::clashrs_config::render_with_tun_runtime;
 use crate::{ChainConfig, Dataplane, DataplaneError, DataplaneStatus, Inbound};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -53,6 +55,7 @@ pub struct ClashRsSidecar {
     status: DataplaneStatus,
     protected_base: Option<PathBuf>,
     outbound_interface: Option<String>,
+    dns_policy: crate::TunnelDnsPolicy,
 }
 
 impl ClashRsSidecar {
@@ -72,12 +75,16 @@ impl ClashRsSidecar {
             status: DataplaneStatus::Stopped,
             protected_base: None,
             outbound_interface: None,
+            dns_policy: Default::default(),
         }
     }
 
     /// Pins outbound sockets and DNS clients to the preflight-selected physical NIC.
     pub fn set_outbound_interface(&mut self, interface: String) {
         self.outbound_interface = Some(interface);
+    }
+    pub fn set_dns_policy(&mut self, policy: crate::TunnelDnsPolicy) {
+        self.dns_policy = policy;
     }
 
     /// Checks the actual child process, without logging its output or configuration.
@@ -203,7 +210,11 @@ impl Dataplane for ClashRsSidecar {
                 .local_addr()
                 .map_err(|_| DataplaneError::StartFailed("cannot read DNS listener port".into()))?
                 .port();
-            render_with_tun_runtime(chain, Some((interface, port)))
+            crate::clashrs_config::render_with_plan_runtime(
+                chain,
+                Some((interface, port)),
+                self.dns_policy,
+            )
         } else {
             render_clash_rs_config(chain)
         }

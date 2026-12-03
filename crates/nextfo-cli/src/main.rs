@@ -349,7 +349,21 @@ fn run_connect(
         eprintln!("nextfo-cli: --stored-subscription requires --via-service.");
         return ExitCode::from(2);
     }
-    let file = match nextfo_exitfile::parse_path(&exit_file) {
+    let exit_bytes = match std::fs::read(&exit_file) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprintln!("nextfo-cli: landing file unreadable");
+            return ExitCode::from(1);
+        }
+    };
+    let sub_bytes = match sub_file.as_ref().map(std::fs::read).transpose() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprintln!("nextfo-cli: subscription file unreadable");
+            return ExitCode::from(1);
+        }
+    };
+    let file = match nextfo_exitfile::parse_bytes(&exit_bytes) {
         Ok(file) => file,
         Err(e) => {
             eprintln!("nextfo-cli: failed to parse landing file: {e}");
@@ -364,7 +378,7 @@ fn run_connect(
         );
         return ExitCode::from(1);
     }
-    let front = match resolve_front(sub_file, front_id, front_name) {
+    let front = match resolve_front_copy(sub_bytes.as_deref(), front_id, front_name) {
         Ok(front) => front,
         Err((code, msg)) => {
             eprintln!("nextfo-cli: {msg}");
@@ -392,21 +406,61 @@ fn run_connect(
 
     #[cfg(not(windows))]
     {
-        let _ = (file, front, bin, dll, listen, guard_gate);
+        let _ = (
+            file, front, bin, dll, listen, guard_gate, exit_bytes, sub_bytes,
+        );
         eprintln!("nextfo-cli: TUN inbound is only supported on Windows.");
         ExitCode::from(1)
     }
 
     #[cfg(windows)]
     {
-        match guard_gate {
-            connect_guard::Gate::On { unlock_on_exit } => {
-                run_connect_windows_guarded(file, front, bin, dll, listen, unlock_on_exit)
+        let revision = nextfo_session::plan::SourceRevision {
+            landing: nextfo_service::service_session::source_revision(&exit_bytes),
+            subscription: sub_bytes
+                .as_deref()
+                .map(nextfo_service::service_session::source_revision),
+        };
+        let expected = revision.clone();
+        let check = Box::new(move || {
+            let exit = std::fs::read(&exit_file)
+                .map_err(|_| "connection plan source unreadable".to_string())?;
+            let sub = sub_file
+                .as_ref()
+                .map(std::fs::read)
+                .transpose()
+                .map_err(|_| "connection plan source unreadable".to_string())?;
+            let current = nextfo_session::plan::SourceRevision {
+                landing: nextfo_service::service_session::source_revision(&exit),
+                subscription: sub
+                    .as_deref()
+                    .map(nextfo_service::service_session::source_revision),
+            };
+            if current != expected {
+                return Err("connection plan source changed".into());
             }
-            _ => run_connect_windows(file, front, bin, dll, listen),
+            Ok(current)
+        });
+        match guard_gate {
+            connect_guard::Gate::On { unlock_on_exit } => run_connect_windows_guarded(
+                file,
+                front,
+                bin,
+                dll,
+                listen,
+                unlock_on_exit,
+                (revision, check),
+            ),
+            _ => run_connect_windows(file, front, bin, dll, listen, (revision, check)),
         }
     }
 }
+
+#[cfg(windows)]
+type SourceBinding = (
+    nextfo_session::plan::SourceRevision,
+    nextfo_session::plan::SourceCheck,
+);
 
 /// `connect --tun --guard --i-understand` on Windows. The session is the
 /// shared `nextfo-session` implementation (also used by the service): see
@@ -419,9 +473,12 @@ fn run_connect_windows_guarded(
     dll: PathBuf,
     listen: String,
     unlock_on_exit: bool,
+    binding: SourceBinding,
 ) -> ExitCode {
     use nextfo_session::first_hop_cache::{EmptyCache, FileHopCache, HopCache, RealBlockPresence};
-    use nextfo_session::windows::{adapter_detector, prepare, RealGuard, WindowsTunSteps};
+    use nextfo_session::windows::{
+        adapter_detector, prepare, PrepareRequest, RealGuard, WindowsTunSteps,
+    };
 
     let mut setup_scope = Some(nextfo_dataplane::windows_helper::enter_context(
         nextfo_core::operation::OperationContext::setup(std::sync::Arc::new(|| false)),
@@ -432,9 +489,15 @@ fn run_connect_windows_guarded(
         None => Box::new(EmptyCache),
     };
     let prepared = match prepare(
-        &file.landing,
-        front.as_ref(),
-        listen,
+        PrepareRequest {
+            landing: &file.landing,
+            front: front.as_ref(),
+            control_socks: listen,
+            ticket: nextfo_session::plan::PlanAuthority::default()
+                .ticket()
+                .expect("new plan authority"),
+            revision: binding.0,
+        },
         cache.as_mut(),
         &RealBlockPresence,
         &mut |line| println!("{line}"),
@@ -446,13 +509,7 @@ fn run_connect_windows_guarded(
             return ExitCode::from(1);
         }
     };
-    let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(
-        prepared,
-        file.landing.server.clone(),
-        front.as_ref().map(|f| f.server.clone()),
-        bin,
-        dll,
-    );
+    let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(prepared, bin, dll, binding.1);
     let mut detector = adapter_detector(if_index);
     let mut wait = |live: &mut dyn nextfo_session::LiveLan| -> Result<(), String> {
         // Startup is complete; a long-lived session must not age the setup
@@ -539,102 +596,55 @@ fn run_connect_windows(
     bin: PathBuf,
     dll: PathBuf,
     listen: String,
+    binding: SourceBinding,
 ) -> ExitCode {
-    use nextfo_dataplane::tun_windows::{begin_tun_session, preflight_default_route};
-    use nextfo_session::windows::resolve_host_quietly;
+    use nextfo_session::first_hop_cache::{EmptyCache, RealBlockPresence};
+    use nextfo_session::windows::{prepare, PrepareRequest, WindowsTunSteps};
+    use nextfo_session::TunSteps;
     let setup_scope = nextfo_dataplane::windows_helper::enter_context(
         nextfo_core::operation::OperationContext::setup(std::sync::Arc::new(|| false)),
     );
-    let mut note = |line: String| eprintln!("nextfo-cli: {line}");
-
-    let nic = match preflight_default_route() {
-        Ok(nic) => nic,
-        Err(e) => {
-            eprintln!("nextfo-cli: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let landing_resolved = match resolve_host_quietly(&file.landing.server, &mut note) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("nextfo-cli: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let front_resolved = match &front {
-        Some(node) => match resolve_host_quietly(&node.server, &mut note) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("nextfo-cli: {e}");
-                return ExitCode::from(1);
-            }
+    let prepared = match prepare(
+        PrepareRequest {
+            landing: &file.landing,
+            front: front.as_ref(),
+            control_socks: listen,
+            ticket: nextfo_session::plan::PlanAuthority::default()
+                .ticket()
+                .expect("new plan authority"),
+            revision: binding.0,
         },
-        None => Vec::new(),
-    };
-
-    let outbound_interface = nic.alias.clone();
-    let mut guard = match begin_tun_session(
-        nic,
-        &file.landing.server,
-        &landing_resolved,
-        front.as_ref().map(|f| f.server.as_str()),
-        &front_resolved,
+        &mut EmptyCache,
+        &RealBlockPresence,
+        &mut |line| eprintln!("nextfo-cli: {line}"),
+        &mut |line| eprintln!("nextfo-cli: {line}"),
     ) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("nextfo-cli: {e}");
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("nextfo-cli: {error}");
             return ExitCode::from(1);
         }
     };
-
-    let chain = ChainConfig {
-        landing: file.landing.clone(),
-        front: front.clone(),
-        inbound: Inbound::Tun {
-            control_socks: listen.clone(),
-        },
-    };
-
-    let mut dataplane = ClashRsSidecar::new(bin);
-    dataplane.set_wintun_dll(dll);
-    dataplane.set_outbound_interface(outbound_interface);
-    if let Err(e) = dataplane.start(&chain) {
-        eprintln!("nextfo-cli: {e}");
-        if let Err(rest) = guard.restore() {
-            eprintln!("nextfo-cli: failed to restore routes/DNS after a start error: {rest}");
+    let (mut steps, _, _, _) = WindowsTunSteps::new(prepared, bin, dll, binding.1);
+    if let Err(error) = steps.start_unguarded().and_then(|()| steps.finish_setup()) {
+        eprintln!("nextfo-cli: {error}");
+        if let Err(error) = steps.restore() {
+            eprintln!("nextfo-cli: failed to restore routes/DNS: {error}");
         }
         return ExitCode::from(1);
     }
-    if let Err(e) = guard.apply_physical_dns_hijack_target() {
-        let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
-        eprintln!("nextfo-cli: {e}");
-        let _ = dataplane.stop();
-        if let Err(rest) = guard.restore() {
-            eprintln!("nextfo-cli: failed to restore routes/DNS: {rest}");
-        }
-        return ExitCode::from(1);
-    }
-
     print_connect_banner(&file, front.as_ref());
     drop(setup_scope);
-    let code = match wait_for_ctrl_c_or_dataplane(&mut dataplane) {
+    let code = match wait_for_ctrl_c_or_steps(&mut steps) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("nextfo-cli: {msg}");
+        Err(error) => {
+            eprintln!("nextfo-cli: {error}");
             ExitCode::from(1)
         }
     };
     let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
-    if let Err(e) = dataplane.stop() {
-        eprintln!("nextfo-cli: {e}");
-        if let Err(rest) = guard.restore() {
-            eprintln!("nextfo-cli: failed to restore routes/DNS: {rest}");
-        }
-        return ExitCode::from(1);
-    }
-    if let Err(e) = guard.restore() {
-        eprintln!("nextfo-cli: failed to restore routes and DNS: {e}");
+    if let Err(error) = steps.restore() {
+        eprintln!("nextfo-cli: failed to restore routes/DNS: {error}");
         return ExitCode::from(1);
     }
     println!("stopped; TUN, routes, and DNS restored; temporary clash-rs profile deleted.");
@@ -676,7 +686,21 @@ fn resolve_front(
     let Some(path) = sub_file else {
         return Ok(None);
     };
-    let parsed = nextfo_sub::parse_path(&path)
+    let bytes = std::fs::read(&path).map_err(|_| (1, "subscription file unreadable".into()))?;
+    resolve_front_copy(Some(&bytes), front_id, front_name)
+}
+
+fn resolve_front_copy(
+    bytes: Option<&[u8]>,
+    front_id: Option<String>,
+    front_name: Option<String>,
+) -> Result<Option<ProxyNode>, (u8, String)> {
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| (1, "subscription file is not UTF-8".into()))?;
+    let parsed = nextfo_sub::parse_subscription(text)
         .map_err(|e| (1, format!("failed to parse subscription file: {e}")))?;
     let (usable, skipped) = classify_fronts(&parsed);
     if usable.is_empty() {
@@ -787,14 +811,14 @@ fn which_clash_rs() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn wait_for_ctrl_c_or_dataplane(dataplane: &mut ClashRsSidecar) -> Result<(), String> {
+fn wait_for_ctrl_c_or_steps(dataplane: &mut dyn nextfo_session::TunSteps) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     ctrlc::set_handler(move || {
         let _ = tx.send(());
     })
     .map_err(|e| format!("failed to install Ctrl+C handler: {e}"))?;
     loop {
-        dataplane.check_running()?;
+        dataplane.check_dataplane()?;
         match rx.recv_timeout(std::time::Duration::from_millis(250)) {
             Ok(()) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}

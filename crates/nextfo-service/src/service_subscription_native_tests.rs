@@ -540,6 +540,9 @@ fn subscription_isolation_offline_denied_leaves_and_wrong_order_never_fetch() {
     let landing = landing_from_bytes(LANDING).unwrap_or_else(|_| panic!("synthetic_landing"));
     assert!(host
         .start(SessionPlan {
+            ticket: nextfo_session::plan::PlanAuthority::default().ticket().unwrap(),
+            revision: nextfo_session::plan::SourceRevision { landing: source_revision(LANDING), subscription: None },
+            sources: Vec::new(),
             landing: landing.landing,
             front: None,
             clash_bin: String::new(),

@@ -64,6 +64,22 @@ pub struct ChainConfig {
     pub inbound: Inbound,
 }
 
+/// Existing TUN DNS policy. The loopback listener port is reserved at runtime;
+/// the policy and physical hijack target are fixed before any side effect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TunnelDnsPolicy {
+    #[default]
+    HijackedIpv4,
+}
+impl TunnelDnsPolicy {
+    pub fn physical_target(self) -> std::net::IpAddr {
+        std::net::IpAddr::from([1, 1, 1, 1])
+    }
+    pub fn listener(self) -> std::net::Ipv4Addr {
+        std::net::Ipv4Addr::LOCALHOST
+    }
+}
+
 /// High-level dataplane status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataplaneStatus {
