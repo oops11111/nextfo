@@ -74,6 +74,42 @@ impl Runner for FixtureRunner {
             }
             return Ok(output(0, b""));
         }
+        if script.contains("nextfo-split-default-cleanup") {
+            // Fixture convention: the TUN adapter is interface 44 and the
+            // TUN gateway is 198.18.0.1. Only a single row matching the
+            // exact split-default key is removed; anything else is a
+            // conflict and is left alone.
+            let mut states = Vec::new();
+            for (dest, prefix) in [
+                (IpAddr::from([0, 0, 0, 0]), 1u8),
+                (IpAddr::from([128, 0, 0, 0]), 1u8),
+            ] {
+                let matching: Vec<_> = table
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| {
+                        row.identity.destination == dest
+                            && row.identity.prefix == prefix
+                            && row.identity.interface == 44
+                            && row.identity.next_hop == IpAddr::from([198, 18, 0, 1])
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if matching.is_empty() {
+                    states.push("absent");
+                } else if matching.len() == 1 {
+                    table.rows.remove(matching[0]);
+                    states.push("removed");
+                } else {
+                    states.push("conflict");
+                }
+            }
+            return Ok(output(
+                0,
+                format!(r#"{{"lower":"{}","upper":"{}"}}"#, states[0], states[1]).as_bytes(),
+            ));
+        }
         assert!(script.contains("-PolicyStore ActiveStore"));
         assert!(script.contains("$_.DestinationPrefix -eq $destination"));
         assert!(script.contains("$_.InterfaceIndex -eq $interface"));
@@ -166,6 +202,8 @@ fn guard(runner: Arc<FixtureRunner>) -> WindowsTunGuard {
         dns_changed: false,
         dns_applied: false,
         restored: false,
+        routes_applied: false,
+        split_defaults_cleaned: false,
     }
 }
 
@@ -346,6 +384,62 @@ fn preexisting_same_prefix_other_interface_and_split_defaults_are_preserved() {
     );
     guard.restore().unwrap();
     assert_eq!(runner.0.lock().unwrap().rows, original);
+}
+
+#[test]
+fn split_defaults_on_the_tun_interface_are_removed_but_foreign_ones_are_kept() {
+    let runner = Arc::new(FixtureRunner::default());
+    // Fixture convention: the TUN adapter is interface 44, the TUN
+    // gateway is 198.18.0.1. Only the row matching that exact key is
+    // the sidecar's split default; the same destination via another
+    // interface/gateway belongs to someone else.
+    let tun_split = Row {
+        identity: RouteIdentity {
+            destination: IpAddr::from([0, 0, 0, 0]),
+            prefix: 1,
+            interface: 44,
+            next_hop: IpAddr::from([198, 18, 0, 1]),
+        },
+        metric: 1,
+        protocol: "NetMgmt",
+    };
+    let foreign_split = Row {
+        identity: RouteIdentity {
+            destination: IpAddr::from([128, 0, 0, 0]),
+            prefix: 1,
+            interface: 12,
+            next_hop: IpAddr::from([192, 0, 2, 1]),
+        },
+        metric: 1,
+        protocol: "NetMgmt",
+    };
+    runner.0.lock().unwrap().rows = vec![tun_split, foreign_split.clone()];
+    let mut guard = guard(runner.clone());
+    let exceptions = build_route_exceptions(ExceptionRequest {
+        landing_host: "landing.fixture.invalid",
+        landing_resolved: &[route(9, 12).destination],
+        front_host: None,
+        front_resolved: &[],
+        lan_subnets: &[],
+    })
+    .unwrap();
+    guard.apply_planned_routes(&exceptions).unwrap();
+    guard.restore().unwrap();
+    assert_eq!(
+        runner.0.lock().unwrap().rows,
+        [foreign_split],
+        "only the exact-key TUN split default is removed"
+    );
+    assert!(
+        runner
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|s| s.contains("nextfo-split-default-cleanup")),
+        "restore runs the split-default cleanup after a TUN session"
+    );
 }
 
 #[test]

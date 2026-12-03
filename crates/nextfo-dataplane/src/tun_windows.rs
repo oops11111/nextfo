@@ -199,6 +199,13 @@ pub struct WindowsTunGuard {
     dns_changed: bool,
     dns_applied: bool,
     restored: bool,
+    /// True once route setup ran (even if it failed partway): the TUN
+    /// session may have left clash-rs split-default routes behind, so
+    /// restore must attempt their verified cleanup.
+    routes_applied: bool,
+    /// True once the split-default cleanup confirmed both destinations
+    /// absent or removed.
+    split_defaults_cleaned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -713,6 +720,8 @@ impl WindowsTunGuard {
             dns_changed: false,
             dns_applied: false,
             restored: false,
+            routes_applied: false,
+            split_defaults_cleaned: false,
         }
     }
 
@@ -741,6 +750,9 @@ impl WindowsTunGuard {
         &mut self,
         exceptions: &[RouteException],
     ) -> Result<(), TunSessionError> {
+        // Route setup may mutate before it fails; record that a TUN
+        // session ran so restore() attempts split-default cleanup.
+        self.routes_applied = true;
         self.add_exceptions(exceptions)?;
         self.add_ipv6_unreachability()
     }
@@ -836,7 +848,18 @@ impl WindowsTunGuard {
             }
         });
         // Never delete split defaults by destination alone. They are
-        // installed by the sidecar, not owned by this route ledger.
+        // installed by the sidecar, not owned by this route ledger, so
+        // they get their own verified cleanup: only a row matching the
+        // exact key (split destination + TUN interface + TUN gateway)
+        // is deleted, and only once the ledger above is attempted.
+        // Clash-rs does not restore them on Windows, so without this
+        // step a normal stop would leave a blackhole behind.
+        if self.routes_applied && !self.split_defaults_cleaned {
+            match cleanup_split_defaults(runner.as_ref()) {
+                Ok(()) => self.split_defaults_cleaned = true,
+                Err(error) => errors.push(format!("split-default cleanup failed: {error}")),
+            }
+        }
         self.restored = errors.is_empty() && !self.dns_changed && self.added.is_empty();
 
         if errors.is_empty() {
@@ -1346,6 +1369,66 @@ exit 0"#
     header + body
 }
 
+/// Removes clash-rs split-default routes (`0.0.0.0/1`, `128.0.0.0/1`)
+/// left on the Nextfo TUN adapter. A row is deleted only when it matches
+/// the exact key: the split destination, the TUN adapter's interface
+/// index, and the TUN gateway as next hop. A missing adapter means the
+/// routes are already gone; duplicates or conflicting rows are left
+/// alone and the cleanup reports an error (fail-closed: the caller
+/// keeps the block). The script never interprets localized helper
+/// text: only the JSON states it emits count as evidence.
+fn cleanup_split_defaults(runner: &dyn Runner) -> Result<(), String> {
+    use crate::clashrs_config::{TUN_ADAPTER_NAME, TUN_GATEWAY};
+    let (gateway, _) = TUN_GATEWAY.split_once('/').expect("fixed TUN prefix");
+    let script = format!(
+        "{PS_UTF8}$ErrorActionPreference = 'Stop'\n\
+         # nextfo-split-default-cleanup\n\
+         $adapter = Get-NetAdapter -Name '{TUN_ADAPTER_NAME}' -IncludeHidden -ErrorAction SilentlyContinue\n\
+         function Remove-SplitDefault {{\n\
+           param([string]$destination)\n\
+           $rows = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |\n\
+             Where-Object {{ $_.DestinationPrefix -eq $destination -and $_.InterfaceIndex -eq $adapter.ifIndex -and $_.NextHop -eq '{gateway}' }})\n\
+           if ($rows.Count -eq 0) {{ return 'absent' }}\n\
+           if ($rows.Count -ne 1) {{ return 'conflict' }}\n\
+           $rows[0] | Remove-NetRoute -Confirm:$false -ErrorAction Stop\n\
+           $left = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |\n\
+             Where-Object {{ $_.DestinationPrefix -eq $destination -and $_.InterfaceIndex -eq $adapter.ifIndex -and $_.NextHop -eq '{gateway}' }})\n\
+           if ($left.Count -eq 0) {{ return 'removed' }}\n\
+           return 'conflict'\n\
+         }}\n\
+         $lower = 'absent'; $upper = 'absent'\n\
+         if ($adapter) {{\n\
+           $lower = Remove-SplitDefault '0.0.0.0/1'\n\
+           $upper = Remove-SplitDefault '128.0.0.0/1'\n\
+         }}\n\
+         @{{ lower = $lower; upper = $upper }} | ConvertTo-Json -Compress\n\
+         exit 0"
+    );
+    let output = runner
+        .run("powershell", &ps_args(&script))
+        .map_err(|_| "split-default cleanup helper result unavailable".to_string())?;
+    if !output.status.success() {
+        return Err("split-default cleanup helper failed; result unconfirmed".into());
+    }
+    #[derive(serde::Deserialize)]
+    struct Cleanup {
+        lower: String,
+        upper: String,
+    }
+    let cleanup: Cleanup = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "split-default cleanup reply invalid; result unconfirmed".to_string())?;
+    for state in [&cleanup.lower, &cleanup.upper] {
+        match state.as_str() {
+            "absent" | "removed" => {}
+            "conflict" => {
+                return Err("a conflicting split-default route remains; it was not deleted".into())
+            }
+            _ => return Err("split-default cleanup reply invalid; result unconfirmed".into()),
+        }
+    }
+    Ok(())
+}
+
 fn restore_route(
     runner: &dyn Runner,
     route: &RouteIdentity,
@@ -1682,6 +1765,8 @@ mod tests {
             dns_changed: false,
             dns_applied: false,
             restored: false,
+            routes_applied: false,
+            split_defaults_cleaned: false,
         }
     }
 
@@ -1981,6 +2066,57 @@ mod tests {
                 .any(|a| a.contains("Set-DnsClientServerAddress"))),
             "no DNS write happened"
         );
+    }
+
+    #[test]
+    fn split_default_cleanup_needs_the_exact_key_and_conflicts_fail_restore() {
+        let fake = Arc::new(FakeRunner::default());
+        // Route setup: bypass receipt + IPv6-block receipt.
+        fake.push(0, br#"{"state":"created"}"#, b"");
+        fake.push(0, br#"{"state":"created"}"#, b"");
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        let exceptions = build_route_exceptions(ExceptionRequest {
+            landing_host: "landing.fixture.invalid",
+            landing_resolved: &["192.0.2.9".parse().unwrap()],
+            front_host: None,
+            front_resolved: &[],
+            lan_subnets: &[],
+        })
+        .unwrap();
+        g.apply_planned_routes(&exceptions).unwrap();
+        // Restore: two owned-route removals, then a conflicting
+        // split-default reply: restore must fail and stay retryable.
+        fake.push(0, br#"{"state":"removed"}"#, b"");
+        fake.push(0, br#"{"state":"removed"}"#, b"");
+        fake.push(0, br#"{"lower":"removed","upper":"conflict"}"#, b"");
+        let err = g.restore().unwrap_err().to_string();
+        assert!(err.contains("split-default"), "{err}");
+        assert!(!g.restored);
+        assert!(!g.split_defaults_cleaned);
+        let calls = fake.calls();
+        let cleanup = calls
+            .iter()
+            .find(|(_, args)| {
+                args.iter()
+                    .any(|a| a.contains("nextfo-split-default-cleanup"))
+            })
+            .expect("cleanup script runs");
+        let script = script_of(cleanup);
+        assert!(script.contains("0.0.0.0/1"), "{script}");
+        assert!(script.contains("128.0.0.0/1"), "{script}");
+        assert!(script.contains("Get-NetAdapter -Name 'nextfo'"), "{script}");
+        assert!(script.contains("198.18.0.1"), "{script}");
+        assert!(script.contains("Remove-NetRoute"), "{script}");
+        assert!(
+            script.contains("$_.DestinationPrefix -eq $destination")
+                && script.contains("$_.InterfaceIndex -eq $adapter.ifIndex")
+                && script.contains("$_.NextHop -eq"),
+            "deletion is gated on the exact key: {script}"
+        );
+        // Retry: both destinations absent now, restore succeeds.
+        fake.push(0, br#"{"lower":"absent","upper":"absent"}"#, b"");
+        g.restore().unwrap();
+        assert!(g.restored);
     }
 
     #[test]

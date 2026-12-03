@@ -93,10 +93,14 @@ policy change, not the M3 default.
 ## Restore
 
 On Ctrl+C or a normal stop, nextfo must restore TUN, routes, and DNS
-completely: delete split default routes left by clash-rs if they linger,
-remove bypass and IPv6-block routes nextfo added, restore the physical NIC
-DNS, and delete the temporary sidecar profile. The machine must be able to
-use the internet without nextfo afterwards.
+completely: delete split default routes left by clash-rs if they linger
+(only a row matching the exact key — split destination, the Nextfo TUN
+adapter's interface index, and the TUN gateway as next hop — is
+deleted; duplicates or foreign rows are left alone and the cleanup
+reports an error instead of deleting), remove bypass and IPv6-block
+routes nextfo added, restore the physical NIC DNS, and delete the
+temporary sidecar profile. The machine must be able to use the
+internet without nextfo afterwards.
 
 clash-rs v0.10.12's Windows `maybe_routes_clean_up` is a no-op, so nextfo
 cannot rely on the sidecar to restore routes or DNS.
