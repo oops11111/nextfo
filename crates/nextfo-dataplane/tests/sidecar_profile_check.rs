@@ -10,32 +10,40 @@
 //! The binary is invoked with `-t -c <file>` ("test configuration and exit"),
 //! which only parses the profile. No sockets are opened. Profiles are built
 //! from repository fixtures only and are deleted afterwards.
+//!
+//! The binary cases below have NOT been run against a real clash-rs
+//! binary in this environment (no binary is available here); they are
+//! runnable-or-skippable harnesses for a machine that has one. The
+//! `rendering_rejects_hysteria2_front_without_a_binary` test is not
+//! ignored: it asserts offline that a Hy2 front fails rendering.
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use nextfo_core::ProxyKind;
-use nextfo_dataplane::clashrs_config::render_with_tun_runtime;
+use nextfo_core::ProxyNode;
+use nextfo_dataplane::clashrs_config::{render_with_tun_runtime, ConfigGenError};
 use nextfo_dataplane::{render_clash_rs_config, ChainConfig, Inbound};
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
 
-fn chain(exit: &str, with_front: bool) -> ChainConfig {
+fn front_named(fixture_file: &str, name: &str) -> ProxyNode {
+    let nodes = nextfo_sub::parse_path(&fixtures().join("sub").join(fixture_file))
+        .unwrap()
+        .nodes;
+    nodes
+        .into_iter()
+        .find(|n| n.name == name)
+        .unwrap_or_else(|| panic!("missing fixture front {name} in {fixture_file}"))
+}
+
+fn chain(exit: &str, front: Option<(&str, &str)>) -> ChainConfig {
     let landing = nextfo_exitfile::parse_path(&fixtures().join("exit").join(exit))
         .unwrap()
         .landing;
-    let front = if with_front {
-        nextfo_sub::parse_path(&fixtures().join("sub/clash-ss-and-wireguard.yaml"))
-            .unwrap()
-            .nodes
-            .into_iter()
-            .find(|n| matches!(n.kind, ProxyKind::Shadowsocks { .. }))
-    } else {
-        None
-    };
+    let front = front.map(|(file, name)| front_named(file, name));
     ChainConfig {
         landing,
         front,
@@ -46,6 +54,18 @@ fn chain(exit: &str, with_front: bool) -> ChainConfig {
 }
 
 #[test]
+fn rendering_rejects_hysteria2_front_without_a_binary() {
+    let config = chain(
+        "vless-reality-vision.yaml",
+        Some(("clash-vless-hy2-fronts.yaml", "hy2-plain")),
+    );
+    assert_eq!(
+        render_clash_rs_config(&config).unwrap_err(),
+        ConfigGenError::UnsupportedFront("hysteria2")
+    );
+}
+
+#[test]
 #[ignore = "needs NEXTFO_CLASH_BIN pointing to a local clash-rs build"]
 fn clash_rs_binary_accepts_generated_profiles() {
     let bin = std::env::var_os("NEXTFO_CLASH_BIN").expect("set NEXTFO_CLASH_BIN");
@@ -53,25 +73,48 @@ fn clash_rs_binary_accepts_generated_profiles() {
     fs::create_dir_all(&dir).unwrap();
 
     let cases = [
-        ("single-vless", "vless-reality-vision.yaml", false, None),
-        ("single-ss", "ss-aead-no-checkurl.yaml", false, None),
-        ("chain-ss-vless", "vless-reality-vision.yaml", true, None),
+        ("single-vless", "vless-reality-vision.yaml", None, None),
+        ("single-ss", "ss-aead-no-checkurl.yaml", None, None),
+        (
+            "chain-ss-vless",
+            "vless-reality-vision.yaml",
+            Some(("clash-ss-and-wireguard.yaml", "ss-example")),
+            None,
+        ),
+        (
+            "vless-ws-front",
+            "vless-reality-vision.yaml",
+            Some(("clash-vless-hy2-fronts.yaml", "vless-ws-tls")),
+            None,
+        ),
+        (
+            "vless-grpc-front",
+            "vless-reality-vision.yaml",
+            Some(("clash-vless-hy2-fronts.yaml", "vless-grpc-tls")),
+            None,
+        ),
+        (
+            "anytls-full-front",
+            "ss-aead-no-checkurl.yaml",
+            Some(("clash-anytls-fronts.yaml", "anytls-full")),
+            None,
+        ),
         (
             "tun-chinese-interface",
             "vless-reality-vision.yaml",
-            false,
+            None,
             Some("以太网"),
         ),
         (
             "tun-spaced-interface",
             "ss-aead-no-checkurl.yaml",
-            true,
+            Some(("clash-ss-and-wireguard.yaml", "ss-example")),
             Some("Ethernet 2"),
         ),
     ];
     let mut failures = Vec::new();
-    for (label, exit, with_front, interface) in cases {
-        let mut config = chain(exit, with_front);
+    for (label, exit, front, interface) in cases {
+        let mut config = chain(exit, front);
         let profile = if let Some(interface) = interface {
             config.inbound = Inbound::tun_default();
             render_with_tun_runtime(&config, Some((interface, 49152))).unwrap()
