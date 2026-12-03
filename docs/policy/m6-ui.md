@@ -45,7 +45,7 @@ M6 必须并入（来自 `ui-round2/compare.md`，底稿仍是 v2）：
 1. **出口信息卡**（sketch §2.7、§4 线框）：MVP 只显示检查结果（枚举）和出口国家代码（ISO 3166-1 alpha-2，来自 `check` 的 `egress_country`）。不显示 IPv4 / IPv6 / ASN 行：管道里没有地址字段，也不为此新增。国家代码旁保留「这只是估计，不能证明所在国家」。（PR #20 决定 3）
 2. **另外两种阻断原因**：服务有四种阻断原因，规格只写了两种。`found_at_startup` 用浅色横条 +「重新连接」，`guard_unreadable` 用深色横条 +「重试连接」。（PR #20 决定 1）
 3. **服务不可达**：显示「未连接到守卫服务」的提示，不是第五个常驻状态。（PR #20 决定 2）
-4. **首次运行第 1 步**：界面本身不以管理员身份运行。「安装并授权」通过 Windows UAC（`ShellExecuteExW` 的 `runas`）启动同一文件夹里的 `nextfo-cli.exe service install --i-understand`；服务的可执行文件就是 `nextfo-cli.exe`（`nextfo-cli.exe service run`），没有单独的 `nextfo-service.exe`。只有服务在管道上应答后第 1 步才算完成；服务已经安装时直接进入第 2 步。
+4. **首次运行第 1 步**：界面本身不以管理员身份运行。「安装并授权」通过 Windows UAC（`ShellExecuteExW` 的 `runas`）启动同一文件夹里的 `nextfo-cli.exe service install --i-understand`；服务的可执行文件就是 `nextfo-cli.exe`（`nextfo-cli.exe service run`），没有单独的 `nextfo-service.exe`。只有服务报告守卫正在阻断（provider 与 sublayer 均在、至少一条阻断规则、无守卫读取错误）后第 1 步才算完成；服务已经安装且守卫正在阻断时直接进入第 2 步。
 5. **首次运行第 3 步**：`import_landing` 只返回协议和能否连接，所以第 3 步显示文件名、协议和解析结果，不显示检查地址。
 6. **首次运行第 4 步**：跳过按钮按第 7 节的合并项写作「跳过，直接连 VPS」（sketch §3 原写「跳过，不使用加速」）。M6 PR-c 起，订阅更新成功后用只读的 `list_fronts`（见 `docs/policy/m5-service.md`「Front list (M6 PR-c)」）列出可用节点：只有节点名、不透明 id 和协议，没有地址、端口、密钥。节点单选标注「实验」（EN “Experimental”），默认选中「不使用加速（直连 VPS）」；不选节点就直连 VPS，两跳仍是实验功能、默认关闭。连接时按不透明 id（`front_ref`）指定节点。读不到节点列表时仍可继续（直连 VPS）。质量分档与排序见第 7 节；不改变默认选中直连与「实验」标签。
 7. **出口面板**（sketch §4）：显示文件名、协议、导入时间、「重新导入文件」和「你的 VPS 运营方可以看到出口流量」，没有输入框。不显示检查地址：服务不返回 `check_url` 或它的主机名（评审决定），检查地址只在服务里用于出口检查。

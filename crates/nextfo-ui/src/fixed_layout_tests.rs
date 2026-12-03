@@ -31,7 +31,7 @@ fn painted_texts(
         } else {
             assert!(matches!(scene, Scene::ExitFirstLong | Scene::ReadyLong));
             let mut fr = FirstRun::new();
-            fr.on_service(true);
+            fr.on_service(Some(&crate::first_run::blocking_status()));
             fr.understood();
             assert!(fr.pick_exit_file().is_some());
             assert!(fr

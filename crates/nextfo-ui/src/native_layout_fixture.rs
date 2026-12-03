@@ -77,7 +77,7 @@ fn long_file_name() -> String {
 
 fn first_exit() -> FirstRun {
     let mut fr = FirstRun::new();
-    fr.on_service(true);
+    fr.on_service(Some(&crate::first_run::blocking_status()));
     fr.understood();
     assert!(fr.pick_exit_file().is_some());
     let path = std::env::temp_dir().join(long_file_name());

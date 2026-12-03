@@ -19,7 +19,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use nextfo_service::protocol::LandingSummary;
+use nextfo_service::protocol::{GuardSummary, LandingSummary, StatusReport};
 
 use crate::copy::Key;
 use crate::elevate::InstallError;
@@ -307,13 +307,25 @@ impl FirstRun {
         }
     }
 
-    /// Every status poll: step 1 completes only when the guard service
-    /// answers. Later steps are not affected (a lost service shows up as a
+    /// Every status poll: step 1 completes only when the service
+    /// reports the guard actually blocking (provider and sublayer
+    /// present, at least one block filter, no guard read error). A
+    /// bare "the service answered" is not enough: the filters may
+    /// not be installed yet. A degraded audit log does not gate.
+    /// Later steps are not affected (a lost service shows up as a
     /// failed call).
-    pub fn on_service(&mut self, reachable: bool) {
-        if self.step == Step::Guard && reachable && self.busy != Some(Busy::Install) {
-            self.problem = None;
-            self.step = Step::Promise;
+    pub fn on_service(&mut self, status: Option<&StatusReport>) {
+        if self.step == Step::Guard && self.busy != Some(Busy::Install) {
+            let ready = status.is_some_and(|s| {
+                s.guard_error.is_none()
+                    && s.guard.as_ref().is_some_and(|g| {
+                        g.provider_present && g.sublayer_present && g.block_filters > 0
+                    })
+            });
+            if ready {
+                self.problem = None;
+                self.step = Step::Promise;
+            }
         }
     }
 
@@ -570,13 +582,32 @@ mod tests {
         }
     }
 
+    /// A status report in which the guard is present and blocking, for
+    /// tests that drive first run past step 1.
+    #[cfg(test)]
+    pub(crate) fn blocking_status() -> StatusReport {
+        StatusReport {
+            session: nextfo_service::protocol::SessionState::Idle,
+            guard: Some(GuardSummary {
+                provider_present: true,
+                sublayer_present: true,
+                permit_filters: 0,
+                block_filters: 1,
+            }),
+            guard_error: None,
+            audit_degraded: false,
+            ui: nextfo_service::protocol::UiState::Unprotected,
+            revision: 1,
+        }
+    }
+
     /// Drives a first run to `step` the normal way.
     fn at(step: Step) -> FirstRun {
         let mut fr = FirstRun::new();
         if step == Step::Guard {
             return fr;
         }
-        fr.on_service(true);
+        fr.on_service(Some(&blocking_status()));
         if step == Step::Promise {
             return fr;
         }
@@ -629,7 +660,7 @@ mod tests {
         assert_eq!(fr.pick_exit_file(), None);
         assert_eq!(fr.subscribe("https://example.com/sub"), None);
         assert_eq!(fr.connect(), None);
-        fr.on_service(false);
+        fr.on_service(None);
         assert_eq!(fr.step(), Step::Guard);
 
         // A declined UAC prompt keeps step 1 with a fixed text.
@@ -640,12 +671,37 @@ mod tests {
         assert_eq!(fr.step(), Step::Guard);
         assert_eq!(fr.problem().unwrap().key(), Key::FrInstallCancelled);
 
-        // Installed, but the step completes only when the service answers.
+        // Installed, but the step completes only when the service
+        // reports the guard blocking: an answer alone, an unreadable
+        // guard, a guard with no block filter, or a guard read error
+        // all keep step 1 waiting.
         fr.install();
         fr.install_finished(Ok(()));
         assert_eq!(fr.step(), Step::Guard);
         assert_eq!(fr.guard_line(), Some(Key::FrWaitingService));
-        fr.on_service(true);
+        fr.on_service(Some(&StatusReport {
+            guard: None,
+            ..blocking_status()
+        }));
+        assert_eq!(fr.step(), Step::Guard);
+        fr.on_service(Some(&StatusReport {
+            guard: Some(GuardSummary {
+                block_filters: 0,
+                ..blocking_status().guard.unwrap()
+            }),
+            ..blocking_status()
+        }));
+        assert_eq!(fr.step(), Step::Guard);
+        fr.on_service(Some(&StatusReport {
+            guard_error: Some("read failed".into()),
+            ..blocking_status()
+        }));
+        assert_eq!(fr.step(), Step::Guard);
+        // A degraded audit log does not gate: the guard is blocking.
+        fr.on_service(Some(&StatusReport {
+            audit_degraded: true,
+            ..blocking_status()
+        }));
         assert_eq!(fr.step(), Step::Promise);
         assert_eq!(fr.problem(), None);
     }
@@ -653,7 +709,7 @@ mod tests {
     #[test]
     fn an_installed_guard_passes_step_one_without_elevating() {
         let mut fr = FirstRun::new();
-        fr.on_service(true);
+        fr.on_service(Some(&blocking_status()));
         assert_eq!(fr.step(), Step::Promise);
         assert_eq!(fr.install(), None);
     }

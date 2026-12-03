@@ -1854,7 +1854,7 @@ impl eframe::App for NextfoApp {
                 Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
                 Update::Status(s) => {
                     if let Some(fr) = &mut self.first_run {
-                        fr.on_service(s.is_ok());
+                        fr.on_service(s.as_ref().ok());
                     }
                     self.vm.apply_poll(s);
                 }
