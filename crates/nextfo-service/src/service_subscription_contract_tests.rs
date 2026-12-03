@@ -41,7 +41,7 @@ fn service_subscription_contract_keeps_copy_and_url_on_url_write_failure() {
     .map(|(i, request)| encode_request(&RequestLine::new(i as u64 + 1, request)))
     .collect::<String>();
     let mut output = Vec::new();
-    crate::server::serve_connection(&core, Cursor::new(input), &mut output, || Some(caller))
+    crate::server::serve_connection(&core, Cursor::new(input), &mut output, || Ok(Some(caller)))
         .unwrap();
     let replies: Vec<_> = output
         .split(|b| *b == b'\n')
@@ -137,7 +137,7 @@ fn service_subscription_contract_success_changes_revision_and_rejects_stale_with
         .collect::<String>();
         let mut output = Vec::new();
         crate::server::serve_connection(core, Cursor::new(input), &mut output, || {
-            Some(caller.clone())
+            Ok(Some(caller.clone()))
         })
         .unwrap();
         output

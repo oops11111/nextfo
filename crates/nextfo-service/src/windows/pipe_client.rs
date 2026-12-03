@@ -458,7 +458,7 @@ mod tests {
             ));
             for _ in 0..200 {
                 accept(&server);
-                crate::server::serve_connection(&core, BufReader::new(&server), &server, || None)
+                crate::server::serve_connection(&core, BufReader::new(&server), &server, || Ok(None))
                     .unwrap();
                 // SAFETY: this private pipe's client closed after its reply.
                 unsafe {

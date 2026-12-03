@@ -977,7 +977,7 @@ mod tests {
             &core,
             std::io::Cursor::new(input.into_bytes()),
             writer,
-            || Some(caller()),
+            || Ok(Some(caller())),
         )
     }
     #[test]

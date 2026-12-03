@@ -256,7 +256,7 @@ where
     .collect::<String>();
     let mut output = Vec::new();
     crate::server::serve_connection(core, Cursor::new(input), &mut output, || {
-        Some(standard_user())
+        Ok(Some(standard_user()))
     })
     .map_err(|_| "framing")?;
     let replies = output

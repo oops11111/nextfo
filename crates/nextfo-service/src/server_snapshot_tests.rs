@@ -13,7 +13,7 @@ fn snapshot_blocking_guard_holds_core_and_stop_recheck_prevents_control_dispatch
     let worker_core=core.clone();let worker_stop=stop.clone();
     let framed=std::thread::spawn(move||{
         let input=hello_line()+&encode_request(&RequestLine::new(2,Request::ReadSnapshot));let mut output=Vec::new();
-        let result=serve_connection_until(&worker_core,Cursor::new(input.into_bytes()),&mut output,||Some(elevated_admin()),||worker_stop.load(Ordering::SeqCst));
+        let result=serve_connection_until(&worker_core,Cursor::new(input.into_bytes()),&mut output,||Ok(Some(elevated_admin())),||worker_stop.load(Ordering::SeqCst));
         (result,output)
     });
     blocked.recv().unwrap();assert!(core.try_lock().is_err());
@@ -38,6 +38,6 @@ fn snapshot_framing_preserves_writer_failure_and_single_capture() {
     }
     let c=core();let input=hello_line()+&encode_request(&RequestLine::new(2,Request::ReadSnapshot));
     let mut output=FailSecond{bytes:Vec::new(),replies:0};
-    assert_eq!(serve_connection(&c,Cursor::new(input.into_bytes()),&mut output,||Some(elevated_admin())).unwrap_err().kind(),io::ErrorKind::BrokenPipe);
+    assert_eq!(serve_connection(&c,Cursor::new(input.into_bytes()),&mut output,||Ok(Some(elevated_admin()))).unwrap_err().kind(),io::ErrorKind::BrokenPipe);
     assert_eq!(c.lock().unwrap().guard().status_calls,1);assert_eq!(c.lock().unwrap().guard().unlock_calls,0);
 }

@@ -76,7 +76,10 @@ where
 ///
 /// `resolve_caller` is called once, after the first line has been read (a
 /// named pipe can only be impersonated after data was read from it). If it
-/// returns `None` the caller is treated as unprivileged.
+/// returns `None` the caller is treated as unprivileged. If it returns
+/// `Err` the connection is refused without serving any request (S-10):
+/// an identity that cannot be established is never silently served as
+/// unprivileged.
 pub fn serve_connection<R, W, G, S, F>(
     core: &Mutex<ServiceCore<G, S>>,
     reader: R,
@@ -88,7 +91,7 @@ where
     W: Write,
     G: GuardBackend,
     S: SessionBackend,
-    F: FnOnce() -> Option<CallerIdentity>,
+    F: FnOnce() -> io::Result<Option<CallerIdentity>>,
 {
     serve_connection_until(core, reader, writer, resolve_caller, || false)
 }
@@ -108,7 +111,7 @@ where
     W: Write,
     G: GuardBackend,
     S: SessionBackend,
-    F: FnOnce() -> Option<CallerIdentity>,
+    F: FnOnce() -> io::Result<Option<CallerIdentity>>,
     C: Fn() -> bool,
 {
     let check_stop = || {
@@ -136,7 +139,7 @@ where
                 // over-long privilege attempt is audited with its SID
                 // instead of leaving no record at all.
                 if let Some(f) = resolve.take() {
-                    conn.set_caller(f());
+                    conn.set_caller(f()?);
                 }
                 let d = decode_request(&buf);
                 if let Decoded::Reject { id, error, .. } = d {
@@ -153,7 +156,7 @@ where
         }
         check_stop()?;
         if let Some(f) = resolve.take() {
-            conn.set_caller(f());
+            conn.set_caller(f()?);
         }
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             blank_lines += 1;
@@ -230,7 +233,7 @@ mod tests {
         caller: Option<CallerIdentity>,
     ) -> Vec<ResponseLine> {
         let mut out = Vec::new();
-        serve_connection(core, Cursor::new(input.to_vec()), &mut out, move || caller).unwrap();
+        serve_connection(core, Cursor::new(input.to_vec()), &mut out, move || Ok(caller)).unwrap();
         out.split(|b| *b == b'\n')
             .filter(|l| !l.is_empty())
             .map(|l| decode_response(l).unwrap())
@@ -306,7 +309,7 @@ mod tests {
                     &mut out,
                     || {
                         read_tx.send(()).unwrap();
-                        Some(standard_user())
+                        Ok(Some(standard_user()))
                     },
                     || stop.load(Ordering::SeqCst),
                 );
@@ -372,7 +375,7 @@ mod tests {
         input += &encode_request(&RequestLine::new(2, Request::Status));
         serve_connection(&c, Cursor::new(input.into_bytes()), &mut out, || {
             calls += 1;
-            Some(standard_user())
+            Ok(Some(standard_user()))
         })
         .unwrap();
         assert_eq!(calls, 1);
@@ -380,10 +383,29 @@ mod tests {
         let mut calls = 0;
         serve_connection(&c, Cursor::new(Vec::new()), &mut Vec::new(), || {
             calls += 1;
-            None
+            Ok(None)
         })
         .unwrap();
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn identity_resolution_failure_refuses_the_connection_without_serving() {
+        let c = core();
+        let mut out = Vec::new();
+        let mut input = hello_line();
+        input += &encode_request(&RequestLine::new(2, Request::Status));
+        let result = serve_connection(
+            &c,
+            Cursor::new(input.into_bytes()),
+            &mut out,
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "no token")),
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(out.is_empty(), "nothing is served without an identity");
     }
 
     #[test]

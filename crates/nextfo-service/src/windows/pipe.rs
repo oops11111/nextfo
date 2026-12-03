@@ -203,7 +203,10 @@ impl PipeServer {
                 core,
                 BufReader::new(io),
                 self.io(),
-                || self.client_identity().ok(),
+                // S-10: an identity that cannot be established refuses
+                // the connection; it is never silently served as
+                // unprivileged.
+                || self.client_identity().map(Some),
                 || self.stop.is_requested(),
             );
             if served.is_ok() && !self.stop.is_requested() {
