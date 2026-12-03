@@ -32,7 +32,7 @@ jobs:
           sha256sum tools/msi-source-audit/Cargo.lock > audit-output/lock-before.sha256
           cargo tree --locked --manifest-path tools/msi-source-audit/Cargo.toml --target x86_64-pc-windows-msvc -e normal,build,features > audit-output/tree.txt 2> audit-output/tree.stderr
           sha256sum --check audit-output/lock-before.sha256
-          git diff --exit-code -- Cargo.toml Cargo.lock
+          git diff --exit-code -- Cargo.toml Cargo.lock tools/msi-source-audit/Cargo.toml tools/msi-source-audit/Cargo.lock
       - name: Summarize selected graph and preserve license material
         shell: pwsh
         run: |

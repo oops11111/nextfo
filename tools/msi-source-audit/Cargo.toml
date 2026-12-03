@@ -10,3 +10,5 @@ publish = false
 [dependencies]
 embala-msi = { git = "https://github.com/hurricanehrndz/embala", rev = "a9da33563504e8b9848b8159d95e817aa5cb18d5", default-features = false }
 sha2 = { version = "=0.10.9", default-features = false, features = ["std"] }
+msi = "=0.11.1"
+cab = "=0.6.0"

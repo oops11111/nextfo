@@ -1,1 +1,4 @@
-//! Source resolution only. This crate must not be built or run by the audit.
+//! Isolated source audit and synthetic offline MSI feasibility tests.
+//! No product payload, installer execution, service or system operations.
+
+pub mod prototype;
