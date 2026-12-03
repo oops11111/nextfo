@@ -11,6 +11,36 @@ fn confirmed_vm() -> ViewModel {
 }
 
 #[test]
+fn an_unconfirmed_diagnostic_does_not_drop_the_cleanup_confirmation() {
+    let mut vm = vm_in(UiState::Unprotected);
+    let ticket = vm.ticket();
+    let mut pending = diagnostic(1, 1);
+    if let DiagnosticRead::Detailed(ref mut r) = pending {
+        r.session = DiagnosticSession::CleanupPending;
+        r.cleanup_pending = true;
+    }
+    vm.apply_diagnostic(ticket, pending);
+    assert!(vm.cleanup_ready());
+    vm.open_cleanup_confirmation();
+    assert!(vm.cleanup_confirmation().is_some());
+    // A fallback read says nothing about cleanup: the overlay stays.
+    vm.apply_diagnostic(ticket, fallback());
+    assert!(vm.cleanup_confirmation().is_some());
+    // A stale detailed read also says nothing conclusive.
+    let mut stale = diagnostic(1, 1);
+    if let DiagnosticRead::Detailed(ref mut r) = stale {
+        r.freshness = Freshness::Stale;
+        r.cleanup_pending = false;
+        r.session = DiagnosticSession::Active;
+    }
+    vm.apply_diagnostic(ticket, stale);
+    assert!(vm.cleanup_confirmation().is_some());
+    // A fresh read showing cleanup no longer pending dismisses it.
+    vm.apply_diagnostic(ticket, diagnostic(1, 1));
+    assert!(vm.cleanup_confirmation().is_none());
+}
+
+#[test]
 fn unconfirmed_diagnostic_cannot_be_overwritten_by_a_same_ticket_late_check() {
     for mode in 0..5 {
         let mut vm = confirmed_vm(); let ticket = vm.ticket();

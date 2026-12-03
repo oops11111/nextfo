@@ -856,9 +856,6 @@ impl ViewModel {
             return;
         }
         let stamp = crate::backend::eligible_stamp(&read);
-        if !crate::backend::cleanup_pending_confirmed(&read) {
-            self.cleanup_confirmation = None;
-        }
         if let nextfo_service::diagnostic_client::DiagnosticRead::Detailed(r) = &read {
             if r.cleanup_pending {
                 self.cleanup_may_be_pending = true;
@@ -866,6 +863,11 @@ impl ViewModel {
                 && r.session != nextfo_service::diagnostics::DiagnosticSession::CleanupPending
             {
                 self.cleanup_may_be_pending = false;
+                // Only a read that affirmatively shows cleanup is no
+                // longer pending dismisses the confirmation overlay.
+                // A fallback or stale read says nothing and must not
+                // silently drop an explicit confirmation.
+                self.cleanup_confirmation = None;
             }
         }
         if stamp.is_none()
