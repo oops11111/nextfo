@@ -13,6 +13,12 @@
 //!   registration. Default tests never register notifications.
 
 pub mod debounce;
+// D2 is deliberately unreachable from production consumers until later review.
+#[expect(
+    dead_code,
+    reason = "unconnected fact collector awaits lifecycle and source gates"
+)]
+pub(crate) mod fact_collector;
 pub mod lan;
 pub mod reapply;
 
