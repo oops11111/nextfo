@@ -351,6 +351,13 @@ pub fn stop(
     }
     if let Err(why) = steps.restore() {
         warn(format!("failed to restore routes and DNS: {why}"));
+        warn(
+            "the DNS hijack and bypass routes may still be installed: retry \
+             stopping with the same physical adapter present before unlocking, \
+             because `guard unlock` only removes WFP filters and does not \
+             restore DNS or routes."
+                .into(),
+        );
         warn(format!(
             "the Nextfo WFP block is KEPT (fail-closed). Remove it with: {UNLOCK_COMMAND}"
         ));

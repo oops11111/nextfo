@@ -108,3 +108,14 @@ internet without nextfo afterwards.
 
 clash-rs v0.10.12's Windows `maybe_routes_clean_up` is a no-op, so nextfo
 cannot rely on the sidecar to restore routes or DNS.
+
+If restore is refused because the physical adapter's identity could not
+be confirmed (adapter replaced, down, or the probe failed), the DNS
+hijack and bypass routes are retained on purpose and the block stays.
+Recovery: retry stopping with the same adapter present; do not run
+`guard unlock` expecting DNS/routes to be restored, because unlock only
+removes WFP filters. If the adapter is gone for good, reset the DNS
+servers on the affected interface(s) by hand
+(`Set-DnsClientServerAddress -ResetServerAddresses`, or the previously
+snapshotted static servers) and remove the host bypass routes that
+point at the old gateway.
