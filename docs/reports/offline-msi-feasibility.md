@@ -24,9 +24,10 @@ CI 编译前比较完整 42 外部包的 name/version/source/checksum/features�
 | 本地格式 / 源图基线比较 | exit 0；没有本地编译成功声明 |
 | 本地 locked offline test | exit 101：固定 embala Git 源不在 Cargo 离线缓存；未换源或改 TLS 绕行 |
 | 首次 Windows 原型 CI `47151407955` | graph guard、fmt、strict clippy 均 exit 0；**4 tests passed / 0 failed / 0 ignored**；实际合成 MSI authoring/edit/reopen/CAB 与精确 owned cleanup 通过 |
+| 补断言后的锁定原型 CI `47152806973` / artifact `15749977864` | graph guard、fmt、strict clippy 及实际 **4 tests passed / 0 failed / 0 ignored**；same-length digest/已有输出 sentinel 负例包含在该轮。独立 locked resolve `47152806839` / artifact `15750116208` 也通过 |
 | 负例边界 | manifest 数量/重复/路径/hash/长度拒绝，四项缺失/重复/篡改/外部引用的实际 guard 拒绝；另对实际缺 Shortcut 的 MSI 证明编辑前失败且文件字节未变。重复等不合法数据库形状以真实快照投影测试，不伪称 writer 能插入重复主键 |
 | 首次独立 resolve run `47151407698` | metadata locked exit 101；失败 artifact `15748079159` 的 metadata.stderr 明确为工具 Cargo.lock 需要更新而 `--locked` 禁止。提交锁尚无新增 direct root 边，不能据原型成功跳过本门；后继已固化 Cargo 原锁并检查工具与产品 Cargo 文件均无运行期改写 |
 
 Windows CI 是指定 hosted runner 的工具测试，不是用户机器或目标 OS 支持承诺。原生 Windows junction 创建/提升未尝试；仅纯 reparse/symlink 标志拒绝测试，不伪称原生链接覆盖。
-后续新增的 same-length payload digest/输出覆盖拒绝断言和最终锁定 head 仍需 CI；不把首轮结果算给尚未验证的最终源码。
+首轮 pass 仅作历史证据；补断言源码由后继锁定轮次另证。本次文档修正后的最终 head 仍须重新通过原型、resolve 和全部必需 CI，不能用旧 head 的结果替代最终门槛。
 不证明 SCM/WFP 生命周期、配置保留、活动 guard 升级卸载、journal/回滚或干净 VM；R2 TUN 许可 HOLD 与质量 P0/N 必需验收继续保留。

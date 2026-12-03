@@ -7,7 +7,8 @@ compiles it. The separately authorized synthetic prototype workflow builds/tests
 only this tool root on the reviewed Windows x64 graph; it never executes an MSI.
 The SHA-256 expansion pins `sha2=0.10.9`, default features off and `std` on.
 Root reviewed its eight added Windows normal/build packages and original
-materials in run 47144459827/artifact 15742939826; no prototype uses it yet.
+materials in run 47144459827/artifact 15742939826. The synthetic prototype now
+uses that exact audited sha2=0.10.9 with default features off and std enabled.
 The exact expanded lock SHA-256 is
 `CF47F9974B5C22C2B1ED60B74320DA629E23E2BBE72652F9601FF512E867679A`.
 Locked audit run 47147385076/artifact 15748760127 passed. Root verified the
