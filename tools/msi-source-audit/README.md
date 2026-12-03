@@ -8,7 +8,9 @@ Root reviewed its eight added Windows normal/build packages and original
 materials in run 47144459827/artifact 15742939826; no prototype uses it yet.
 The exact expanded lock SHA-256 is
 `CF47F9974B5C22C2B1ED60B74320DA629E23E2BBE72652F9601FF512E867679A`.
-Locked CI and Root review remain required before this audit PR can merge.
+Locked audit run 47147385076/artifact 15748760127 passed. Root verified the
+committed lock/hash, all eight added license-material hashes and sha2/std with
+no asm in the Windows tree. Final-head CI and review remain required to merge.
 
 The dedicated CI runs only Cargo metadata/tree, not compilation or build scripts.
 It filters the Windows x86_64 target, follows normal/build edges, and preserves

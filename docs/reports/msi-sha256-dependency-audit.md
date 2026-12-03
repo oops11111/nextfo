@@ -21,6 +21,7 @@ sha2 仅选择 std，x64 选择 cpufeatures，未选择 asm；`libc 0.2.191` 仅
 新增八包只有 generic-array 有 custom-build target；Root 核对其[精确 build.rs](https://docs.rs/crate/generic-array/0.14.7/source/build.rs)只查询 `version_check::is_min_version("1.41.0")` 并输出 `cargo:rustc-cfg=relaxed_coherence`，无网络、外部命令或文件写操作。其余七包无 build target；本审计未执行任何 build.rs。
 
 由该次 Cargo 实际生成的锁已原字节复制并提交，SHA-256 为 `CF47F9974B5C22C2B1ED60B74320DA629E23E2BBE72652F9601FF512E867679A`，与 artifact audit.json 一致；未手改或重新解析生成。
-metadata/tree 已恢复双 `--locked`；后继锁定审计与所有必需 CI 仍须通过，PR 保持 draft 待 Root 核对。**没有 MSI 原型实现，本 PR 合并前不开始使用该依赖。**
+metadata/tree 已恢复双 `--locked`；锁定审计 run `47147385076` / artifact `15748760127` 已实际通过。Root 核对 artifact audit.json、提交锁的 SHA-256 均为上述 CF47…，八个新增包许可材料摘要与前次一致，Windows tree 包含 sha2/std、不含 asm。
+本次文档更新后的最终 head 仍须重新通过审计与全部必需 CI，PR 保持 draft 待 Root 审查。**没有 MSI 原型实现，本 PR 合并前不开始使用该依赖。**
 
 不编译或执行第三方构建脚本，不生成 MSI，不触及真实产品二进制、Program Files、服务、WFP、网络运行、签名或 K93。
