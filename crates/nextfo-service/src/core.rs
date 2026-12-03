@@ -1606,8 +1606,10 @@ mod tests {
             context: Some(core.observation_context.clone()),
             ..backend_observation(core.diagnostic_stamp(), true)
         });
-        let Response::Status { status } =
-            send(&mut core, &mut conn, Request::Status).line.result.unwrap()
+        let Response::Status { status } = send(&mut core, &mut conn, Request::Status)
+            .line
+            .result
+            .unwrap()
         else {
             panic!()
         };
@@ -1623,8 +1625,10 @@ mod tests {
         assert_eq!(status.guard.map(|g| g.block_filters), Some(2));
         // A second poll stays downgraded without advancing diagnostics again.
         let generation = core.diagnostic_stamp().unwrap().generation;
-        let Response::Status { status } =
-            send(&mut core, &mut conn, Request::Status).line.result.unwrap()
+        let Response::Status { status } = send(&mut core, &mut conn, Request::Status)
+            .line
+            .result
+            .unwrap()
         else {
             panic!()
         };
@@ -1634,10 +1638,7 @@ mod tests {
                 reason: BlockReason::ConnectFailed
             }
         ));
-        assert_eq!(
-            core.diagnostic_stamp().unwrap().generation,
-            generation
-        );
+        assert_eq!(core.diagnostic_stamp().unwrap().generation, generation);
     }
 
     #[test]

@@ -865,9 +865,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// Encodes a request as one line including `\n`.
@@ -1104,8 +1102,7 @@ mod tests {
     fn audit_op_of_recovers_the_type_from_an_overlong_or_truncated_line() {
         use crate::audit::AuditOp;
         // Over-long: the type sits in the readable head, the tail is padding.
-        let mut line =
-            br#"{"v":2,"id":1,"request":{"type":"unlock","confirm":"#.to_vec();
+        let mut line = br#"{"v":2,"id":1,"request":{"type":"unlock","confirm":"#.to_vec();
         line.extend(std::iter::repeat(b'x').take(MAX_LINE_BYTES));
         assert_eq!(audit_op_of(&line), Some(AuditOp::Unlock));
         // Truncated mid-object: no closing braces, parse fails, head is intact.
@@ -1114,8 +1111,7 @@ mod tests {
             Some(AuditOp::Connect)
         );
         // No identifiable type in the head: still nothing.
-        let mut untyped =
-            br#"{"v":2,"id":1,"request":{"params":{"#.to_vec();
+        let mut untyped = br#"{"v":2,"id":1,"request":{"params":{"#.to_vec();
         untyped.extend(std::iter::repeat(b'x').take(MAX_LINE_BYTES));
         assert_eq!(audit_op_of(&untyped), None);
         assert_eq!(audit_op_of(b"{\"v\":2,\"id\":1,\"request\":{"), None);

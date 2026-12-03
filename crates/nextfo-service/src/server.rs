@@ -23,7 +23,8 @@ pub enum LineRead {
 
 /// Reads one line into `buf` (cleared first), never buffering more than
 /// [`MAX_LINE_BYTES`] + 2 bytes.
-pub fn read_line_limited<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<LineRead> {    buf.clear();
+pub fn read_line_limited<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<LineRead> {
+    buf.clear();
     let limit = (MAX_LINE_BYTES + 2) as u64;
     let n = reader.by_ref().take(limit).read_until(b'\n', buf)?;
     if n == 0 {
@@ -233,7 +234,10 @@ mod tests {
         caller: Option<CallerIdentity>,
     ) -> Vec<ResponseLine> {
         let mut out = Vec::new();
-        serve_connection(core, Cursor::new(input.to_vec()), &mut out, move || Ok(caller)).unwrap();
+        serve_connection(core, Cursor::new(input.to_vec()), &mut out, move || {
+            Ok(caller)
+        })
+        .unwrap();
         out.split(|b| *b == b'\n')
             .filter(|l| !l.is_empty())
             .map(|l| decode_response(l).unwrap())
@@ -330,9 +334,7 @@ mod tests {
     fn blank_line_flood_closes_the_connection_before_any_request() {
         let mut input = vec![b'\n'; MAX_CONSECUTIVE_BLANK_LINES + 1];
         input.extend_from_slice(hello_line().as_bytes());
-        input.extend_from_slice(
-            encode_request(&RequestLine::new(2, Request::Status)).as_bytes(),
-        );
+        input.extend_from_slice(encode_request(&RequestLine::new(2, Request::Status)).as_bytes());
         let out = run(&core(), &input);
         assert!(
             out.is_empty(),
@@ -395,16 +397,10 @@ mod tests {
         let mut out = Vec::new();
         let mut input = hello_line();
         input += &encode_request(&RequestLine::new(2, Request::Status));
-        let result = serve_connection(
-            &c,
-            Cursor::new(input.into_bytes()),
-            &mut out,
-            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "no token")),
-        );
-        assert_eq!(
-            result.unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        let result = serve_connection(&c, Cursor::new(input.into_bytes()), &mut out, || {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "no token"))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(out.is_empty(), "nothing is served without an identity");
     }
 
@@ -421,16 +417,12 @@ mod tests {
             )
             .with_audit(sink.clone()),
         );
-        let mut input =
-            br#"{"v":2,"id":1,"request":{"type":"unlock","confirm":"#.to_vec();
+        let mut input = br#"{"v":2,"id":1,"request":{"type":"unlock","confirm":"#.to_vec();
         input.extend(std::iter::repeat(b'x').take(MAX_LINE_BYTES));
         input.extend_from_slice(b"\"}}\n");
         let out = run_as(&c, &input, Some(standard_user()));
         assert_eq!(out.len(), 1);
-        assert_eq!(
-            out[0].error.as_ref().unwrap().code,
-            ErrorCode::LineTooLong
-        );
+        assert_eq!(out[0].error.as_ref().unwrap().code, ErrorCode::LineTooLong);
         let recs = sink.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].op, AuditOp::Unlock);

@@ -186,8 +186,7 @@ fn verify_pipe_server(file: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::{
-        GetTokenInformation, IsWellKnownSid, TokenUser, TOKEN_QUERY, TOKEN_USER,
-        WinLocalSystemSid,
+        GetTokenInformation, IsWellKnownSid, TokenUser, WinLocalSystemSid, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Threading::{
@@ -458,8 +457,10 @@ mod tests {
             ));
             for _ in 0..200 {
                 accept(&server);
-                crate::server::serve_connection(&core, BufReader::new(&server), &server, || Ok(None))
-                    .unwrap();
+                crate::server::serve_connection(&core, BufReader::new(&server), &server, || {
+                    Ok(None)
+                })
+                .unwrap();
                 // SAFETY: this private pipe's client closed after its reply.
                 unsafe {
                     windows_sys::Win32::System::Pipes::DisconnectNamedPipe(server.as_raw_handle());
