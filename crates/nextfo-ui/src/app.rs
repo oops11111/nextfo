@@ -1895,6 +1895,13 @@ impl eframe::App for NextfoApp {
                 TrayEffect::ExitUi => self.exit_ui(ctx),
             }
         }
+        // A fresh entry into the protected state runs one egress check
+        // automatically, once, when nothing else is in flight. First
+        // run owns the connect flow until it finishes; the check is
+        // still owed and fires once the main window takes over.
+        if self.first_run.is_none() && self.vm.take_auto_check() {
+            self.send(Command::Check);
+        }
         // Closing the window only hides it to the tray (when there is one).
         if ctx.input(|i| i.viewport().close_requested()) && !self.exiting && self.tray.is_some() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);

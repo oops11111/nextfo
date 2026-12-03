@@ -736,6 +736,10 @@ pub struct ViewModel {
     link_failure: Option<Failure>,
     may_need_unlock: bool,
     check: Option<CheckLine>,
+    /// An egress check is owed for the current entry into the
+    /// protected state (armed by `apply_status`, consumed once by
+    /// `take_auto_check`).
+    auto_check_armed: bool,
     /// The full report behind `check` (service, guard, session, first
     /// hop, egress), retained so a "passed" line never hides a failed
     /// part of the report.
@@ -895,6 +899,7 @@ impl ViewModel {
             link_failure: None,
             may_need_unlock: false,
             check: None,
+            auto_check_armed: false,
             check_report: None,
             country: None,
             view: View::Main,
@@ -929,11 +934,13 @@ impl ViewModel {
     /// Applies one poll. Returns true when something visible changed (a
     /// new `revision`, or the link came / went).
     pub fn apply_status(&mut self, poll: Option<StatusReport>) -> bool {
-        match poll {
+        let before = self.resident();
+        let changed = match poll {
             Some(status) => {
                 let status = crate::backend::sanitize_status(status);
                 if status.ui != UiState::Protected {
                     self.check = None;
+                    self.check_report = None;
                     self.country = None;
                     self.check_stamp = None;
                     self.evidence_stamp = None;
@@ -966,7 +973,40 @@ impl ViewModel {
                 self.country = None;
                 changed
             }
+        };
+        let after = self.resident();
+        if after == Some(Resident::Protected)
+            && before != Some(Resident::Protected)
+            && !self.check_url_absent()
+        {
+            // A fresh entry into the protected state owes one check.
+            self.auto_check_armed = true;
+        } else if after != Some(Resident::Protected) {
+            self.auto_check_armed = false;
         }
+        changed
+    }
+
+    /// Consumes the owed automatic check, if any, when nothing is in
+    /// flight and no overlay or confirmation is open. A manual check
+    /// (through `start_ticketed`) supersedes it; leaving the protected
+    /// state or a finished check disarms it.
+    pub fn take_auto_check(&mut self) -> bool {
+        if !self.auto_check_armed {
+            return false;
+        }
+        if self.check_url_absent() {
+            self.auto_check_armed = false;
+            return false;
+        }
+        // Still owed while busy or while an overlay is open: it fires
+        // on a later tick, once nothing is in flight.
+        let fire =
+            self.pending.is_none() && self.overlay.is_none() && self.cleanup_confirmation.is_none();
+        if fire {
+            self.auto_check_armed = false;
+        }
+        fire
     }
 
     /// Preserves busy/timeout/protocol detail while invalidating stale
@@ -1019,6 +1059,10 @@ impl ViewModel {
                 self.meta.sub_failed = false;
                 return true;
             }
+            Outcome::Done(Command::Check) => {
+                self.auto_check_armed = false;
+                self.last_failure = None;
+            }
             Outcome::Done(_) | Outcome::LogDir(_) => self.last_failure = None,
             Outcome::Checked(report, stamp) => {
                 if self.evidence_stamp.as_ref() != Some(&stamp) || !self.diagnostic_current() {
@@ -1029,6 +1073,7 @@ impl ViewModel {
                 self.evidence_stamp = Some(stamp.clone());
                 self.check_stamp = Some(stamp);
                 self.last_failure = None;
+                self.auto_check_armed = false;
                 self.check = Some(CheckLine::from_report(&report));
                 self.country = report.egress_country;
                 self.check_report = Some(report);
@@ -1061,6 +1106,7 @@ impl ViewModel {
                     self.diagnostic_ticket = None;
                 }
                 if cmd == Command::Check {
+                    self.auto_check_armed = false;
                     self.check = None;
                     self.country = None;
                     self.check_stamp = None;
@@ -1353,6 +1399,9 @@ impl ViewModel {
             self.panel_problem = Some(PanelProblem::Service(Failure::Unconfirmed));
         }
         self.pending = Some(cmd);
+        if cmd == Command::Check {
+            self.auto_check_armed = false;
+        }
         if matches!(
             cmd,
             Command::Connect | Command::Retry | Command::Disconnect | Command::Unlock
@@ -2187,6 +2236,53 @@ pub(crate) mod tests {
             vm.check_report().unwrap().egress,
             EgressCheck::MatchesLanding
         );
+    }
+
+    #[test]
+    fn entering_protected_arms_one_automatic_check() {
+        let mut vm = vm_in(UiState::Unprotected);
+        assert!(!vm.take_auto_check());
+        vm.apply_status(Some(status(UiState::Protected, 2)));
+        assert!(vm.take_auto_check(), "one check is owed");
+        assert!(!vm.take_auto_check(), "it fires only once");
+        // A later poll in the same protected stay does not re-arm.
+        vm.apply_status(Some(status(UiState::Protected, 3)));
+        assert!(!vm.take_auto_check());
+        // Leaving the protected state disarms; re-entering re-arms.
+        vm.apply_status(Some(status(blocked(BlockReason::ConnectFailed), 4)));
+        assert!(!vm.take_auto_check());
+        vm.apply_status(Some(status(UiState::Protected, 5)));
+        assert!(vm.take_auto_check());
+    }
+
+    #[test]
+    fn automatic_check_waits_for_an_idle_moment_and_yields_to_a_manual_one() {
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.apply_status(Some(status(UiState::Protected, 2)));
+        vm.start(Command::Retry);
+        assert!(
+            !vm.take_auto_check(),
+            "still owed while a command is in flight"
+        );
+        vm.apply_outcome(Outcome::Done(Command::Retry), 0);
+        assert!(vm.take_auto_check(), "fires once idle");
+        // A manual check supersedes the owed one.
+        vm.apply_status(Some(status(blocked(BlockReason::ConnectFailed), 3)));
+        vm.apply_status(Some(status(UiState::Protected, 4)));
+        vm.start(Command::Check);
+        assert!(
+            !vm.auto_check_armed,
+            "a manual check supersedes the owed one"
+        );
+        assert!(!vm.take_auto_check());
+    }
+
+    #[test]
+    fn automatic_check_is_not_armed_without_a_check_address() {
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.meta.check_url_present = Some(false);
+        vm.apply_status(Some(status(UiState::Protected, 2)));
+        assert!(!vm.take_auto_check());
     }
 
     #[test]
