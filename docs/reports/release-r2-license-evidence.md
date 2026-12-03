@@ -32,6 +32,32 @@ PR #34 / `319409c70675d889505d067b840036d3bc852166` 的 patch 将 `adapter.rs`�
 固定 `adapter.c` 首行明确 GPL-2.0；`6af568…` 的实际 diff 仅把 `wintun.h` 改为双许可，
 不能外推为 helper 的授权。**发行 HOLD 不变**；没有联系上游、修改依赖或构建。
 
+### 2026-12-04 固定补丁图的离线元数据补记
+
+Root 在隔离源 archive 只读核验：干净上游 HEAD 为 `2f62452678211746348b97e72fee0e78b8dc1b40`，
+应用 Nextfo patch SHA-256 `3f4933e642c02dc2d0b73a01b0f40e1fa677b57f09d467ca5c053d74a0c4f18f`，
+patched Cargo.lock SHA-256 为 `2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc`。
+本补记的公开 main 基线是 `3fc930fbd2483072befcdbe5c3d32c1cd3e490f0`；
+这些身份与[补丁 manifest](../../patches/clash-rs/manifest.json)及[README](../../patches/clash-rs/README.md)相符。
+下列结果来自 Root 的本次独立核验；文档代理没有重跑命令：
+
+```text
+cargo tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'
+```
+
+去重后 **505 个包**；`sock2proc` 为 **0**，声明许可元数据中 GPL/AGPL/LGPL 字符串为 **0**。
+仅 **2** 行 license 元数据为空：本地 path workspace `clash-lib@0.10.12` /
+`clash-rs@0.10.12`，对应同一固定仓库 LICENSE/NOTICE，依据及限制见补丁 README；
+不把仓库根许可赋给无来源的外部包。Root 的反向 feature tree 另确认
+`tun-rs@2.8.16` 经 `clash-lib@0.10.12` 引入，启用集合含 `default` /
+`address-management`、`async`、`async_framed`、`async_tokio`、`blocking`、
+`futures`、`futures-core`、`tokio`。这是选中图证据，不是替代 helper 的实现。
+
+命令均为 `--locked --offline`；未构建、测试、联网、下载/执行 DLL 或进行安装。
+**许可表达式/字符串扫描不等于源码文件授权或法律兼容性放行**；tun-rs helper attribution、
+完整源码/版权/NOTICE 审计及实际候选材料仍未闭合，**R2 / 完整 Windows TUN 包发行 HOLD 不变**。
+不能由元数据零命中推定 Rust helper 独立实现、判定其适用或不适用 GPL，或放行既有未补丁二进制。
+
 ## 不能核实与发行停止条件
 
 1. tun-rs 两个 Windows adapter helper 与 GPL 实现的结构对应需要来源澄清；现有包声明、补 NOTICE 或升级到相同文件的 2.8.20 均不足以关闭门槛。
