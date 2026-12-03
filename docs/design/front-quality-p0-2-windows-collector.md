@@ -17,7 +17,7 @@
 | --- | --- |
 | [netwatch windows.rs:23–60](../../crates/nextfo-netwatch/src/windows.rs#L23-L60) | GetAdaptersAddresses 当前从 16 KiB 起、最多四轮 buffer 试读，并复制 FriendlyName/Description/addresses；不能直接用其输出作公开 collector DTO，名称不是物理身份。D1 不选择该宽数据 helper 作为新增采集入口 |
 | [同文件 notifier](../../crates/nextfo-netwatch/src/windows.rs#L119-L208) | 接口/地址通知及 CancelMibChangeNotify2 owner；不是所有 route/wake 代际的完整证明，不在 collector 中新增注册线程/回调 |
-| [现有 route/NIC helper](../../crates/nextfo-dataplane/src/tun_windows.rs#L1146-L1215) | PowerShell 查询含 SilentlyContinue 与名称/IP/DNS字段，所在模块还有变更动作；不导入/执行该流程，不复用其空输出作成功，也不以 ErrorAction Stop 文字代替全部错误传播 |
+| [现有 route helper](../../crates/nextfo-dataplane/src/tun_windows.rs#L1076-L1113) / [NIC helper](../../crates/nextfo-dataplane/src/tun_windows.rs#L1146-L1215) | PowerShell 查询含 SilentlyContinue 与名称/IP/DNS字段，所在模块还有变更动作；不导入/执行该流程，不复用其空输出作成功，也不以 ErrorAction Stop 文字代替全部错误传播 |
 | [C 内部类型](../../crates/nextfo-service/src/path_observation.rs) | Option 代际区分缺失和有效零；Family::Both 才有分类/测量候选；缺 Policy/独立证据必 Unknown。新 collector 只能提供事实，不把 physical+default route 转成 Direct |
 | [PlanAuthority](../../crates/nextfo-session/src/plan.rs#L16-L84) | 现有 allocation identity/session/network 失效票据，不是 C 所需 service/network/wake 的完整 publisher；不能随意拷计数/填 Some(0) 或把丢失 route/wake 事件当稳定 |
 
@@ -51,7 +51,7 @@
 ## 精确依赖 / source / license 材料（不扩图）
 
 根[Cargo.lock](../../Cargo.lock)含多个 windows-sys 版本，本设计仅选 netwatch 当前 **windows-sys 0.61.2 → windows-link 0.2.1**；不拿其它版本或 MSI 工具图替代。
-既有本机 .crate 原字节 SHA-256 分别 `ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc`、`f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5`，均匹配根锁；两包 manifest MIT OR Apache-2.0，build=false/无 build dependency，windows-link 无 normal dependency。
+既有本机 .crate 原字节 SHA-256 分别 `ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc`、`f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5`，均匹配根锁；两包 manifest 许可均为 MIT OR Apache-2.0；发布归档成员核查未见根 build.rs，manifest 无 build dependencies，windows-link 无 normal dependency。不将规范化 manifest 的 build=false 写成上游原始 manifest 存在该字面键。
 两包实际根 license-apache-2.0 SHA `c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b`、license-mit SHA `c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383`，MIT 署 Microsoft Corporation，未见额外根 NOTICE。固定 [windows-link 来源](https://github.com/microsoft/windows-rs/tree/d468916ac27a36fb8a12bafc1bf5c0ec2fe92238/crates/libs/link)为链接声明宏，不是本包携带 iphlpapi.dll；本设计使用操作系统 API，不分发系统 DLL。
 只读选中声明文件 SHA `a36f9f6369d37b16efcc32269998d315b8155b35a760e2eceb1c42e91f82136a`；windows-link src/lib.rs SHA `ca9cf5a2a97cf72d855c677c936355b6d29e41682e5abfa505f28b3d216b5333`。材料身份/许可路径可核，不作整个 Windows/产品图法律放行；后继若新增 feature/package/resource/权限须另审，不能静默扩大。
 
