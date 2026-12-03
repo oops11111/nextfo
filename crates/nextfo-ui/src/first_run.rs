@@ -155,6 +155,7 @@ impl Problem {
             Problem::Install(InstallError::Cancelled) => Key::FrInstallCancelled,
             Problem::Install(InstallError::CliMissing) => Key::FrInstallCliMissing,
             Problem::Install(InstallError::CliInvalid) => Key::FrInstallCliInvalid,
+            Problem::Install(InstallError::Timeout) => Key::FrInstallTimeout,
             Problem::Install(_) => Key::FrInstallFailed,
             Problem::Service(f) => f.key(),
             Problem::BadFile => Key::FrBadFile,

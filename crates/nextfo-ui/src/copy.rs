@@ -242,6 +242,7 @@ copy_table! {
     FrInstallCliMissing => "找不到 nextfo-cli.exe（应与本界面在同一文件夹）", "nextfo-cli.exe not found (it belongs in the same folder as this window)";
     FrInstallCliInvalid => "nextfo-cli.exe 不是可执行文件（应与本界面在同一文件夹）", "nextfo-cli.exe is not an executable file (it belongs in the same folder as this window)";
     FrInstallFailed => "安装未完成", "Installation did not complete";
+    FrInstallTimeout => "安装等待超时，结果未确认", "The install wait timed out; the result is unconfirmed";
 
     // Step 2: what it does and does not do.
     FrPromiseTitle => "承诺与非承诺", "What it does and does not do";

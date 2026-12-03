@@ -23,6 +23,7 @@ impl Backend for ExplicitUnlockBackend {
                 &self,
                 program: &std::path::Path,
                 parameters: &str,
+                _budget: std::time::Duration,
             ) -> Result<u32, crate::elevate::ElevateError> {
                 assert!(program.ends_with("nextfo-cli.exe"));
                 assert_eq!(parameters, "guard unlock --i-understand --via-service");

@@ -21,6 +21,11 @@ pub const INSTALL_PARAMETERS: &str = "service install --i-understand";
 /// Only the explicitly confirmed emergency action uses this command.
 pub const UNLOCK_PARAMETERS: &str = "guard unlock --i-understand --via-service";
 
+/// How long an elevated child may run before the wait gives up.
+/// The child is not killed on timeout: only our handle is closed, the
+/// child keeps running, and its result stays unknown.
+pub const ELEVATE_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Why an elevated start did not happen or did not succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElevateError {
@@ -30,13 +35,33 @@ pub enum ElevateError {
     Os(u32),
     /// A child may have started, but its actual completion is unconfirmed.
     StartedUnknown,
+    /// The wait budget expired; the child may still be running and its
+    /// result is unconfirmed.
+    Timeout,
+}
+
+/// What a bounded wait observed.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    /// The child exited within the budget.
+    Exited,
+    /// The budget expired with the child still running.
+    TimedOut,
+    /// The wait itself failed; the child's state is unknown.
+    Failed,
 }
 
 /// Starts a program elevated and waits for it.
 pub trait Elevator {
-    /// Runs `program` with `parameters` elevated, waits for it to exit and
-    /// returns its exit code.
-    fn run_elevated(&self, program: &Path, parameters: &str) -> Result<u32, ElevateError>;
+    /// Runs `program` with `parameters` elevated, waits up to `budget`
+    /// for it to exit and returns its exit code.
+    fn run_elevated(
+        &self,
+        program: &Path,
+        parameters: &str,
+        budget: std::time::Duration,
+    ) -> Result<u32, ElevateError>;
 }
 
 /// Why step 1 did not complete.
@@ -55,6 +80,8 @@ pub enum InstallError {
     ExitCode(u32),
     /// A started install has no confirmed terminal result.
     StartedUnknown,
+    /// The install wait timed out; the install may still be running.
+    Timeout,
 }
 
 impl InstallError {
@@ -66,7 +93,8 @@ impl InstallError {
             InstallError::Cancelled
             | InstallError::CliMissing
             | InstallError::CliInvalid
-            | InstallError::StartedUnknown => None,
+            | InstallError::StartedUnknown
+            | InstallError::Timeout => None,
         }
     }
 }
@@ -129,12 +157,13 @@ pub fn install_guard(
     if !peek(&cli) {
         return Err(InstallError::CliInvalid);
     }
-    match elevator.run_elevated(&cli, INSTALL_PARAMETERS) {
+    match elevator.run_elevated(&cli, INSTALL_PARAMETERS, ELEVATE_WAIT_BUDGET) {
         Ok(0) => Ok(()),
         Ok(code) => Err(InstallError::ExitCode(code)),
         Err(ElevateError::Cancelled) => Err(InstallError::Cancelled),
         Err(ElevateError::Os(c)) => Err(InstallError::Os(c)),
         Err(ElevateError::StartedUnknown) => Err(InstallError::StartedUnknown),
+        Err(ElevateError::Timeout) => Err(InstallError::Timeout),
     }
 }
 
@@ -149,10 +178,12 @@ pub fn unlock_guard(
     let cli = cli_next_to(ui_exe)
         .filter(|p| p.is_absolute() && peek(p))
         .ok_or(Failure::ElevationFailed)?;
-    match elevator.run_elevated(&cli, UNLOCK_PARAMETERS) {
+    match elevator.run_elevated(&cli, UNLOCK_PARAMETERS, ELEVATE_WAIT_BUDGET) {
         Ok(0) => Ok(()),
-        // A nonzero CLI exit may follow an issued service mutation.
-        Ok(_) | Err(ElevateError::StartedUnknown) => Err(Failure::Unknown),
+        // A nonzero CLI exit may follow an issued service mutation, and
+        // so may a timed-out wait: the result goes through the existing
+        // finite recheck, never a second unlock.
+        Ok(_) | Err(ElevateError::StartedUnknown | ElevateError::Timeout) => Err(Failure::Unknown),
         Err(ElevateError::Cancelled) => Err(Failure::ElevationCancelled),
         Err(ElevateError::Os(_)) => Err(Failure::ElevationFailed),
     }
@@ -160,18 +191,22 @@ pub fn unlock_guard(
 
 #[cfg(any(windows, test))]
 trait StartedProcess {
-    fn wait(&mut self) -> bool;
+    fn wait(&mut self, budget: std::time::Duration) -> WaitOutcome;
     fn exit_code(&self) -> Option<u32>;
 }
 
 // Consumes the exact owner; its Drop closes the handle once on every path.
 #[cfg(any(windows, test))]
-fn finish_started_process(mut child: Option<impl StartedProcess>) -> Result<u32, ElevateError> {
+fn finish_started_process(
+    mut child: Option<impl StartedProcess>,
+    budget: std::time::Duration,
+) -> Result<u32, ElevateError> {
     let child = child.as_mut().ok_or(ElevateError::StartedUnknown)?;
-    if !child.wait() {
-        return Err(ElevateError::StartedUnknown);
+    match child.wait(budget) {
+        WaitOutcome::Exited => child.exit_code().ok_or(ElevateError::StartedUnknown),
+        WaitOutcome::TimedOut => Err(ElevateError::Timeout),
+        WaitOutcome::Failed => Err(ElevateError::StartedUnknown),
     }
-    child.exit_code().ok_or(ElevateError::StartedUnknown)
 }
 
 /// The real elevation: `ShellExecuteExW` with the `runas` verb (UAC
@@ -182,14 +217,17 @@ pub struct ShellRunas;
 
 #[cfg(windows)]
 impl Elevator for ShellRunas {
-    fn run_elevated(&self, program: &Path, parameters: &str) -> Result<u32, ElevateError> {
+    fn run_elevated(
+        &self,
+        program: &Path,
+        parameters: &str,
+        budget: std::time::Duration,
+    ) -> Result<u32, ElevateError> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{
             CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0,
         };
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, WaitForSingleObject, INFINITE,
-        };
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
         use windows_sys::Win32::UI::Shell::{
             ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         };
@@ -232,9 +270,19 @@ impl Elevator for ShellRunas {
             }
         }
         impl StartedProcess for Child {
-            fn wait(&mut self) -> bool {
+            fn wait(&mut self, budget: std::time::Duration) -> WaitOutcome {
+                use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
                 // SAFETY: the owned handle remains open throughout the wait.
-                unsafe { WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0 }
+                let waited = unsafe {
+                    WaitForSingleObject(self.0, budget.as_millis().min(u32::MAX as u128) as u32)
+                };
+                if waited == WAIT_OBJECT_0 {
+                    WaitOutcome::Exited
+                } else if waited == WAIT_TIMEOUT {
+                    WaitOutcome::TimedOut
+                } else {
+                    WaitOutcome::Failed
+                }
             }
             fn exit_code(&self) -> Option<u32> {
                 let mut code = 0;
@@ -248,7 +296,7 @@ impl Elevator for ShellRunas {
         } else {
             Some(Child(info.hProcess))
         };
-        finish_started_process(child)
+        finish_started_process(child, budget)
     }
 }
 
@@ -275,7 +323,12 @@ mod tests {
     }
 
     impl Elevator for FakeElevator {
-        fn run_elevated(&self, program: &Path, parameters: &str) -> Result<u32, ElevateError> {
+        fn run_elevated(
+            &self,
+            program: &Path,
+            parameters: &str,
+            _budget: std::time::Duration,
+        ) -> Result<u32, ElevateError> {
             self.calls
                 .borrow_mut()
                 .push((program.to_path_buf(), parameters.to_string()));
@@ -334,9 +387,13 @@ mod tests {
             closes: &'a Cell<u32>,
         }
         impl StartedProcess for Child<'_> {
-            fn wait(&mut self) -> bool {
+            fn wait(&mut self, _budget: std::time::Duration) -> WaitOutcome {
                 self.waits.set(self.waits.get() + 1);
-                self.wait_ok
+                if self.wait_ok {
+                    WaitOutcome::Exited
+                } else {
+                    WaitOutcome::Failed
+                }
             }
             fn exit_code(&self) -> Option<u32> {
                 self.reads.set(self.reads.get() + 1);
@@ -348,8 +405,9 @@ mod tests {
                 self.closes.set(self.closes.get() + 1);
             }
         }
+        let budget = std::time::Duration::from_secs(60);
         assert_eq!(
-            finish_started_process(None::<Child<'_>>),
+            finish_started_process(None::<Child<'_>>, budget),
             Err(ElevateError::StartedUnknown)
         );
         for (wait_ok, exit, expected, read_count) in [
@@ -360,17 +418,56 @@ mod tests {
         ] {
             let (waits, reads, closes) = (Cell::new(0), Cell::new(0), Cell::new(0));
             assert_eq!(
-                finish_started_process(Some(Child {
-                    wait_ok,
-                    exit,
-                    waits: &waits,
-                    reads: &reads,
-                    closes: &closes
-                })),
+                finish_started_process(
+                    Some(Child {
+                        wait_ok,
+                        exit,
+                        waits: &waits,
+                        reads: &reads,
+                        closes: &closes
+                    }),
+                    budget
+                ),
                 expected
             );
             assert_eq!((waits.get(), reads.get(), closes.get()), (1, read_count, 1));
         }
+        // A timeout never reads the exit code and still closes the
+        // handle exactly once; the child itself is not killed.
+        struct TimingOut<'a> {
+            waits: &'a Cell<u32>,
+            reads: &'a Cell<u32>,
+            closes: &'a Cell<u32>,
+        }
+        impl StartedProcess for TimingOut<'_> {
+            fn wait(&mut self, budget: std::time::Duration) -> WaitOutcome {
+                assert_eq!(budget, std::time::Duration::from_secs(60));
+                self.waits.set(self.waits.get() + 1);
+                WaitOutcome::TimedOut
+            }
+            fn exit_code(&self) -> Option<u32> {
+                self.reads.set(self.reads.get() + 1);
+                Some(0)
+            }
+        }
+        impl Drop for TimingOut<'_> {
+            fn drop(&mut self) {
+                self.closes.set(self.closes.get() + 1);
+            }
+        }
+        let (waits, reads, closes) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        assert_eq!(
+            finish_started_process(
+                Some(TimingOut {
+                    waits: &waits,
+                    reads: &reads,
+                    closes: &closes
+                }),
+                budget
+            ),
+            Err(ElevateError::Timeout)
+        );
+        assert_eq!((waits.get(), reads.get(), closes.get()), (1, 0, 1));
     }
 
     #[test]
@@ -396,6 +493,7 @@ mod tests {
                 Err(ElevateError::StartedUnknown),
                 InstallError::StartedUnknown,
             ),
+            (Err(ElevateError::Timeout), InstallError::Timeout),
         ] {
             let fake = FakeElevator::new(result);
             assert_eq!(install_guard(&fake, &ui_exe(), &|_| true), Err(want));
