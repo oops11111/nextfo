@@ -28,7 +28,7 @@ jobs:
           mkdir audit-output
           cargo --version > audit-output/toolchain.txt
           rustc --version >> audit-output/toolchain.txt
-          cargo metadata --manifest-path tools/msi-source-audit/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc > audit-output/metadata.json 2> audit-output/metadata.stderr
+          cargo metadata --locked --manifest-path tools/msi-source-audit/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc > audit-output/metadata.json 2> audit-output/metadata.stderr
           sha256sum tools/msi-source-audit/Cargo.lock > audit-output/lock-before.sha256
           cargo tree --locked --manifest-path tools/msi-source-audit/Cargo.toml --target x86_64-pc-windows-msvc -e normal,build,features > audit-output/tree.txt 2> audit-output/tree.stderr
           sha256sum --check audit-output/lock-before.sha256

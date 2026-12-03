@@ -7,8 +7,9 @@ with root default features disabled. Do not build or execute it.
 The dedicated CI runs only Cargo metadata/tree, not compilation or build scripts.
 It filters the Windows x86_64 target, follows normal/build edges, and preserves
 raw metadata, feature tree, generated lock, toolchain identity and original
-license/NOTICE material. The initial registry resolution is time-dependent;
-the saved lock/checksums seal that run for reproduction. A workspace lock union
+license/NOTICE material. The committed audit-root lock is the exact lock from
+successful resolution run 47135510899, artifact 15737783097. Both metadata and
+tree require `--locked`; no product lock is changed. A workspace lock union
 is not substituted for this evidence. Review tree/metadata feature unification,
 host proc-macro/build dependencies and target predicates before declaring exactness.
 
