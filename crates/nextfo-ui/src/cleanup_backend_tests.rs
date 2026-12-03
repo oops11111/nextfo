@@ -33,7 +33,12 @@ fn cleanup_click_fresh_preflight_prevents_disconnect_if_state_changed_or_is_unco
         assert!(matches!(out.first(), Some(Update::Diagnostic(_))));
         if mode == 8 { assert!(out.contains(&Update::Outcome(Outcome::Failed(Command::Disconnect, denied)))); }
         else if mode == 9 { assert!(out.contains(&Update::Outcome(Outcome::Failed(Command::Disconnect, Failure::Unknown)))); }
-        else if mode <= 1 { assert!(out.contains(&Update::Outcome(Outcome::Done(Command::Disconnect)))); }
+        else if mode == 1 {
+            // The reply dropped the block: not a success, even on the
+            // cleanup path (this assertion used to expect Done).
+            assert!(out.contains(&Update::Outcome(Outcome::Failed(Command::Disconnect, Failure::Protocol))));
+        }
+        else if mode == 0 { assert!(out.contains(&Update::Outcome(Outcome::Done(Command::Disconnect)))); }
         else { assert!(out.contains(&Update::Outcome(Outcome::Failed(Command::Disconnect, Failure::StateUnconfirmed)))); }
     }
 }

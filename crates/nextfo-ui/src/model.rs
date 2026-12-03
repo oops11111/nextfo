@@ -418,6 +418,11 @@ impl Failure {
             Failure::StateUnconfirmed => Key::ErrStateUnconfirmed,
             Failure::Rejected(ErrorCode::ForbiddenNotElevatedAdmin) => Key::ErrNeedsAdmin,
             Failure::Rejected(ErrorCode::NothingToRetry) => Key::ErrNothingToRetry,
+            Failure::Rejected(ErrorCode::VersionMismatch) => Key::ErrVersionMismatch,
+            Failure::Rejected(ErrorCode::BlockedNoSession) => Key::ErrBlockedNoSession,
+            Failure::Rejected(ErrorCode::DisconnectFirst) => Key::ErrDisconnectFirst,
+            Failure::Rejected(ErrorCode::AlreadyConnected) => Key::ErrAlreadyConnected,
+            Failure::Rejected(ErrorCode::ConfirmRequired) => Key::ErrConfirmRequired,
             Failure::Rejected(_) | Failure::Protocol => Key::ErrRejected,
         }
     }
@@ -2200,6 +2205,25 @@ pub(crate) mod tests {
             CheckLine::from_egress(EgressCheck::Failed),
             CheckLine::ProbeFailed
         );
+    }
+
+    #[test]
+    fn rejected_error_codes_have_distinct_texts() {
+        let cases = [
+            (ErrorCode::VersionMismatch, Key::ErrVersionMismatch),
+            (ErrorCode::BlockedNoSession, Key::ErrBlockedNoSession),
+            (ErrorCode::DisconnectFirst, Key::ErrDisconnectFirst),
+            (ErrorCode::AlreadyConnected, Key::ErrAlreadyConnected),
+            (ErrorCode::ConfirmRequired, Key::ErrConfirmRequired),
+        ];
+        let mut keys = Vec::new();
+        for (code, key) in cases {
+            assert_eq!(Failure::Rejected(code).key(), key);
+            keys.push(key);
+        }
+        keys.sort_by_key(|k| *k as u8);
+        keys.dedup();
+        assert_eq!(keys.len(), cases.len());
     }
 
     #[test]

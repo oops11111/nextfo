@@ -191,6 +191,11 @@ copy_table! {
     ErrUnconfirmed => "操作结果仍未确认，请勿重复操作。可重新读取状态，或使用原有紧急解除流程。", "Operation result remains unknown; do not repeat it. Refresh status or use the existing emergency unlock flow.";
     ErrStateUnconfirmed => "状态未确认或已变化，请刷新诊断后重试。", "State is unconfirmed or changed; refresh diagnostics before retrying.";
     ErrNeedsAdmin => "此操作需要以管理员身份运行界面", "This needs the window to run as administrator";
+    ErrVersionMismatch => "界面与守卫服务版本不一致", "The window and the guard service versions do not match";
+    ErrBlockedNoSession => "已阻断且无会话，无法执行此操作", "Blocked with no session; this cannot run now";
+    ErrDisconnectFirst => "请先断开连接", "Disconnect first";
+    ErrAlreadyConnected => "已有连接会话", "A session is already connected";
+    ErrConfirmRequired => "此操作需要先确认", "This needs confirmation first";
     ErrNothingToRetry => "还没有可重试的连接", "Nothing to retry yet";
     ErrRejected => "服务拒绝请求或回复无效", "The service rejected the request or the reply was invalid";
 

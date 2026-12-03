@@ -84,7 +84,13 @@ pub trait Backend {
     /// Explicit confirmed unlock; production supplies an elevated adjacent CLI.
     fn unlock(&mut self) -> Result<(), Failure> {
         match self.call(request_for(Command::Unlock, None))? {
-            Response::Unlocked { .. } => Ok(()),
+            // An unlock that deleted nothing and was not a no-op did
+            // not do what was asked; treat it as a protocol violation
+            // rather than success.
+            Response::Unlocked {
+                filters_deleted,
+                was_noop,
+            } if filters_deleted > 0 || was_noop => Ok(()),
             _ => Err(Failure::Protocol),
         }
     }
@@ -234,16 +240,15 @@ fn run_command_observed(
 }
 
 fn reply_matches(cmd: Command, resp: &Response) -> bool {
-    matches!(
-        (cmd, resp),
-        (Command::Connect | Command::Retry, Response::Connected)
-            | (Command::Disconnect, Response::Disconnected { .. })
-            | (Command::Unlock, Response::Unlocked { .. })
-            | (
-                Command::UpdateSubscription,
-                Response::SubscriptionUpdated { .. }
-            )
-    )
+    match (cmd, resp) {
+        // A disconnect that dropped the block is not a success: the
+        // fail-closed promise is the whole point.
+        (Command::Disconnect, Response::Disconnected { block_kept }) => *block_kept,
+        (Command::Connect | Command::Retry, Response::Connected) => true,
+        (Command::Unlock, Response::Unlocked { .. }) => true,
+        (Command::UpdateSubscription, Response::SubscriptionUpdated { .. }) => true,
+        _ => false,
+    }
 }
 
 /// A call that carries data (a path, a URL) or returns data (the front
@@ -619,6 +624,46 @@ mod tests {
             "the UI never sends a subscription URL here"
         );
         assert_eq!(request_for(Command::OpenLogDir, None), Request::OpenLogDir);
+    }
+
+    #[test]
+    fn a_disconnect_reply_that_dropped_the_block_is_not_success() {
+        for (kept, expected) in [
+            (true, Outcome::Done(Command::Disconnect)),
+            (
+                false,
+                Outcome::Failed(Command::Disconnect, Failure::Protocol),
+            ),
+        ] {
+            let mut fake = FakeBackend {
+                replies: [Ok(Response::Disconnected { block_kept: kept })].into(),
+                ..Default::default()
+            };
+            assert_eq!(run_command(&mut fake, Command::Disconnect, None), expected);
+        }
+    }
+
+    #[test]
+    fn an_unlock_reply_that_deleted_nothing_is_not_success() {
+        for (deleted, noop, expected) in [
+            (2, false, Outcome::Done(Command::Unlock)),
+            (0, true, Outcome::Done(Command::Unlock)),
+            (
+                0,
+                false,
+                Outcome::Failed(Command::Unlock, Failure::Protocol),
+            ),
+        ] {
+            let mut fake = FakeBackend {
+                replies: [Ok(Response::Unlocked {
+                    filters_deleted: deleted,
+                    was_noop: noop,
+                })]
+                .into(),
+                ..Default::default()
+            };
+            assert_eq!(run_command(&mut fake, Command::Unlock, None), expected);
+        }
     }
 
     #[test]
