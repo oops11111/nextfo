@@ -32,17 +32,45 @@ PR #34 / `319409c70675d889505d067b840036d3bc852166` 的 patch 将 `adapter.rs`�
 固定 `adapter.c` 首行明确 GPL-2.0；`6af568…` 的实际 diff 仅把 `wintun.h` 改为双许可，
 不能外推为 helper 的授权。**发行 HOLD 不变**；没有联系上游、修改依赖或构建。
 
+### 2026-12-04 固定补丁图的离线元数据补记
+
+Root 将精确上游提交 `2f62452678211746348b97e72fee0e78b8dc1b40` 归档到隔离本地审计副本，
+仅在该生成副本应用固定 Nextfo patch；原 clash-rs 工作树/仓库未改变。patch SHA-256 `3f4933e642c02dc2d0b73a01b0f40e1fa677b57f09d467ca5c053d74a0c4f18f`，
+patched Cargo.lock SHA-256 为 `2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc`。
+本补记的公开 main 基线是 `3fc930fbd2483072befcdbe5c3d32c1cd3e490f0`；
+这些身份与[补丁 manifest](../../patches/clash-rs/manifest.json)及[README](../../patches/clash-rs/README.md)相符。
+下列结果来自 Root 的本次独立核验；文档代理没有重跑命令：
+
+```text
+cargo tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'
+```
+
+去重后 **505 个包**；`sock2proc` 为 **0**，声明许可元数据中 GPL/AGPL/LGPL 字符串为 **0**。
+仅 **2** 行 license 元数据为空：本地 path workspace `clash-lib@0.10.12` /
+`clash-rs@0.10.12`，对应同一固定仓库 LICENSE/NOTICE，依据及限制见补丁 README；
+不把仓库根许可赋给无来源的外部包。Root 的反向 feature tree 另确认
+`tun-rs@2.8.16` 经 `clash-lib@0.10.12` 引入，启用集合含 `default` /
+`address-management`、`async`、`async_framed`、`async_tokio`、`blocking`、
+`futures`、`futures-core`、`tokio`。这是选中图证据，不是替代 helper 的实现。
+
+命令均为 `--locked --offline`；仅生成的本地审计副本被写入，patch/lock 摘要与上述固定值相符；
+未修改产品依赖，未构建、测试、联网、下载/执行 DLL 或进行安装。
+**许可表达式/字符串扫描不等于源码文件授权或法律兼容性放行**；tun-rs helper attribution、
+完整源码/版权/NOTICE 审计及实际候选材料仍未闭合，**R2 / 完整 Windows TUN 包发行 HOLD 不变**。
+不能由元数据零命中推定 Rust helper 独立实现、判定其适用或不适用 GPL，或放行既有未补丁二进制。
+
 ## 不能核实与发行停止条件
 
 1. tun-rs 两个 Windows adapter helper 与 GPL 实现的结构对应需要来源澄清；现有包声明、补 NOTICE 或升级到相同文件的 2.8.20 均不足以关闭门槛。
-2. 既有 normal/build 图审计见 M2；本轮只核对固定锁和相关来源，不运行 Cargo 或声称重新完成全部依赖许可文件审计。
+2. 既有 normal/build 图审计见 M2；上述固定补丁图补记已用 locked/offline Cargo tree 复核选中图元数据，但完整逐包源码、许可文件及 NOTICE 审计仍未完成，不据此宣称发行许可闭合。
 3. 最终发行图、每个独立依赖版权/许可、上游 NOTICE、补丁修改说明、字体 OFL、DLL 原字节/签名及适用条款须绑定实际包；缺任一项不得分发。
 4. 若后续发现选中实现明确适用不符合发行方案的许可证，停止集成并交 Root 审查，不以 metadata、删声明或外部供应绕行。
 5. 来源澄清或合法等价替代必须另审；本报告不选替代方案、不联系上游，也不授权二进制发布。
 
 ## 检查与证据限制
 
-本轮仅文件/锁读取、已有只读 Git 对象核对、官方文本访问及文档检查；没有构建、测试、依赖变更或 DLL 下载。
+早期检查点仅文件/锁读取、已有只读 Git 对象核对、官方文本访问及文档检查；没有构建、测试、依赖变更或 DLL 下载。
+后续固定补丁图补记另包含 Root 创建/打补丁的隔离审计副本与 locked/offline Cargo tree 核验；副本写入范围见该补记，不改变原仓库或产品依赖。
 官方固定 DLL 许可与 adapter.c 文本可在线读取；部分 GitHub commit/blob 网页访问失败，未把失败写成链接已在线通过。
 对应 commit/path 已与现有固定源码和本地 Git 对象核对；PR 讨论范围沿用 M2 的既有审计，不声称本轮重新取得全部评论。
 本报告是[发行 R2](../plans/release-and-installer.md)的 HOLD 检查点，不能作为 R2 accepted 或完整包授权。
