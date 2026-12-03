@@ -145,13 +145,72 @@ impl From<QualityRounds> for u8 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawDirectQuality")]
 pub struct DirectQuality {
-    pub tier: QualityTier,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub age: Option<QualityAge>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rounds: Option<QualityRounds>,
+    tier: QualityTier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_tier: Option<QualityTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    age: Option<QualityAge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rounds: Option<QualityRounds>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDirectQuality {
+    tier: QualityTier,
+    #[serde(default)]
+    previous_tier: Option<QualityTier>,
+    #[serde(default)]
+    age: Option<QualityAge>,
+    #[serde(default)]
+    rounds: Option<QualityRounds>,
+}
+
+/// A stale row retains its previous classification; other rows omit it.
+fn validate_previous_tier(
+    tier: QualityTier,
+    previous: Option<QualityTier>,
+) -> Result<(), &'static str> {
+    if (tier == QualityTier::Stale) != previous.is_some() {
+        return Err("previous tier is required only for stale quality");
+    }
+    Ok(())
+}
+
+impl DirectQuality {
+    pub fn new(
+        tier: QualityTier,
+        previous_tier: Option<QualityTier>,
+        age: Option<QualityAge>,
+        rounds: Option<QualityRounds>,
+    ) -> Result<Self, &'static str> {
+        validate_previous_tier(tier, previous_tier)?;
+        Ok(Self {
+            tier,
+            previous_tier,
+            age,
+            rounds,
+        })
+    }
+    pub fn tier(&self) -> QualityTier {
+        self.tier
+    }
+    pub fn previous_tier(&self) -> Option<QualityTier> {
+        self.previous_tier
+    }
+    pub fn age(&self) -> Option<QualityAge> {
+        self.age
+    }
+    pub fn rounds(&self) -> Option<QualityRounds> {
+        self.rounds
+    }
+}
+impl TryFrom<RawDirectQuality> for DirectQuality {
+    type Error = &'static str;
+    fn try_from(raw: RawDirectQuality) -> Result<Self, Self::Error> {
+        Self::new(raw.tier, raw.previous_tier, raw.age, raw.rounds)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +218,8 @@ pub struct DirectQuality {
 pub struct FrontQuality {
     id: QualityFrontRef,
     tier: QualityTier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_tier: Option<QualityTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rank: Option<NonZeroU16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,6 +235,8 @@ struct RawFrontQuality {
     id: QualityFrontRef,
     tier: QualityTier,
     #[serde(default)]
+    previous_tier: Option<QualityTier>,
+    #[serde(default)]
     rank: Option<NonZeroU16>,
     #[serde(default)]
     age: Option<QualityAge>,
@@ -186,17 +249,20 @@ impl FrontQuality {
     pub fn new(
         id: QualityFrontRef,
         tier: QualityTier,
+        previous_tier: Option<QualityTier>,
         rank: Option<NonZeroU16>,
         age: Option<QualityAge>,
         rounds: Option<QualityRounds>,
         why: Option<QualityFailure>,
     ) -> Result<Self, &'static str> {
+        validate_previous_tier(tier, previous_tier)?;
         if why.is_some() && tier != QualityTier::Failed {
             return Err("quality reason requires failed tier");
         }
         Ok(Self {
             id,
             tier,
+            previous_tier,
             rank,
             age,
             rounds,
@@ -208,6 +274,9 @@ impl FrontQuality {
     }
     pub fn tier(&self) -> QualityTier {
         self.tier
+    }
+    pub fn previous_tier(&self) -> Option<QualityTier> {
+        self.previous_tier
     }
     pub fn rank(&self) -> Option<NonZeroU16> {
         self.rank
@@ -225,7 +294,15 @@ impl FrontQuality {
 impl TryFrom<RawFrontQuality> for FrontQuality {
     type Error = &'static str;
     fn try_from(raw: RawFrontQuality) -> Result<Self, Self::Error> {
-        Self::new(raw.id, raw.tier, raw.rank, raw.age, raw.rounds, raw.why)
+        Self::new(
+            raw.id,
+            raw.tier,
+            raw.previous_tier,
+            raw.rank,
+            raw.age,
+            raw.rounds,
+            raw.why,
+        )
     }
 }
 

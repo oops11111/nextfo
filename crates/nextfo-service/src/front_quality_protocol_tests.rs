@@ -10,6 +10,83 @@ fn sample() -> Value {
 }
 
 #[test]
+fn stale_rows_round_trip_with_previous_tier_and_stale_age() {
+    let mut value = sample();
+    value["direct"] = json!({"tier":"stale","previous_tier":"good","age":"stale","rounds":3});
+    value["fronts"] = json!([{"id":"0a1b2c3d4e5f-0","tier":"stale","previous_tier":"failed","age":"stale","rounds":2}]);
+    let response: QualityResponse = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&response).unwrap(), value);
+    let QualityResponse::FrontQuality { direct, fronts, .. } = response else {
+        panic!("quality response")
+    };
+    assert_eq!(direct.previous_tier(), Some(QualityTier::Good));
+    assert_eq!(
+        fronts.entries()[0].previous_tier(),
+        Some(QualityTier::Failed)
+    );
+    for target in ["direct", "front"] {
+        let mut invalid = value.clone();
+        let row = if target == "direct" {
+            &mut invalid["direct"]
+        } else {
+            &mut invalid["fronts"][0]
+        };
+        row["previous_tier"] = json!("unknown");
+        assert!(serde_json::from_value::<QualityResponse>(invalid).is_err());
+    }
+}
+
+#[test]
+fn previous_tier_is_required_exactly_for_stale_on_decode_and_construction() {
+    for tier in [
+        QualityTier::Good,
+        QualityTier::Fair,
+        QualityTier::Poor,
+        QualityTier::Failed,
+        QualityTier::Unmeasured,
+        QualityTier::Stale,
+    ] {
+        for previous in [None, Some(QualityTier::Good)] {
+            let valid = (tier == QualityTier::Stale) == previous.is_some();
+            let mut row = json!({"tier":tier});
+            if let Some(prior) = previous {
+                row["previous_tier"] = json!(prior);
+            }
+            assert_eq!(
+                serde_json::from_value::<DirectQuality>(row.clone()).is_ok(),
+                valid
+            );
+            row["id"] = json!("0a1b2c3d4e5f-0");
+            assert_eq!(serde_json::from_value::<FrontQuality>(row).is_ok(), valid);
+            assert_eq!(
+                DirectQuality::new(tier, previous, None, None).is_ok(),
+                valid
+            );
+            assert_eq!(
+                FrontQuality::new(
+                    QualityFrontRef::try_from("0a1b2c3d4e5f-0".to_owned()).unwrap(),
+                    tier,
+                    previous,
+                    None,
+                    None,
+                    None,
+                    None
+                )
+                .is_ok(),
+                valid
+            );
+        }
+    }
+    for mut row in [json!({"tier":"stale"}), json!({"tier":"good"})] {
+        row["previous_tier"] = Value::Null;
+        assert_eq!(
+            serde_json::from_value::<DirectQuality>(row.clone()).is_ok(),
+            row["tier"] == "good"
+        );
+    }
+}
+
+#[test]
 fn requests_round_trip_but_active_v2_still_rejects_them() {
     for name in ["measure_fronts", "front_quality"] {
         let value = json!({"type":name});
