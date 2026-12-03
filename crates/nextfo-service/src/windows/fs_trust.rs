@@ -340,6 +340,7 @@ pub(crate) fn timing_file_trusted(file: &File, trusted: impl Fn(&ObjectFacts) ->
 mod tests {
     use super::*;
     use crate::fs_trust::{MAX_CLIENT_FILE_BYTES, SID_ADMINISTRATORS};
+    use std::process::Command;
 
     const OTHER: &str = "S-1-5-21-1000000001-1000000002-1000000003-1003";
 
@@ -353,12 +354,27 @@ mod tests {
         (dir, s)
     }
 
+    fn restrict_file_to_owner(path: &str, owner_sid: &str) {
+        let grant = format!("*{owner_sid}:F");
+        let output = Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(grant)
+            .output()
+            .expect("icacls is available on Windows");
+        assert!(
+            output.status.success(),
+            "failed to prepare owner-only ACL fixture"
+        );
+    }
+
     #[test]
     fn reads_own_file_and_refuses_other_caller() {
         let (dir, p) = temp_file("own", b"landing: example.com\n");
         let facts = object_facts(&p).unwrap();
         assert!(!facts.is_reparse_point && !facts.is_directory);
         assert!(facts.owner_sid.starts_with("S-1-5-"));
+        restrict_file_to_owner(&p, &facts.owner_sid);
         let got = read_client_file(&p, Some(&facts.owner_sid), MAX_CLIENT_FILE_BYTES).unwrap();
         assert_eq!(got, b"landing: example.com\n");
         let other = read_client_file(&p, Some(OTHER), MAX_CLIENT_FILE_BYTES);
