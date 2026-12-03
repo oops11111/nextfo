@@ -110,6 +110,13 @@ impl Runner for FixtureRunner {
                 format!(r#"{{"lower":"{}","upper":"{}"}}"#, states[0], states[1]).as_bytes(),
             ));
         }
+        // DNS setup now snapshots all IPv4 default-route NICs before it
+        // mutates any adapter. These recovery tests use a single-NIC
+        // fixture, so the read-only route inventory is empty.
+        if script.contains("$rows = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue")
+        {
+            return Ok(output(0, b"[]"));
+        }
         assert!(script.contains("-PolicyStore ActiveStore"));
         assert!(script.contains("$_.DestinationPrefix -eq $destination"));
         assert!(script.contains("$_.InterfaceIndex -eq $interface"));

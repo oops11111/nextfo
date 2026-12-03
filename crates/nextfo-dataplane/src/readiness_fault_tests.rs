@@ -49,7 +49,7 @@ fn fixed_fault_readiness_sequences_charge_probe_time_and_never_accept_partial_or
 #[test]
 fn fixed_fault_luid_late_appearance_counts_helper_cost_inside_the_same_stage() {
     let clock = crate::test_clock::TestClock::default();
-    let runner = TimedReadiness { clock: &clock, outputs: Mutex::new([out(1, b"", b""), out(1, b"", b""), out(0, b"7", b"")].into()), cost: Duration::from_millis(20), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
+    let runner = TimedReadiness { clock: &clock, outputs: Mutex::new([out(1, b"", b""), out(1, b"", b""), out(0, br#"{"count":1,"luid":"7","up":true}"#, b"")].into()), cost: Duration::from_millis(20), calls: Mutex::new(0), deadlines: Mutex::new(Vec::new()) };
     let start = clock.now();
     let result = tun_adapter_luid_with(&runner, crate::clashrs_config::TUN_ADAPTER_NAME, Duration::from_millis(100), Duration::from_millis(10), &clock);
     require_ready(ReadyEvent::LateLuid, "late-adapter-is-admitted-before-deadline", result == Ok(7));

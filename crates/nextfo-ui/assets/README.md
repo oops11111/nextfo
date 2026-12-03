@@ -14,7 +14,8 @@ machine with one still shows arbitrary names.
 Source: Noto Sans CJK Regular TTC, face 2, name-table verified as
 "Noto Sans CJK SC". Noto Sans CJK is released under the SIL Open Font
 License, Version 1.1 (https://openfontlicense.org); the subset keeps
-the OFL copyright notice in its name table (name ID 0).
+the OFL copyright notice in its name table (name ID 0). The complete
+upstream license is included in `OFL-1.1-Noto-Sans-CJK.txt`.
 
 Regenerate with:
 

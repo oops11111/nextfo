@@ -1964,14 +1964,14 @@ mod tests {
         g.apply_physical_dns_hijack_target().unwrap();
         g.restore().unwrap();
         let calls = fake.calls();
-        let apply = script_of(&calls[0]);
+        let apply = script_of(&calls[1]);
         assert!(
             apply.contains(
                 "Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses @('1.1.1.1')"
             ),
             "{apply}"
         );
-        let restore = script_of(&calls[1]);
+        let restore = script_of(&calls[2]);
         assert!(
             restore.contains("Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses"),
             "{restore}"
@@ -1982,7 +1982,7 @@ mod tests {
                 assert!(!a.contains("name="), "{prog} {a}: no netsh name= form");
             }
         }
-        assert_eq!(calls.len(), 2, "no destination-only split-default deletion");
+        assert_eq!(calls.len(), 3, "route inventory plus DNS apply/restore");
     }
 
     #[test]
@@ -1996,7 +1996,7 @@ mod tests {
         g.apply_physical_dns_hijack_target().unwrap();
         g.restore().unwrap();
         let calls = fake.calls();
-        let restore = script_of(&calls[1]);
+        let restore = script_of(&calls[2]);
         assert!(
             restore.contains("-InterfaceIndex 12 -ServerAddresses @('192.168.1.1','192.168.1.2')"),
             "{restore}"
@@ -2131,6 +2131,7 @@ mod tests {
     #[test]
     fn dns_failure_reports_decoded_output() {
         let fake = Arc::new(FakeRunner::default());
+        fake.push(0, b"[]", b"");
         fake.push(
             1,
             "找不到 InterfaceIndex 属性等于 12 的 MSFT_DNSClientServerAddress 对象".as_bytes(),
