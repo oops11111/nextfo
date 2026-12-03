@@ -1,0 +1,62 @@
+# Front quality P0-1: bounded synthetic runtime failure
+
+Date: 2026-12-03 (Perth). Source baseline: main `4ba3776`.
+**P0-1 is NOT ACCEPTED. No HTTPS CONNECT data-plane result was obtained.**
+The earlier [configuration-parse subgate](front-quality-p0-1-parser.md) remains
+separate, limited evidence; its success does not override this failed run.
+
+## Reviewed scope
+
+One authorized case used the existing locally patched clash-rs v0.10.12 build,
+upstream `2f624526`, with the reviewed [no-process-rules recipe](../../patches/clash-rs/README.md).
+Its features remained `shadowsocks,aws-lc-rs,tun`, with defaults disabled.
+The exact artifact and scratch source hashes were checked before launch.
+
+A private Rust harness used only cached dependencies, with offline resolution
+and a license-metadata review. It added no persistent Nextfo dependency.
+The proposed path was an explicit WinHTTP named proxy, a loopback-only mixed
+inbound, two synthetic SOCKS hops linked by `connect-via`, and a local TLS origin.
+Both hops checked exact synthetic destinations before opening an outbound socket.
+The certificate and private key existed only in memory; no global certificate
+store change was made. WinHTTP retained hostname/date checks, allowed the
+ephemeral unknown CA, and required an exact peer-certificate match before reading
+the response body. This describes the reviewed harness, not successful execution
+of those checks.
+
+No real nodes, external requests, user proxy values, Clash Verge inspection,
+service, WFP, installation directory or system-setting changes were in scope.
+The configuration, harness, certificate material and raw receipts are not
+published with this report.
+
+## Single actual result
+
+The one run began at 12:17:06.4080446Z; its owner recorded actual terminal state
+at 12:17:07.1778893Z. Actual exit was **1**, with actual Wait and standard
+redirected-stream completion. The fixed failure was `winhttp_send`.
+The harness reported 579 ms elapsed, zero front-hop completions, zero landing-hop
+completions, zero TLS completions, zero allowlist rejections and one loopback
+connection attempt. These counters do not establish traversal or a completed
+request. No retry was performed.
+
+The failure record contains no underlying operating-system error code, so its
+cause remains unknown. It does not prove a sidecar HTTP-inbound incompatibility,
+a TLS problem, a WinHTTP policy restriction or a product defect. It provides no
+data-plane timing or reachability acceptance.
+
+## Cleanup evidence and limits
+
+The cleanup aggregate remained **false**: worker-join outcomes were not all
+successful. The owner confirmed the harness had actually exited and its owned
+configuration was absent. Root subsequently performed read-only checks and
+confirmed the harness process absent, no process named for the sidecar present,
+and the configuration absent. These are post-run observations, not a successful
+cleanup aggregate.
+
+The agent's independent child-process query was denied. An independent check of
+all four owned ports was unavailable; it is not marked passed. The reviewed
+cleanup code attempts bounded termination/wait of its held child and owned-port
+checks, but that source path cannot replace missing per-check execution evidence.
+
+The original failure and cleanup limits remain unchanged. Further diagnosis or
+another runtime case requires a separately reviewed bounded plan; none is
+authorized by this report. P0-2 and N1–N4 remain gated. No product code changed.
