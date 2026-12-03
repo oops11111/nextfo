@@ -61,12 +61,24 @@ pub fn install(executable: &Path) -> windows_service::Result<()> {
     )?;
     let service = manager.create_service(
         &service_info(executable),
-        ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
+        ServiceAccess::CHANGE_CONFIG
+            | ServiceAccess::START
+            | ServiceAccess::QUERY_STATUS
+            | ServiceAccess::DELETE,
     )?;
-    service.set_description(
+    // S-11: a failure after registration must not leave an orphan
+    // service behind. Delete the just-created registration (best
+    // effort) and return the original error.
+    if let Err(e) = service.set_description(
         "Nextfo Guard: fail-closed WFP guard and local control pipe. Stopping it does not unlock.",
-    )?;
-    service.start::<&str>(&[])?;
+    ) {
+        let _ = service.delete();
+        return Err(e);
+    }
+    if let Err(e) = service.start::<&str>(&[]) {
+        let _ = service.delete();
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -132,17 +144,26 @@ fn verify_install_executable(executable: &Path) -> windows_service::Result<()> {
 /// Stops (if running) and deletes the service (Administrator). Stopping does
 /// not unlock: the WFP block stays until `guard unlock --i-understand`.
 /// Returns whether the deletion completed within a few seconds (otherwise it
-/// is only marked for deletion).
+/// is only marked for deletion). A failed stop is returned as an error
+/// (S-11): the service keeps running, and the caller must not report a
+/// clean removal. Deletion is still attempted first, so the entry is
+/// marked for deletion when the SCM allows it.
 pub fn uninstall() -> windows_service::Result<bool> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
     )?;
+    let mut stop_error = None;
     if service.query_status()?.current_state != ServiceState::Stopped {
-        let _ = service.stop();
+        if let Err(e) = service.stop() {
+            stop_error = Some(e);
+        }
     }
     service.delete()?;
+    if let Some(e) = stop_error {
+        return Err(e);
+    }
     drop(service);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {

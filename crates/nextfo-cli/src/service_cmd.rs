@@ -198,7 +198,9 @@ mod imp {
                 }
             }
             Err(e) => {
-                eprintln!("nextfo-cli: service uninstall failed (Administrator required): {e}");
+                eprintln!(
+                    "nextfo-cli: service uninstall failed: {e} (the service may still be installed and running; check with `nextfo-cli service status`. The WFP guard was NOT cleared.)"
+                );
                 ExitCode::from(1)
             }
         }
