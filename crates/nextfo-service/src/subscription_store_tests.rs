@@ -44,6 +44,22 @@ fn new_view(s: &ConfigStore) {
     assert!(s.read(SID, StoreItem::SubscriptionCopy).unwrap().as_deref() == Some(b"new-copy"));
     assert!(s.read(SID, StoreItem::SubscriptionUrl).unwrap().as_deref() == Some(b"new-url"));
 }
+#[cfg(unix)]
+#[test]
+fn subscription_store_interrupted_publish_leaves_a_restricted_next_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    s.inject_subscription_faults(&[Fault::PrepareRename]);
+    assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_err());
+    let (_, next) = paths(&s, SID, false).unwrap();
+    let mode = fs::metadata(&next).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // The restricted record still heals on the next read.
+    old_view(&s);
+}
+
 #[test]
 fn subscription_store_orphan_next_record_heals_or_is_discarded() {
     // A well-formed orphaned .next record (publish interrupted before

@@ -290,6 +290,18 @@ fn publish(store: &ConfigStore, sid: &str, journal: Journal) -> Result<String, E
         .and_then(|_| file.sync_all())
         .map_err(|_| Error::Unconfirmed)?;
     drop(file);
+    // The journal carries the old pair in the clear: the hex encoding
+    // is not encryption, and rollback needs the bytes, so storing only
+    // hashes cannot replace them. Tighten the record before it is
+    // renamed into place, so the published journal never sits with
+    // inherited permissions. On failure the record is deleted and the
+    // publish fails instead of leaving a readable copy behind. The
+    // trust domain is the store directory itself
+    // (SYSTEM/Administrators); the file must never leave it.
+    if let Err(error) = tighten_journal_record(&next) {
+        let _ = remove_if_present(&next);
+        return Err(error);
+    }
     fault(
         store,
         if committed {
@@ -301,6 +313,31 @@ fn publish(store: &ConfigStore, sid: &str, journal: Journal) -> Result<String, E
     fs::rename(next, path).map_err(|_| Error::Unconfirmed)?;
     Ok(digest)
 }
+/// Restricts a freshly written `.next` journal record before publish.
+/// Production Windows resets it to the SYSTEM/Administrators-only
+/// descriptor used for log files; unix test builds set 0600 instead.
+/// Windows test builds skip the reset: the test process may not hold
+/// the privilege to change a file's owner, and the tightening itself
+/// is a production-only, compile-verified path (no Windows test run
+/// exercises it).
+#[cfg(any(windows, test))]
+fn tighten_journal_record(next: &Path) -> Result<(), Error> {
+    #[cfg(all(windows, not(test)))]
+    {
+        crate::windows::logdir::reset_acl_no_follow(next, false).map_err(|_| Error::Unconfirmed)
+    }
+    #[cfg(all(not(windows), test))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(next, fs::Permissions::from_mode(0o600)).map_err(|_| Error::Unconfirmed)
+    }
+    #[cfg(all(windows, test))]
+    {
+        let _ = next;
+        Ok(())
+    }
+}
+
 #[cfg(any(windows, test))]
 fn read_published(store: &ConfigStore, sid: &str, expected: &str) -> Result<Journal, Error> {
     let journal = load(store, sid)?.ok_or(Error::Unconfirmed)?;
