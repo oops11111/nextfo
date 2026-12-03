@@ -153,6 +153,8 @@ fn ps_args(script: &str) -> [&str; 4] {
 pub struct PhysicalNic {
     /// Interface index.
     pub index: u32,
+    /// Stable adapter GUID, in addition to the reusable interface index.
+    pub identity: String,
     /// Interface alias (display only: commands address the NIC by
     /// `index`, because non-ASCII aliases such as 「以太网」 broke `netsh`).
     pub alias: String,
@@ -300,6 +302,25 @@ fn select_physical_default(rows: &[DefaultRouteRow]) -> Option<&DefaultRouteRow>
     rows.iter()
         .filter(|r| r.destination == "0.0.0.0/0" && r.physical && !is_foreign_tun_adapter(r))
         .min_by_key(|r| (r.metric, r.if_index))
+}
+
+/// Re-read the selected physical route while allowing only our own TUN's
+/// split-default rows. A new physical default or foreign tunnel invalidates setup.
+pub fn read_selected_physical_nic(index: u32, alias: &str) -> Result<PhysicalNic, TunSessionError> {
+    let rows = list_default_routes()?;
+    if select_physical_default(&rows).is_none_or(|r| r.if_index != index)
+        || rows.iter().any(|r| {
+            is_foreign_tun_adapter(r)
+                && !r
+                    .alias
+                    .eq_ignore_ascii_case(crate::clashrs_config::TUN_ADAPTER_NAME)
+        })
+    {
+        return Err(TunSessionError::NoPhysicalDefault(
+            "connection plan physical route changed".into(),
+        ));
+    }
+    read_physical_nic(index, alias)
 }
 
 /// True when the adapter looks like a TUN/VPN rather than a physical NIC.
@@ -683,7 +704,15 @@ impl WindowsTunGuard {
             lan_subnets: &self.nic.subnets,
         })
         .map_err(|e| TunSessionError::Exceptions(e.to_string()))?;
-        self.add_exceptions(&exceptions)?;
+        self.apply_planned_routes(&exceptions)
+    }
+
+    /// Applies the already validated plan's exact bypass list.
+    pub fn apply_planned_routes(
+        &mut self,
+        exceptions: &[RouteException],
+    ) -> Result<(), TunSessionError> {
+        self.add_exceptions(exceptions)?;
         self.add_ipv6_unreachability()
     }
 
@@ -705,6 +734,12 @@ impl WindowsTunGuard {
     /// After TUN is up: point the physical NIC DNS at 1.1.1.1 so queries
     /// follow the split default into TUN and are hijacked. Restored on stop.
     pub fn apply_physical_dns_hijack_target(&mut self) -> Result<(), TunSessionError> {
+        self.apply_planned_dns(crate::TunnelDnsPolicy::default())
+    }
+    pub fn apply_planned_dns(
+        &mut self,
+        policy: crate::TunnelDnsPolicy,
+    ) -> Result<(), TunSessionError> {
         if self.dns_applied {
             return Ok(());
         }
@@ -714,7 +749,7 @@ impl WindowsTunGuard {
         self.restored = false;
         // By interface index, never by alias: a non-ASCII alias such as
         // 「以太网」 broke the netsh name= form.
-        let hijack: IpAddr = IpAddr::from([1, 1, 1, 1]);
+        let hijack = policy.physical_target();
         set_dns(
             self.runner.as_ref(),
             self.nic.index,
@@ -1020,15 +1055,14 @@ fn parse_rows_serde(trimmed: &str) -> Result<Vec<DefaultRouteRow>, TunSessionErr
         .collect())
 }
 
-fn read_physical_nic(index: u32, alias: &str) -> Result<PhysicalNic, TunSessionError> {
+pub fn read_physical_nic(index: u32, alias: &str) -> Result<PhysicalNic, TunSessionError> {
     let script = format!(
         r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 $idx = {index}
-$alias = @'
-{alias}
-'@
+$adapter = Get-NetAdapter -InterfaceIndex $idx -ErrorAction Stop
+if (-not $adapter.HardwareInterface -or $adapter.Status -ne 'Up') {{ throw 'physical_adapter_unavailable' }}
 $addrs = Get-NetIPAddress -InterfaceIndex $idx -ErrorAction SilentlyContinue |
   Where-Object {{ $_.AddressFamily -in @('IPv4','IPv6') -and $_.PrefixOrigin -ne 'WellKnown' }} |
   ForEach-Object {{ '{{0}}/{{1}}' -f $_.IPAddress, $_.PrefixLength }}
@@ -1048,6 +1082,8 @@ if ($dns) {{
   }} catch {{}}
 }}
 [pscustomobject]@{{
+  identity = [string]$adapter.InterfaceGuid
+  alias = [string]$adapter.Name
   gateway = $gw
   subnets = @($addrs)
   dns = @($dnsAddrs)
@@ -1065,6 +1101,8 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Nic {
+        identity: String,
+        alias: String,
         gateway: Option<String>,
         subnets: Vec<String>,
         dns: Vec<String>,
@@ -1073,6 +1111,11 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
     let nic: Nic = serde_json::from_str(trimmed).map_err(|e| {
         TunSessionError::Command(format!("failed to parse physical NIC snapshot: {e}"))
     })?;
+    if nic.identity.trim().is_empty() || nic.alias != alias {
+        return Err(TunSessionError::Command(
+            "physical adapter identity changed".into(),
+        ));
+    }
     let gateway_v4 = match nic.gateway {
         Some(s) if !s.is_empty() => Some(s.parse::<IpAddr>().map_err(|_| {
             TunSessionError::Command("physical NIC gateway is not an IP address".into())
@@ -1107,8 +1150,11 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
     }
     // If DHCP is enabled we always restore via DHCP, even if servers were listed.
     let dns_v4_dhcp = nic.dhcp_dns.unwrap_or(true);
+    subnets.sort();
+    subnets.dedup();
     Ok(PhysicalNic {
         index,
+        identity: nic.identity,
         alias: alias.to_string(),
         gateway_v4,
         subnets,
@@ -1256,6 +1302,22 @@ mod recovery_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physical_snapshot_requires_adapter_identity_and_matching_alias() {
+        let json = r#"{"identity":"fixture-guid","alias":"fixture","gateway":"192.0.2.1","subnets":[],"dns":[],"dhcpDns":true}"#;
+        assert_eq!(
+            parse_nic_json(12, "fixture", json).unwrap().identity,
+            "fixture-guid"
+        );
+        assert!(parse_nic_json(12, "other", json).is_err());
+        assert!(parse_nic_json(12, "fixture", &json.replace("fixture-guid", "")).is_err());
+        assert!(parse_nic_json(
+            12,
+            "fixture",
+            &json.replace("\"identity\":\"fixture-guid\",", "")
+        )
+        .is_err());
+    }
     include!("readiness_fault_tests.rs");
     use std::collections::VecDeque;
     use std::os::windows::process::ExitStatusExt;
@@ -1687,6 +1749,7 @@ mod tests {
 
     fn chinese_nic(dhcp: bool, dns: Vec<IpAddr>) -> PhysicalNic {
         PhysicalNic {
+            identity: "fixture-adapter-guid".into(),
             index: 12,
             alias: "以太网".into(),
             gateway_v4: Some("192.168.1.1".parse().unwrap()),

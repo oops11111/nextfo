@@ -111,6 +111,14 @@ pub fn render_with_tun_runtime(
     chain: &ChainConfig,
     runtime: Option<(&str, u16)>,
 ) -> Result<String, ConfigGenError> {
+    render_with_plan_runtime(chain, runtime, crate::TunnelDnsPolicy::default())
+}
+
+pub fn render_with_plan_runtime(
+    chain: &ChainConfig,
+    runtime: Option<(&str, u16)>,
+    dns_policy: crate::TunnelDnsPolicy,
+) -> Result<String, ConfigGenError> {
     let port = socks_port(&chain.inbound)?;
     if !chain.landing.enabled_for_connect() {
         return Err(ConfigGenError::LandingNotConnectReady);
@@ -143,7 +151,11 @@ pub fn render_with_tun_runtime(
             validate_rule_interface(interface)?;
             insert(&mut root, "interface", s(interface));
         }
-        insert(&mut root, "dns", Value::Mapping(tun_dns(dns_port)));
+        insert(
+            &mut root,
+            "dns",
+            Value::Mapping(tun_dns(dns_port, dns_policy)),
+        );
         insert(&mut root, "rules", Value::Sequence(tun_rules(interface)));
     } else {
         insert(
@@ -171,11 +183,15 @@ fn tun_inbound() -> Mapping {
     tun
 }
 
-fn tun_dns(port: u16) -> Mapping {
+fn tun_dns(port: u16, policy: crate::TunnelDnsPolicy) -> Mapping {
     let mut dns = Mapping::new();
     insert(&mut dns, "enable", Value::Bool(true));
     insert(&mut dns, "ipv6", Value::Bool(false));
-    insert(&mut dns, "listen", s(&format!("127.0.0.1:{port}")));
+    insert(
+        &mut dns,
+        "listen",
+        s(&format!("{}:{port}", policy.listener())),
+    );
     insert(&mut dns, "enhanced-mode", s("redir-host"));
     insert(&mut dns, "respect-rules", Value::Bool(true));
     insert(

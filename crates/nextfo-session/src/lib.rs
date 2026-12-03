@@ -23,6 +23,7 @@ pub mod flow;
 pub mod front;
 pub mod hop;
 pub mod lan;
+pub mod plan;
 
 #[cfg(windows)]
 pub mod windows;

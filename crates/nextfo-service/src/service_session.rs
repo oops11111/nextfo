@@ -159,6 +159,9 @@ pub enum BinKind {
 
 /// What the host gets to start a session.
 pub struct SessionPlan<P> {
+    pub ticket: nextfo_session::plan::PlanTicket,
+    pub revision: nextfo_session::plan::SourceRevision,
+    pub sources: Vec<SourceSnapshot>,
     /// Landing (connect-ready).
     pub landing: LandingConfig,
     /// Optional front hop.
@@ -171,6 +174,48 @@ pub struct SessionPlan<P> {
     pub pins: Vec<P>,
     /// The exit file's `check_url` (egress probe), if any.
     pub check_url: Option<String>,
+}
+
+/// Read-only source binding. Never included in diagnostics or Debug.
+pub enum ConfigSource {
+    Client {
+        path: String,
+        caller_sid: Option<String>,
+    },
+    Stored {
+        sid: String,
+        item: StoreItem,
+    },
+}
+pub struct SourceSnapshot {
+    pub source: ConfigSource,
+    pub revision: [u8; 32],
+}
+pub fn source_revision(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+pub fn verify_plan_sources(
+    sources: &[SourceSnapshot],
+    expected: &nextfo_session::plan::SourceRevision,
+    read: &mut dyn FnMut(&ConfigSource) -> Result<Vec<u8>, String>,
+) -> Result<nextfo_session::plan::SourceRevision, String> {
+    if sources.len() != 1 + usize::from(expected.subscription.is_some())
+        || sources
+            .first()
+            .is_none_or(|s| s.revision != expected.landing)
+        || expected
+            .subscription
+            .is_some_and(|revision| sources.get(1).is_none_or(|s| s.revision != revision))
+    {
+        return Err("connection plan source binding unavailable".into());
+    }
+    for snapshot in sources {
+        if source_revision(&read(&snapshot.source)?) != snapshot.revision {
+            return Err("connection plan source changed".into());
+        }
+    }
+    Ok(expected.clone())
 }
 
 /// A startup failure may still own partial runtime resources. The message
@@ -242,6 +287,9 @@ pub trait SessionHost {
     ) -> Result<Self::Running, StartFailure<Self::Running>>;
     /// Re-detects the LAN and re-applies in one transaction.
     fn refresh(&mut self, running: &mut Self::Running) -> Result<LanRefresh, String>;
+    fn plan_invalidated(&self, _running: &Self::Running) -> bool {
+        false
+    }
     /// Restores TUN / routes / DNS. Never unlocks. On failure the caller
     /// retains this owner so the same steps can be retried.
     fn stop(&mut self, running: &mut Self::Running) -> Result<(), String>;
@@ -366,6 +414,7 @@ pub fn wintun_next_to(clash_bin: &str) -> Option<String> {
 
 /// The service's session backend.
 pub struct ServiceSession<H: SessionHost> {
+    plan_authority: nextfo_session::plan::PlanAuthority,
     observation_context: Option<crate::diagnostics::ObservationContext>,
     owner: Option<crate::diagnostics::OwnerKey>,
     setup_context: Option<crate::diagnostics::ObservationContext>,
@@ -380,6 +429,7 @@ impl<H: SessionHost> ServiceSession<H> {
     /// A backend over `host`, no session.
     pub fn new(host: H) -> Self {
         Self {
+            plan_authority: Default::default(),
             observation_context: None,
             owner: None,
             setup_context: None,
@@ -405,6 +455,10 @@ impl<H: SessionHost> ServiceSession<H> {
         params: &ConnectParams,
         caller: Option<&CallerIdentity>,
     ) -> Result<SessionPlan<H::Pin>, SessionError> {
+        let ticket = self
+            .plan_authority
+            .ticket()
+            .map_err(|e| failed(e.to_string()))?;
         let has_selector =
             params.front_id.is_some() || params.front_name.is_some() || params.front_ref.is_some();
         let has_source = params.sub_file.is_some() || params.stored_subscription;
@@ -444,6 +498,20 @@ impl<H: SessionHost> ServiceSession<H> {
                 .map_err(|e| failed(format!("exit file refused: {e}")))?
         };
         let file = landing_from_bytes(&exit)?;
+        let mut sources = vec![SourceSnapshot {
+            revision: source_revision(&exit),
+            source: if params.imported_landing {
+                ConfigSource::Stored {
+                    sid: caller_store(caller)?.into(),
+                    item: StoreItem::Landing,
+                }
+            } else {
+                ConfigSource::Client {
+                    path: params.exit_file.clone(),
+                    caller_sid: sid.map(str::to_owned),
+                }
+            },
+        }];
         if !file.landing.enabled_for_connect() {
             return Err(failed(
                 "the landing is parsed only and not enabled for connect",
@@ -468,6 +536,25 @@ impl<H: SessionHost> ServiceSession<H> {
             }
             None => None,
         };
+        let revision = nextfo_session::plan::SourceRevision {
+            landing: source_revision(&exit),
+            subscription: front_bytes.as_deref().map(source_revision),
+        };
+        if let Some(bytes) = front_bytes.as_ref() {
+            sources.push(SourceSnapshot {
+                revision: source_revision(bytes),
+                source: match &params.sub_file {
+                    Some(path) => ConfigSource::Client {
+                        path: path.clone(),
+                        caller_sid: sid.map(str::to_owned),
+                    },
+                    None => ConfigSource::Stored {
+                        sid: caller_store(caller)?.into(),
+                        item: StoreItem::SubscriptionCopy,
+                    },
+                },
+            });
+        }
         let front = match front_bytes {
             None => None,
             Some(bytes) if params.front_ref.is_some() => Some(resolve_front_ref(
@@ -506,6 +593,9 @@ impl<H: SessionHost> ServiceSession<H> {
             .pin_binary(&wintun_dll, BinKind::Wintun)
             .map_err(failed)?;
         Ok(SessionPlan {
+            ticket,
+            revision,
+            sources,
             landing: file.landing,
             front,
             clash_bin,
@@ -518,6 +608,13 @@ impl<H: SessionHost> ServiceSession<H> {
 
 impl<H: SessionHost> SessionBackend for ServiceSession<H> {
     fn set_observation_context(&mut self, context: crate::diagnostics::ObservationContext) {
+        if !self
+            .observation_context
+            .as_ref()
+            .is_some_and(|c| c.same(&context))
+        {
+            self.plan_authority.session_changed();
+        }
         self.observation_context = Some(context);
     }
     fn passive_observation(&mut self) -> crate::diagnostics::BackendObservation {
@@ -604,6 +701,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         if self.running.is_some() {
             return Err(failed("a session is already running"));
         }
+        self.plan_authority.session_changed();
         let plan = self.plan(params, caller)?;
         let secrets = node_strings(&plan.landing, plan.front.as_ref());
         let target = (plan.check_url.clone(), plan.landing.server.clone());
@@ -656,6 +754,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
     }
 
     fn refresh_lan(&mut self) -> Result<LanRefresh, SessionError> {
+        self.plan_authority.network_changed();
         if self.cleanup_pending {
             return Err(failed(
                 "session cleanup is pending; active refresh is unavailable",
@@ -664,9 +763,12 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         let Some((running, secrets)) = self.running.as_mut() else {
             return Ok(LanRefresh::Unchanged);
         };
-        self.host
-            .refresh(running)
-            .map_err(|e| failed(redact(&e, secrets)))
+        let result = self.host.refresh(running);
+        if self.host.plan_invalidated(running) {
+            self.cleanup_pending = true;
+            self.probe_target = None;
+        }
+        result.map_err(|e| failed(redact(&e, secrets)))
     }
 
     fn import_landing(
@@ -1165,6 +1267,85 @@ mod tests {
             imported_landing: true,
             ..params()
         }
+    }
+
+    #[test]
+    fn connection_plan_binds_raw_sources_and_actual_context_and_network_epochs() {
+        let user = standard_user();
+        let mut s = ServiceSession::new(host_for(&user.sid));
+        let plan = s.plan(&params(), Some(&user)).unwrap();
+        assert_eq!(plan.revision.landing, source_revision(EXIT.as_bytes()));
+        assert!(plan.revision.subscription.is_none());
+        assert_eq!(plan.sources.len(), 1);
+        assert!(
+            matches!(&plan.sources[0].source, ConfigSource::Client { path, caller_sid } if path == EXIT_PATH && caller_sid.as_deref() == Some(user.sid.as_str()))
+        );
+        s.set_observation_context(crate::diagnostics::ObservationContext::new(None));
+        assert!(plan.ticket.validate().is_err());
+        s.host.store.insert(
+            (user.sid.clone(), StoreItem::Landing.file_name()),
+            EXIT.as_bytes().to_vec(),
+        );
+        s.host.store.insert(
+            (user.sid.clone(), StoreItem::SubscriptionCopy.file_name()),
+            SUB.as_bytes().to_vec(),
+        );
+        let request = ConnectParams {
+            stored_subscription: true,
+            front_ref: Some(front_ref(&subscription_revision(SUB.as_bytes()), 0)),
+            ..imported()
+        };
+        let plan = s.plan(&request, Some(&user)).unwrap();
+        assert_eq!(
+            plan.revision.subscription,
+            Some(source_revision(SUB.as_bytes()))
+        );
+        assert_eq!(plan.sources.len(), 2);
+        assert!(
+            matches!(&plan.sources[1].source, ConfigSource::Stored { sid, item: StoreItem::SubscriptionCopy } if sid == &user.sid)
+        );
+        assert_eq!(plan.sources[1].revision, source_revision(SUB.as_bytes()));
+        let read = |source: &ConfigSource| -> Result<Vec<u8>, String> {
+            match source {
+                ConfigSource::Stored {
+                    item: StoreItem::Landing,
+                    ..
+                } => Ok(EXIT.as_bytes().to_vec()),
+                ConfigSource::Stored {
+                    item: StoreItem::SubscriptionCopy,
+                    ..
+                } => Ok(SUB.as_bytes().to_vec()),
+                _ => Err("fake source denied".into()),
+            }
+        };
+        assert_eq!(
+            verify_plan_sources(&plan.sources, &plan.revision, &mut |source| read(source)).unwrap(),
+            plan.revision
+        );
+        assert!(
+            verify_plan_sources(&plan.sources, &plan.revision, &mut |source| {
+                let mut bytes = read(source)?;
+                if matches!(
+                    source,
+                    ConfigSource::Stored {
+                        item: StoreItem::SubscriptionCopy,
+                        ..
+                    }
+                ) {
+                    bytes.push(b'\n');
+                }
+                Ok(bytes)
+            })
+            .is_err()
+        );
+        assert!(verify_plan_sources(&[], &plan.revision, &mut |_| panic!(
+            "unbound must not read"
+        ))
+        .is_err());
+        plan.ticket.validate().unwrap();
+        s.refresh_lan().unwrap(); // Real backend entry advances the network epoch even without a live owner.
+        assert!(plan.ticket.validate().is_err());
+        assert!(s.host.started.is_empty());
     }
 
     #[test]

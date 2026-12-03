@@ -18,7 +18,9 @@ use std::path::PathBuf;
 
 use nextfo_netwatch::{Debouncer, ReapplyOutcome};
 use nextfo_session::first_hop_cache::{FileHopCache, RealBlockPresence};
-use nextfo_session::windows::{adapter_detector, prepare, RealGuard, WindowsTunSteps};
+use nextfo_session::windows::{
+    adapter_detector, prepare, PrepareRequest, RealGuard, WindowsTunSteps,
+};
 use nextfo_session::{ActiveSession, AdapterDetector, Outcome};
 
 use super::fs_trust::{pin_verified_binary, read_client_file, trust_roots, PinnedFile};
@@ -213,21 +215,42 @@ impl SessionHost for WindowsHost {
         let mut cache = FileHopCache::new(run_dir.join("first-hop-cache.txt"));
         let mut quiet = |_line: String| {};
         let prepared = prepare(
-            &plan.landing,
-            plan.front.as_ref(),
-            SERVICE_CONTROL_SOCKS.into(),
+            PrepareRequest {
+                landing: &plan.landing,
+                front: plan.front.as_ref(),
+                control_socks: SERVICE_CONTROL_SOCKS.into(),
+                ticket: plan.ticket,
+                revision: plan.revision.clone(),
+            },
             &mut cache,
             &RealBlockPresence,
             &mut quiet,
             &mut |_w: String| {},
         )
         .map_err(StartFailure::without_owner)?;
+        let store = self.store.clone();
+        let sources = plan.sources;
+        let revision = plan.revision;
+        let source_check = Box::new(move || {
+            crate::service_session::verify_plan_sources(&sources, &revision, &mut |source| {
+                match source {
+                    crate::service_session::ConfigSource::Client { path, caller_sid } => {
+                        read_client_file(path, caller_sid.as_deref(), MAX_CLIENT_FILE_BYTES)
+                            .map_err(|_| "connection plan source unreadable".to_string())
+                    }
+                    crate::service_session::ConfigSource::Stored { sid, item } => store
+                        .as_ref()
+                        .ok_or("connection plan store unavailable")?
+                        .read(sid, *item)?
+                        .ok_or_else(|| "connection plan source missing".into()),
+                }
+            })
+        });
         let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(
             prepared,
-            plan.landing.server.clone(),
-            plan.front.as_ref().map(|f| f.server.clone()),
             PathBuf::from(&plan.clash_bin),
             PathBuf::from(&plan.wintun_dll),
+            source_check,
         );
         steps.set_protected_base(run_dir);
         // Own steps and pins before flow.start can produce any side effect.
@@ -267,20 +290,36 @@ impl SessionHost for WindowsHost {
     }
 
     fn refresh(&mut self, running: &mut Running) -> Result<LanRefresh, String> {
+        use nextfo_session::TunSteps;
         let _operation = nextfo_dataplane::windows_helper::enter_context(
             nextfo_core::operation::OperationContext::setup(self.cancelled.clone()),
         );
+        if running.steps.begin_refresh().is_err() {
+            let _ = self.stop(running);
+            return Err("connection plan invalidated; cleanup required and block kept".into());
+        }
         let session = running
             .session
             .as_mut()
             .ok_or("session cleanup is pending; active refresh is unavailable")?;
-        match session.refresh_now(&mut RealGuard, &mut running.detector) {
+        let outcome =
+            session.refresh_checked(&mut RealGuard, &mut running.detector, &mut |policy| {
+                running.steps.validate_refresh_policy(policy)
+            });
+        if running.steps.invalidated() {
+            let _ = self.stop(running);
+            return Err("connection plan invalidated; cleanup required and block kept".into());
+        }
+        match outcome {
             ReapplyOutcome::NotDue | ReapplyOutcome::Unchanged => Ok(LanRefresh::Unchanged),
             ReapplyOutcome::Applied { lan } => Ok(LanRefresh::Applied {
                 prefixes: lan.len(),
             }),
             ReapplyOutcome::KeptPrevious { reason } => Err(reason),
         }
+    }
+    fn plan_invalidated(&self, running: &Running) -> bool {
+        running.steps.invalidated()
     }
 
     fn stop(&mut self, running: &mut Running) -> Result<(), String> {

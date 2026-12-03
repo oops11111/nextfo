@@ -154,6 +154,7 @@ fn guard(runner: Arc<FixtureRunner>) -> WindowsTunGuard {
         runner,
         nic: PhysicalNic {
             index: 12,
+            identity: "fixture-adapter".into(),
             alias: "fixture".into(),
             gateway_v4: Some(IpAddr::from([192, 0, 2, 1])),
             subnets: Vec::new(),

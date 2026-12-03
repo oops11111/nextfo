@@ -45,6 +45,21 @@ pub trait GuardOps {
 
 /// TUN session steps (real: routes + clash-rs + DNS on Windows).
 pub trait TunSteps {
+    fn network_event(&mut self) {}
+    fn begin_refresh(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn validate_refresh(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn validate_refresh_policy(&mut self, _policy: &GuardPolicy) -> Result<(), String> {
+        self.validate_refresh()
+    }
+    /// Revalidates the immutable setup plan immediately before a side effect.
+    /// Cleanup never uses this gate: stale setup still owns its recovery ledger.
+    fn validate_plan(&mut self, _hop: &FirstHopInput, _lan: &LanSelection) -> Result<(), String> {
+        Ok(())
+    }
     /// Adds bypass routes, starts the clash-rs TUN, returns the TUN LUID.
     fn start_tun(&mut self) -> Result<u64, String>;
     /// Points the physical NIC DNS at the hijack target.
@@ -123,6 +138,20 @@ impl PolicyApplier for GuardApplier<'_> {
     }
 }
 
+struct CheckedGuardApplier<'a> {
+    guard: &'a mut dyn GuardOps,
+    validate: &'a mut dyn FnMut(&GuardPolicy) -> Result<(), String>,
+}
+impl PolicyApplier for CheckedGuardApplier<'_> {
+    fn apply_policy(&mut self, policy: &GuardPolicy) -> Result<(), String> {
+        (self.validate)(policy)?;
+        self.guard
+            .apply(policy)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// A session after phase 2 and DNS setup: the TUN is up and the policy with
 /// the TUN permit is installed. Holds the input of that policy for LAN
 /// re-apply. Dropping it changes nothing (the block stays); end it with
@@ -174,6 +203,28 @@ impl ActiveSession {
         self.reapplier
             .reapply_now(detector, &mut GuardApplier(guard))
     }
+    pub fn refresh_checked(
+        &mut self,
+        guard: &mut dyn GuardOps,
+        detector: &mut dyn LanDetector,
+        validate: &mut dyn FnMut(&GuardPolicy) -> Result<(), String>,
+    ) -> ReapplyOutcome {
+        self.reapplier
+            .reapply_now(detector, &mut CheckedGuardApplier { guard, validate })
+    }
+    fn poll_checked(
+        &mut self,
+        now_ms: u64,
+        guard: &mut dyn GuardOps,
+        detector: &mut dyn LanDetector,
+        validate: &mut dyn FnMut(&GuardPolicy) -> Result<(), String>,
+    ) -> ReapplyOutcome {
+        self.reapplier.poll(
+            now_ms,
+            detector,
+            &mut CheckedGuardApplier { guard, validate },
+        )
+    }
 }
 
 /// A user-facing line for a re-apply result (no addresses).
@@ -201,6 +252,12 @@ pub fn start(
     say: &mut dyn FnMut(String),
     warn: &mut dyn FnMut(String),
 ) -> Result<ActiveSession, Outcome> {
+    if let Err(why) = steps.validate_plan(first_hop, lan) {
+        warn(why);
+        return Err(Outcome::Phase1Failed {
+            kept_previous: false,
+        });
+    }
     // Phase 1: block before any TUN / route / DNS change.
     let phase1 = match assemble_policy(first_hop, lan, None) {
         Ok(p) => p,
@@ -248,6 +305,9 @@ pub fn start(
     };
 
     // Phase 2: same policy plus the TUN permit, one transaction.
+    if let Err(why) = steps.validate_plan(first_hop, lan) {
+        return Err(fail(steps, warn, "plan validation", why));
+    }
     let phase2 = match assemble_policy(first_hop, lan, Some(luid)) {
         Ok(p) => p,
         Err(e) => return Err(fail(steps, warn, "guard phase 2", e.to_string())),
@@ -260,6 +320,9 @@ pub fn start(
         Err(e) => return Err(fail(steps, warn, "guard phase 2", e.to_string())),
     }
 
+    if let Err(why) = steps.validate_plan(first_hop, lan) {
+        return Err(fail(steps, warn, "plan validation", why));
+    }
     if let Err(why) = steps.finish_setup() {
         return Err(fail(steps, warn, "DNS setup", why));
     }
@@ -356,13 +419,24 @@ impl LiveLan for Live<'_> {
         result
     }
     fn network_event(&mut self, now_ms: u64) {
+        self.steps.network_event();
         self.session.network_event(now_ms);
     }
     fn deadline(&self) -> Option<u64> {
         self.session.network_deadline()
     }
     fn poll(&mut self, now_ms: u64) -> ReapplyOutcome {
-        self.session.poll_network(now_ms, self.guard, self.detector)
+        if self.session.network_deadline().is_none_or(|d| d > now_ms) {
+            return ReapplyOutcome::NotDue;
+        }
+        if let Err(reason) = self.steps.begin_refresh() {
+            *self.dataplane_failed = true;
+            return ReapplyOutcome::KeptPrevious { reason };
+        }
+        self.session
+            .poll_checked(now_ms, self.guard, self.detector, &mut |policy| {
+                self.steps.validate_refresh_policy(policy)
+            })
     }
 }
 
@@ -421,6 +495,7 @@ pub fn run_guarded(
 
 #[cfg(test)]
 mod tests {
+    include!("flow_plan_tests.rs");
     include!("flow_fault_tests.rs");
     include!("flow_seed_tests.rs");
     use super::*;
