@@ -1,5 +1,13 @@
 //! Subscription-only journal. Secret bytes never implement Debug or enter error text.
 //! Serialized by the existing ServiceCore lock; not a general concurrent store/ACID API.
+//!
+//! Recovery from a damaged journal (S-8, manual): if reads report the
+//! storage outcome as unconfirmed and no update settles it, stop the
+//! service, delete `subscription.transaction` and
+//! `subscription.transaction.next` under
+//! `%ProgramData%\Nextfo\config\<caller-SID>\`, restart, and run one
+//! subscription update. Until then, do not trust the stored values:
+//! the journal, not the legacy files, decides which pair is current.
 use super::{refuse_link, ConfigStore};
 use crate::fs_trust::MAX_CLIENT_FILE_BYTES;
 use crate::service_session::StoreItem;
@@ -11,7 +19,7 @@ use std::fs::OpenOptions;
 use std::io::Read;
 #[cfg(any(windows, test))]
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const JOURNAL_LIMIT: u64 = MAX_CLIENT_FILE_BYTES * 4 + 4096;
 const JOURNAL: &str = "subscription.transaction";
@@ -154,35 +162,22 @@ fn paths(store: &ConfigStore, sid: &str, create: bool) -> Result<(PathBuf, PathB
     let dir = path.parent().ok_or(Error::Unconfirmed)?;
     let journal = dir.join(JOURNAL);
     let next = dir.join(NEXT);
+    // Check-then-open (C-4, residual): the link checks and the later
+    // opens are separate operations, so a swapped link in between is
+    // not detected here. Replacing a link requires write access to the
+    // per-SID directory, which is SYSTEM/Administrators-only in
+    // production -- the same trust domain as writing the legacy files
+    // directly -- so a full pin-first rework is not done for this path.
     refuse_link(&journal)
         .and_then(|_| refuse_link(&next))
         .map_err(|_| Error::Unconfirmed)?;
     Ok((journal, next))
 }
-fn load(store: &ConfigStore, sid: &str) -> Result<Option<Journal>, Error> {
-    let (path, next) = paths(store, sid, false)?;
-    fault(store, Fault::JournalRead)?;
-    let file = match fs::File::open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return match fs::symlink_metadata(next) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                _ => Err(Error::Unconfirmed),
-            };
-        }
-        Err(_) => return Err(Error::Unconfirmed),
-    };
-    if file.metadata().map_err(|_| Error::Unconfirmed)?.len() > JOURNAL_LIMIT {
-        return Err(Error::Unconfirmed);
-    }
-    let mut bytes = Vec::new();
-    file.take(JOURNAL_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Error::Unconfirmed)?;
-    if bytes.len() as u64 > JOURNAL_LIMIT {
-        return Err(Error::Unconfirmed);
-    }
-    let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| Error::Unconfirmed)?;
+
+/// Validates a serialized journal envelope: version, owning SID, digest
+/// shapes, envelope digest, and the integrity hash of each stored blob.
+fn validate_envelope(bytes: &[u8], sid: &str) -> Result<Journal, Error> {
+    let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| Error::Unconfirmed)?;
     let j = envelope.journal;
     if j.version != 1
         || j.sid != sid
@@ -200,6 +195,69 @@ fn load(store: &ConfigStore, sid: &str) -> Result<Option<Journal>, Error> {
     if let Some(b) = &j.old_url {
         b.bytes()?;
     }
+    Ok(j)
+}
+
+/// Completes or discards an orphaned `.next` record left by a publish
+/// interrupted between writing `.next` and renaming it over the journal
+/// (C-1). A well-formed record is renamed into place, completing that
+/// publish; a damaged record is deleted and the read falls back to the
+/// legacy files. Returns true when a journal file now exists.
+fn heal_orphan_next(journal: &Path, next: &Path, sid: &str) -> Result<bool, Error> {
+    let meta = match fs::symlink_metadata(next) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(Error::Unconfirmed),
+    };
+    if meta.len() > JOURNAL_LIMIT {
+        let _ = fs::remove_file(next);
+        return Ok(false);
+    }
+    let bytes = match fs::read(next) {
+        Ok(b) => b,
+        Err(_) => return Err(Error::Unconfirmed),
+    };
+    if bytes.len() as u64 > JOURNAL_LIMIT {
+        let _ = fs::remove_file(next);
+        return Ok(false);
+    }
+    match validate_envelope(&bytes, sid) {
+        Ok(_) => match fs::rename(next, journal) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(Error::Unconfirmed),
+        },
+        Err(_) => {
+            let _ = fs::remove_file(next);
+            Ok(false)
+        }
+    }
+}
+
+fn load(store: &ConfigStore, sid: &str) -> Result<Option<Journal>, Error> {
+    let (path, next) = paths(store, sid, false)?;
+    fault(store, Fault::JournalRead)?;
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !heal_orphan_next(&path, &next, sid)? {
+                return Ok(None);
+            }
+            fs::File::open(&path).map_err(|_| Error::Unconfirmed)?
+        }
+        Err(_) => return Err(Error::Unconfirmed),
+    };
+    if file.metadata().map_err(|_| Error::Unconfirmed)?.len() > JOURNAL_LIMIT {
+        return Err(Error::Unconfirmed);
+    }
+    let mut bytes = Vec::new();
+    file.take(JOURNAL_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Unconfirmed)?;
+    if bytes.len() as u64 > JOURNAL_LIMIT {
+        return Err(Error::Unconfirmed);
+    }
+    let j = validate_envelope(&bytes, sid)?;
     Ok(Some(j))
 }
 #[cfg(any(windows, test))]

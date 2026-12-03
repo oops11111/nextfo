@@ -45,6 +45,48 @@ fn new_view(s: &ConfigStore) {
     assert!(s.read(SID, StoreItem::SubscriptionUrl).unwrap().as_deref() == Some(b"new-url"));
 }
 #[test]
+fn subscription_store_orphan_next_record_heals_or_is_discarded() {
+    // A well-formed orphaned .next record (publish interrupted before
+    // the rename) completes on the next read: the trusted old pair is
+    // visible, the journal file exists, and a retry settles and succeeds.
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    let j = Journal {
+        version: 1,
+        sid: SID.into(),
+        phase: Phase::Prepared,
+        old_copy: Some(Blob::new(b"old-copy")),
+        old_url: Some(Blob::new(b"old-url")),
+        new_copy_sha256: hash(b"new-copy"),
+        new_url_sha256: Some(hash(b"new-url")),
+    };
+    let digest = hash(&serde_json::to_vec(&j).unwrap());
+    let bytes = serde_json::to_vec(&Envelope {
+        journal: j,
+        sha256: digest,
+    })
+    .unwrap();
+    let (journal, next) = paths(&s, SID, true).unwrap();
+    fs::write(&next, &bytes).unwrap();
+    old_view(&s);
+    assert!(journal.is_file());
+    assert!(!next.exists());
+    assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_ok());
+    new_view(&s);
+
+    // A damaged orphan is deleted and the legacy values stay readable.
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    let (_, next) = paths(&s, SID, true).unwrap();
+    fs::write(&next, b"malformed").unwrap();
+    old_view(&s);
+    assert!(!next.exists());
+    assert!(load(&s, SID).unwrap().is_none());
+}
+
+#[test]
 fn subscription_store_success_and_legacy_compatibility() {
     let t = Temp::new();
     let s = t.store();
@@ -76,9 +118,13 @@ fn subscription_store_prepare_and_item_faults_never_expose_partial_pair() {
         s.inject_subscription_faults(&[point]);
         assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_err());
         if point == Fault::PrepareRename {
-            assert!(s.read(SID, StoreItem::SubscriptionCopy).is_err());
-            assert!(s.read(SID, StoreItem::SubscriptionUrl).is_err());
-            // Journal was not admitted: canonical values have not been touched.
+            // The interrupted publish left an orphaned .next record; the
+            // next read heals it (C-1) and the trusted old pair is
+            // visible again. The canonical values were not touched.
+            old_view(&s);
+            let (journal, next) = paths(&s, SID, false).unwrap();
+            assert!(journal.is_file());
+            assert!(!next.exists());
             assert!(
                 s.read_legacy(SID, StoreItem::SubscriptionCopy)
                     .unwrap()
