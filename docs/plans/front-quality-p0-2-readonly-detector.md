@@ -1,7 +1,13 @@
 # P0-2：只读 detector / validation 阶段计划
 
 日期：2026-12-04（Perth）；基线 main `ab5d872b5455a5d3275cd11292a1d07401c706de`。
-**仅计划；P0-2 未实现、未验收。** 本 PR 不决定绑定物理 NIC，不授权实现或现场观测。
+**总计划；已有未接线离线实现，P0-2 仍 NOT ACCEPTED。** 本文不决定绑定物理 NIC，不授权后继实现或现场观测。原日期/基线记录初始计划来源；当前状态见下节。
+
+## 当前离线子门状态（2026-12-04）
+
+main `4d3925c4a8632a1dfb01beefb5d3c5166afa104e` 已接受 C（#170）、D1（#171）、[D2 #172](../reports/front-quality-p0-2-fact-collector.md)与[D2b #173](../reports/front-quality-p0-2-os-reported-flags.md)各自离线子门；不把历史报告中的当时 pending CI 改写为新运行证据。D2 为未接线的事实采集定义/纯测试，D2b 仅保留 OS-reported raw flags，physical() 仍 None。
+
+下一独立设计为[D3a publisher 来源/生命周期合同](../design/front-quality-p0-2-generation-source-contract.md)，不授权代码或注册。同步硬 timeout/cancel、完整 route/network/wake publisher、物理身份映射、生产 limits/age/span policy、独立 path proof、E ground-truth/权限矩阵分别 HOLD。D2/D2b 接受不等于完整 D 阶段或 P0-2 验收，也不释放 E/N 或 collector 生产接线。下表保留阶段依赖，不代表自动授权。
 
 ## 依赖与合同对照
 
