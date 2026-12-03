@@ -27,6 +27,8 @@
 
 ## R2：TUN 来源与第三方许可闭合
 
+**证据状态（2026-12-04）：** [固定输入/来源/DLL/通知差额矩阵](../reports/release-r2-r4-input-artifact-binding.md)仅补充源码复核及绑定限制；R2/R4 均 HOLD，未证明 Rust helper 的 GPL 派生或独立实现，不声称兼容。官方 DLL 的条件许可不解除源码来源门；实际 payload/签名/完整通知仍缺。
+
 **依赖：** R1 的组件范围；本项阻挡完整 TUN 包分发。
 **范围：** 澄清固定 tun-rs Windows adapter 辅助实现来源/授权，或另审合法移除、替换方案；不凭升级版本或补 NOTICE 视为解决。
 **交付：** 可核验的来源决定、精确依赖/feature 图、许可与版权/NOTICE 清单、修改说明及组件来源清单。
