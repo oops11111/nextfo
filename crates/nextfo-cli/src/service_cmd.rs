@@ -6,8 +6,11 @@
 //! (`NextfoGuard`) that serves `\\.\pipe\NextfoGuard`. Its executable is this
 //! binary, started by the SCM as `nextfo-cli service run` (hidden).
 //!
-//! Stopping or uninstalling the service never unlocks: the WFP block stays
-//! until `guard unlock --i-understand` (directly or `--via-service`).
+//! Stopping the service never unlocks: the WFP block stays until
+//! `guard unlock --i-understand` (directly or `--via-service`).
+//! Uninstalling is the one exception (decision (a)): once the SCM
+//! deletion succeeds, uninstall clears the guard rules, restoring
+//! public network access.
 
 use std::process::ExitCode;
 #[path = "service_diagnostics.rs"]
@@ -23,7 +26,7 @@ use nextfo_service::ClientError;
 use nextfo_service::PIPE_NAME;
 
 /// Acknowledgement for `service install` / `service uninstall`.
-pub(crate) const SERVICE_ACK_HINT: &str = "service install / uninstall changes the system service configuration (LocalSystem service `NextfoGuard`, Administrator). Stopping or removing it does NOT unlock the WFP guard. Re-run with --i-understand.";
+pub(crate) const SERVICE_ACK_HINT: &str = "service install / uninstall changes the system service configuration (LocalSystem service `NextfoGuard`, Administrator). Stopping the service does NOT unlock the WFP guard. Uninstalling it DOES clear the guard rules once the service is deleted, restoring public network access. Re-run with --i-understand.";
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ServiceCommand {
@@ -37,8 +40,10 @@ pub(crate) enum ServiceCommand {
         #[arg(long)]
         i_understand: bool,
     },
-    /// Stop and delete the NextfoGuard service. The WFP block stays.
-    /// Administrator. Requires --i-understand.
+    /// Stop and delete the NextfoGuard service. Once the deletion
+    /// succeeds, the WFP guard rules are cleared (decision (a)):
+    /// uninstall restores public network access. Administrator.
+    /// Requires --i-understand.
     Uninstall {
         /// Acknowledge the system service change.
         #[arg(long)]
@@ -157,11 +162,40 @@ mod imp {
             Ok(deleted) => {
                 if deleted {
                     println!("service NextfoGuard removed.");
+                    // P0-4 / decision (a): uninstall clears the guard
+                    // rules, but only after the SCM deletion succeeded;
+                    // an SCM failure below touches no guard state.
+                    // The --i-understand acknowledgement was already
+                    // enforced by service_ack before this ran, and the
+                    // hint text states that uninstall clears the rules.
+                    match nextfo_guard::emergency_unlock(true) {
+                        Ok(report) => {
+                            println!("guard rules cleared by uninstall: {report}");
+                            println!(
+                                "protection is OFF: public traffic is no longer forced through the VPS."
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "nextfo-cli: service NextfoGuard was removed, BUT the WFP guard rules could NOT be cleared: {e}"
+                            );
+                            eprintln!(
+                                "nextfo-cli: public traffic may still be blocked. Run `nextfo-cli guard unlock --i-understand` as Administrator to clear the guard rules."
+                            );
+                            ExitCode::from(1)
+                        }
+                    }
                 } else {
+                    // Marked for deletion only: the service may still be
+                    // running, so the rules stay until the deletion
+                    // completes or the operator unlocks directly.
                     println!("service NextfoGuard marked for deletion.");
+                    println!(
+                        "the WFP guard was NOT unlocked: the service deletion has not completed. Run `nextfo-cli guard unlock --i-understand` as Administrator to clear the guard rules."
+                    );
+                    ExitCode::SUCCESS
                 }
-                println!("the WFP guard was NOT unlocked; use `nextfo-cli guard unlock --i-understand` if needed.");
-                ExitCode::SUCCESS
             }
             Err(e) => {
                 eprintln!("nextfo-cli: service uninstall failed (Administrator required): {e}");
@@ -716,7 +750,11 @@ mod tests {
         assert!(service_ack(false).is_err());
         assert!(service_ack(true).is_ok());
         assert!(SERVICE_ACK_HINT.contains("--i-understand"));
-        assert!(SERVICE_ACK_HINT.contains("NOT unlock"));
+        // Behaviour change (P0-4): stopping does NOT unlock, but a
+        // completed uninstall DOES clear the guard rules. The old
+        // assertion ("NOT unlock" for removal) encoded the bug.
+        assert!(SERVICE_ACK_HINT.contains("does NOT unlock"));
+        assert!(SERVICE_ACK_HINT.contains("DOES clear the guard rules"));
     }
 
     #[test]
