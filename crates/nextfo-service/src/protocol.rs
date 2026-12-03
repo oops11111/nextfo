@@ -41,6 +41,11 @@ use nextfo_guard::GuardStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// L2 wire types only. Deliberately absent from the active Request/Response
+/// enums and decoder until the separately reviewed service-integration stage.
+#[path = "front_quality_protocol.rs"]
+pub mod front_quality;
+
 /// The service pipe.
 pub const PIPE_NAME: &str = nextfo_core::SUGGESTED_PIPE_NAME;
 /// Current protocol version.
