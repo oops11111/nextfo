@@ -1,0 +1,35 @@
+# R2：Windows adapter helper 的具体来源链证据
+
+日期：2026-12-04（Perth）；公开 main `6b6baf418062f0a9954a288f0d75077d2a168522`。
+**R2 / 完整 Windows TUN 包发行仍 HOLD。** 这是具体 source-lineage concern，不认定 GPL 派生或独立实现；本轮未证明选中 Rust 实现适用不兼容许可，也未放行实现/依赖/发行。
+
+## 固定输入与独立核对范围
+
+依据[M2 §2.7](../m2-clash-rs-license.md#27-windows-tun-辅助实现来源发行-hold2026-12-03)与[R2 既有检查点](release-r2-license-evidence.md)。
+选中 tun-rs 2.8.16 VCS 为 `97eeaedbb76a9149d7445ec82de96ddbeffc9f9a`；[引入提交 319409c70675d889505d067b840036d3bc852166](https://github.com/tun-rs/tun-rs/commit/319409c70675d889505d067b840036d3bc852166)新增两个 Rust helper，关联 [PR #34](https://github.com/tun-rs/tun-rs/pull/34)。
+比较对象是 Wintun 固定提交 `bfef136abfa1665c2592be09a7e383d646cdbe6e` 的 api/adapter.c、api/adapter_win7.h；不是当前 upstream 浮动版本或公共头代替实现。
+本轮仅读公开固定文本/commit diff并在内存比较；没有 archive/二进制下载、构建、测试、脚本/生成器执行、维护者联系、依赖改变或 dirty 工作树写入。
+
+## 可复核的对应与差异（只引用标识符，不复制源码）
+
+| 主题 | 精确 Rust 路径 / 函数 | 精确 Wintun 路径 / 函数 | 核对结果与限制 |
+| --- | --- | --- | --- |
+| Wintun Name 私有属性键 | [adapter.rs:24–33](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter.rs#L24-L33)，DEVPKEY_Wintun_Name | [adapter.c:46–49](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter.c#L46-L49)，同名键 | GUID 与 property-id 的数值字段逐项相同；不是仅函数名相似。本报告不复印 GUID 值 |
+| OwningProcess 私有属性键 | [adapter.rs:35–43](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter.rs#L35-L43)，DEVPKEY_Wintun_OwningProcess | [adapter_win7.h:6–9](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter_win7.h#L6-L9)，同名键 | GUID/property-id 数值也逐项相同；Wintun 专属键不是仅凭调用 Microsoft 公共 API 即可解释的来源闭合证明 |
+| 现代 orphan 检查 | [adapter.rs:45–142](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter.rs#L45-L142)，check_adapter_if_orphaned_devices、get_device_name；[dev_node_status:165–183](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter.rs#L165-L183) | [adapter.c:129–184](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter.c#L129-L184)，AdapterCleanupOrphanedDevices | SetupAPI 枚举后，CM_Get_DevNode_Status / DN_HAS_PROBLEM 筛选，再读 Name 属性的相关流程对应。Rust 是按名返回 bool，C 有互斥与设备删除动作，不能说完整行为相同 |
+| Win7 ownership 数据 | [adapter_win7.rs:19–24](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter_win7.rs#L19-L24)，OwningProcess；[25–94](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter_win7.rs#L25-L94)，check_adapter_if_orphaned_devices_win7 | [adapter_win7.h:11–15](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter_win7.h#L11-L15)，OWNING_PROCESS；[266–317](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter_win7.h#L266-L317)，AdapterCleanupOrphanedDevicesWin7 | 同一私有属性承载 PID 与 FILETIME、按 binary property 读取并据持有者状态跳过/处理；Rust 有非对齐读取修正及按名结果，C 执行删除。既有数据布局对应不等于 ABI/功能已验收 |
+| 进程 stale 判断 | [adapter_win7.rs:96–124](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter_win7.rs#L96-L124)，process_is_stale | [adapter_win7.h:252–264](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter_win7.h#L252-L264)，ProcessIsStale | OpenProcess / GetProcessTimes / CloseHandle 与创建时间检查框架对应；末尾时间比较方向存在差异，不能将“同一 stale-process 框架”写成语义等价或正确性证明 |
+
+Windows API 名称、标准 PID/FILETIME 类型或通用状态检查本身不证明受保护表达被复制；同样，语言/表达差异也不能证明独立实现。这里同时存在相同 Wintun 私有键、相关数据布局与流程，故比泛称“API 相似”更具体，需要来源澄清，不跳到法律结论。
+
+## 逐字比较、许可与不能推导的结论
+
+- 在上述两个 Rust / 两个 C 文件范围内，另做一次有界 exact-line 检查：去注释、去空白，仅保留至少 40 个非空白字符的行，跳过预处理/use 行；匹配 **0**。阈值/归一化会漏掉跨行、重排、重命名及改写，故这不是全表达/语义相似性检测，也不是独立实现或非派生证明；Root 的 quick check 结论仅有同样有限意义。
+- 两个固定 Wintun 实现文件首行均标 SPDX GPL-2.0。官方[6af568d1e0edaa6809d99e7be5e13825c5e8bee6](https://github.com/WireGuard/wintun/commit/6af568d1e0edaa6809d99e7be5e13825c5e8bee6)的实际 diff 只改 api/wintun.h 的双许可声明，没有修改这些实现文件；公共头 grant 不外推到 Rust helper。
+- tun-rs 包声明与实际选中源码/文件来源分别审；不因 metadata 为 Apache-2.0 或 normalized-line 零匹配而清除来源门，也不反向认定这些 Rust helper 已被证明适用 GPL。
+- 继续遵守不复制 GPL 实现的约束。若后继证据明确建立不符合发行方案的授权/派生实施，停止该路线并交 Root；当前只交证据报告，不合入任何实现、替换依赖或规避声明。
+
+## 接受与下一门
+
+本轮接受项仅为固定源链接/属性数值相同、流程及关键差异的可复核记录。**来源仍未闭合，R2 HOLD 不变**；需可核验的实际来源/授权材料，或另审不复制相关实现的合法等价方案，不能靠重复文本扫描、补根许可、升级同源码版本或构建通过替代。
+报告不复印第三方实现、GUID 字面量、原始本地材料或私人 session 元数据。文档验证只核引用、隐私、空白和声称范围；没有 product/live/安装/联网试验或发布授权，dirty checkout 保持不变。
