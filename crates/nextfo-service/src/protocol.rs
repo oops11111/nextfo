@@ -795,15 +795,59 @@ fn no_unknown_fields(sent: &Value, known: &Value) -> bool {
 }
 
 /// For a line the decoder rejected: which audited operation it asked for,
-/// read only from `request.type` (nothing else from the payload).
+/// read only from `request.type` (nothing else from the payload). A full
+/// JSON parse is tried first; when the line is over-long or truncated and
+/// the parse fails, a best-effort scan of the readable head still recovers
+/// the type (S-4), so a rejected privilege attempt is never silently
+/// unaudited just because its line was too long. The scan reads only the
+/// first `"type"` string value after the `"request"` key: a line that
+/// smuggles a second type string inside an earlier field can mislabel the
+/// op, but the rejection itself is always recorded with the caller SID.
 pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
     use crate::audit::AuditOp;
     let line = strip_eol(line);
-    if line.len() > MAX_LINE_BYTES {
+    if let Ok(value) = serde_json::from_slice::<Value>(line) {
+        if let Some(op) = match value.get("request")?.get("type")?.as_str()? {
+            "connect" => Some(AuditOp::Connect),
+            "disconnect" => Some(AuditOp::Disconnect),
+            "unlock" => Some(AuditOp::Unlock),
+            "retry" => Some(AuditOp::Retry),
+            "import_landing" => Some(AuditOp::ImportLanding),
+            "check" => Some(AuditOp::Check),
+            "open_log_dir" => Some(AuditOp::OpenLogDir),
+            "update_subscription" => Some(AuditOp::UpdateSubscription),
+            "list_fronts" => Some(AuditOp::ListFronts),
+            _ => None,
+        } {
+            return Some(op);
+        }
         return None;
     }
-    let value: Value = serde_json::from_slice(line).ok()?;
-    match value.get("request")?.get("type")?.as_str()? {
+    audit_op_from_prefix(line)
+}
+
+/// Best-effort recovery of the request type from the head of a line that
+/// could not be parsed as JSON (over-long or truncated). Only the first
+/// 512 bytes are read; nothing past the type string is inspected.
+fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
+    use crate::audit::AuditOp;
+    let head = &line[..line.len().min(512)];
+    let request_at = find_subslice(head, b"\"request\"")?;
+    let after = &head[request_at + b"\"request\"".len()..];
+    let type_at = find_subslice(after, b"\"type\"")?;
+    let mut rest = &after[type_at + b"\"type\"".len()..];
+    rest = &rest[rest.iter().take_while(|b| b.is_ascii_whitespace()).count()..];
+    if rest.first() != Some(&b':') {
+        return None;
+    }
+    rest = &rest[1..];
+    rest = &rest[rest.iter().take_while(|b| b.is_ascii_whitespace()).count()..];
+    if rest.first() != Some(&b'"') {
+        return None;
+    }
+    let end = rest[1..].iter().position(|b| *b == b'"')?;
+    let name = std::str::from_utf8(&rest[1..1 + end]).ok()?;
+    match name {
         "connect" => Some(AuditOp::Connect),
         "disconnect" => Some(AuditOp::Disconnect),
         "unlock" => Some(AuditOp::Unlock),
@@ -815,6 +859,15 @@ pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
         "list_fronts" => Some(AuditOp::ListFronts),
         _ => None,
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w == needle)
 }
 
 /// Encodes a request as one line including `\n`.
@@ -1045,6 +1098,27 @@ mod tests {
             None
         );
         assert_eq!(audit_op_of(b"garbage"), None);
+    }
+
+    #[test]
+    fn audit_op_of_recovers_the_type_from_an_overlong_or_truncated_line() {
+        use crate::audit::AuditOp;
+        // Over-long: the type sits in the readable head, the tail is padding.
+        let mut line =
+            br#"{"v":2,"id":1,"request":{"type":"unlock","confirm":"#.to_vec();
+        line.extend(std::iter::repeat(b'x').take(MAX_LINE_BYTES));
+        assert_eq!(audit_op_of(&line), Some(AuditOp::Unlock));
+        // Truncated mid-object: no closing braces, parse fails, head is intact.
+        assert_eq!(
+            audit_op_of(br#"{"v":2,"id":1,"request":{"type":"connect","params":{"#),
+            Some(AuditOp::Connect)
+        );
+        // No identifiable type in the head: still nothing.
+        let mut untyped =
+            br#"{"v":2,"id":1,"request":{"params":{"#.to_vec();
+        untyped.extend(std::iter::repeat(b'x').take(MAX_LINE_BYTES));
+        assert_eq!(audit_op_of(&untyped), None);
+        assert_eq!(audit_op_of(b"{\"v\":2,\"id\":1,\"request\":{"), None);
     }
 
     #[test]

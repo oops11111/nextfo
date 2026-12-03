@@ -132,8 +132,19 @@ where
             LineRead::Eof => return Ok(()),
             LineRead::TooLong => {
                 check_stop()?;
+                // S-4: resolve the caller before rejecting, so a rejected
+                // over-long privilege attempt is audited with its SID
+                // instead of leaving no record at all.
+                if let Some(f) = resolve.take() {
+                    conn.set_caller(f());
+                }
                 let d = decode_request(&buf);
                 if let Decoded::Reject { id, error, .. } = d {
+                    if let Some(op) = audit_op_of(&buf) {
+                        with_running_core(core, &stopping, |guard| {
+                            guard.audit_rejected(&conn, op, error.code)
+                        })?;
+                    }
                     send(&mut writer, &ResponseLine::err(id, error))?;
                 }
                 return Ok(());
@@ -373,6 +384,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn overlong_unlock_line_is_rejected_and_audited_with_the_caller_sid() {
+        let sink = MemorySink::default();
+        let c = Mutex::new(
+            ServiceCore::new(
+                FakeGuard {
+                    installed: true,
+                    ..Default::default()
+                },
+                FakeSession::default(),
+            )
+            .with_audit(sink.clone()),
+        );
+        let mut input =
+            br#"{"v":2,"id":1,"request":{"type":"unlock","confirm":"#.to_vec();
+        input.extend(std::iter::repeat(b'x').take(MAX_LINE_BYTES));
+        input.extend_from_slice(b"\"}}\n");
+        let out = run_as(&c, &input, Some(standard_user()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].error.as_ref().unwrap().code,
+            ErrorCode::LineTooLong
+        );
+        let recs = sink.records();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].op, AuditOp::Unlock);
+        assert_eq!(recs[0].sid, standard_user().sid);
+        assert_eq!(
+            recs[0].outcome,
+            AuditOutcome::Error {
+                code: ErrorCode::LineTooLong
+            }
+        );
     }
 
     #[test]
