@@ -1228,7 +1228,13 @@ pub fn compute_node_id(protocol: &str, server: &str, port: u16, kind: &ProxyKind
     }
     append_kind_identity(&mut canon, kind);
 
-    NodeId::from_hex(sha256::sha256_hex_prefix16(canon.as_bytes()))
+    // Hash first, then wipe the canonical buffer before it leaves scope:
+    // it concatenates passwords, UUIDs, and Reality keys in the clear.
+    // The hash input bytes are unchanged by the wipe, so existing NodeIds
+    // are stable (see ss_node_id_stays_stable_and_vless_ids_depend_on_transport).
+    let hex = sha256::sha256_hex_prefix16(canon.as_bytes());
+    nextfo_core::secret::zero_string(&mut canon);
+    NodeId::from_hex(hex)
 }
 
 fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
