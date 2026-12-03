@@ -6,7 +6,7 @@
 //! `fixtures/exit/`.
 //!
 //! This crate never performs network I/O. Hysteria2 landings parse successfully
-//! and are marked [`LandingSupport::ParsedOnly`]; MVP connect acceptance is
+//! and are marked [`nextfo_core::LandingSupport::ParsedOnly`]; MVP connect acceptance is
 //! limited to VLESS Reality and Shadowsocks AEAD pending a later product
 //! decision.
 
@@ -14,8 +14,7 @@ use std::fs;
 use std::path::Path;
 
 use nextfo_core::{
-    LandingConfig, LandingParams, LandingSupport, RealityParams, Secret, SsMethod,
-    DEFAULT_VLESS_FLOW,
+    LandingConfig, LandingParams, RealityParams, Secret, SsMethod, DEFAULT_VLESS_FLOW,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -210,7 +209,7 @@ impl RawLanding {
             _ => return Err(ExitFileError::InvalidPort),
         };
 
-        let (params, support) = match protocol.as_str() {
+        let params = match protocol.as_str() {
             "vless-reality" => {
                 let uuid = Secret::new(required_string(self.uuid, "uuid")?);
                 let flow = self
@@ -229,24 +228,18 @@ impl RawLanding {
                     short_id: required_string(reality.short_id, "reality.short_id")?,
                     server_name: required_string(reality.server_name, "reality.server_name")?,
                 };
-                (
-                    LandingParams::VlessReality {
-                        uuid,
-                        flow,
-                        reality,
-                    },
-                    LandingSupport::ConnectReady,
-                )
+                LandingParams::VlessReality {
+                    uuid,
+                    flow,
+                    reality,
+                }
             }
             "ss-aead" => {
                 let method_name = required_string(self.method, "method")?;
                 let method = SsMethod::parse_name(&method_name)
                     .ok_or(ExitFileError::UnsupportedSsMethod(method_name))?;
                 let password = Secret::new(required_string(self.password, "password")?);
-                (
-                    LandingParams::SsAead { method, password },
-                    LandingSupport::ConnectReady,
-                )
+                LandingParams::SsAead { method, password }
             }
             "hysteria2" => {
                 // MVP connect acceptance is limited to VLESS Reality and SS;
@@ -256,14 +249,12 @@ impl RawLanding {
                     .sni
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                (
-                    LandingParams::Hysteria2 { password, sni },
-                    LandingSupport::ParsedOnly,
-                )
+                LandingParams::Hysteria2 { password, sni }
             }
             other => return Err(ExitFileError::UnknownProtocol(other.to_string())),
         };
 
+        let support = nextfo_core::capability::landing_capabilities(&params).support;
         Ok(LandingConfig {
             name,
             server,
@@ -288,6 +279,7 @@ fn required_string(value: Option<String>, field: &'static str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nextfo_core::LandingSupport;
     use std::path::PathBuf;
 
     fn fixture(name: &str) -> PathBuf {

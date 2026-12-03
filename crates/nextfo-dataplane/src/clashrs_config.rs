@@ -33,7 +33,8 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use nextfo_core::{LandingParams, ProxyKind};
+use nextfo_core::capability::{self, FrontCapabilities, FrontContext, TunnelUdpPolicy};
+use nextfo_core::{LandingParams, LandingSupport, ProxyKind};
 use serde_yaml::{Mapping, Sequence, Value};
 use thiserror::Error;
 
@@ -62,17 +63,11 @@ pub const TUN_MTU: u16 = 1500;
 
 /// Shadowsocks ciphers accepted for a front node. Only AEAD ciphers that the
 /// pinned clash-rs release documents are accepted.
-pub const FRONT_SS_CIPHERS: &[&str] = &[
-    "aes-128-gcm",
-    "aes-256-gcm",
-    "chacha20-ietf-poly1305",
-    "2022-blake3-aes-128-gcm",
-    "2022-blake3-aes-256-gcm",
-];
+pub use nextfo_core::capability::FRONT_SS_CIPHERS;
 
 /// Returns true if `method` is an accepted plugin-free SS AEAD cipher for a front hop.
 pub fn is_allowed_front_ss_cipher(method: &str) -> bool {
-    FRONT_SS_CIPHERS.contains(&method)
+    capability::is_allowed_front_ss_cipher(method)
 }
 
 /// Why a [`ChainConfig`] could not be rendered.
@@ -218,13 +213,15 @@ fn tun_rules(interface: Option<&str>) -> Sequence {
     let binding = interface
         .map(|name| format!(",interface={name}"))
         .unwrap_or_default();
-    vec![
-        s(&format!(
-            "AND,((NETWORK,UDP),(DST-PORT,53)),{LANDING_PROXY_NAME}{binding}"
-        )),
-        s("NETWORK,UDP,REJECT"),
-        s(&format!("MATCH,{LANDING_PROXY_NAME}{binding}")),
-    ]
+    match capability::TUNNEL_UDP_POLICY {
+        TunnelUdpPolicy::DnsOnly => vec![
+            s(&format!(
+                "AND,((NETWORK,UDP),(DST-PORT,53)),{LANDING_PROXY_NAME}{binding}"
+            )),
+            s("NETWORK,UDP,REJECT"),
+            s(&format!("MATCH,{LANDING_PROXY_NAME}{binding}")),
+        ],
+    }
 }
 
 fn socks_port(inbound: &Inbound) -> Result<u16, ConfigGenError> {
@@ -251,6 +248,10 @@ fn landing_proxy(
     connect_via: Option<&str>,
 ) -> Result<Mapping, ConfigGenError> {
     let landing = &chain.landing;
+    let caps = capability::landing_capabilities(&landing.params);
+    if caps.support != LandingSupport::ConnectReady {
+        return Err(ConfigGenError::LandingNotConnectReady);
+    }
     let mut m = Mapping::new();
     insert(&mut m, "name", s(LANDING_PROXY_NAME));
     match &landing.params {
@@ -263,7 +264,7 @@ fn landing_proxy(
             insert(&mut m, "server", s(&landing.server));
             insert(&mut m, "port", Value::from(landing.port));
             insert(&mut m, "uuid", s(uuid.expose()));
-            insert(&mut m, "tls", Value::Bool(true));
+            insert(&mut m, "tls", Value::Bool(caps.tls));
             insert(&mut m, "server-name", s(&reality.server_name));
             insert(&mut m, "network", s("tcp"));
             insert(&mut m, "flow", s(flow));
@@ -271,7 +272,7 @@ fn landing_proxy(
             insert(&mut opts, "public-key", s(reality.public_key.expose()));
             insert(&mut opts, "short-id", s(&reality.short_id));
             insert(&mut m, "reality-opts", Value::Mapping(opts));
-            insert(&mut m, "udp", Value::Bool(false));
+            insert(&mut m, "udp", Value::Bool(caps.udp.unwrap_or(false)));
         }
         LandingParams::SsAead { method, password } => {
             insert(&mut m, "type", s("ss"));
@@ -279,7 +280,7 @@ fn landing_proxy(
             insert(&mut m, "port", Value::from(landing.port));
             insert(&mut m, "cipher", s(method.as_str()));
             insert(&mut m, "password", s(password.expose()));
-            insert(&mut m, "udp", Value::Bool(false));
+            insert(&mut m, "udp", Value::Bool(caps.udp.unwrap_or(false)));
         }
         LandingParams::Hysteria2 { .. } => return Err(ConfigGenError::LandingNotConnectReady),
     }
@@ -293,35 +294,47 @@ fn front_proxy(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError
     // Usable fronts: plugin-free SS AEAD/TCP, complete VLESS combinations,
     // Hysteria2, and AnyTLS. connect-via is written only on the landing,
     // never here. client-fingerprint and dialer-proxy are never written.
-    match &front.kind {
-        ProxyKind::Shadowsocks { method, password } => {
-            let cipher = method.trim().to_ascii_lowercase();
-            if !FRONT_SS_CIPHERS.contains(&cipher.as_str()) {
-                return Err(ConfigGenError::UnsupportedFrontCipher);
+    let caps =
+        capability::front_capabilities(&front.kind, FrontContext::DirectRender).map_err(|_| {
+            if matches!(front.kind, ProxyKind::Shadowsocks { .. }) {
+                ConfigGenError::UnsupportedFrontCipher
+            } else {
+                ConfigGenError::UnsupportedFront(capability::protocol_name(&front.kind))
             }
+        })?;
+    match &front.kind {
+        ProxyKind::Shadowsocks { password, .. } => {
+            let cipher = caps.ss_cipher.as_deref().expect("SS decision has cipher");
             let mut m = Mapping::new();
             insert(&mut m, "name", s(FRONT_PROXY_NAME));
             insert(&mut m, "type", s("ss"));
             insert(&mut m, "server", s(&front.server));
             insert(&mut m, "port", Value::from(front.port));
-            insert(&mut m, "cipher", s(&cipher));
+            insert(&mut m, "cipher", s(cipher));
             insert(&mut m, "password", s(password.expose()));
-            insert(&mut m, "udp", Value::Bool(false));
+            insert(
+                &mut m,
+                "udp",
+                Value::Bool(caps.udp.expect("SS decision has UDP policy")),
+            );
             Ok(m)
         }
-        ProxyKind::Vless { .. } => front_vless(front),
+        ProxyKind::Vless { .. } => front_vless(front, &caps),
         ProxyKind::Hysteria2 { .. } => front_hysteria2(front),
-        ProxyKind::Anytls { .. } => front_anytls(front),
+        ProxyKind::Anytls { .. } => front_anytls(front, &caps),
         ProxyKind::Vmess { .. } => Err(ConfigGenError::UnsupportedFront("vmess")),
         ProxyKind::Trojan { .. } => Err(ConfigGenError::UnsupportedFront("trojan")),
     }
 }
 
-fn front_vless(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError> {
+fn front_vless(
+    front: &nextfo_core::ProxyNode,
+    caps: &FrontCapabilities<'_>,
+) -> Result<Mapping, ConfigGenError> {
     let ProxyKind::Vless {
         uuid,
-        network,
-        tls,
+        network: _,
+        tls: _,
         skip_cert_verify,
         server_name,
         flow,
@@ -332,18 +345,8 @@ fn front_vless(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError
     else {
         return Err(ConfigGenError::UnsupportedFront("vless"));
     };
-    if front.kind.front_protocol_or_skip().is_err() {
-        return Err(ConfigGenError::UnsupportedFront("vless"));
-    }
-    let network = if network.trim().is_empty() {
-        "tcp"
-    } else {
-        network.trim()
-    };
-    let has_reality = reality
-        .as_ref()
-        .is_some_and(|r| !r.public_key.expose().trim().is_empty());
-    let tls = *tls || has_reality;
+    let network = caps.network.expect("VLESS decision has network").as_str();
+    let tls = caps.tls;
 
     let mut m = Mapping::new();
     insert(&mut m, "name", s(FRONT_PROXY_NAME));
@@ -353,7 +356,11 @@ fn front_vless(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError
     insert(&mut m, "uuid", s(uuid.expose()));
     insert(&mut m, "tls", Value::Bool(tls));
     insert(&mut m, "network", s(&network.to_ascii_lowercase()));
-    insert(&mut m, "udp", Value::Bool(false));
+    insert(
+        &mut m,
+        "udp",
+        Value::Bool(caps.udp.expect("VLESS decision has UDP policy")),
+    );
     if let Some(skip) = skip_cert_verify {
         insert(&mut m, "skip-cert-verify", Value::Bool(*skip));
     }
@@ -372,7 +379,7 @@ fn front_vless(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError
         insert(&mut opts, "public-key", s(reality.public_key.expose()));
         insert(&mut opts, "short-id", s(&reality.short_id));
         insert(&mut m, "reality-opts", Value::Mapping(opts));
-        insert(&mut m, "tls", Value::Bool(true));
+        insert(&mut m, "tls", Value::Bool(caps.tls));
     }
     if network.eq_ignore_ascii_case("ws") {
         if let Some(ws) = ws {
@@ -417,9 +424,6 @@ fn front_hysteria2(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenE
     else {
         return Err(ConfigGenError::UnsupportedFront("hysteria2"));
     };
-    if front.kind.front_protocol_or_skip().is_err() {
-        return Err(ConfigGenError::UnsupportedFront("hysteria2"));
-    }
     let mut m = Mapping::new();
     insert(&mut m, "name", s(FRONT_PROXY_NAME));
     insert(&mut m, "type", s("hysteria2"));
@@ -457,20 +461,20 @@ fn front_hysteria2(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenE
     Ok(m)
 }
 
-fn front_anytls(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError> {
+fn front_anytls(
+    front: &nextfo_core::ProxyNode,
+    caps: &FrontCapabilities<'_>,
+) -> Result<Mapping, ConfigGenError> {
     let ProxyKind::Anytls {
         password,
         sni,
         skip_cert_verify,
         alpn,
-        udp,
+        udp: _,
     } = &front.kind
     else {
         unreachable!("front_anytls requires ProxyKind::Anytls");
     };
-    if front.kind.front_protocol_or_skip().is_err() {
-        return Err(ConfigGenError::UnsupportedFront("anytls"));
-    }
     let mut m = Mapping::new();
     insert(&mut m, "name", s(FRONT_PROXY_NAME));
     insert(&mut m, "type", s("anytls"));
@@ -494,8 +498,8 @@ fn front_anytls(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenErro
             Value::Sequence(alpn.iter().map(|v| s(v)).collect()),
         );
     }
-    if let Some(udp) = udp {
-        insert(&mut m, "udp", Value::Bool(*udp));
+    if let Some(udp) = caps.udp {
+        insert(&mut m, "udp", Value::Bool(udp));
     }
     Ok(m)
 }

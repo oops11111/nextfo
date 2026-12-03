@@ -1,0 +1,488 @@
+//! Existing protocol policy, shared by admission and configuration generation.
+//! Parsing is not connectability. Context differences are compatibility rules,
+//! not normalization of the stored copy or an expansion of usable node order.
+use std::borrow::Cow;
+
+use crate::{LandingParams, LandingSupport, ProxyKind, DEFAULT_VLESS_FLOW};
+
+/// Existing SS front ciphers; landing SS remains the three `SsMethod` variants.
+pub const FRONT_SS_CIPHERS: &[&str] = &[
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+];
+
+pub fn is_allowed_front_ss_cipher(method: &str) -> bool {
+    FRONT_SS_CIPHERS.contains(&method)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrontContext {
+    /// Stored-copy membership must use the exact parsed token (index stability).
+    Admission,
+    /// The existing direct rendering API trims and lowercases SS ciphers.
+    DirectRender,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireTransport {
+    Tcp,
+    Udp,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VlessNetwork {
+    Tcp,
+    Ws,
+    Grpc,
+}
+impl VlessNetwork {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Ws => "ws",
+            Self::Grpc => "grpc",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelUdpPolicy {
+    DnsOnly,
+}
+pub const TUNNEL_UDP_POLICY: TunnelUdpPolicy = TunnelUdpPolicy::DnsOnly;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontCapabilities<'a> {
+    pub protocol: &'static str,
+    pub label: &'static str,
+    pub transport: WireTransport,
+    pub network: Option<VlessNetwork>,
+    pub tls: bool,
+    /// Explicit proxy `udp` setting; None preserves absence in generated YAML.
+    pub udp: Option<bool>,
+    pub ss_cipher: Option<Cow<'a, str>>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LandingCapabilities {
+    pub support: LandingSupport,
+    pub transport: WireTransport,
+    pub tls: bool,
+    pub udp: Option<bool>,
+}
+
+pub fn landing_capabilities(params: &LandingParams) -> LandingCapabilities {
+    match params {
+        LandingParams::VlessReality { .. } => LandingCapabilities {
+            support: LandingSupport::ConnectReady,
+            transport: WireTransport::Tcp,
+            tls: true,
+            udp: Some(false),
+        },
+        LandingParams::SsAead { .. } => LandingCapabilities {
+            support: LandingSupport::ConnectReady,
+            transport: WireTransport::Tcp,
+            tls: false,
+            udp: Some(false),
+        },
+        LandingParams::Hysteria2 { .. } => LandingCapabilities {
+            support: LandingSupport::ParsedOnly,
+            transport: WireTransport::Udp,
+            tls: true,
+            udp: None,
+        },
+    }
+}
+/// Wire metadata for even parsed-only kinds; never an admission decision.
+pub fn front_wire_transport(kind: &ProxyKind) -> WireTransport {
+    match kind {
+        ProxyKind::Hysteria2 { .. } => WireTransport::Udp,
+        _ => WireTransport::Tcp,
+    }
+}
+pub fn protocol_name(kind: &ProxyKind) -> &'static str {
+    match kind {
+        ProxyKind::Shadowsocks { .. } => "ss",
+        ProxyKind::Vmess { .. } => "vmess",
+        ProxyKind::Vless { .. } => "vless",
+        ProxyKind::Trojan { .. } => "trojan",
+        ProxyKind::Hysteria2 { .. } => "hysteria2",
+        ProxyKind::Anytls { .. } => "anytls",
+    }
+}
+pub fn front_capabilities(
+    kind: &ProxyKind,
+    context: FrontContext,
+) -> Result<FrontCapabilities<'_>, String> {
+    let mut result = FrontCapabilities {
+        protocol: protocol_name(kind),
+        label: "",
+        transport: front_wire_transport(kind),
+        network: None,
+        tls: false,
+        udp: None,
+        ss_cipher: None,
+    };
+    match kind {
+        ProxyKind::Shadowsocks { method, .. } => {
+            let cipher = match context {
+                FrontContext::Admission => Cow::Borrowed(method.as_str()),
+                FrontContext::DirectRender => Cow::Owned(method.trim().to_ascii_lowercase()),
+            };
+            if !is_allowed_front_ss_cipher(cipher.as_ref()) {
+                return Err("unsupported shadowsocks cipher as a front hop".into());
+            }
+            result.label = "ss-aead";
+            result.udp = Some(false);
+            result.ss_cipher = Some(cipher);
+        }
+        ProxyKind::Vmess { .. } | ProxyKind::Trojan { .. } => {
+            return Err("not a supported front in this milestone".into())
+        }
+        ProxyKind::Vless {
+            network,
+            tls,
+            flow,
+            reality,
+            ws,
+            grpc_service_name,
+            ..
+        } => {
+            let raw = if network.trim().is_empty() {
+                "tcp"
+            } else {
+                network.trim()
+            };
+            let normalized = raw.to_ascii_lowercase();
+            let network = match normalized.as_str() {
+                "tcp" => VlessNetwork::Tcp,
+                "ws" => VlessNetwork::Ws,
+                "grpc" => VlessNetwork::Grpc,
+                _ => return Err(format!("unsupported vless network: {raw}")),
+            };
+            if let Some(flow) = flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if flow != DEFAULT_VLESS_FLOW {
+                    return Err("unsupported vless flow".into());
+                }
+            }
+            let has_reality = match reality {
+                Some(r) if r.public_key.expose().trim().is_empty() => {
+                    return Err("vless reality missing public key".into())
+                }
+                Some(_) => true,
+                None => false,
+            };
+            result.tls = *tls || has_reality;
+            result.network = Some(network);
+            result.udp = Some(false);
+            result.label = match network {
+                VlessNetwork::Tcp if has_reality => "vless (tcp+reality)",
+                VlessNetwork::Tcp if result.tls => "vless (tcp+tls)",
+                VlessNetwork::Ws => {
+                    if !result.tls {
+                        return Err("vless is not a supported front combination".into());
+                    }
+                    if ws
+                        .as_ref()
+                        .map(|w| w.path.trim())
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                    {
+                        return Err("vless ws missing path".into());
+                    }
+                    "vless (ws+tls)"
+                }
+                VlessNetwork::Grpc => {
+                    if !result.tls {
+                        return Err("vless is not a supported front combination".into());
+                    }
+                    if grpc_service_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                    {
+                        return Err("vless grpc missing service name".into());
+                    }
+                    "vless (grpc+tls)"
+                }
+                _ => return Err("vless is not a supported front combination".into()),
+            };
+        }
+        ProxyKind::Hysteria2 {
+            obfs,
+            obfs_password,
+            ..
+        } => {
+            if let Some(obfs) = obfs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !obfs.eq_ignore_ascii_case("salamander") {
+                    return Err("unsupported hysteria2 obfs".into());
+                }
+                if obfs_password
+                    .as_ref()
+                    .map(|p| p.expose().trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    return Err("hysteria2 obfs missing obfs-password".into());
+                }
+            }
+            result.label = "hysteria2";
+            result.tls = true;
+        }
+        ProxyKind::Anytls { udp, .. } => {
+            result.label = "anytls";
+            result.tls = true;
+            result.udp = *udp;
+        }
+    }
+    Ok(result)
+}
+
+/// Preserve the old display API: its SS label was deliberately not allowlisting.
+/// Actual admission/render callers must use `front_capabilities` with context.
+pub(crate) fn legacy_front_label(kind: &ProxyKind) -> Result<String, String> {
+    if let ProxyKind::Shadowsocks { method, .. } = kind {
+        return Ok(format!("ss-aead ({method})"));
+    }
+    front_capabilities(kind, FrontContext::Admission).map(|c| c.label.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RealityParams, Secret, SsMethod, VlessRealityFront, VlessWsOpts};
+
+    #[test]
+    fn role_transport_tls_udp_table() {
+        let reality = RealityParams {
+            public_key: Secret::new("fixture-key"),
+            short_id: "fixture".into(),
+            server_name: "example.invalid".into(),
+        };
+        for (params, support, transport, tls, udp) in [
+            (
+                LandingParams::VlessReality {
+                    uuid: Secret::new("fixture"),
+                    flow: DEFAULT_VLESS_FLOW.into(),
+                    reality,
+                },
+                LandingSupport::ConnectReady,
+                WireTransport::Tcp,
+                true,
+                Some(false),
+            ),
+            (
+                LandingParams::SsAead {
+                    method: SsMethod::Aes256Gcm,
+                    password: Secret::new("fixture"),
+                },
+                LandingSupport::ConnectReady,
+                WireTransport::Tcp,
+                false,
+                Some(false),
+            ),
+            (
+                LandingParams::Hysteria2 {
+                    password: Secret::new("fixture"),
+                    sni: None,
+                },
+                LandingSupport::ParsedOnly,
+                WireTransport::Udp,
+                true,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                landing_capabilities(&params),
+                LandingCapabilities {
+                    support,
+                    transport,
+                    tls,
+                    udp
+                }
+            );
+        }
+        for (kind, accepted, transport, tls, udp) in [
+            (
+                ProxyKind::Shadowsocks {
+                    method: "aes-256-gcm".into(),
+                    password: Secret::new("fixture"),
+                },
+                true,
+                WireTransport::Tcp,
+                false,
+                Some(false),
+            ),
+            (
+                ProxyKind::Vmess {
+                    uuid: Secret::new("fixture"),
+                },
+                false,
+                WireTransport::Tcp,
+                false,
+                None,
+            ),
+            (
+                ProxyKind::Trojan {
+                    password: Secret::new("fixture"),
+                },
+                false,
+                WireTransport::Tcp,
+                false,
+                None,
+            ),
+            (
+                ProxyKind::hysteria2(Secret::new("fixture"), None),
+                true,
+                WireTransport::Udp,
+                true,
+                None,
+            ),
+            (
+                ProxyKind::anytls(Secret::new("fixture"), None),
+                true,
+                WireTransport::Tcp,
+                true,
+                None,
+            ),
+        ] {
+            assert_eq!(front_wire_transport(&kind), transport);
+            let result = front_capabilities(&kind, FrontContext::Admission);
+            assert_eq!(result.is_ok(), accepted);
+            if let Ok(caps) = result {
+                assert_eq!((caps.transport, caps.tls, caps.udp), (transport, tls, udp));
+            }
+        }
+        for udp in [None, Some(false), Some(true)] {
+            let mut kind = ProxyKind::anytls(Secret::new("fixture"), None);
+            if let ProxyKind::Anytls { udp: setting, .. } = &mut kind {
+                *setting = udp;
+            }
+            assert_eq!(
+                front_capabilities(&kind, FrontContext::DirectRender)
+                    .unwrap()
+                    .udp,
+                udp
+            );
+        }
+        assert_eq!(TUNNEL_UDP_POLICY, TunnelUdpPolicy::DnsOnly);
+    }
+
+    #[test]
+    fn vless_combination_table() {
+        for (network, tls, reality_key, path, grpc, flow, accepted) in [
+            ("tcp", true, None, None, None, None, true),
+            ("", true, None, None, None, None, true),
+            (
+                " TCP ",
+                false,
+                Some("key"),
+                None,
+                None,
+                Some(DEFAULT_VLESS_FLOW),
+                true,
+            ),
+            ("ws", true, None, Some("/ws"), None, None, true),
+            ("grpc", true, None, None, Some("svc"), None, true),
+            ("tcp", false, None, None, None, None, false),
+            ("xhttp", true, None, None, None, None, false),
+            ("ws", false, None, Some("/ws"), None, None, false),
+            ("ws", true, None, Some(" "), None, None, false),
+            ("grpc", true, None, None, Some(" "), None, false),
+            ("grpc", false, None, None, Some("svc"), None, false),
+            ("tcp", true, Some(" "), None, None, None, false),
+            (
+                "tcp",
+                true,
+                None,
+                None,
+                None,
+                Some("xtls-rprx-origin"),
+                false,
+            ),
+        ] {
+            let kind = ProxyKind::Vless {
+                uuid: Secret::new("fixture"),
+                network: network.into(),
+                tls,
+                skip_cert_verify: None,
+                server_name: None,
+                flow: flow.map(str::to_owned),
+                reality: reality_key.map(|key| VlessRealityFront {
+                    public_key: Secret::new(key),
+                    short_id: String::new(),
+                }),
+                ws: path.map(|path| VlessWsOpts {
+                    path: path.into(),
+                    headers: Default::default(),
+                }),
+                grpc_service_name: grpc.map(str::to_owned),
+            };
+            for context in [FrontContext::Admission, FrontContext::DirectRender] {
+                let result = front_capabilities(&kind, context);
+                assert_eq!(result.is_ok(), accepted);
+                assert_eq!(
+                    result.clone().map(|c| c.label.to_owned()),
+                    kind.front_protocol_or_skip()
+                );
+                if let Ok(caps) = result {
+                    assert_eq!(
+                        (caps.transport, caps.tls, caps.udp),
+                        (WireTransport::Tcp, true, Some(false))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cipher_context_and_hy2_obfs_table() {
+        for method in FRONT_SS_CIPHERS {
+            for token in [
+                method.to_string(),
+                format!(" {} ", method.to_ascii_uppercase()),
+            ] {
+                let kind = ProxyKind::Shadowsocks {
+                    method: token.clone(),
+                    password: Secret::new("fixture"),
+                };
+                assert_eq!(
+                    front_capabilities(&kind, FrontContext::Admission).is_ok(),
+                    token == *method
+                );
+                assert_eq!(
+                    front_capabilities(&kind, FrontContext::DirectRender)
+                        .unwrap()
+                        .ss_cipher
+                        .as_deref(),
+                    Some(*method)
+                );
+                assert_eq!(
+                    kind.front_protocol_or_skip().unwrap(),
+                    format!("ss-aead ({token})")
+                );
+            }
+        }
+        for (obfs, password, accepted) in [
+            (None, None, true),
+            (Some(""), None, true),
+            (Some("SaLaMaNdEr"), Some("fixture"), true),
+            (Some("plain"), Some("fixture"), false),
+            (Some("salamander"), None, false),
+            (Some("salamander"), Some(" "), false),
+        ] {
+            let mut kind = ProxyKind::hysteria2(Secret::new("fixture"), None);
+            if let ProxyKind::Hysteria2 {
+                obfs: setting,
+                obfs_password,
+                ..
+            } = &mut kind
+            {
+                *setting = obfs.map(str::to_owned);
+                *obfs_password = password.map(Secret::new);
+            }
+            for context in [FrontContext::Admission, FrontContext::DirectRender] {
+                assert_eq!(front_capabilities(&kind, context).is_ok(), accepted);
+            }
+        }
+    }
+}

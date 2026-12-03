@@ -3,8 +3,8 @@
 
 use std::fmt;
 
+use nextfo_core::capability::{front_capabilities, protocol_name, FrontContext};
 use nextfo_core::{ProxyKind, ProxyNode};
-use nextfo_dataplane::clashrs_config::is_allowed_front_ss_cipher;
 use nextfo_sub::{ParseResult, SkippedNode};
 
 /// Splits a parsed subscription into usable fronts and skipped nodes.
@@ -26,28 +26,12 @@ pub fn classify_fronts(parsed: &ParseResult) -> (Vec<ProxyNode>, Vec<SkippedNode
 
 /// Why a node cannot be a front hop (`None`: usable).
 pub fn front_skip_reason(kind: &ProxyKind) -> Option<String> {
-    match kind {
-        ProxyKind::Shadowsocks { method, .. } => {
-            if is_allowed_front_ss_cipher(method) {
-                None
-            } else {
-                Some("unsupported shadowsocks cipher as a front hop".into())
-            }
-        }
-        other => other.front_protocol_or_skip().err(),
-    }
+    front_capabilities(kind, FrontContext::Admission).err()
 }
 
 /// Short protocol name.
 pub fn kind_type_name(kind: &ProxyKind) -> &'static str {
-    match kind {
-        ProxyKind::Shadowsocks { .. } => "ss",
-        ProxyKind::Vmess { .. } => "vmess",
-        ProxyKind::Vless { .. } => "vless",
-        ProxyKind::Trojan { .. } => "trojan",
-        ProxyKind::Hysteria2 { .. } => "hysteria2",
-        ProxyKind::Anytls { .. } => "anytls",
-    }
+    protocol_name(kind)
 }
 
 /// Why no front was selected. `Display` is the CLI text (it echoes the
