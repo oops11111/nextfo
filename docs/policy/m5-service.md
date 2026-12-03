@@ -25,8 +25,9 @@ Status:
 - M6 PR-c: read-only `list_fronts` and `connect.params.front_ref`, both
   additive to v2; see "Front list (M6 PR-c)".
 - Front quality: approved future specification (2026-12-01 pidan); see
-  [Front quality](#front-quality-measure_fronts--front_quality). L1 is documentation
-  only; new requests, task handling and UI are not implemented.
+  [Front quality](#front-quality-measure_fronts--front_quality). L2 / L2b dormant
+  payload types and L3 pure policy are merged; active request decoding, task
+  handling and UI remain unwired. L1 synchronizes the specification only.
 
 **No service has been installed and no pipe server has been run on K93 or in
 CI.** The real install test is `#[ignore]`.
@@ -688,7 +689,7 @@ routing table and the WFP filters decide where it goes:
 The future quality probe sidecar is the only `WINHTTP_ACCESS_TYPE_NAMED_PROXY`
 path: its proxy points only to the service's own randomly selected loopback
 port, never a system/user proxy. Subscription fetching and the egress probe
-remain `NO_PROXY`; this future probe-path exception is not implemented by L1.
+remain `NO_PROXY`; this future probe-path exception awaits N2, not L1–L3.
 
 **No WFP permit is ever added for subscription fetching.** The permits are
 unchanged from the M4 guard policy (pinned first hop, tunnel adapter and the
@@ -785,10 +786,10 @@ reply, ordering, read-only availability in every state and id semantics stay unc
 
 **Approved future specification, not current behavior.** On 2026-12-01 pidan
 approved the [front-quality design](../design/front-quality-ranking.md).
-This L1 changes documentation only. L2 may add strict v2 types but must not
-connect the new requests to decoding/Core: `measure_fronts` and `front_quality`
-still receive `bad_request` until later integration. L3 is pure scoring/gating,
-without I/O, clocks or processes. N1–N4 need D acceptance, both P0 validations
+This L1 changes documentation only. L2 / L2b strict v2 types and L3 crate-private
+pure scoring/gating are merged, without I/O, clock reads or processes. They do
+not connect the new requests to decoding/Core: `measure_fronts` and `front_quality`
+still receive `bad_request` until later integration. N1–N4 need D acceptance, both P0 validations
 and separate authorization. This feature is independent of A–F and does not
 add a prerequisite to completing the original D gates.
 
@@ -858,9 +859,13 @@ max−min jitter (p90−p50 with at least 5 samples), then
 `score = p50 * (1 + 2 * (1 - ok_rate)) + 0.5 * jitter`.
 Tiers are `good` (100% success and score ≤ 250 ms), `fair` (≥ 67% and score ≤ 600 ms),
 `poor` (other successful window), `failed` (zero successes), `unmeasured`, `stale`.
+The rounded 67% label means at least two successes per three samples, including
+the equivalent fraction in the pooled window. A stale result retains its previous
+measured tier and round count, but has no score eligible for current ranking.
 No millisecond field or sample is serialized, shown in UI/CLI or audited.
 Within one tier, score difference < 20% or fewer than 2 rounds keeps subscription
-order. Recompute only at round completion; the UI freezes order during a round
+order (20% is relative to the slower score; exactly 20% permits moving ahead).
+Recompute only at round completion; the UI freezes order during a round
 and applies new ordering only on explicit user action. Failed entries remain
 selectable and sort last; two consecutive failed rounds lower rotation priority.
 Direct VPS is always first, outside positional sorting, never automatically selected
@@ -880,7 +885,11 @@ fields are omitted. `list_fronts` is unchanged.
 - `front_quality`: read-only polling returns `revision`, `job`
   (`idle/running/done/aborted`), `path` (`direct/through_session/path_not_direct`),
   done/planned counts, direct tier/age/rounds and at most 150 fronts with existing
-  opaque id, tier, optional rank/age/rounds and failure reason. Rank begins at 1;
+  opaque id, tier, optional rank/age/rounds and failure reason. Both direct and
+  front rows require `previous_tier` exactly when `tier=stale`; its only values
+  are `good/fair/poor/failed`. Missing/null prior tier for stale rows, or a non-null
+  prior tier for other rows, is rejected. Non-stale serialization omits it;
+  stale age is `stale` and the UI retains that prior badge in gray. Rank begins at 1;
   ties share rank; rounds 0–3, age fresh/stale. Optional `why` appears only
   for failed entries. Failure reasons are fixed
   `start_failed/timeout/connect_failed/http_status/aborted/path_not_direct`.

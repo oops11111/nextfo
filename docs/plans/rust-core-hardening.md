@@ -74,7 +74,7 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 | D：M6 实机补验 | accepted（按 pidan 2026-12-03 决定） | 验收结论已接受；各历史失败、有限通过与未覆盖项保持原样，见 [D 验收索引](../reports/rust-hardening-d-acceptance-index.md)。此状态不表示每项实机测试均已通过。 |
 | E：能力表 | accepted | [PR #112](https://github.com/oops11111/nextfo/pull/112) squash 合并，head `5cc4ea9`，main `eab78ff`；Windows / Ubuntu CI run `47026210952` 双绿。离线兼容黄金保持原映射与配置语义。 |
 | F：连接计划 | accepted | [PR #113](https://github.com/oops11111/nextfo/pull/113) squash 合并，head `b52052a`，main `05f09ae`；Windows / Ubuntu CI run `47031573533` 双绿。离线验证证据见 [F 报告](../reports/rust-hardening-f-immutable-plan.md)。 |
-| 独立功能：加速质量分档（不并入 A–F） | L1 文档更新，未实现 | [设计](../design/front-quality-ranking.md)的 L1–L3 离线部分可与 D 并行；本次仅 L1，L2 仍不接解码；N1–N4 原生测量与实机须在 D + P0 通过后另获授权，不成为原 D 的新增验收门槛 |
+| 独立功能：加速质量分档（不并入 A–F） | L2 / L3 / L2b 离线已合并；L1 规格同步 | [设计](../design/front-quality-ranking.md)的 L1–L3 离线部分可与 D 并行；协议 [#117](https://github.com/oops11111/nextfo/pull/117)、纯策略 [#118](https://github.com/oops11111/nextfo/pull/118)、过期分档 [#119](https://github.com/oops11111/nextfo/pull/119) 不接解码 / Core / UI。N1–N4 原生测量与实机须在 D 验收 + P0 两项验证通过后另获授权；不成为原 A–F 的新增验收门槛 |
 
 状态按阶段证据更新；CI 运行中、缺少现场窗口或未覆盖的验收项均不能记为完成。
 
