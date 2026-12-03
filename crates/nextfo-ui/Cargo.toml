@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 description = "跨步 / Nextfo desktop UI: egui window and tray icon (M6)"
 
+[features]
+default = []
+# Ignored libtest input aid only; no hook in a production binary.
+subscription-input-harness = []
+
 [dependencies]
 nextfo-service = { path = "../nextfo-service" }
 
