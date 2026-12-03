@@ -175,6 +175,9 @@ fn validate_previous_tier(
     if (tier == QualityTier::Stale) != previous.is_some() {
         return Err("previous tier is required only for stale quality");
     }
+    if matches!(previous, Some(QualityTier::Stale | QualityTier::Unmeasured)) {
+        return Err("previous tier requires a measured classification");
+    }
     Ok(())
 }
 

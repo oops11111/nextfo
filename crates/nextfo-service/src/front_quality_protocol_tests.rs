@@ -37,6 +37,51 @@ fn stale_rows_round_trip_with_previous_tier_and_stale_age() {
 }
 
 #[test]
+fn stale_previous_tier_must_be_a_measured_classification() {
+    for previous in [
+        QualityTier::Good,
+        QualityTier::Fair,
+        QualityTier::Poor,
+        QualityTier::Failed,
+        QualityTier::Stale,
+        QualityTier::Unmeasured,
+    ] {
+        let valid = !matches!(previous, QualityTier::Stale | QualityTier::Unmeasured);
+        let row = json!({"tier":"stale","previous_tier":previous,"age":"stale"});
+        assert_eq!(
+            serde_json::from_value::<DirectQuality>(row.clone()).is_ok(),
+            valid
+        );
+        let mut front = row;
+        front["id"] = json!("0a1b2c3d4e5f-0");
+        assert_eq!(serde_json::from_value::<FrontQuality>(front).is_ok(), valid);
+        assert_eq!(
+            DirectQuality::new(
+                QualityTier::Stale,
+                Some(previous),
+                Some(QualityAge::Stale),
+                None
+            )
+            .is_ok(),
+            valid
+        );
+        assert_eq!(
+            FrontQuality::new(
+                QualityFrontRef::try_from("0a1b2c3d4e5f-0".to_owned()).unwrap(),
+                QualityTier::Stale,
+                Some(previous),
+                None,
+                Some(QualityAge::Stale),
+                None,
+                None
+            )
+            .is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
 fn previous_tier_is_required_exactly_for_stale_on_decode_and_construction() {
     for tier in [
         QualityTier::Good,
