@@ -1029,17 +1029,27 @@ mod tests {
     }
     #[test]
     fn dns_reservation_holds_and_releases_the_actual_udp_listener_port() {
-        let udp = super::reserve_dns_listener().unwrap();
-        let addr = udp.local_addr().unwrap();
-        assert!(addr.ip().is_loopback());
-        assert!(addr.port() >= 1024);
-        assert!(
-            UdpSocket::bind(addr).is_err(),
-            "UDP reservation must stay held before spawn"
-        );
-        drop(udp);
-        let rebound = UdpSocket::bind(addr);
-        assert!(rebound.is_ok(), "released UDP port must be bindable again");
+        // After drop this port is unreserved: another parallel test/process
+        // can acquire it before our bind. Retry that race with a fresh socket,
+        // but require a real successful rebind (never accept exhaustion).
+        for _ in 0..32 {
+            let udp = super::reserve_dns_listener().unwrap();
+            let addr = udp.local_addr().unwrap();
+            assert!(addr.ip().is_loopback());
+            assert!(addr.port() >= 1024);
+            assert_eq!(
+                UdpSocket::bind(addr).unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse,
+                "UDP reservation must stay held before spawn"
+            );
+            drop(udp);
+            match UdpSocket::bind(addr) {
+                Ok(_rebound) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("released UDP port rebind failed: {error}"),
+            }
+        }
+        panic!("no released UDP port could be rebound in 32 attempts");
     }
 
     #[test]
