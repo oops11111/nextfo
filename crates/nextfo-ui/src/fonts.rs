@@ -1,10 +1,29 @@
-//! System CJK font lookup. No font file is shipped or committed: the UI
-//! loads Microsoft YaHei / DengXian (or another common Windows CJK font)
-//! from the Windows font directory at runtime, then a Latin system font
-//! (Segoe UI / Arial / Tahoma) as a last fallback. egui's bundled fonts are
-//! not compiled in (eframe without `default_fonts`).
+//! Embedded CJK font first, system fonts as fallback.
+//!
+//! The UI embeds a subset of Noto Sans CJK SC (see `assets/README.md`)
+//! covering every character in the copy table, the hardcoded marks the
+//! renderer draws, and printable ASCII. It is loaded first, so all fixed
+//! UI text renders even on a machine with no CJK system font. Glyphs
+//! outside the subset (file names, node names, other user-supplied text)
+//! fall back to a system CJK font loaded from the Windows font directory
+//! at runtime, then a Latin system font. egui's bundled fonts are not
+//! compiled in (eframe without `default_fonts`).
 
 use std::path::{Path, PathBuf};
+
+/// The embedded Noto Sans CJK SC subset (`assets/`), compiled in.
+pub const EMBEDDED_CJK: &[u8] = include_bytes!("../assets/noto-sans-cjk-sc-subset.ttf");
+
+/// Name of the embedded font in the egui font definitions.
+pub const EMBEDDED_CJK_NAME: &str = "embedded-cjk";
+
+/// Code points in the embedded subset, one `U+XXXX` per line, taken from
+/// the subset's own cmap (`assets/subset-unicodes.txt`).
+pub const EMBEDDED_CJK_UNICODES: &str = include_str!("../assets/subset-unicodes.txt");
+
+/// Upper bound on the embedded subset (it must stay small; see
+/// `assets/README.md`).
+pub const MAX_EMBEDDED_CJK_BYTES: usize = 1024 * 1024;
 
 /// A candidate font file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,5 +177,50 @@ mod tests {
     #[test]
     fn font_dir_ends_in_fonts() {
         assert!(windows_font_dir().ends_with("Fonts"));
+    }
+
+    /// The embedded subset: a real font, small, and covering every
+    /// character the copy table and the hardcoded marks can show.
+    #[test]
+    fn embedded_subset_covers_the_copy_table() {
+        assert!(!EMBEDDED_CJK.is_empty());
+        assert!(EMBEDDED_CJK.len() <= MAX_EMBEDDED_CJK_BYTES);
+        assert!(looks_like_font(EMBEDDED_CJK));
+        let covered: std::collections::HashSet<u32> = EMBEDDED_CJK_UNICODES
+            .lines()
+            .filter_map(|l| l.strip_prefix("U+"))
+            .filter_map(|h| u32::from_str_radix(h, 16).ok())
+            .collect();
+        assert!(!covered.is_empty());
+        let mut missing = Vec::new();
+        for key in crate::copy::Key::ALL {
+            for text in [key.zh(), key.en()] {
+                for c in text.chars() {
+                    if (c as u32) >= 0x20 && !covered.contains(&(c as u32)) {
+                        missing.push(c);
+                    }
+                }
+            }
+        }
+        // Hardcoded marks drawn outside the copy table (the same set the
+        // regeneration script adds).
+        for c in [
+            '\u{2460}', '\u{2461}', '\u{2462}', '\u{2463}', '\u{2464}', '\u{2039}', '\u{26a0}',
+            '\u{2022}', '\u{b7}', '\u{2014}', '\u{2026}',
+        ] {
+            if !covered.contains(&(c as u32)) {
+                missing.push(c);
+            }
+        }
+        // The masked subscription link.
+        for c in crate::model::MASKED_SUB_URL.chars() {
+            if (c as u32) >= 0x20 && !covered.contains(&(c as u32)) {
+                missing.push(c);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "not in the embedded subset: {missing:?}"
+        );
     }
 }

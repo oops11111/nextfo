@@ -9,7 +9,8 @@
 //! - [`backend`]: the service pipe through `nextfo_service::client` and the
 //!   polling worker (fake backend in tests);
 //! - [`icons`]: the five state marks drawn in code (16×16 tray icons);
-//! - [`fonts`]: system CJK font lookup (no font files in the repository);
+//! - [`fonts`]: the embedded CJK subset, loaded first, with system font
+//!   lookup as fallback for glyphs outside it;
 //! - [`first_run`]: the five first-run steps in their fixed order;
 //! - [`meta`]: what the UI remembers locally for the meta rows and panels
 //!   (file name, times, node count, chosen opaque front id);

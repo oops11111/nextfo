@@ -22,7 +22,8 @@ winit = { version = "=0.30.13", default-features = false }
 [target.'cfg(windows)'.dependencies]
 # eframe / egui (emilk): "MIT OR Apache-2.0". glow renderer only, and no
 # `default_fonts`: that feature embeds fonts under OFL-1.1 / Ubuntu Font
-# Licence (epaint_default_fonts); the UI uses the system's own fonts.
+# Licence (epaint_default_fonts); the UI embeds its own Noto Sans CJK SC
+# subset instead (see `assets/`).
 eframe = { version = "0.37", default-features = false, features = ["glow"] }
 # tray-icon (tauri-apps, not Tauri itself): "MIT OR Apache-2.0". Default
 # features are Linux-only (gtk / appindicator) and are switched off.

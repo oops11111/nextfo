@@ -88,6 +88,18 @@ fn window_viewport() -> egui::ViewportBuilder {
 
 fn install_fonts(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
+    // The embedded subset first: all fixed UI text renders even with no
+    // CJK system font. A system font, when one loads, is second, so
+    // glyphs outside the subset (file and node names) still render.
+    let embedded = FontData::from_blob(Arc::new(fonts::EMBEDDED_CJK.to_vec()), 0);
+    defs.font_data
+        .insert(fonts::EMBEDDED_CJK_NAME.into(), Arc::new(embedded));
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        defs.families
+            .entry(family)
+            .or_default()
+            .insert(0, fonts::EMBEDDED_CJK_NAME.into());
+    }
     let dir = fonts::windows_font_dir();
     let read = |p: &std::path::Path| -> std::io::Result<Vec<u8>> {
         let meta = std::fs::metadata(p)?;
@@ -103,11 +115,12 @@ fn install_fonts(ctx: &egui::Context) {
             defs.families
                 .entry(family)
                 .or_default()
-                .insert(0, "system-cjk".into());
+                .insert(1, "system-cjk".into());
         }
     }
-    // With no system font at all egui draws placeholder boxes; it does not
-    // fail.
+    // With no system font at all the embedded subset still covers every
+    // fixed string; egui draws placeholder boxes only for glyphs outside
+    // both. It does not fail.
     ctx.set_fonts(defs);
 }
 
