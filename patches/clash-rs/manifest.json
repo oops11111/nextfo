@@ -1,0 +1,46 @@
+{
+  "upstream_repository": "https://github.com/Watfaq-legacy/clash-rs",
+  "upstream_tag": "v0.10.12",
+  "upstream_commit": "2f62452678211746348b97e72fee0e78b8dc1b40",
+  "patch": "2f624526-no-process-rules.patch",
+  "patch_sha256": "3f4933e642c02dc2d0b73a01b0f40e1fa677b57f09d467ca5c053d74a0c4f18f",
+  "features": [
+    "shadowsocks",
+    "aws-lc-rs",
+    "tun"
+  ],
+  "default_features": false,
+  "files": {
+    "Cargo.lock": {
+      "before_sha256": "260fc3d2da143a8286411468fec5e4b893c0217504d6dbeee448df0a71b58635",
+      "after_sha256": "2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc"
+    },
+    "clash-bin/tests/nextfo_no_process_rules.rs": {
+      "before_sha256": null,
+      "after_sha256": "c958dd08401c5fbbf7bc6ccbd6e79444afdb2532f75de75a5d75e4e885c1cc7f"
+    },
+    "clash-lib/Cargo.toml": {
+      "before_sha256": "59821ca703b0dcdfb56e20471f4efe7d96dfb8d90770e84caf7f227b58702b36",
+      "after_sha256": "1c189e255036556befbe8578c32fca9c9b52313610d6c28043cf2c5152ce321f"
+    },
+    "clash-lib/src/app/router/mod.rs": {
+      "before_sha256": "b8cab0a5e55325dd4af4e03a9d7be7c0d453b960c9d69da6404d9d33321ccbeb",
+      "after_sha256": "38a57e7ce3eca0661f6632fbe4c50743bfe29da6fcf4dda6ff43b253be380337"
+    },
+    "clash-lib/src/app/router/rules/mod.rs": {
+      "before_sha256": "c2020edfc1878b450b218f45179d701b3776200ecd7dba492b0b88a4c2d1e531",
+      "after_sha256": "46c3f5ed2da2c21a6600b90ceb97e0294ddc0a6605bb0dd4d620450866699d31"
+    },
+    "clash-lib/src/app/router/rules/process.rs": {
+      "before_sha256": "61e3a2297d07a7d8a6636215a0c15304c64d15ea8daf42ab96c3c8892f02924d",
+      "after_sha256": null
+    },
+    "clash-lib/src/config/internal/rule.rs": {
+      "before_sha256": "fcc5c04e6802392b7d4f3cf8f34c6881d0f863fa5da2e2a324a9732f21c9b3c3",
+      "after_sha256": "bbaa9462761013a7b03bee1ee5a59ec0bb9be1789d66b0c9dbe9d7b06c6d9b94"
+    }
+  },
+  "upstream_license_sha256": "1eb85fc97224598dad1852b5d6483bbcf0aa8608790dcc657a5a2a761ae9c8c6",
+  "upstream_notice_sha256": "33d61371b176b57576975ac99b491465433713767dfb2b47e66a75a2b54bd411",
+  "source_hash_normalization": "UTF-8 text with CRLF normalized to LF (Git blob text)"
+}
