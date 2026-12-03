@@ -126,7 +126,11 @@ impl Backend for PipeBackend {
         #[cfg(windows)]
         {
             let exe = std::env::current_exe().map_err(|_| Failure::ElevationFailed)?;
-            crate::elevate::unlock_guard(&crate::elevate::ShellRunas, &exe, &|p| p.is_file())
+            crate::elevate::unlock_guard(
+                &crate::elevate::ShellRunas,
+                &exe,
+                &crate::elevate::cli_looks_valid,
+            )
         }
         #[cfg(not(windows))]
         {

@@ -154,6 +154,7 @@ impl Problem {
         match self {
             Problem::Install(InstallError::Cancelled) => Key::FrInstallCancelled,
             Problem::Install(InstallError::CliMissing) => Key::FrInstallCliMissing,
+            Problem::Install(InstallError::CliInvalid) => Key::FrInstallCliInvalid,
             Problem::Install(_) => Key::FrInstallFailed,
             Problem::Service(f) => f.key(),
             Problem::BadFile => Key::FrBadFile,
@@ -751,6 +752,7 @@ mod tests {
     fn install_errors_have_fixed_texts() {
         for (e, key, code) in [
             (InstallError::CliMissing, Key::FrInstallCliMissing, None),
+            (InstallError::CliInvalid, Key::FrInstallCliInvalid, None),
             (InstallError::Os(5), Key::FrInstallFailed, Some("os 5")),
             (
                 InstallError::ExitCode(1),

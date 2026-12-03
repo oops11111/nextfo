@@ -240,6 +240,7 @@ copy_table! {
     FrWaitingService => "已安装，正在等待守卫服务响应", "Installed; waiting for the guard service to answer";
     FrInstallCancelled => "你取消了管理员授权，守卫未安装", "You declined administrator rights; the guard is not installed";
     FrInstallCliMissing => "找不到 nextfo-cli.exe（应与本界面在同一文件夹）", "nextfo-cli.exe not found (it belongs in the same folder as this window)";
+    FrInstallCliInvalid => "nextfo-cli.exe 不是可执行文件（应与本界面在同一文件夹）", "nextfo-cli.exe is not an executable file (it belongs in the same folder as this window)";
     FrInstallFailed => "安装未完成", "Installation did not complete";
 
     // Step 2: what it does and does not do.

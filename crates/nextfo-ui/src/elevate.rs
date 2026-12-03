@@ -46,6 +46,9 @@ pub enum InstallError {
     Cancelled,
     /// No `nextfo-cli.exe` next to the UI.
     CliMissing,
+    /// A file named `nextfo-cli.exe` is next to the UI but is not a
+    /// plausible Windows executable (see `cli_looks_valid`).
+    CliInvalid,
     /// Windows could not start the CLI (Win32 error code).
     Os(u32),
     /// The CLI ran and exited with this code.
@@ -60,11 +63,49 @@ impl InstallError {
         match self {
             InstallError::Os(c) => Some(format!("os {c}")),
             InstallError::ExitCode(c) => Some(format!("exit {c}")),
-            InstallError::Cancelled | InstallError::CliMissing | InstallError::StartedUnknown => {
-                None
-            }
+            InstallError::Cancelled
+            | InstallError::CliMissing
+            | InstallError::CliInvalid
+            | InstallError::StartedUnknown => None,
         }
     }
+}
+
+/// Whether `path` looks like a Windows executable: a regular file
+/// whose first bytes are a DOS header (`MZ`) with a PE signature
+/// (`PE\0\0`) at the `e_lfanew` offset. This rejects a planted
+/// script, text file, or other non-executable dropped next to the UI
+/// before it is ever elevated. It does not authenticate the binary:
+/// no signature or hash pin exists yet, so a replaced `nextfo-cli.exe`
+/// with a valid PE header still runs (see the report's U-1 residual).
+pub fn cli_looks_valid(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() {
+        return false;
+    }
+    if &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_at = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]);
+    let pe_at = u64::from(pe_at);
+    if pe_at.checked_add(4).is_none_or(|end| end > meta.len()) {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(pe_at)).is_err() {
+        return false;
+    }
+    let mut sig = [0u8; 4];
+    file.read_exact(&mut sig).is_ok() && &sig == b"PE\0\0"
 }
 
 /// `nextfo-cli.exe` in the directory of `ui_exe`.
@@ -72,16 +113,21 @@ pub fn cli_next_to(ui_exe: &Path) -> Option<PathBuf> {
     ui_exe.parent().map(|dir| dir.join(CLI_FILE_NAME))
 }
 
-/// Step 1: runs the elevated install. `exists` checks the CLI path (the
-/// file system in the app, a fake in tests).
+/// Step 1: runs the elevated install. `peek` vets the CLI path (the
+/// file system, via `cli_looks_valid`, in the app; a fake in tests).
+/// A missing CLI and a present-but-implausible one are distinct
+/// errors, so the user can tell them apart.
 pub fn install_guard(
     elevator: &dyn Elevator,
     ui_exe: &Path,
-    exists: &dyn Fn(&Path) -> bool,
+    peek: &dyn Fn(&Path) -> bool,
 ) -> Result<(), InstallError> {
     let cli = cli_next_to(ui_exe).ok_or(InstallError::CliMissing)?;
-    if !cli.is_absolute() || !exists(&cli) {
+    if !cli.is_absolute() {
         return Err(InstallError::CliMissing);
+    }
+    if !peek(&cli) {
+        return Err(InstallError::CliInvalid);
     }
     match elevator.run_elevated(&cli, INSTALL_PARAMETERS) {
         Ok(0) => Ok(()),
@@ -93,14 +139,15 @@ pub fn install_guard(
 }
 
 /// Runs exactly one confirmed unlock. It never falls back to the ordinary pipe.
+/// `peek` vets the CLI path, as in `install_guard`.
 pub fn unlock_guard(
     elevator: &dyn Elevator,
     ui_exe: &Path,
-    exists: &dyn Fn(&Path) -> bool,
+    peek: &dyn Fn(&Path) -> bool,
 ) -> Result<(), crate::model::Failure> {
     use crate::model::Failure;
     let cli = cli_next_to(ui_exe)
-        .filter(|p| p.is_absolute() && exists(p))
+        .filter(|p| p.is_absolute() && peek(p))
         .ok_or(Failure::ElevationFailed)?;
     match elevator.run_elevated(&cli, UNLOCK_PARAMETERS) {
         Ok(0) => Ok(()),
@@ -361,14 +408,59 @@ mod tests {
     fn a_missing_cli_is_reported_without_elevating() {
         let fake = FakeElevator::new(Ok(0));
         assert_eq!(
-            install_guard(&fake, &ui_exe(), &|_| false),
-            Err(InstallError::CliMissing)
-        );
-        assert_eq!(
             install_guard(&fake, Path::new("nextfo-ui.exe"), &|_| true),
             Err(InstallError::CliMissing),
             "a relative path is never elevated"
         );
         assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_implausible_cli_is_rejected_before_elevation() {
+        let fake = FakeElevator::new(Ok(0));
+        assert_eq!(
+            install_guard(&fake, &ui_exe(), &|_| false),
+            Err(InstallError::CliInvalid)
+        );
+        assert_eq!(
+            unlock_guard(&fake, &ui_exe(), &|_| false),
+            Err(crate::model::Failure::ElevationFailed)
+        );
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn cli_peek_accepts_only_a_pe_header() {
+        let dir = std::env::temp_dir().join("nextfo-ui-peek-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, bytes: &[u8]| -> PathBuf {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        // A minimal valid header: MZ, e_lfanew = 64, PE signature at 64.
+        let mut valid = vec![0u8; 68];
+        valid[0] = b'M';
+        valid[1] = b'Z';
+        valid[0x3c] = 64;
+        valid[64..68].copy_from_slice(b"PE\0\0");
+        assert!(cli_looks_valid(&write("valid.exe", &valid)));
+        assert!(!cli_looks_valid(&write(
+            "text.exe",
+            b"#!/bin/sh\necho hi\n"
+        )));
+        assert!(!cli_looks_valid(&write("mz-only.exe", &valid[..64])));
+        let mut bad_sig = valid.clone();
+        bad_sig[64] = b'P';
+        bad_sig[65] = b'X';
+        assert!(!cli_looks_valid(&write("bad-sig.exe", &bad_sig)));
+        let mut past_eof = valid.clone();
+        past_eof[0x3c] = 200;
+        assert!(!cli_looks_valid(&write("past-eof.exe", &past_eof)));
+        assert!(!cli_looks_valid(&write("empty.exe", &[])));
+        assert!(!cli_looks_valid(&dir), "a directory is not a file");
+        assert!(!cli_looks_valid(&dir.join("missing.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

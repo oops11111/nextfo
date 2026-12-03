@@ -19,7 +19,7 @@ use crate::backend::{
     run_worker, Backend, DataCall, DataReply, Job, PipeBackend, Ticketed, Update, POLL_INTERVAL,
 };
 use crate::copy::{Key, Lang};
-use crate::elevate::{install_guard, InstallError, ShellRunas};
+use crate::elevate::{cli_looks_valid, install_guard, InstallError, ShellRunas};
 use crate::first_run::{self, Accel, Action, Busy, FirstRun, Step};
 use crate::fonts;
 use crate::icons;
@@ -469,7 +469,7 @@ impl NextfoApp {
                     .name("nextfo-ui-install".into())
                     .spawn(move || {
                         let result = match std::env::current_exe() {
-                            Ok(exe) => install_guard(&ShellRunas, &exe, &|p| p.is_file()),
+                            Ok(exe) => install_guard(&ShellRunas, &exe, &cli_looks_valid),
                             Err(_) => Err(InstallError::CliMissing),
                         };
                         let _ = tx.send(SideMsg::Installed(result));
