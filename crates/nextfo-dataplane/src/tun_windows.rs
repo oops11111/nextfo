@@ -922,6 +922,15 @@ impl WindowsTunGuard {
     fn add_ipv6_unreachability(&mut self) -> Result<(), TunSessionError> {
         // Global unicast IPv6 (2000::/3) via loopback, so public IPv6 is
         // unreachable without taking over the TUN. Link-local / ULA remain.
+        //
+        // UNVERIFIED (G-2): the exact-key receipt compares NextHop
+        // against `::` (Ipv6Addr::UNSPECIFIED). What `Get-NetRoute`
+        // actually reports as NextHop for a loopback route (`::`,
+        // `::1`, or empty) has never been confirmed on a live machine.
+        // If it reports something else, `Ensure` will never see the
+        // route as preexisting and every setup may report a duplicate
+        // instead of reusing it. Do NOT loosen this comparison without
+        // live `Get-NetRoute` evidence.
         self.ensure_route(
             RouteIdentity {
                 destination: IpAddr::V6(std::net::Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0)),

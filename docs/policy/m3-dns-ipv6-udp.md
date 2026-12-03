@@ -58,6 +58,10 @@ Public IPv6 is unreachable by default.
 - nextfo installs temporary IPv6 unreachability routes for the global
   unicast range `2000::/3` (via the loopback interface) so that an existing
   physical default IPv6 route is not used. These routes are removed on stop.
+  Unverified: the exact-key receipt compares the route's NextHop against
+  `::`; what live `Get-NetRoute` reports for a loopback route has not
+  been confirmed, so a mismatch would surface as a duplicate-route
+  setup failure rather than silent reuse.
 
 Leftover holes in M3 alone:
 
