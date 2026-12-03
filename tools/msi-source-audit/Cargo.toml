@@ -1,0 +1,11 @@
+[package]
+name = "nextfo-msi-source-audit"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Separate audit root: never part of the product workspace/dependency graph.
+[workspace]
+
+[dependencies]
+embala-msi = { git = "https://github.com/hurricanehrndz/embala", rev = "a9da33563504e8b9848b8159d95e817aa5cb18d5", default-features = false }

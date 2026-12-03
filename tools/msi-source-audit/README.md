@@ -1,0 +1,24 @@
+# Audit-only MSI dependency resolution
+
+This isolated Cargo root is not a product dependency or installer prototype.
+It pins embala-msi to upstream commit `a9da33563504e8b9848b8159d95e817aa5cb18d5`
+with root default features disabled. Do not build or execute it.
+
+The dedicated CI runs only Cargo metadata/tree, not compilation or build scripts.
+It filters the Windows x86_64 target, follows normal/build edges, and preserves
+raw metadata, feature tree, generated lock, toolchain identity and original
+license/NOTICE material. The initial registry resolution is time-dependent;
+the saved lock/checksums seal that run for reproduction. A workspace lock union
+is not substituted for this evidence. Review tree/metadata feature unification,
+host proc-macro/build dependencies and target predicates before declaring exactness.
+
+`audit.json` records expressions/materials, not license compatibility. Missing
+materials, unclear source/resource provenance or mismatched graphs remain HOLD.
+Source files and build scripts can still contain additional notices/resources;
+the copied root-level license files do not prove their absence. Review every
+active source before any later prototype PR. No DLL/binary is downloaded or
+published, no Lua/stub is selected intentionally, and no MSI is installed.
+
+This workflow requires ordinary CI source/index access. A resolution failure
+preserves diagnostics; do not change TLS or substitute an installer to bypass it.
+Product Cargo files, service/WFP behavior and live machines remain untouched.
