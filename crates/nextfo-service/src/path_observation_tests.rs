@@ -7,9 +7,9 @@ fn fixture() -> (Observation, Current, Policy) {
         generation: 1,
     };
     let epoch = Epoch {
-        service: 1,
-        network: 2,
-        wake: 3,
+        service: Some(1),
+        network: Some(2),
+        wake: Some(3),
     };
     let current = Current {
         now: Instant {
@@ -300,9 +300,9 @@ fn service_network_and_wake_changes_before_after_or_since_collection_invalidate(
             let (mut o, mut c, p) = fixture();
             let e = if during { &mut o.after } else { &mut c.epoch };
             match field {
-                0 => e.service += 1,
-                1 => e.network += 1,
-                _ => e.wake += 1,
+                0 => e.service = e.service.map(|v| v + 1),
+                1 => e.network = e.network.map(|v| v + 1),
+                _ => e.wake = e.wake.map(|v| v + 1),
             }
             assert_eq!(
                 classify(&o, &c, Some(p)),
@@ -413,7 +413,7 @@ fn admission_snapshot_and_cooldown_clock_must_match_current_scope() {
                 Unknown::GenerationChanged
             }
             1 => {
-                context.epoch.service += 1;
+                context.epoch.service = context.epoch.service.map(|v| v + 1);
                 Unknown::GenerationChanged
             }
             2 => {
@@ -506,12 +506,12 @@ fn retry_rejects_nonexplicit_stale_mismatched_or_changed_observations() {
             0 => t.explicit_user_intent = false,
             1 => t.identity.generation += 1,
             2 => t.instance += 1,
-            3 => t.epoch.wake += 1,
+            3 => t.epoch.wake = t.epoch.wake.map(|v| v + 1),
             4 => t.collection += 1,
             5 => t.issued.domain += 1,
             6 => t.issued.ticks_ms = c.now.ticks_ms + 1,
             7 => t.issued.ticks_ms = c.now.ticks_ms - p.max_age_ms - 1,
-            _ => o.after.network += 1,
+            _ => o.after.network = o.after.network.map(|v| v + 1),
         }
         assert!(RetryState::default()
             .consume(Some(&t), &o, &c, Some(p), clean(&guard), None)
@@ -523,5 +523,120 @@ fn retry_rejects_nonexplicit_stale_mismatched_or_changed_observations() {
         Err(RetryDenied::Observation(Status::Unknown(
             Unknown::PolicyMissing
         )))
+    );
+}
+
+#[test]
+fn complete_single_family_evidence_still_cannot_authorize_measurement() {
+    let guard = GuardSummary::default();
+    for family in [Family::V4, Family::V6] {
+        let (mut o, mut c, p) = fixture();
+        c.family = family;
+        let Source::Observed(mut route) = o.route else {
+            unreachable!()
+        };
+        route.family = family;
+        assert!(route.complete);
+        o.route = Source::Observed(route);
+        let Source::Observed(mut evidence) = o.path else {
+            unreachable!()
+        };
+        evidence.family = family;
+        o.path = Source::Observed(evidence);
+        assert_eq!(
+            classify(&o, &c, Some(p)),
+            Status::Unknown(Unknown::CoverageIncomplete)
+        );
+        assert_eq!(
+            measurement_scope(&o, &c, Some(p), clean(&guard)),
+            Err(Status::Unknown(Unknown::CoverageIncomplete))
+        );
+        evidence.path = Path::CurrentSession;
+        o.path = Source::Observed(evidence);
+        assert_eq!(
+            classify(&o, &c, Some(p)),
+            Status::Unknown(Unknown::CoverageIncomplete)
+        );
+    }
+}
+
+fn omit(epoch: &mut Epoch, field: usize) {
+    match field {
+        0 => epoch.service = None,
+        1 => epoch.network = None,
+        _ => epoch.wake = None,
+    }
+}
+
+#[test]
+fn every_required_generation_must_be_observed_even_if_missing_values_match() {
+    for field in 0..3 {
+        for position in 0..4 {
+            let (mut o, mut c, p) = fixture();
+            match position {
+                0 => omit(&mut o.before, field),
+                1 => omit(&mut o.after, field),
+                2 => omit(&mut c.epoch, field),
+                _ => {
+                    omit(&mut o.before, field);
+                    omit(&mut o.after, field);
+                    omit(&mut c.epoch, field);
+                }
+            }
+            assert_eq!(
+                classify(&o, &c, Some(p)),
+                Status::Unknown(Unknown::GenerationMissing)
+            );
+        }
+        let (o, c, p) = fixture();
+        let guard = GuardSummary::default();
+        let mut context = clean(&guard);
+        omit(&mut context.epoch, field);
+        assert_eq!(
+            measurement_scope(&o, &c, Some(p), context),
+            Err(Status::Unknown(Unknown::GenerationMissing))
+        );
+        let mut t = ticket(&o, &c);
+        omit(&mut t.epoch, field);
+        assert_eq!(
+            RetryState::default().consume(Some(&t), &o, &c, Some(p), clean(&guard), None),
+            Err(RetryDenied::Observation(Status::Unknown(
+                Unknown::GenerationMissing
+            )))
+        );
+    }
+    let (mut o, mut c, p) = fixture();
+    let absent = Epoch {
+        service: None,
+        network: None,
+        wake: None,
+    };
+    o.before = absent;
+    o.after = absent;
+    c.epoch = absent;
+    assert_eq!(
+        classify(&o, &c, Some(p)),
+        Status::Unknown(Unknown::GenerationMissing)
+    );
+}
+
+#[test]
+fn observed_zero_generations_are_distinct_from_missing() {
+    let (mut o, mut c, p) = fixture();
+    let zero = Epoch {
+        service: Some(0),
+        network: Some(0),
+        wake: Some(0),
+    };
+    o.before = zero;
+    o.after = zero;
+    c.epoch = zero;
+    assert_eq!(classify(&o, &c, Some(p)), Status::Observed(Path::Direct));
+    let guard = GuardSummary::default();
+    let mut context = clean(&guard);
+    context.epoch = zero;
+    assert_eq!(
+        measurement_scope(&o, &c, Some(p), context),
+        Ok(MeasureScope::All)
     );
 }

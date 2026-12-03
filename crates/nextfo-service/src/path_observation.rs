@@ -19,6 +19,7 @@ pub enum Unknown {
     InvalidTime,
     Stale,
     GenerationChanged,
+    GenerationMissing,
     IdentityUnconfirmed,
     CoverageIncomplete,
     PathUnconfirmed,
@@ -64,9 +65,16 @@ impl Identity {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Epoch {
-    pub service: u64,
-    pub network: u64,
-    pub wake: u64,
+    pub service: Option<u64>,
+    pub network: Option<u64>,
+    pub wake: Option<u64>,
+}
+
+impl Epoch {
+    /// An observed zero is valid; absence is never an observed generation.
+    fn known(self) -> bool {
+        self.service.is_some() && self.network.is_some() && self.wake.is_some()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -193,6 +201,9 @@ fn fresh(o: &Observation, c: &Current, p: Option<Policy>) -> Result<(), Status> 
     if age > p.max_age_ms || span > p.max_span_ms {
         return Err(Status::Unknown(Unknown::Stale));
     }
+    if !o.before.known() || !o.after.known() || !c.epoch.known() {
+        return Err(Status::Unknown(Unknown::GenerationMissing));
+    }
     if o.before != o.after || o.after != c.epoch {
         return Err(Status::Unknown(Unknown::GenerationChanged));
     }
@@ -203,6 +214,10 @@ fn fresh(o: &Observation, c: &Current, p: Option<Policy>) -> Result<(), Status> 
 }
 
 fn classify_path(o: &Observation, c: &Current) -> Result<Path, Status> {
+    // No IPv6-absence producer exists in C: single-family evidence is partial.
+    if c.family != Family::Both {
+        return Err(Status::Unknown(Unknown::CoverageIncomplete));
+    }
     let adapter = o.adapter.get()?;
     let route = o.route.get()?;
     if !adapter.identity.known() || !route.identity.known() {
@@ -290,6 +305,9 @@ pub fn measurement_scope(
     let scope = admit(admission.guard, admission.guard_error, admission.session)
         .map_err(|_| Status::BlockedNoSession)?;
     fresh(o, c, p)?;
+    if !admission.epoch.known() {
+        return Err(Status::Unknown(Unknown::GenerationMissing));
+    }
     if admission.instance != c.instance || admission.epoch != c.epoch {
         return Err(Status::Unknown(Unknown::GenerationChanged));
     }
@@ -355,6 +373,11 @@ impl RetryState {
         }
         // Consume even a denied attempt: no old intent can silently retry.
         self.consumed_sequence = ticket.sequence;
+        if !ticket.epoch.known() {
+            return Err(RetryDenied::Observation(Status::Unknown(
+                Unknown::GenerationMissing,
+            )));
+        }
         if ticket.collection != o.collection
             || ticket.instance != c.instance
             || ticket.identity != c.identity
