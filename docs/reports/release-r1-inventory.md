@@ -2,7 +2,7 @@
 
 日期：2026-12-03（Perth）；源码基线 main `5a94a44880fac7995012a104985944004c90cd7e`。
 这是[发行计划 R1](../plans/release-and-installer.md#r1冻结发行范围与验收清单)的证据盘点，
-不作产品范围决定。**R1 范围尚未冻结，完整 Windows TUN 包发行仍 HOLD。**
+不作产品范围决定。**R1 inventory checkpoint：未验收 / 未冻结；完整 Windows TUN 包发行仍 HOLD。**
 本轮仅只读源码/既有报告并新增本文；没有构建、实测、部署或当前机器安全核验。
 
 ## 已接受功能与证据强弱
@@ -60,8 +60,8 @@
 | 安装与升级/卸载合同 | 包格式/技术未选；用户数据保留、服务/守卫行为、失败回滚和未知 journal 处置须明确，不静默改变当前语义 |
 | 签名与发布 | 发布者、证书/密钥管理、签名和时间戳策略、分发方式及最终批准人待定；不默认具备签名能力 |
 
-另有发行测试维护缺口：现 [service_admin ignored 测试](../../crates/nextfo-cli/tests/service_admin.rs)
-仍期待卸载后 `NOT unlocked`，而当前 service_cmd 的卸载合同是服务删除后清理守卫。
+另有发行测试维护缺口：现 [service_admin ignored 测试第41行](../../crates/nextfo-cli/tests/service_admin.rs#L41)
+仍期待卸载后 `NOT unlocked`，而当前 [service_cmd 第165–173行](../../crates/nextfo-cli/src/service_cmd.rs#L165-L173)的卸载合同是服务删除后清理守卫。
 这是源码断言冲突，未执行该现场测试；须单独审查测试合同后修正，不能用旧测试作为安装验收通过证据。
 
 ## 下一最小步骤与停止条件
