@@ -72,6 +72,36 @@ fn generated_layout_projects_second_rows_and_uses_paired_memory_releasers() {
 }
 
 #[test]
+fn owned_ipv4_fixture_exercises_default_and_upper_split_union_projection() {
+    let mut rows = [MIB_IPFORWARD_ROW2::default(); 2];
+    for row in &mut rows {
+        row.DestinationPrefix.Prefix.si_family = AF_INET;
+        row.InterfaceLuid.Value = 7;
+        row.InterfaceIndex = 2;
+    }
+    rows[1].DestinationPrefix.PrefixLength = 1;
+    // Writing the matching union arm is safe; these are synthetic bytes only.
+    rows[1].DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr =
+        u32::from_ne_bytes([0x80, 0, 0, 0]);
+    let base = Box::into_raw(Box::new(RouteFixture { count: 2, rows }));
+    let before = RELEASED.with(Cell::get);
+    // SAFETY: exact same repr(C) owned fixture and paired Rust releaser.
+    let table = Routes(unsafe { Owned::new(NonNull::new(base.cast()).unwrap(), free_routes) });
+    let default = table
+        .row(0)
+        .unwrap_or_else(|_| panic!("IPv4 default fixture"));
+    assert!(default.family == Family::V4);
+    assert_eq!(default.prefix, PrefixKind::Default);
+    let split = table
+        .row(1)
+        .unwrap_or_else(|_| panic!("IPv4 split fixture"));
+    assert!(split.family == Family::V4);
+    assert_eq!(split.prefix, PrefixKind::SplitDefault { upper_half: true });
+    drop(table);
+    assert_eq!(RELEASED.with(Cell::get), before + 1);
+}
+
+#[test]
 fn direct_return_codes_map_without_last_error_or_retries() {
     for (rc, expected) in [
         (0, Ok(())),

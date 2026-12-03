@@ -24,13 +24,13 @@ Facts 不是 C 的 ObservedComplete：单族事实可被记录，但没有双族
 
 | 实际命令/检查 | 结果与证据边界 |
 | --- | --- |
-| `cargo test --locked --offline -p nextfo-netwatch --lib fact_collector -- --nocapture` | 最终 exit 0：9 passed、0 failed/ignored、19 filtered；仅 Windows 本机执行，0.00s 纯测试时间 |
-| Windows 三项内存测试 | 用自有 repr(C) Box fixture 验证生成头/行的 offset、第二行 stride/IPv6投影、边界及配对 Rust releaser；IPv4 prefix 类别由纯函数测试覆盖，不冒完整 IPv4 FFI union 分支已测。另测 rc/null/alias/size overflow。没有调用 NativeApi/collect_native/FreeMibTable 或 OS 查询，不能冒原生 allocator/实际权限/释放验收 |
+| `cargo test --locked --offline -p nextfo-netwatch --lib fact_collector -- --nocapture` | Root review 补测后 exit 0：10 passed、0 failed/ignored、19 filtered；仅 Windows 本机执行，0.00s 纯测试时间 |
+| Windows 四项内存测试 | 用自有 repr(C) Box fixture 验证生成头/行的 offset、第二行 stride/IPv6投影、边界及配对 Rust releaser；新增 IPv4 fixture 实际进入 Routes::row 的 AF_INET/S_un.S_addr 分支，验证 default 与上半区 /1 的字节投影。另测 rc/null/alias/size overflow。这仅是内存 repr(C) 路径，不冒完整 IPv4 API/native 覆盖。没有调用 NativeApi/collect_native/FreeMibTable 或 OS 查询，不能冒原生 allocator/实际权限/释放验收 |
 | 六项 portable fake 测试 | 在本机 Windows 确认，Ubuntu 尚待本 PR CI；覆盖恰好一次调用、每类 query 失败不重试、空/超 cap 先拒绝、畸形投影/重复或跨表 identity、prefix 类别、第二 query 失败/早返/unwind 释放。未被查询的 fake response 不计成已取得表的释放 |
 | `cargo clippy --locked --offline -p nextfo-netwatch --lib --tests -- -D warnings` | exit 0；不运行产品/native entry，未压制新的 clippy 错误 |
 | `cargo fmt --all --check` / `git diff --check` | exit 0；文档相对链接、隐私/空白与生产消费者静态核查另验 |
 
-unwind 测试主动注入固定 fake panic 并 catch，stderr panic 行保留；测试通过不表示没有发生过该预期分支。首轮与最终回归均 9 项通过，不累加为 18 项；最终回归是在固定 enum Debug 限定为 cfg(test) 后执行。编译/格式工具进程不计为产品/sidecar spawn。
+unwind 测试主动注入固定 fake panic 并 catch，stderr panic 行保留；测试通过不表示没有发生过该预期分支。首版 9 项通过不冒充覆盖 IPv4 union；Root review 后增加第 10 项。补测首轮有 unnecessary unsafe 警告，移除无用块而非压 lint，最终 10 项与 strict clippy 均通过；不累加各轮测试数。编译/格式工具进程不计为产品/sidecar spawn。
 可用空间在检查后偏低，因此停止后续构建；本阶段没有磁盘失败或清理/换盘，未删除前阶段产物。本地通过不替代新 head 的 Windows/Ubuntu 必需 CI。
 
 ## 接受、HOLD 与后继
