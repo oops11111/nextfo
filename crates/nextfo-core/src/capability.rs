@@ -14,15 +14,23 @@ pub const FRONT_SS_CIPHERS: &[&str] = &[
     "2022-blake3-aes-256-gcm",
 ];
 
+/// Whether `method` names an accepted front SS cipher, after trimming
+/// surrounding whitespace and ASCII-lowercasing the token. The stored
+/// method string is never rewritten; normalization happens here, at the
+/// decision point, so admission and rendering agree on the same token.
 pub fn is_allowed_front_ss_cipher(method: &str) -> bool {
-    FRONT_SS_CIPHERS.contains(&method)
+    let normalized = method.trim().to_ascii_lowercase();
+    FRONT_SS_CIPHERS.contains(&normalized.as_str())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrontContext {
-    /// Stored-copy membership must use the exact parsed token (index stability).
+    /// Stored-copy membership decision. The cipher token is normalized
+    /// (trim + ASCII lowercase) at decision time; the stored method
+    /// string is never rewritten.
     Admission,
-    /// The existing direct rendering API trims and lowercases SS ciphers.
+    /// The existing direct rendering API. Normalizes the cipher token
+    /// the same way as [`FrontContext::Admission`].
     DirectRender,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +119,9 @@ pub fn protocol_name(kind: &ProxyKind) -> &'static str {
 }
 pub fn front_capabilities(
     kind: &ProxyKind,
-    context: FrontContext,
+    // Reserved: both contexts currently normalize the same way. Kept so
+    // callers keep stating which decision they are making.
+    _context: FrontContext,
 ) -> Result<FrontCapabilities<'_>, String> {
     let mut result = FrontCapabilities {
         protocol: protocol_name(kind),
@@ -124,10 +134,7 @@ pub fn front_capabilities(
     };
     match kind {
         ProxyKind::Shadowsocks { method, .. } => {
-            let cipher = match context {
-                FrontContext::Admission => Cow::Borrowed(method.as_str()),
-                FrontContext::DirectRender => Cow::Owned(method.trim().to_ascii_lowercase()),
-            };
+            let cipher: Cow<'_, str> = Cow::Owned(method.trim().to_ascii_lowercase());
             if !is_allowed_front_ss_cipher(cipher.as_ref()) {
                 return Err("unsupported shadowsocks cipher as a front hop".into());
             }
@@ -445,17 +452,13 @@ mod tests {
                     method: token.clone(),
                     password: Secret::new("fixture"),
                 };
-                assert_eq!(
-                    front_capabilities(&kind, FrontContext::Admission).is_ok(),
-                    token == *method
-                );
-                assert_eq!(
-                    front_capabilities(&kind, FrontContext::DirectRender)
-                        .unwrap()
-                        .ss_cipher
-                        .as_deref(),
-                    Some(*method)
-                );
+                // Both contexts normalize the token; the stored method
+                // string keeps the original spelling (see the label
+                // assertion below, which echoes the raw token).
+                for context in [FrontContext::Admission, FrontContext::DirectRender] {
+                    let caps = front_capabilities(&kind, context).unwrap();
+                    assert_eq!(caps.ss_cipher.as_deref(), Some(*method));
+                }
                 assert_eq!(
                     kind.front_protocol_or_skip().unwrap(),
                     format!("ss-aead ({token})")
