@@ -76,8 +76,42 @@ enum InitPhase {
     Registered,
 }
 impl Native {
+    /// Never follow redirects (S-12): a subscription fetch or egress
+    /// probe must stay on the URL it was given. WinHTTP's default policy
+    /// follows redirects to arbitrary hosts; the production path
+    /// previously left it unset. A 3xx answer now surfaces as
+    /// `FetchError::HttpStatus` instead of being followed: a provider
+    /// that redirects must be given its final URL.
+    ///
+    /// Certificate revocation is deliberately NOT configured here: the
+    /// correct `WINHTTP_OPTION_SECURITY_FLAGS` use of
+    /// `WINHTTP_ENABLE_SSL_REVOCATION` was not established from the
+    /// pinned windows-sys source, so this fix stays Partial on that
+    /// half (see REPORT.md).
+    fn set_no_redirect(&self) -> Result<(), FetchError> {
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        // SAFETY: valid request handle; the policy is a plain u32 value.
+        let result = unsafe {
+            WinHttpSetOption(
+                self.request,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&policy as *const u32).cast(),
+                std::mem::size_of_val(&policy) as u32,
+            )
+        };
+        if result == 0 {
+            return Err(FetchError::Network);
+        }
+        Ok(())
+    }
+
     fn open(url: &str, context: &OperationContext) -> Result<Self, FetchError> {
-        Self::open_with_hook(url, context, |_, _| Ok(()))
+        Self::open_with_hook(url, context, |phase, owner| {
+            if phase == InitPhase::RequestReady {
+                owner.set_no_redirect()?;
+            }
+            Ok(())
+        })
     }
     fn open_with_hook(
         url: &str,
@@ -349,19 +383,8 @@ pub(crate) mod tests {
         }
         let owner = Native::open_with_hook(corpus.url(), context, |phase, owner| {
             if phase == InitPhase::RequestReady {
-                // Request-only test restriction; production open retains its noop hook.
-                let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-                let result = unsafe {
-                    WinHttpSetOption(
-                        owner.request,
-                        WINHTTP_OPTION_REDIRECT_POLICY,
-                        (&policy as *const u32).cast(),
-                        std::mem::size_of_val(&policy) as u32,
-                    )
-                };
-                if result == 0 {
-                    return Err(FetchError::Network);
-                }
+                // Same shared helper as the production open path.
+                owner.set_no_redirect()?;
             }
             Ok(())
         })?;
