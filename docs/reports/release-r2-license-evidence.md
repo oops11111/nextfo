@@ -21,6 +21,17 @@ DLL 条款限官方 ZIP 中精确 DLL；保留专有声明，禁止修改/逆向
 实际包须附未修改预编译许可并核对适用材料；[M3](../m3-wintun.md)记录既有官方 amd64 摘要及 API/辅助实现边界。
 候选 wintun 0.5.1 未接入 main；其 Rust MIT 声明不能覆盖包内独立许可 DLL，不能借替代研究解除当前 HOLD。
 
+### 2026-12-04 只读来源证据补记
+
+本次在 main `4290a55f6701033a5dedb0f8b00834c5ffcd8fad` 对照固定源码及上列一手链接：
+PR #34 / `319409c70675d889505d067b840036d3bc852166` 的 patch 将 `adapter.rs`、
+`adapter_win7.rs` 标为新增；2.8.16 固定 VCS 中的 helper 使用与固定 Wintun
+`adapter.c` 相同的 Wintun Name property key，以及 SetupAPI 枚举、
+`CM_Get_DevNode_Status` / `DN_HAS_PROBLEM` 状态流程。已核对 Rust 实现未发现逐字复制证据；
+这只是来源相似性证据，既不能据此下法律结论，也不能据此认定独立实现。
+固定 `adapter.c` 首行明确 GPL-2.0；`6af568…` 的实际 diff 仅把 `wintun.h` 改为双许可，
+不能外推为 helper 的授权。**发行 HOLD 不变**；没有联系上游、修改依赖或构建。
+
 ## 不能核实与发行停止条件
 
 1. tun-rs 两个 Windows adapter helper 与 GPL 实现的结构对应需要来源澄清；现有包声明、补 NOTICE 或升级到相同文件的 2.8.20 均不足以关闭门槛。
