@@ -36,14 +36,20 @@ contain addresses.
 The provider has **no** `serviceName`. BFE loads persistent objects at
 start only if their provider has no service name or that service is
 auto-start; with no service name the guard is always reloaded after a
-reboot (fail-closed). M5 must keep this in mind before attaching a service.
+reboot (fail-closed) **once BFE has started and loaded the persistent
+objects**. There is no boot-time filter (`FWPM_FILTER_FLAG_BOOTTIME`
+is not used): the window between boot and BFE loading the objects is
+**not** covered, and no claim in this document covers it. Adding a
+boot-time filter needs its layer/provider constraints verified first;
+until then, "reboot stays fail-closed" means "after BFE start", not
+"from the first packet". M5 must keep this in mind before attaching a service.
 
 ## Dynamic vs persistent sessions
 
 | Kind | Behaviour | Use in Nextfo |
 | --- | --- | --- |
 | Dynamic session (`FWPM_SESSION_FLAG_DYNAMIC`) | Objects added in the session are removed when the session handle is closed (process exit or crash of the process that opened it). | **Aid only.** Not used in this PR. A dynamic-only guard would fail *open* on crash, which violates the product promise. |
-| Non-dynamic session + persistent objects (`FWPM_PROVIDER_FLAG_PERSISTENT`, `FWPM_SUBLAYER_FLAG_PERSISTENT`, `FWPM_FILTER_FLAG_PERSISTENT`) | Objects survive process exit, BFE restart, and reboot. | **Production path.** Crash, `connect` exit, service-not-yet-existing, and reboot stay fail-closed until an explicit emergency unlock or cleanup. |
+| Non-dynamic session + persistent objects (`FWPM_PROVIDER_FLAG_PERSISTENT`, `FWPM_SUBLAYER_FLAG_PERSISTENT`, `FWPM_FILTER_FLAG_PERSISTENT`) | Objects survive process exit, BFE restart, and reboot. | **Production path.** Crash, `connect` exit, service-not-yet-existing, and reboot (once BFE has loaded the persistent objects; the pre-BFE boot window is uncovered, see above) stay fail-closed until an explicit emergency unlock or cleanup. |
 
 `FwpmEngineOpen0` is called without an `FWPM_SESSION0` (default,
 non-dynamic) for apply, unlock, cleanup, and status.
