@@ -34,7 +34,7 @@
 //!   every session / block change; UIs poll it (see `docs/policy/m5-service.md`).
 
 use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
-use crate::authz::{authorize, CallerIdentity, Op};
+use crate::authz::{authorize, sanitize_sid, CallerIdentity, Op};
 use crate::diagnostics as d;
 use crate::protocol::{
     confirm_ok, BlockReason, CheckReport, ConnectParams, CountryCode, EgressCheck, ErrorCode,
@@ -313,6 +313,12 @@ pub struct ServiceCore<G, S> {
     session: S,
     state: SessionState,
     unlock_on_exit: bool,
+    /// SID of the caller that started the current session, when known.
+    /// Recorded on a successful connect / retry; a Disconnect / Retry
+    /// from a different non-elevated caller is refused (P1-16). Only
+    /// well-formed SIDs are stored (`sanitize_sid`); an unknown connecting
+    /// caller records no owner and restricts nobody.
+    session_owner: Option<String>,
     audit: Box<dyn AuditSink>,
     /// Parameters of the last authorized connect / retry attempt.
     last_params: Option<ConnectParams>,
@@ -400,6 +406,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             session,
             state: SessionState::Idle,
             unlock_on_exit: false,
+            session_owner: None,
             audit: Box::new(NullSink),
             last_params: None,
             connecting: false,
@@ -589,6 +596,33 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         }
     }
 
+    /// Refuses a Disconnect / Retry from a caller other than the one that
+    /// started the session, unless the caller is an elevated administrator
+    /// (P1-16). Runs after the existing `authorize` tier check, so the
+    /// privilege-tier error semantics are unchanged; reuses
+    /// `ForbiddenNotElevatedAdmin` with an owner-specific message, so no
+    /// wire error code changes. No recorded owner (the connecting caller
+    /// was unknown) means no restriction, and an unknown caller against a
+    /// recorded owner is refused.
+    fn check_session_owner(&self, caller: Option<&CallerIdentity>) -> Result<(), ProtocolError> {
+        let Some(owner) = &self.session_owner else {
+            return Ok(());
+        };
+        let allowed = match caller {
+            Some(c) if c.sid == *owner => true,
+            Some(c) if c.is_elevated_admin() => true,
+            _ => false,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(ProtocolError::new(
+                ErrorCode::ForbiddenNotElevatedAdmin,
+                "only the caller that started this session, or an elevated administrator, may disconnect or retry it",
+            ))
+        }
+    }
+
     /// Connect / retry shared path: `params` already validated.
     fn start_session(
         &mut self,
@@ -611,6 +645,9 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             Ok(()) => {
                 self.state = SessionState::Connected;
                 self.unlock_on_exit = params.unlock_on_exit;
+                self.session_owner = caller
+                    .map(|c| sanitize_sid(&c.sid))
+                    .filter(|sid| sid != "unknown");
                 self.block_reason = None;
                 Ok(())
             }
@@ -817,6 +854,9 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(op, conn.caller()) {
                     return err(e.code, e.message);
                 }
+                if let Err(e) = self.check_session_owner(conn.caller()) {
+                    return err(e.code, e.message);
+                }
                 if self.session.cleanup_pending() {
                     // Explicit Retry is fully authorized before touching
                     // retained resources. Backend cleanup never unlocks,
@@ -826,6 +866,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         Ok(()) => {
                             self.state = SessionState::Idle;
                             self.unlock_on_exit = false;
+                            self.session_owner = None;
                             self.bump();
                         }
                         Err(SessionError::Failed(m) | SessionError::Unsupported(m)) => {
@@ -970,11 +1011,15 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(op, conn.caller()) {
                     return err(e.code, e.message);
                 }
+                if let Err(e) = self.check_session_owner(conn.caller()) {
+                    return err(e.code, e.message);
+                }
                 let cleanup_was_pending = self.session.cleanup_pending();
                 self.advance_diagnostics();
                 match self.session.disconnect() {
                     Ok(()) => {
                         self.state = SessionState::Idle;
+                        self.session_owner = None;
                         self.bump();
                         self.block_reason = Some(BlockReason::KeptAfterDisconnect);
                         let unlock = std::mem::take(&mut self.unlock_on_exit);
@@ -1077,6 +1122,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             }
             self.state = SessionState::Idle;
             self.unlock_on_exit = false;
+            self.session_owner = None;
             self.bump();
         }
         report
@@ -1390,6 +1436,84 @@ mod tests {
         );
         assert!(r.line.result.is_some(), "{r:?}");
         assert_eq!(core.session().callers, vec![Some(elevated_admin().sid)]);
+    }
+
+    #[test]
+    fn disconnect_by_a_different_standard_caller_is_refused() {
+        let mut core = core_with_block();
+        let mut owner = hello_as(&mut core, Some(standard_user()));
+        let r = send(
+            &mut core,
+            &mut owner,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert!(r.line.result.is_some(), "{r:?}");
+        let mut other = hello_as(&mut core, Some(filtered_admin()));
+        let r = send(&mut core, &mut other, Request::Disconnect);
+        assert_eq!(code(&r), ErrorCode::ForbiddenNotElevatedAdmin);
+        assert_eq!(core.state(), SessionState::Connected);
+        assert_eq!(core.session().disconnects, 0);
+        assert_eq!(core.guard().unlock_calls, 0);
+        // The owner can still disconnect.
+        let r = send(&mut core, &mut owner, Request::Disconnect);
+        assert!(r.line.result.is_some(), "{r:?}");
+        assert_eq!(core.state(), SessionState::Idle);
+    }
+
+    #[test]
+    fn elevated_admin_may_disconnect_another_callers_session() {
+        let mut core = core_with_block();
+        let mut owner = hello_as(&mut core, Some(standard_user()));
+        let r = send(
+            &mut core,
+            &mut owner,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert!(r.line.result.is_some(), "{r:?}");
+        let mut admin = hello_as(&mut core, Some(elevated_admin()));
+        let r = send(&mut core, &mut admin, Request::Disconnect);
+        assert!(r.line.result.is_some(), "{r:?}");
+        assert_eq!(core.state(), SessionState::Idle);
+    }
+
+    #[test]
+    fn retry_by_a_different_standard_caller_is_refused_while_cleanup_pends() {
+        let mut core = ServiceCore::new(
+            FakeGuard::default(),
+            FakeSession {
+                fail_disconnect: true,
+                retain_failed_cleanup: true,
+                ..Default::default()
+            },
+        );
+        let mut owner = hello_as(&mut core, Some(standard_user()));
+        let r = send(
+            &mut core,
+            &mut owner,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert!(r.line.result.is_some(), "{r:?}");
+        assert_eq!(
+            code(&send(&mut core, &mut owner, Request::Disconnect)),
+            ErrorCode::Failed
+        );
+        assert!(core.session().cleanup_pending());
+        assert_eq!(core.session().disconnects, 1);
+        let mut other = hello_as(&mut core, Some(filtered_admin()));
+        let r = send(&mut core, &mut other, Request::Retry);
+        assert_eq!(code(&r), ErrorCode::ForbiddenNotElevatedAdmin);
+        // The refused retry never touched the retained session.
+        assert_eq!(core.session().disconnects, 1);
+        // The owner may retry (its cleanup attempt runs and fails again).
+        let r = send(&mut core, &mut owner, Request::Retry);
+        assert_eq!(code(&r), ErrorCode::Failed);
+        assert_eq!(core.session().disconnects, 2);
     }
 
     #[test]
