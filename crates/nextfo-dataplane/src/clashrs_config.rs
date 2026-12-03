@@ -107,6 +107,13 @@ pub enum ConfigGenError {
 /// Errors are returned for a non-loopback or malformed listen address, a
 /// landing that is not enabled for connect, or an unsupported front node.
 /// Nothing is silently downgraded to a direct connection or a single hop.
+///
+/// This entry point always renders the offline SOCKS profile. A TUN chain
+/// rendered here would silently fall back to the default DNS port and no
+/// outbound interface; TUN callers must use [`render_with_tun_runtime`]
+/// with the preflight-selected values instead (and
+/// [`write_clash_rs_profile`](crate::clashrs_sidecar::write_clash_rs_profile)
+/// refuses TUN chains outright).
 pub fn render_clash_rs_config(chain: &ChainConfig) -> Result<String, ConfigGenError> {
     render_with_tun_runtime(chain, None)
 }

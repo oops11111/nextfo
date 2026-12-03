@@ -408,10 +408,22 @@ fn cleanup_pending() -> DataplaneError {
 ///
 /// The directory must already exist. Callers must delete the file when the
 /// session ends. The YAML contains secrets and must not be logged.
+///
+/// Only the offline SOCKS profile is written here: a TUN chain is
+/// refused, because its profile is only valid with the preflight-selected
+/// outbound interface and DNS listener port, which this entry point does
+/// not have. TUN callers must use
+/// [`render_with_tun_runtime`](crate::clashrs_config::render_with_tun_runtime)
+/// with the runtime values instead.
 pub fn write_clash_rs_profile(chain: &ChainConfig, dir: &Path) -> Result<PathBuf, DataplaneError> {
     if !chain.landing.enabled_for_connect() {
         return Err(DataplaneError::StartFailed(
             "landing is parsed only and not enabled for connect".into(),
+        ));
+    }
+    if matches!(chain.inbound, Inbound::Tun { .. }) {
+        return Err(DataplaneError::StartFailed(
+            "TUN profiles need render_with_tun_runtime with the preflight-selected interface and DNS port; write_clash_rs_profile only writes the offline SOCKS profile".into(),
         ));
     }
     let yaml =
@@ -1390,15 +1402,19 @@ mod tests {
     }
 
     #[test]
-    fn write_profile_accepts_tun_and_rejects_hy2() {
+    fn write_profile_rejects_tun_and_hy2() {
         let dir = tempfile_dir();
-        let tun_path = write_clash_rs_profile(&ss_chain(Inbound::tun_default()), &dir).unwrap();
-        let tun_text = fs::read_to_string(&tun_path).unwrap();
-        assert!(tun_text.contains("route-all: true"));
-        assert!(tun_text.contains("dns-hijack: true"));
-        assert!(tun_text.contains("NETWORK,UDP,REJECT"));
-        assert_allowed_addresses(&tun_text);
-        let _ = fs::remove_file(&tun_path);
+        // A TUN chain must not get the offline fallback profile: the
+        // runtime interface and DNS port are unknown here.
+        let tun_err = write_clash_rs_profile(&ss_chain(Inbound::tun_default()), &dir).unwrap_err();
+        assert!(
+            matches!(
+                tun_err,
+                DataplaneError::StartFailed(ref msg) if msg.contains("render_with_tun_runtime")
+            ),
+            "unexpected error: {tun_err}"
+        );
+        assert!(!dir.join(CONFIG_FILE).exists());
 
         let landing = parse_path(&fixtures().join("exit/hysteria2.yaml"))
             .unwrap()
