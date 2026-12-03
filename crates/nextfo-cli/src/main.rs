@@ -953,7 +953,8 @@ Commands:
                    user).
   service uninstall
                    Stops and deletes the service (--i-understand). Stopping
-                   or removing the service never unlocks the WFP guard.
+                   the service never unlocks the WFP guard; uninstall clears
+                   it once the SCM deletion succeeds.
   service status   Shows whether the service is installed and running.
   service disconnect
                    Asks the service to stop its session; the block stays.
