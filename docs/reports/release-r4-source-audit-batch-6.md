@@ -35,6 +35,7 @@ proc-macro2/quote 的 rust-toolchain.toml 是包内开发资料，不把它当�
 
 [发布 COPYRIGHT](https://docs.rs/crate/encoding_rs/0.8.44/source/COPYRIGHT)明确 WHATWG 数据条款；[data.rs](https://docs.rs/crate/encoding_rs/0.8.44/source/src/data.rs) 的代码/数据头分别说明 Mozilla 代码双许可及 indexes.json 派生数据 BSD-3，[lib.rs](https://docs.rs/crate/encoding_rs/0.8.44/source/src/lib.rs)对 encodings.json label 数据作同样区分；gb18030_2022.rs 也带 WHATWG BSD 条件。
 [README Licensing](https://docs.rs/crate/encoding_rs/0.8.44/source/README.md)说明历史上 WHATWG 的嵌入代码许可从 CC0 转为 BSD-3，并按变更部分更新源内声明；不能据此把整包测试/数据一概称 CC0。明确标记的 test-code 段与正常数据分开保留。
+包声明的 /data include 项不代表发布归档实际含该目录；本轮 tar 清单 data/ 成员为 0。当前 build.rs 仅借 rustversion 判断并输出 cfg，不生成 WHATWG 表；历史原始 JSON/生成输入的缺失是另一来源限制，不能用 build.rs 的存在填补。
 这些是实际发布声明及适用材料，不是完整生成器/WHATWG 历史 revision/输入摘要的独立重建。本轮未取数据、运行生成器或证明每次历史变更；最终通知映射须保留 COPYRIGHT、BSD 源码/二进制条件、免责声明和不背书限制，不能只留 MIT。
 simdutf8 的独立历史 port 缺证仍按[批次 4](release-r4-source-audit-batch-4.md)保留；此处没有因为调用它而清除其来源门。
 
