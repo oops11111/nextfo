@@ -355,6 +355,16 @@ mod tests {
     }
 
     fn restrict_file_to_owner(path: &str, owner_sid: &str) {
+        let reset = Command::new("icacls")
+            .arg(path)
+            .arg("/reset")
+            .output()
+            .expect("icacls is available on Windows");
+        assert!(
+            reset.status.success(),
+            "failed to reset fixture ACL ({})",
+            reset.status
+        );
         let grant = format!("*{owner_sid}:F");
         let output = Command::new("icacls")
             .arg(path)
@@ -364,7 +374,9 @@ mod tests {
             .expect("icacls is available on Windows");
         assert!(
             output.status.success(),
-            "failed to prepare owner-only ACL fixture"
+            "failed to prepare owner-only ACL fixture ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
 
@@ -375,7 +387,19 @@ mod tests {
         assert!(!facts.is_reparse_point && !facts.is_directory);
         assert!(facts.owner_sid.starts_with("S-1-5-"));
         restrict_file_to_owner(&p, &facts.owner_sid);
-        let got = read_client_file(&p, Some(&facts.owner_sid), MAX_CLIENT_FILE_BYTES).unwrap();
+        let got = read_client_file(&p, Some(&facts.owner_sid), MAX_CLIENT_FILE_BYTES)
+            .unwrap_or_else(|error| {
+                let masks = object_facts(&p)
+                    .map(|current| {
+                        current
+                            .allow_aces
+                            .into_iter()
+                            .map(|(_, mask)| mask)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                panic!("owner-only fixture refused: {error:?}; ACE masks: {masks:?}");
+            });
         assert_eq!(got, b"landing: example.com\n");
         let other = read_client_file(&p, Some(OTHER), MAX_CLIENT_FILE_BYTES);
         if facts.owner_sid == SID_ADMINISTRATORS {
