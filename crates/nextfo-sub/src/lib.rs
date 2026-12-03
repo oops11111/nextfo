@@ -847,6 +847,13 @@ fn parse_ss_link(line: &str) -> Result<ProxyNode, String> {
             },
         ))
     } else {
+        // Legacy form: the query follows the Base64 payload, so split
+        // it off BEFORE decoding; otherwise a plugin link decodes to a
+        // node and the plugin is silently stored as a usable front.
+        let (body, query) = split_query(body);
+        if query_has_plugin(query) {
+            return Err("shadowsocks plugin is not supported as a front hop".into());
+        }
         let decoded = decode_b64_text(body)?;
         let (userinfo, hostport) = decoded
             .rsplit_once('@')
@@ -1546,6 +1553,20 @@ mod tests {
     fn share_link_ss_with_plugin_is_skipped() {
         let parsed = parse_path(&fixture("share-ss-plugin.txt")).unwrap();
         assert!(parsed.nodes.iter().any(|n| n.name == "ss-plain"));
+        // Both the plaintext and the legacy Base64 plugin links are
+        // skipped; neither becomes a node.
+        assert_eq!(
+            parsed
+                .skipped
+                .iter()
+                .filter(|s| s.reason.contains("plugin"))
+                .count(),
+            2
+        );
+        assert!(parsed
+            .skipped
+            .iter()
+            .any(|s| s.name.as_deref() == Some("ss-legacy-obfs-link")));
         let skipped = parsed
             .skipped
             .iter()
