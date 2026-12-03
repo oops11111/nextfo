@@ -596,6 +596,25 @@ pub fn needs_first_run(
     forced || marker.is_none_or(|m| !exists(m))
 }
 
+/// A status report in which the guard is present and blocking, for
+/// tests that drive first run past step 1.
+#[cfg(test)]
+pub(crate) fn blocking_status() -> StatusReport {
+    StatusReport {
+        session: nextfo_service::protocol::SessionState::Idle,
+        guard: Some(GuardSummary {
+            provider_present: true,
+            sublayer_present: true,
+            permit_filters: 0,
+            block_filters: 1,
+        }),
+        guard_error: None,
+        audit_degraded: false,
+        ui: nextfo_service::protocol::UiState::Unprotected,
+        revision: 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nextfo_service::protocol::ErrorCode;
@@ -614,25 +633,6 @@ mod tests {
         LandingSummary {
             protocol: "vless-reality".into(),
             connect_ready: ready,
-        }
-    }
-
-    /// A status report in which the guard is present and blocking, for
-    /// tests that drive first run past step 1.
-    #[cfg(test)]
-    pub(crate) fn blocking_status() -> StatusReport {
-        StatusReport {
-            session: nextfo_service::protocol::SessionState::Idle,
-            guard: Some(GuardSummary {
-                provider_present: true,
-                sublayer_present: true,
-                permit_filters: 0,
-                block_filters: 1,
-            }),
-            guard_error: None,
-            audit_degraded: false,
-            ui: nextfo_service::protocol::UiState::Unprotected,
-            revision: 1,
         }
     }
 

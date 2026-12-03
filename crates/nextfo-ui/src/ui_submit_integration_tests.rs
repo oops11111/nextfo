@@ -562,6 +562,7 @@ pub(super) fn own_app(
         meta_path: None,
         saved_meta: Meta::default(),
         fixture_effects: None,
+        pending_since: None,
     }
 }
 

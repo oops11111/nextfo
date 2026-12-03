@@ -113,6 +113,7 @@ fn fixture(scene: Scene, lang: Lang) -> (NextfoApp, Receiver<Ticketed<Job>>) {
         meta_path: None,
         saved_meta: Meta::default(),
         fixture_effects: Some(Default::default()),
+        pending_since: None,
     };
     match scene {
         Scene::AccelEmpty | Scene::AccelFirst150 => {
