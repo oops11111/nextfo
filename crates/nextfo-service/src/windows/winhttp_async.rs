@@ -5,7 +5,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const READ_CAPACITY: usize = 16 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,15 +168,21 @@ impl State {
 
 /// A callback may run before the API returns. Never let its notification
 /// initiate a second operation or Close while the first API is on the stack.
+/// Entering while another API call is on the stack is a programming error:
+/// it returns an error instead of panicking (S-3/S-15), and the caller must
+/// abandon the request — the state machine already refuses `begin` while
+/// `in_api`, so the request cannot be reused after this.
 pub(super) struct ApiCall(Arc<State>);
 impl ApiCall {
-    pub fn new(state: Arc<State>) -> Self {
+    pub fn try_new(state: Arc<State>) -> Result<Self, FetchError> {
         {
             let mut p = state.progress.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(!p.in_api);
+            if p.in_api {
+                return Err(FetchError::Network);
+            }
             p.in_api = true;
         }
-        Self(state)
+        Ok(Self(state))
     }
 }
 impl Drop for ApiCall {
@@ -244,24 +250,44 @@ pub(super) trait Engine {
     fn retire(&mut self);
 }
 
-pub(super) fn close_and_drain(engine: &mut dyn Engine) {
+/// Bounded close: waits at most [`CLOSE_DRAIN_BUDGET`] for the closing
+/// notification, then abandons the stack via `retire` instead of hanging
+/// the worker forever (S-3). Returns `true` when the close was observed
+/// clean, `false` when the budget ran out: the caller must record the
+/// failure (in `execute`, a timed-out drain fails the fetch) rather than
+/// silently keep a wedged stack. Abandonment is safe for buffer lifetime
+/// here because a paused callback owns its `Arc<State>`, and `notify`
+/// ignores every event once `closing`/`closed` is set, so a late callback
+/// can neither touch a released buffer nor resurrect the request.
+/// Whether a late WinHTTP callback can still fire after its handle was
+/// closed is not established by this code; it is unverified on a live
+/// machine.
+const CLOSE_DRAIN_BUDGET: Duration = Duration::from_secs(5);
+
+pub(super) fn close_and_drain(engine: &mut dyn Engine) -> bool {
     if engine.retired() {
-        return;
+        return true;
     }
     engine.state().start_close();
     engine.close_once();
-    // Caller buffers/registry are not released on a close timeout. Abnormal
-    // OS failure retains this stack and keeps SCM StopPending observable.
+    let deadline = Instant::now() + CLOSE_DRAIN_BUDGET;
     while engine.expects_closing() && !engine.state().closed() {
+        if Instant::now() >= deadline {
+            engine.retire();
+            return false;
+        }
         engine.wait(Duration::from_millis(10));
     }
     engine.retire();
+    true
 }
 
 struct Request<E: Engine>(E);
 impl<E: Engine> Drop for Request<E> {
     fn drop(&mut self) {
-        close_and_drain(&mut self.0);
+        // The fetch result is already decided; a timed-out drain here can
+        // only abandon the stack, never change the outcome.
+        let _ = close_and_drain(&mut self.0);
     }
 }
 
@@ -276,7 +302,7 @@ fn step(
         .map_err(|_| FetchError::Network)?;
     let state = engine.state();
     state.begin(operation)?;
-    let call = ApiCall::new(state.clone());
+    let call = ApiCall::try_new(state.clone())?;
     let result = engine.issue(operation);
     drop(call); // also runs before Request Drop if issue panics
     state.returned(result.is_ok());
@@ -305,7 +331,7 @@ pub(super) fn execute<E: Engine>(
         context
             .remaining_at(clock.now())
             .map_err(|_| FetchError::Network)?;
-        let call = ApiCall::new(request.0.state());
+        let call = ApiCall::try_new(request.0.state())?;
         let status = request.0.status();
         drop(call);
         let status = status?;
@@ -328,10 +354,15 @@ pub(super) fn execute<E: Engine>(
             body.extend_from_slice(&request.0.state().body(count)?);
         }
     })();
-    close_and_drain(&mut request.0);
+    let drained = close_and_drain(&mut request.0);
     context
         .remaining_at(clock.now())
         .map_err(|_| FetchError::Network)?;
+    if !drained {
+        // The close itself timed out and the stack was abandoned: record
+        // the failure instead of reporting a fetch whose teardown wedged.
+        return Err(FetchError::Network);
+    }
     result
 }
 

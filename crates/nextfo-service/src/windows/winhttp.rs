@@ -258,15 +258,27 @@ impl Engine for Native {
     fn retire(&mut self) {
         machine::unregister(self.token);
         self.request = null_mut();
+        // Bounded close retries (S-3): a handle whose close never
+        // succeeds must not hang the worker forever. After the budget the
+        // handle is abandoned (leaked, never reused) and the engine is
+        // marked retired; the SCM stop path then proceeds to route/DNS
+        // restore instead of staying in StopPending behind a wedged close.
+        const MAX_CLOSE_ATTEMPTS: usize = 100;
         unsafe {
             if !self.connect.is_null() {
-                while WinHttpCloseHandle(self.connect) == 0 {
+                for _ in 0..MAX_CLOSE_ATTEMPTS {
+                    if WinHttpCloseHandle(self.connect) != 0 {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 self.connect = null_mut();
             }
             if !self.session.is_null() {
-                while WinHttpCloseHandle(self.session) == 0 {
+                for _ in 0..MAX_CLOSE_ATTEMPTS {
+                    if WinHttpCloseHandle(self.session) != 0 {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 self.session = null_mut();
