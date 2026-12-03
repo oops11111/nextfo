@@ -37,7 +37,9 @@ pub enum SubError {
     /// The document had no `proxies` list and was not share-link text.
     #[error("no proxies found")]
     NoProxies,
-    /// A share link could not be parsed.
+    /// A share link could not be parsed. Retained for API compatibility;
+    /// per-line failures are reported as [`SkippedNode`] entries instead
+    /// of aborting the whole file.
     #[error("invalid share link: {0}")]
     InvalidShareLink(String),
     /// The file could not be read or was not UTF-8.
@@ -221,6 +223,7 @@ pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
     for entry in proxies {
         ingest_clash_entry(entry, &mut result);
     }
+    dedup_nodes(&mut result);
     Ok(result)
 }
 
@@ -722,7 +725,7 @@ fn yaml_port(value: &Option<serde_yaml::Value>) -> Option<u16> {
 pub fn parse_share_links(text: &str) -> Result<ParseResult, SubError> {
     let mut result = ParseResult::default();
     let mut saw_any = false;
-    for (index, raw_line) in text.lines().enumerate() {
+    for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -747,25 +750,54 @@ pub fn parse_share_links(text: &str) -> Result<ParseResult, SubError> {
                         reason: err,
                     });
                 }
+                // Any other per-line failure skips just that line with
+                // its reason instead of aborting the whole file: one
+                // bad entry must not discard every usable node.
                 Err(err) => {
-                    return Err(SubError::InvalidShareLink(format!(
-                        "line {}: {err}",
-                        index + 1
-                    )));
+                    let type_name = line.split("://").next().unwrap_or("unknown").to_string();
+                    result.skipped.push(SkippedNode {
+                        name: fragment_name(line),
+                        type_name,
+                        reason: err,
+                    });
                 }
             },
             None => {
-                return Err(SubError::InvalidShareLink(format!(
-                    "line {}: not a supported share link",
-                    index + 1
-                )));
+                result.skipped.push(SkippedNode {
+                    name: fragment_name(line),
+                    type_name: "unknown".to_string(),
+                    reason: "not a supported share link".to_string(),
+                });
             }
         }
     }
     if !saw_any {
         return Err(SubError::NoProxies);
     }
+    dedup_nodes(&mut result);
     Ok(result)
+}
+
+/// Drops later nodes whose id duplicates an earlier node's id, keeping
+/// the first occurrence. Duplicates are recorded as skipped entries so
+/// the drop is visible to callers. Both parse modes share
+/// [`compute_node_id`], so the same node cannot appear twice in the
+/// usable list however it was spelled.
+fn dedup_nodes(result: &mut ParseResult) {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::new();
+    for node in std::mem::take(&mut result.nodes) {
+        if seen.insert(node.id.clone()) {
+            kept.push(node);
+        } else {
+            result.skipped.push(SkippedNode {
+                name: Some(node.name.clone()),
+                type_name: node.kind.protocol_key().to_string(),
+                reason: "duplicate node id; first occurrence kept".to_string(),
+            });
+        }
+    }
+    result.nodes = kept;
 }
 
 fn fragment_name(line: &str) -> Option<String> {
@@ -1795,9 +1827,51 @@ mod tests {
             trojan_password("trojan://alice:p%40ss%3Aw0rd@203.0.113.21:443#t\n"),
             "p@ss:w0rd"
         );
-        // No userinfo at all is still an error, not an empty password.
-        assert!(parse_share_links("trojan://203.0.113.21:443#t\n").is_err());
-        assert!(parse_share_links("hysteria2://203.0.113.21:443#h\n").is_err());
+        // No userinfo at all is skipped with a reason, not an empty
+        // password (per-line skip semantics).
+        for line in [
+            "trojan://203.0.113.21:443#t\n",
+            "hysteria2://203.0.113.21:443#h\n",
+        ] {
+            let parsed = parse_share_links(line).unwrap();
+            assert!(parsed.nodes.is_empty());
+            assert_eq!(parsed.skipped.len(), 1);
+            assert!(parsed.skipped[0].reason.contains("missing userinfo"));
+        }
+    }
+
+    #[test]
+    fn bad_share_link_lines_are_skipped_and_duplicates_dropped() {
+        let text = "ss://aes-256-gcm:example-password-not-real@203.0.113.21:8388#first\nss://aes-256-gcm:example-password-not-real@203.0.113.21:8388#second-name\nss://bogus@@@#bad\nnot-a-link\n";
+        let parsed = parse_share_links(text).unwrap();
+        // The duplicate (same id, different display name) keeps the
+        // first occurrence; the bad and unknown lines are skipped, and
+        // neither aborts the file.
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].name, "first");
+        assert_eq!(parsed.skipped.len(), 3);
+        assert!(parsed
+            .skipped
+            .iter()
+            .any(|s| s.reason.contains("duplicate node id")));
+        assert!(parsed
+            .skipped
+            .iter()
+            .any(|s| s.reason.contains("not a supported share link")));
+        // A file of only bad lines parses to no nodes, not an error.
+        let only_bad = parse_share_links("ss://bogus@@@#bad\n").unwrap();
+        assert!(only_bad.nodes.is_empty());
+        assert_eq!(only_bad.skipped.len(), 1);
+    }
+
+    #[test]
+    fn clash_duplicate_proxies_keep_first_occurrence() {
+        let text = "proxies:\n  - name: one\n    type: ss\n    server: 203.0.113.21\n    port: 8388\n    cipher: aes-256-gcm\n    password: fixture-only\n  - name: two\n    type: ss\n    server: 203.0.113.21\n    port: 8388\n    cipher: aes-256-gcm\n    password: fixture-only\n";
+        let parsed = parse_clash_yaml(text).unwrap();
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].name, "one");
+        assert_eq!(parsed.skipped.len(), 1);
+        assert!(parsed.skipped[0].reason.contains("duplicate node id"));
     }
 
     #[test]
