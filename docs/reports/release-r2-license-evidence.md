@@ -34,8 +34,8 @@ PR #34 / `319409c70675d889505d067b840036d3bc852166` 的 patch 将 `adapter.rs`�
 
 ### 2026-12-04 固定补丁图的离线元数据补记
 
-Root 在隔离源 archive 只读核验：干净上游 HEAD 为 `2f62452678211746348b97e72fee0e78b8dc1b40`，
-应用 Nextfo patch SHA-256 `3f4933e642c02dc2d0b73a01b0f40e1fa677b57f09d467ca5c053d74a0c4f18f`，
+Root 将精确上游提交 `2f62452678211746348b97e72fee0e78b8dc1b40` 归档到隔离本地审计副本，
+仅在该生成副本应用固定 Nextfo patch；原 clash-rs 工作树/仓库未改变。patch SHA-256 `3f4933e642c02dc2d0b73a01b0f40e1fa677b57f09d467ca5c053d74a0c4f18f`，
 patched Cargo.lock SHA-256 为 `2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc`。
 本补记的公开 main 基线是 `3fc930fbd2483072befcdbe5c3d32c1cd3e490f0`；
 这些身份与[补丁 manifest](../../patches/clash-rs/manifest.json)及[README](../../patches/clash-rs/README.md)相符。
@@ -53,7 +53,8 @@ cargo tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-d
 `address-management`、`async`、`async_framed`、`async_tokio`、`blocking`、
 `futures`、`futures-core`、`tokio`。这是选中图证据，不是替代 helper 的实现。
 
-命令均为 `--locked --offline`；未构建、测试、联网、下载/执行 DLL 或进行安装。
+命令均为 `--locked --offline`；仅生成的本地审计副本被写入，patch/lock 摘要与上述固定值相符；
+未修改产品依赖，未构建、测试、联网、下载/执行 DLL 或进行安装。
 **许可表达式/字符串扫描不等于源码文件授权或法律兼容性放行**；tun-rs helper attribution、
 完整源码/版权/NOTICE 审计及实际候选材料仍未闭合，**R2 / 完整 Windows TUN 包发行 HOLD 不变**。
 不能由元数据零命中推定 Rust helper 独立实现、判定其适用或不适用 GPL，或放行既有未补丁二进制。
@@ -68,7 +69,8 @@ cargo tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-d
 
 ## 检查与证据限制
 
-本轮仅文件/锁读取、已有只读 Git 对象核对、官方文本访问及文档检查；没有构建、测试、依赖变更或 DLL 下载。
+早期检查点仅文件/锁读取、已有只读 Git 对象核对、官方文本访问及文档检查；没有构建、测试、依赖变更或 DLL 下载。
+后续固定补丁图补记另包含 Root 创建/打补丁的隔离审计副本与 locked/offline Cargo tree 核验；副本写入范围见该补记，不改变原仓库或产品依赖。
 官方固定 DLL 许可与 adapter.c 文本可在线读取；部分 GitHub commit/blob 网页访问失败，未把失败写成链接已在线通过。
 对应 commit/path 已与现有固定源码和本地 Git 对象核对；PR 讨论范围沿用 M2 的既有审计，不声称本轮重新取得全部评论。
 本报告是[发行 R2](../plans/release-and-installer.md)的 HOLD 检查点，不能作为 R2 accepted 或完整包授权。
