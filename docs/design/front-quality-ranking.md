@@ -75,7 +75,7 @@
 
 **P0 前置验证（两项待实测；不阻挡离线 PR，未通过前不得开始原生阶段）：**
 
-1. **v0.10.12 HTTP 入站可用性**：WinHTTP 不支持 SOCKS 代理，只支持 HTTP 代理。探测 sidecar 需要 HTTP/mixed 入站（`127.0.0.1:<随机端口>`），服务端以 `WINHTTP_ACCESS_TYPE_NAMED_PROXY` 只指向该 loopback 端口。这是对「订阅走 WinHTTP NO_PROXY」惯例的**局部例外**（仅探测、仅指向自身 loopback、不读系统 / 用户代理），已写入 m5-service 正文改写（7.3）。须用钉版 sidecar 离线解析入口验证 v0.10.12 接受该入站字段并能经两跳 `connect-via` 完成 HTTPS CONNECT。若不支持，退回：服务自写最小 SOCKS5 CONNECT（std `TcpStream`，不加依赖）到 `check_url` 的 host:port，只测「CONNECT 成功 + 往返」，并在文档中写明该指标不含 TLS。
+1. **v0.10.12 HTTP 入站可用性**：WinHTTP 不支持 SOCKS 代理，只支持 HTTP 代理。探测 sidecar 需要 HTTP/mixed 入站，服务端以 `WINHTTP_ACCESS_TYPE_NAMED_PROXY` 只指向自身随机 loopback 端口。这是对「订阅走 WinHTTP NO_PROXY」惯例的**局部例外**（仅探测、不读系统 / 用户代理），已写入 m5-service 正文改写（7.3）。须分别验证：钉版 sidecar 离线 `-t` 接受入站字段与两跳 `connect-via` 配置；实际数据路径能完成 HTTPS CONNECT。前者已有[配置解析子门有限通过](../reports/front-quality-p0-1-parser.md)，不证明后者，**完整 P0-1 尚未验收**；数据路径须另行计划、审查和授权，不能从解析成功推断。若实际不支持，才评估原降级方案：服务自写最小 SOCKS5 CONNECT（std `TcpStream`，不加依赖）到 `check_url` 的 host:port，只测「CONNECT 成功 + 往返」，并说明该指标不含 TLS；本解析子门不触发降级或产品修改。
 2. **Clash Verge TUN / 系统代理截流检测**：未保护时若用户开着 Clash Verge 的 TUN 或系统级全局代理，探测流量可能被其截走（见 2.2）。须在实机上确认：用现有 netwatch 的物理网卡信息判断默认路由是否指向物理网卡，能否可靠识别这两种情况；识别不了时是否需要给探测 sidecar 绑定物理出口网卡（`interface-name`，v0.10.12 是否支持同样要验证）。检测只读，不读取或修改 Clash Verge 的配置、进程、端口或系统代理设置。
 
 并发链：每个前置一份独立 sidecar 进程最简单（原生阶段先这样做）；单进程多 listener 多链依赖 v0.10.12 的 `listeners` 能力，未验证前不采用。
@@ -377,7 +377,7 @@ pidan 决定直接改写 `sketch.md` / `m6-ui.md` / `m5-service.md` 正文，不
 
 ### 8.1 小 PR 切分（每个 PR 从最新 main 开，Windows + Ubuntu CI 双绿）
 
-**P0 前置验证**（见 2.1，两项待实测）：v0.10.12 HTTP 入站可用性、Clash Verge TUN / 系统代理截流检测。不阻挡离线 PR；未通过前不开始原生阶段。第 1 项可用钉版 sidecar 的显式离线解析入口做；第 2 项需实机，排在 D 之后。
+**P0 前置验证**（见 2.1，两项待实测）：v0.10.12 HTTP 入站可用性、Clash Verge TUN / 系统代理截流检测。不阻挡离线 PR；未通过前不开始原生阶段。第 1 项的配置解析子门已用显式离线入口有限通过，实际 HTTPS CONNECT 数据路径仍未验收，须另审另授权；第 2 项需实机，排在 D 之后。本报告不启动任一后继原生步骤。
 
 **第一段：纯离线（现在可做，可与 D 并行）**
 
