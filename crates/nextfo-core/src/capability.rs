@@ -225,10 +225,14 @@ pub fn front_capabilities(
         ProxyKind::Hysteria2 { .. } => {
             return Err(HYSTERIA2_FRONT_REJECTED.into());
         }
-        ProxyKind::Anytls { udp, .. } => {
+        ProxyKind::Anytls { .. } => {
             result.label = "anytls";
             result.tls = true;
-            result.udp = *udp;
+            // The stored `udp` flag is never passed through: the tunnel
+            // carries DNS only (TUNNEL_UDP_POLICY::DnsOnly, per the m2
+            // trial report), so a generated profile must never enable
+            // UDP relay through the front. The stored kind is untouched.
+            result.udp = Some(false);
         }
     }
     Ok(result)
@@ -341,7 +345,9 @@ mod tests {
                 true,
                 WireTransport::Tcp,
                 true,
-                None,
+                // Stored udp is absent; the decision clamps it to false
+                // (DNS-only tunnel, never UDP relay).
+                Some(false),
             ),
         ] {
             assert_eq!(front_wire_transport(&kind), transport);
@@ -351,17 +357,17 @@ mod tests {
                 assert_eq!((caps.transport, caps.tls, caps.udp), (transport, tls, udp));
             }
         }
+        // AnyTLS udp is clamped to false in every context: the tunnel
+        // is DNS-only and a stored `udp: true` must never reach a
+        // generated profile.
         for udp in [None, Some(false), Some(true)] {
             let mut kind = ProxyKind::anytls(Secret::new("fixture"), None);
             if let ProxyKind::Anytls { udp: setting, .. } = &mut kind {
                 *setting = udp;
             }
-            assert_eq!(
-                front_capabilities(&kind, FrontContext::DirectRender)
-                    .unwrap()
-                    .udp,
-                udp
-            );
+            for context in [FrontContext::Admission, FrontContext::DirectRender] {
+                assert_eq!(front_capabilities(&kind, context).unwrap().udp, Some(false));
+            }
         }
         assert_eq!(TUNNEL_UDP_POLICY, TunnelUdpPolicy::DnsOnly);
     }

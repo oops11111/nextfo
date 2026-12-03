@@ -957,7 +957,9 @@ mod tests {
         assert_eq!(get(front, "sni").as_str(), Some("example.com"));
         assert!(front.get("skip-cert-verify").is_none());
         assert!(front.get("alpn").is_none());
-        assert!(front.get("udp").is_none());
+        // UDP is always written as false: the tunnel is DNS-only, even
+        // when the stored node sets no udp flag.
+        assert_eq!(get(front, "udp").as_bool(), Some(false));
         assert!(front.get("connect-via").is_none());
         assert_eq!(get(front, "server").as_str(), Some("203.0.113.50"));
         assert!(!text.contains("fingerprint"));
@@ -984,7 +986,9 @@ mod tests {
         assert_eq!(get(front, "name").as_str(), Some("nextfo-front"));
         assert_eq!(get(front, "type").as_str(), Some("anytls"));
         assert_eq!(get(front, "skip-cert-verify").as_bool(), Some(true));
-        assert_eq!(get(front, "udp").as_bool(), Some(true));
+        // Stored `udp: true` is clamped to false at the capability
+        // decision: the tunnel carries DNS only.
+        assert_eq!(get(front, "udp").as_bool(), Some(false));
         let alpn = get(front, "alpn").as_sequence().unwrap();
         assert_eq!(
             alpn.iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>(),
