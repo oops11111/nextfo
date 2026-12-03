@@ -29,5 +29,5 @@ CI 编译前比较完整 42 外部包的 name/version/source/checksum/features�
 | 首次独立 resolve run `47151407698` | metadata locked exit 101；失败 artifact `15748079159` 的 metadata.stderr 明确为工具 Cargo.lock 需要更新而 `--locked` 禁止。提交锁尚无新增 direct root 边，不能据原型成功跳过本门；后继已固化 Cargo 原锁并检查工具与产品 Cargo 文件均无运行期改写 |
 
 Windows CI 是指定 hosted runner 的工具测试，不是用户机器或目标 OS 支持承诺。原生 Windows junction 创建/提升未尝试；仅纯 reparse/symlink 标志拒绝测试，不伪称原生链接覆盖。
-首轮 pass 仅作历史证据；补断言源码由后继锁定轮次另证。本次文档修正后的最终 head 仍须重新通过原型、resolve 和全部必需 CI，不能用旧 head 的结果替代最终门槛。
+首轮 pass 仅作历史证据；最终 head `6430b5983e12bd44b8452bf13cba9b3de82ce34e` 的原型 `47153389790` / artifact `15749897070`、locked resolve `47153389706` / artifact `15749547040` 及标准 CI `47153389891`（Windows/Ubuntu）均已 success，实际 4 tests passed / 0 failed / 0 ignored；#140 已合并为 `cdc0947a40c98b6a8e165833ff8d0c1524083b7b`。该结果仅闭合离线原型，不是发行安装验收。
 不证明 SCM/WFP 生命周期、配置保留、活动 guard 升级卸载、journal/回滚或干净 VM；R2 TUN 许可 HOLD 与质量 P0/N 必需验收继续保留。
