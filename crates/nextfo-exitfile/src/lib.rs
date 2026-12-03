@@ -16,6 +16,7 @@ use std::path::Path;
 use nextfo_core::{
     LandingConfig, LandingParams, RealityParams, Secret, SsMethod, DEFAULT_VLESS_FLOW,
 };
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
@@ -70,6 +71,15 @@ pub enum ExitFileError {
     /// `check_url` was present but was not an `http://` or `https://` URL.
     #[error("invalid check_url")]
     InvalidCheckUrl,
+    /// VLESS `flow` was present and is not `xtls-rprx-vision`.
+    #[error("unsupported vless flow: {0}")]
+    UnsupportedFlow(String),
+    /// `network` was present and is not `tcp`.
+    #[error("unsupported network: {0}")]
+    UnsupportedNetwork(String),
+    /// A transport/plugin field this format does not support was present.
+    #[error("unsupported field: {0}")]
+    UnsupportedField(&'static str),
 }
 
 /// Parses a landing file from a filesystem path.
@@ -128,6 +138,18 @@ struct RawLanding {
     method: Option<String>,
     password: Option<String>,
     sni: Option<String>,
+    /// Only `tcp` is supported; any other value is rejected. The field
+    /// exists only so a non-TCP transport fails loudly instead of being
+    /// silently ignored.
+    network: Option<String>,
+    /// Presence is rejected: this format has no WebSocket options.
+    #[serde(rename = "ws-opts")]
+    ws_opts: Option<IgnoredAny>,
+    /// Presence is rejected: this format has no gRPC options.
+    #[serde(rename = "grpc-opts")]
+    grpc_opts: Option<IgnoredAny>,
+    /// Presence is rejected: this format has no plugin support.
+    plugin: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,6 +231,41 @@ impl RawLanding {
             _ => return Err(ExitFileError::InvalidPort),
         };
 
+        // Transport fields are format-level: a non-TCP network or any
+        // ws-opts/grpc-opts/plugin entry must fail loudly, never be
+        // silently ignored (a ws/grpc landing would otherwise render
+        // as plain TCP).
+        if let Some(network) = self
+            .network
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !network.eq_ignore_ascii_case("tcp") {
+                return Err(ExitFileError::UnsupportedNetwork(network.to_string()));
+            }
+        }
+        if self.ws_opts.is_some() {
+            return Err(ExitFileError::UnsupportedField("ws-opts"));
+        }
+        if self.grpc_opts.is_some() {
+            return Err(ExitFileError::UnsupportedField("grpc-opts"));
+        }
+        if self.plugin.is_some() {
+            return Err(ExitFileError::UnsupportedField("plugin"));
+        }
+        // `sni` is a Hysteria2-only field; on other protocols it would
+        // be ambiguous with the Reality server name and is rejected.
+        let sni = self
+            .sni
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if protocol != "hysteria2" && sni.is_some() {
+            return Err(ExitFileError::UnsupportedField("sni"));
+        }
+
         let params = match protocol.as_str() {
             "vless-reality" => {
                 let uuid = Secret::new(required_string(self.uuid, "uuid")?);
@@ -219,6 +276,9 @@ impl RawLanding {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(DEFAULT_VLESS_FLOW)
                     .to_string();
+                if flow != DEFAULT_VLESS_FLOW {
+                    return Err(ExitFileError::UnsupportedFlow(flow));
+                }
                 let reality = self.reality.ok_or(ExitFileError::MissingField("reality"))?;
                 let reality = RealityParams {
                     public_key: Secret::new(required_string(
@@ -245,10 +305,6 @@ impl RawLanding {
                 // MVP connect acceptance is limited to VLESS Reality and SS;
                 // Hysteria2 landings are parsed only, pending a product decision.
                 let password = Secret::new(required_string(self.password, "password")?);
-                let sni = self
-                    .sni
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
                 LandingParams::Hysteria2 { password, sni }
             }
             other => return Err(ExitFileError::UnknownProtocol(other.to_string())),
@@ -398,6 +454,81 @@ landing:
                 assert_eq!(flow, DEFAULT_VLESS_FLOW);
             }
             other => panic!("expected vless-reality, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unsupported_transport_fields_are_rejected() {
+        let base = r#"
+version: 1
+landing:
+  name: "my-vps"
+  protocol: vless-reality
+  server: "203.0.113.10"
+  port: 443
+  uuid: "00000000-0000-4000-8000-000000000001"
+  reality:
+    public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    short_id: "aabbccdd"
+    server_name: "example.com"
+"#;
+        // Non-vision flow.
+        let err = parse_str(&base.replace(
+            "server_name: \"example.com\"",
+            "server_name: \"example.com\"\n  flow: xtls-rprx-origin",
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ExitFileError::UnsupportedFlow("xtls-rprx-origin".into())
+        );
+        // Non-TCP network.
+        for network in ["ws", "grpc", "xhttp"] {
+            let text = base.replace(
+                "server_name: \"example.com\"",
+                &format!("server_name: \"example.com\"\n  network: {network}"),
+            );
+            assert_eq!(
+                parse_str(&text).unwrap_err(),
+                ExitFileError::UnsupportedNetwork(network.into()),
+                "{network}"
+            );
+        }
+        // Transport/plugin option blocks, in any shape.
+        for field in [
+            "ws-opts:\n    path: /ws",
+            "grpc-opts:\n    grpc-service-name: tun",
+            "plugin: obfs-local",
+        ] {
+            let text = base.replace(
+                "server_name: \"example.com\"",
+                &format!("server_name: \"example.com\"\n  {field}"),
+            );
+            let label = field.split(':').next().unwrap();
+            assert_eq!(
+                parse_str(&text).unwrap_err(),
+                ExitFileError::UnsupportedField(match label {
+                    "ws-opts" => "ws-opts",
+                    "grpc-opts" => "grpc-opts",
+                    _ => "plugin",
+                }),
+                "{field}"
+            );
+        }
+        // sni is Hysteria2-only.
+        let err = parse_str(&base.replace(
+            "server_name: \"example.com\"",
+            "server_name: \"example.com\"\n  sni: \"example.com\"",
+        ))
+        .unwrap_err();
+        assert_eq!(err, ExitFileError::UnsupportedField("sni"));
+        // Explicit TCP network is accepted (trimmed, case-insensitive).
+        for network in ["tcp", " TCP "] {
+            let text = base.replace(
+                "server_name: \"example.com\"",
+                &format!("server_name: \"example.com\"\n  network: \"{network}\""),
+            );
+            assert!(parse_str(&text).is_ok(), "{network}");
         }
     }
 

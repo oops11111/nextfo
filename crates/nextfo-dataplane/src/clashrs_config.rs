@@ -34,7 +34,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
 use nextfo_core::capability::{self, FrontCapabilities, FrontContext, TunnelUdpPolicy};
-use nextfo_core::{LandingParams, LandingSupport, ProxyKind};
+use nextfo_core::{LandingParams, LandingSupport, ProxyKind, DEFAULT_VLESS_FLOW};
 use serde_yaml::{Mapping, Sequence, Value};
 use thiserror::Error;
 
@@ -82,6 +82,12 @@ pub enum ConfigGenError {
     /// The landing is parsed only (for example Hysteria2) and must not be used to connect.
     #[error("landing is parsed only and not enabled for connect")]
     LandingNotConnectReady,
+    /// A directly constructed landing carries a VLESS flow other than
+    /// `xtls-rprx-vision`. Exit-file parsing rejects this first; the
+    /// generator re-checks so a hand-built config cannot smuggle a
+    /// different flow into the profile.
+    #[error("unsupported landing vless flow: {0}")]
+    UnsupportedLandingFlow(String),
     /// The front node protocol is not supported as a front hop in this milestone.
     #[error("unsupported front protocol: {0}")]
     UnsupportedFront(&'static str),
@@ -276,6 +282,9 @@ fn landing_proxy(
             flow,
             reality,
         } => {
+            if flow.trim() != DEFAULT_VLESS_FLOW {
+                return Err(ConfigGenError::UnsupportedLandingFlow(flow.clone()));
+            }
             insert(&mut m, "type", s("vless"));
             insert(&mut m, "server", s(&landing.server));
             insert(&mut m, "port", Value::from(landing.port));
@@ -776,6 +785,22 @@ mod tests {
         assert_eq!(
             render_clash_rs_config(&chain(landing, None)).unwrap_err(),
             ConfigGenError::LandingNotConnectReady
+        );
+    }
+
+    #[test]
+    fn rejects_non_vision_landing_flow() {
+        // Exit-file parsing rejects this first; the generator must also
+        // refuse a directly constructed landing with a foreign flow.
+        let mut landing = exit_fixture("vless-reality-vision.yaml");
+        if let LandingParams::VlessReality { flow, .. } = &mut landing.params {
+            *flow = "xtls-rprx-origin".into();
+        } else {
+            panic!("expected vless-reality fixture");
+        }
+        assert_eq!(
+            render_clash_rs_config(&chain(landing, None)).unwrap_err(),
+            ConfigGenError::UnsupportedLandingFlow("xtls-rprx-origin".into())
         );
     }
 
