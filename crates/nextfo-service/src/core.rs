@@ -765,6 +765,16 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             }
             _ if !conn.hello => err(ErrorCode::HelloRequired, "send hello first".into()),
             Request::Status => {
+                // P1-14/S-6: a plain Status must not report Protected for
+                // a dead dataplane. Reuse the passive observation that
+                // Diagnose already runs: it latches cleanup_pending when
+                // the child is gone, so the report below downgrades to
+                // Blocked. Never unlocks, never touches the guard policy;
+                // the block stays. The observation is one-shot (a latched
+                // cleanup reports invalidated=false afterwards), so
+                // poll-frequency Status calls do not advance diagnostics
+                // repeatedly.
+                let _ = self.observe_owner();
                 let capture = self.guard.status();
                 ok(Response::Status {
                     status: self.status_report(capture),
@@ -1578,6 +1588,56 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn status_observes_a_dead_dataplane_and_downgrades_from_protected() {
+        let mut core = diagnostic_core(1);
+        let mut conn = hello(&mut core);
+        let r = send(
+            &mut core,
+            &mut conn,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert!(r.line.result.is_some(), "{r:?}");
+        core.session.observation = Some(d::BackendObservation {
+            context: Some(core.observation_context.clone()),
+            ..backend_observation(core.diagnostic_stamp(), true)
+        });
+        let Response::Status { status } =
+            send(&mut core, &mut conn, Request::Status).line.result.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(status.session, SessionState::Idle);
+        assert!(matches!(
+            status.ui,
+            UiState::Blocked {
+                reason: BlockReason::ConnectFailed
+            }
+        ));
+        // No auto-unlock: the block stays, only the reported state drops.
+        assert_eq!(core.guard().unlock_calls, 0);
+        assert_eq!(status.guard.map(|g| g.block_filters), Some(2));
+        // A second poll stays downgraded without advancing diagnostics again.
+        let generation = core.diagnostic_stamp().unwrap().generation;
+        let Response::Status { status } =
+            send(&mut core, &mut conn, Request::Status).line.result.unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            status.ui,
+            UiState::Blocked {
+                reason: BlockReason::ConnectFailed
+            }
+        ));
+        assert_eq!(
+            core.diagnostic_stamp().unwrap().generation,
+            generation
+        );
     }
 
     #[test]
