@@ -196,3 +196,179 @@ fn service_subscription_contract_success_changes_revision_and_rejects_stale_with
     assert_eq!(core.session().host().live_pins.get(), 0);
     assert_eq!(core.guard().unlock_calls, 0);
 }
+
+// E compatibility goldens: characterize the current policy before extracting
+// capabilities. These tests never start a runtime, resolve, fetch or use a pipe.
+fn e_compat_copy(order: &[&str]) -> Vec<u8> {
+    let mut text = String::from("proxies:\n");
+    for name in order {
+        if *name == "skip" {
+            text.push_str("  - name: skipped\n    type: wireguard\n    server: skipped.invalid\n    port: 51820\n");
+        } else {
+            assert!(matches!(*name, "a" | "b" | "c"));
+            text.push_str(&format!("  - name: {name}\n    type: ss\n    server: {name}.invalid\n    port: 443\n    cipher: aes-128-gcm\n    password: fixture-only\n"));
+        }
+    }
+    text.into_bytes()
+}
+
+#[test]
+fn e_compat_golden_same_copy_has_stable_refs_and_exact_mapping() {
+    let bytes = e_compat_copy(&["a", "skip", "b"]);
+    assert_eq!(subscription_revision(&bytes), "cf6ec7f452ff");
+    let caller = standard_user();
+    let mut host = host_for(&caller.sid);
+    host.store.insert(
+        (caller.sid.clone(), StoreItem::SubscriptionCopy.file_name()),
+        bytes.clone(),
+    );
+    let mut session = ServiceSession::new(host);
+    let first = session.list_fronts(Some(&caller)).unwrap();
+    assert_eq!(first, session.list_fronts(Some(&caller)).unwrap());
+    assert_eq!(first.skipped, 1);
+    assert_eq!(first.unlisted, 0);
+    assert_eq!(
+        first.fronts.iter().map(|f| (f.id.as_str(), f.name.as_str(), f.protocol.as_str())).collect::<Vec<_>>(),
+        [("cf6ec7f452ff-0", "a", "ss"), ("cf6ec7f452ff-1", "b", "ss")]
+    );
+    for (entry, expected) in first.fronts.iter().zip(["a", "b"]) {
+        let selected = resolve_front_ref(&bytes, &entry.id).unwrap();
+        assert_eq!(selected.name, expected);
+        assert_eq!(selected.server, format!("{expected}.invalid"));
+        assert_eq!(selected.port, 443);
+    }
+    assert!(session.host.started.is_empty());
+    assert!(session.host.fetched.is_empty());
+    assert_eq!(session.host.resolved, 0);
+    assert_eq!(session.host.live_pins.get(), 0);
+}
+
+#[test]
+fn e_compat_golden_reorder_add_remove_reject_old_refs_and_map_new_refs() {
+    let old = e_compat_copy(&["a", "skip", "b"]);
+    let old_refs = ["cf6ec7f452ff-0", "cf6ec7f452ff-1"];
+    for (order, revision, expected) in [
+        (vec!["b", "skip", "a"], "2c608138560d", vec!["b", "a"]),
+        (vec!["a", "skip", "b", "c"], "11c58451c5e6", vec!["a", "b", "c"]),
+        (vec!["skip", "b"], "db8b4ca5af2e", vec!["b"]),
+    ] {
+        let bytes = e_compat_copy(&order);
+        assert_ne!(bytes, old);
+        assert_eq!(subscription_revision(&bytes), revision);
+        for old_ref in old_refs {
+            let SessionError::Failed(message) = resolve_front_ref(&bytes, old_ref).unwrap_err() else { panic!("fixed stale error required") };
+            assert_eq!(message, STALE_FRONT_REF);
+        }
+        let caller = standard_user();
+        let mut host = host_for(&caller.sid);
+        host.store.insert((caller.sid.clone(), StoreItem::SubscriptionCopy.file_name()), bytes.clone());
+        let mut session = ServiceSession::new(host);
+        let list = session.list_fronts(Some(&caller)).unwrap();
+        assert_eq!(list.skipped, 1);
+        assert_eq!(list.fronts.len(), expected.len());
+        for (index, (entry, name)) in list.fronts.iter().zip(expected).enumerate() {
+            assert_eq!(entry.id, format!("{revision}-{index}"));
+            assert_eq!(entry.name, name);
+            assert_eq!(entry.protocol, "ss");
+            let selected = resolve_front_ref(&bytes, &entry.id).unwrap();
+            assert_eq!(selected.name, name);
+            assert_eq!(selected.server, format!("{name}.invalid"));
+            // A changed reference must not silently select another old index.
+            assert!(resolve_front_ref(&old, &entry.id).is_err());
+        }
+        assert!(session.host.started.is_empty());
+        assert!(session.host.fetched.is_empty());
+        assert_eq!(session.host.resolved, 0);
+        assert_eq!(session.host.live_pins.get(), 0);
+    }
+}
+
+#[test]
+fn e_compat_golden_ss_admission_is_strict_but_direct_render_normalizes() {
+    use nextfo_core::ProxyKind;
+    use nextfo_dataplane::{render_clash_rs_config, ChainConfig, ConfigGenError, Inbound};
+    const CIPHERS: [&str; 5] = ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm"];
+    assert_eq!(nextfo_dataplane::clashrs_config::FRONT_SS_CIPHERS, &CIPHERS);
+    let node = |method: &str| {
+        let text = format!("proxies:\n  - name: casing-fixture\n    type: ss\n    server: front.invalid\n    port: 443\n    cipher: '{method}'\n    password: fixture-only\n");
+        let parsed = nextfo_sub::parse_subscription(&text).unwrap();
+        assert!(parsed.skipped.is_empty());
+        assert_eq!(parsed.nodes.len(), 1);
+        parsed.nodes[0].clone()
+    };
+    let render = |front| render_clash_rs_config(&ChainConfig {
+        landing: nextfo_exitfile::parse_str(EXIT).unwrap().landing,
+        front: Some(front),
+        inbound: Inbound::Socks { listen: "127.0.0.1:17890".into() },
+    });
+    const SS_LANDING: &str = include_str!("../../../fixtures/exit/ss-aead-no-checkurl.yaml");
+    for (index, method) in CIPHERS.iter().enumerate() {
+        let lower = node(method);
+        assert!(nextfo_session::front::front_skip_reason(&lower.kind).is_none());
+        let expected = render(lower.clone()).unwrap();
+        assert!(expected.contains(*method));
+        let upper_method = method.to_ascii_uppercase();
+        let mut upper = node(&upper_method);
+        assert_eq!(nextfo_session::front::front_skip_reason(&upper.kind).as_deref(), Some("unsupported shadowsocks cipher as a front hop"));
+        assert_eq!(render(upper.clone()).unwrap(), expected);
+        assert!(!expected.contains(&upper_method));
+        // Current direct model/render API also trims; admission must not inherit
+        // that normalization, or the same stored copy's usable indices change.
+        let ProxyKind::Shadowsocks { method: raw, .. } = &mut upper.kind else { unreachable!() };
+        *raw = format!(" {upper_method} ");
+        assert!(nextfo_session::front::front_skip_reason(&upper.kind).is_some());
+        assert_eq!(render(upper).unwrap(), expected);
+        // Landing is a distinct role: exactly the3 classic lowercase AEADs.
+        assert_eq!(nextfo_exitfile::parse_str(&SS_LANDING.replace("aes-256-gcm", method)).is_ok(), index < 3);
+        assert!(nextfo_exitfile::parse_str(&SS_LANDING.replace("aes-256-gcm", &upper_method)).is_err());
+    }
+    let unsupported = node("rc4-md5");
+    assert!(nextfo_session::front::front_skip_reason(&unsupported.kind).is_some());
+    assert_eq!(render(unsupported), Err(ConfigGenError::UnsupportedFrontCipher));
+}
+
+#[test]
+fn e_compat_golden_fixture_output_snapshot() {
+    use sha2::{Digest, Sha256};
+    use nextfo_dataplane::{render_clash_rs_config, ChainConfig, Inbound};
+    let fixtures = [
+        ("ss-wireguard", include_str!("../../../fixtures/sub/clash-ss-and-wireguard.yaml")),
+        ("ss-plugin", include_str!("../../../fixtures/sub/clash-ss-plugin.yaml")),
+        ("vless-hy2", include_str!("../../../fixtures/sub/clash-vless-hy2-fronts.yaml")),
+        ("anytls", include_str!("../../../fixtures/sub/clash-anytls-fronts.yaml")),
+        ("share-links", include_str!("../../../fixtures/sub/share-links.txt")),
+        ("share-plugin", include_str!("../../../fixtures/sub/share-ss-plugin.txt")),
+        ("share-vless-hy2", include_str!("../../../fixtures/sub/share-vless-hy2.txt")),
+    ];
+    let landings = [nextfo_exitfile::parse_str(EXIT).unwrap().landing,
+        nextfo_exitfile::parse_str(include_str!("../../../fixtures/exit/ss-aead-no-checkurl.yaml")).unwrap().landing];
+    let mut hash = Sha256::new();
+    let mut profiles = 0;
+    for (fixture, text) in fixtures {
+        // Define identical test input bytes on Windows/Ubuntu; production stored
+        // copies are never normalized. Their exact bytes still define revision.
+        let bytes = text.replace("\r\n", "\n").into_bytes();
+        let parsed = fronts_from_bytes(&bytes).unwrap();
+        let (usable, skipped) = nextfo_session::front::classify_fronts(&parsed);
+        hash.update(fixture.as_bytes());
+        hash.update(subscription_revision(&bytes));
+        for item in skipped {
+            hash.update(serde_json::to_vec(&(item.name, item.type_name, item.reason)).unwrap());
+        }
+        for (index, node) in usable.iter().enumerate() {
+            let reference = front_ref(&subscription_revision(&bytes), index);
+            assert_eq!(resolve_front_ref(&bytes, &reference).unwrap(), *node);
+            hash.update(serde_json::to_vec(&(&reference, &node.name, nextfo_session::front::kind_type_name(&node.kind), node.kind.front_protocol_or_skip().unwrap())).unwrap());
+            for landing in &landings {
+                for inbound in [Inbound::Socks { listen: "127.0.0.1:17890".into() }, Inbound::tun_default()] {
+                    let output = render_clash_rs_config(&ChainConfig { landing: landing.clone(), front: Some(node.clone()), inbound }).unwrap();
+                    hash.update((output.len() as u64).to_be_bytes());
+                    hash.update(output.as_bytes());
+                    profiles += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(profiles, 96);
+    assert_eq!(format!("{:x}", hash.finalize()), "d490d58716d74db1852c63a93f3bf83c9449c1bb76f613c0734b2a2861066a83");
+}

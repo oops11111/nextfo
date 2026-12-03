@@ -4,22 +4,24 @@
 
 use std::net::IpAddr;
 
+use nextfo_core::capability::{front_wire_transport, landing_capabilities, WireTransport};
 use nextfo_core::{LandingConfig, LandingParams, ProxyKind, ProxyNode};
 use nextfo_guard::{FirstHopInput, HopRole, Transport};
 
 /// Transport of a landing as the first hop.
 pub fn landing_transport(params: &LandingParams) -> Transport {
-    match params {
-        LandingParams::Hysteria2 { .. } => Transport::Udp,
-        LandingParams::VlessReality { .. } | LandingParams::SsAead { .. } => Transport::Tcp,
-    }
+    transport(landing_capabilities(params).transport)
 }
 
 /// Transport of a front as the first hop.
 pub fn front_transport(kind: &ProxyKind) -> Transport {
-    match kind {
-        ProxyKind::Hysteria2 { .. } => Transport::Udp,
-        _ => Transport::Tcp,
+    transport(front_wire_transport(kind))
+}
+
+fn transport(value: WireTransport) -> Transport {
+    match value {
+        WireTransport::Tcp => Transport::Tcp,
+        WireTransport::Udp => Transport::Udp,
     }
 }
 

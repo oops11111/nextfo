@@ -1,0 +1,11 @@
+# E: shared capability policy and compatibility
+
+This offline change moves protocol, role, transport, TLS/Reality and UDP decisions into `nextfo-core::capability`. Subscription admission, direct configuration rendering, landing parsing and first-hop transport consume that source. It adds no protocol support, dependency or network operation.
+
+Compatibility has two explicit contexts: subscription admission requires an exact SS cipher token, while the existing direct renderer trims and lowercases it. The five accepted front ciphers and three landing cipher variants stay unchanged. The public SS display-label method retains its previous behavior. HY2 landing remains parsed-only; VMess and Trojan remain rejected as fronts. Optional AnyTLS UDP and the TUN DNS-only UDP rules retain their existing output.
+
+Four service goldens cover same-copy reference stability and exact resolution, rejection of old references after reorder/add/remove, SS context differences, and existing fixture classification/configuration output. Before extraction, 96 generated SOCKS/TUN profiles across existing fixtures produced SHA-256 `d490d58716d74db1852c63a93f3bf83c9449c1bb76f613c0734b2a2861066a83`; the committed golden requires that same digest afterward. Fixture newlines are normalized only at the test input boundary. Stored-copy revision and front-index production code are unchanged.
+
+Validation: four service goldens; three table-driven core capability tests; 22 configuration-generator tests; existing core, session, exit-file and subscription parser tests; strict Clippy for the six affected crates; formatting and diff checks. The tables cover current protocol/role combinations, VLESS TLS/Reality and transport requirements, HY2 obfuscation, SS admission/render contexts, and UDP presence/value semantics.
+
+An attempted broader dataplane unit run retained four existing sidecar profile tests failing because `icacls` returned exit code 5 (111 passed, 10 ignored). Those tests require filesystem ACL operations; their failure was not treated as a capability-policy pass. No permissions were changed or native/ignored tests run. CI must confirm the required Windows and Ubuntu checks before merge. D/UI harness changes and local live evidence are outside this change.
