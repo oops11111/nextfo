@@ -3,16 +3,18 @@
 This isolated Cargo root is not a product dependency or installer prototype.
 It pins embala-msi to upstream commit `a9da33563504e8b9848b8159d95e817aa5cb18d5`
 with root default features disabled. Do not build or execute it.
-The pending SHA-256 expansion adds exact `sha2=0.10.9`, default features off
-and `std` on, only for source/license review. No prototype uses it yet.
-Its full Windows normal/build graph and original materials require Root review;
-the package's name or previous permissive graph does not clear this expansion.
+The SHA-256 expansion pins `sha2=0.10.9`, default features off and `std` on.
+Root reviewed its eight added Windows normal/build packages and original
+materials in run 47144459827/artifact 15742939826; no prototype uses it yet.
+The exact expanded lock SHA-256 is
+`CF47F9974B5C22C2B1ED60B74320DA629E23E2BBE72652F9601FF512E867679A`.
+Locked CI and Root review remain required before this audit PR can merge.
 
 The dedicated CI runs only Cargo metadata/tree, not compilation or build scripts.
 It filters the Windows x86_64 target, follows normal/build edges, and preserves
 raw metadata, feature tree, generated lock, toolchain identity and original
-license/NOTICE material. The committed audit-root lock is the exact lock from
-successful resolution run 47135510899, artifact 15737783097. Both metadata and
+license/NOTICE material. The committed audit-root lock is the exact expanded lock
+from successful resolution run 47144459827, artifact 15742939826. Both metadata and
 tree require `--locked`; no product lock is changed. A workspace lock union
 is not substituted for this evidence. Review tree/metadata feature unification,
 host proc-macro/build dependencies and target predicates before declaring exactness.
