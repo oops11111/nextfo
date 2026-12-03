@@ -87,6 +87,8 @@ copy_table! {
     BtnRetry => "重试连接", "Retry connection";
     BtnReconnect => "重新连接", "Reconnect";
     BtnRefresh => "重新读取状态", "Read status again";
+    BtnStopWaiting => "停止等待", "Stop waiting";
+    StalePendingHint => "命令可能仍在执行；停止等待不会取消它。", "The command may still be running; stopping the wait does not cancel it.";
     HintDisconnect => "断开后将保持阻断", "The block stays after you disconnect";
     HintBlocked => "保护保持开启；恢复普通上网请用紧急解除", "Protection stays on; use Emergency unlock to return to normal internet";
 

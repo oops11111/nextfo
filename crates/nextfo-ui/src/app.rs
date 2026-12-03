@@ -281,6 +281,10 @@ fn write_marker(marker: &Path) {
     let _ = std::fs::write(marker, b"");
 }
 
+/// How long a command may wait before the main button offers to stop
+/// waiting for it (the command itself keeps running).
+const STALE_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
 struct NextfoApp {
     vm: ViewModel,
     jobs: Sender<Ticketed<Job>>,
@@ -296,6 +300,9 @@ struct NextfoApp {
     /// Step 4 / accel-panel subscription link while it is typed (masked on
     /// screen, cleared once sent).
     sub_input: String,
+    /// When the current in-flight command started waiting, for the
+    /// stale-wait budget (see `STALE_WAIT_BUDGET`).
+    pending_since: Option<std::time::Instant>,
     meta_path: Option<PathBuf>,
     saved_meta: Meta,
     #[cfg(test)]
@@ -399,6 +406,7 @@ impl NextfoApp {
             side_tx,
             side_rx,
             sub_input: String::new(),
+            pending_since: None,
             meta_path,
             saved_meta,
             #[cfg(test)]
@@ -862,6 +870,10 @@ impl NextfoApp {
             match b.action {
                 MainAction::Send(cmd) => self.send(cmd),
                 MainAction::Refresh => self.refresh(),
+                MainAction::AbandonWait => {
+                    self.vm.abandon_wait();
+                    self.refresh();
+                }
             }
         }
         if let Some(hint) = b.hint {
@@ -1901,6 +1913,19 @@ impl eframe::App for NextfoApp {
         // still owed and fires once the main window takes over.
         if self.first_run.is_none() && self.vm.take_auto_check() {
             self.send(Command::Check);
+        }
+        // A command that waits past the budget offers "stop waiting".
+        // The worker wakes the UI every poll interval, so this is
+        // checked at least once a second.
+        if self.vm.pending().is_some() {
+            let since = *self
+                .pending_since
+                .get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= STALE_WAIT_BUDGET {
+                self.vm.mark_pending_stale();
+            }
+        } else {
+            self.pending_since = None;
         }
         // Closing the window only hides it to the tray (when there is one).
         if ctx.input(|i| i.viewport().close_requested()) && !self.exiting && self.tray.is_some() {

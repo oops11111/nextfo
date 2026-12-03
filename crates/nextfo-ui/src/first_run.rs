@@ -19,7 +19,9 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use nextfo_service::protocol::{GuardSummary, LandingSummary, StatusReport};
+#[cfg(test)]
+use nextfo_service::protocol::GuardSummary;
+use nextfo_service::protocol::{LandingSummary, StatusReport};
 
 use crate::copy::Key;
 use crate::elevate::InstallError;

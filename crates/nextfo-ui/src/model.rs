@@ -253,6 +253,8 @@ pub enum MainAction {
     Send(Command),
     /// Poll the status again now.
     Refresh,
+    /// Stop waiting for the in-flight command without cancelling it.
+    AbandonWait,
 }
 
 /// Main button style.
@@ -732,6 +734,9 @@ pub struct ViewModel {
     revision: Option<u64>,
     overlay: Option<UnlockOverlay>,
     pending: Option<Command>,
+    /// The in-flight command has waited past the budget (see
+    /// `mark_pending_stale`); the main button offers to stop waiting.
+    pending_stale: bool,
     last_failure: Option<Failure>,
     link_failure: Option<Failure>,
     may_need_unlock: bool,
@@ -895,6 +900,7 @@ impl ViewModel {
             revision: None,
             overlay: None,
             pending: None,
+            pending_stale: false,
             last_failure: None,
             link_failure: None,
             may_need_unlock: false,
@@ -1033,6 +1039,7 @@ impl ViewModel {
     /// tray changed the stored copy, so every opaque id changed).
     pub fn apply_outcome(&mut self, outcome: Outcome, now: u64) -> bool {
         self.pending = None;
+        self.pending_stale = false;
         let keep_uncertainty = matches!(
             &outcome,
             Outcome::Checked(..)
@@ -1399,6 +1406,7 @@ impl ViewModel {
             self.panel_problem = Some(PanelProblem::Service(Failure::Unconfirmed));
         }
         self.pending = Some(cmd);
+        self.pending_stale = false;
         if cmd == Command::Check {
             self.auto_check_armed = false;
         }
@@ -1431,6 +1439,28 @@ impl ViewModel {
     }
 
     /// Command in flight.
+    /// True when the in-flight command has waited past the budget and
+    /// the main button may offer to stop waiting for it.
+    pub fn pending_stale(&self) -> bool {
+        self.pending_stale && self.pending.is_some()
+    }
+
+    /// Marks the in-flight command stale (called by the app after its
+    /// wait budget expires). No-op when nothing is in flight.
+    pub fn mark_pending_stale(&mut self) {
+        if self.pending.is_some() {
+            self.pending_stale = true;
+        }
+    }
+
+    /// Stops waiting for the in-flight command: clears the pending
+    /// marker without bumping the ticket, so a late outcome is still
+    /// accepted and applied. The command itself is not cancelled.
+    pub fn abandon_wait(&mut self) {
+        self.pending = None;
+        self.pending_stale = false;
+    }
+
     pub fn pending(&self) -> Option<Command> {
         self.pending
     }
@@ -1498,6 +1528,14 @@ impl ViewModel {
 
     /// The one main button.
     pub fn main_button(&self) -> MainButton {
+        if self.pending_stale() {
+            return MainButton {
+                label: Key::BtnStopWaiting,
+                style: ButtonStyle::Outline,
+                hint: Some(Key::StalePendingHint),
+                action: MainAction::AbandonWait,
+            };
+        }
         if matches!(
             self.last_failure,
             Some(Failure::Unknown | Failure::Unconfirmed)
@@ -1548,9 +1586,11 @@ impl ViewModel {
         }
     }
 
-    /// Whether the main button can be clicked now.
+    /// Whether the main button can be clicked now. The stop-waiting
+    /// button is the one case where a click is allowed while a command
+    /// is in flight.
     pub fn main_enabled(&self) -> bool {
-        self.pending.is_none()
+        (self.pending.is_none() || self.pending_stale())
             && self.overlay.is_none()
             && self.cleanup_confirmation.is_none()
             && !(self.cleanup_may_be_pending
@@ -1736,6 +1776,10 @@ impl ViewModel {
             TrayId::Primary => match self.main_button().action {
                 MainAction::Send(c) => TrayEffect::Send(c),
                 MainAction::Refresh => TrayEffect::Refresh,
+                // The tray primary item is disabled while a command is
+                // in flight, so this is unreachable through the menu;
+                // it must still not send anything.
+                MainAction::AbandonWait => TrayEffect::None,
             },
             TrayId::Open => TrayEffect::ShowWindow,
             TrayId::UpdateSubscription => TrayEffect::Send(Command::UpdateSubscription),
@@ -2275,6 +2319,40 @@ pub(crate) mod tests {
             "a manual check supersedes the owed one"
         );
         assert!(!vm.take_auto_check());
+    }
+
+    #[test]
+    fn a_stale_wait_offers_stop_waiting_without_cancelling() {
+        let mut vm = vm_in(UiState::Protected);
+        assert!(!vm.pending_stale());
+        vm.mark_pending_stale();
+        assert!(!vm.pending_stale(), "nothing in flight, nothing stale");
+        let ticket = vm.start_ticketed(Command::Check).unwrap();
+        // The worker re-diagnoses before the check, as usual.
+        vm.apply_diagnostic(ticket, diagnostic(1, 1));
+        assert!(!vm.main_enabled(), "a command is in flight");
+        vm.mark_pending_stale();
+        assert!(vm.pending_stale());
+        let button = vm.main_button();
+        assert_eq!(button.action, MainAction::AbandonWait);
+        assert_eq!(button.label, Key::BtnStopWaiting);
+        assert_eq!(button.hint, Some(Key::StalePendingHint));
+        assert!(vm.main_enabled(), "stop-waiting is clickable while pending");
+        // Stopping the wait does not bump the ticket: a late outcome
+        // is still accepted and applied.
+        vm.abandon_wait();
+        assert_eq!(vm.pending(), None);
+        assert!(!vm.pending_stale());
+        assert!(vm.accepts_ticket(ticket));
+        vm.apply_ticketed_outcome(
+            ticket,
+            Outcome::Checked(report(EgressCheck::MatchesLanding, None), stamp(1, 1)),
+            0,
+        );
+        assert_eq!(vm.check_line(), Some(CheckLine::Passed));
+        // A fresh command starts a fresh wait.
+        vm.start_ticketed(Command::Check).unwrap();
+        assert!(!vm.pending_stale());
     }
 
     #[test]
