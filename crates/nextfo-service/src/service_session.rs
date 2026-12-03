@@ -328,18 +328,56 @@ pub trait SessionHost {
 }
 
 /// Replaces `msg` with a fixed text if it mentions any of `secrets` or
-/// anything IP-like.
+/// anything IP-like. Each secret is also matched in its percent-encoded
+/// forms (P1-20), because an error that echoes a URL can carry the secret
+/// encoded: the RFC 3986 form (only unreserved characters left bare) and
+/// the fully-encoded form (every byte `%XX`). Matching is
+/// case-insensitive, so upper- and lower-case hex digits both match.
+///
+/// Partial: the `Secret` values themselves (passwords, UUIDs) are still
+/// not in the set — their fields are private in `nextfo-core` and no
+/// public accessor exists, so the service crate cannot reach them. The
+/// follow-up is a redaction-only `secrets()` accessor in
+/// `nextfo-core/src/model.rs` (outside this partition); until then, a
+/// host error that echoes a bare password or UUID is not withheld by
+/// this function.
 pub fn redact(msg: &str, secrets: &[String]) -> String {
+    let lower = msg.to_ascii_lowercase();
     let leaks = secrets
         .iter()
         .filter(|s| s.len() >= 3)
-        .any(|s| msg.to_ascii_lowercase().contains(&s.to_ascii_lowercase()))
+        .any(|s| {
+            lower.contains(&s.to_ascii_lowercase())
+                || encoded_forms(s)
+                    .iter()
+                    .any(|f| lower.contains(&f.to_ascii_lowercase()))
+        })
         || crate::audit::contains_ip_like(msg);
     if leaks {
         "details withheld (they mention node information)".into()
     } else {
         msg.to_string()
     }
+}
+
+/// Percent-encoded forms of `secret`: RFC 3986 (unreserved characters
+/// `A-Z a-z 0-9 - _ . ~` left bare, the rest `%XX`) and fully encoded
+/// (every byte `%XX`, upper-case hex).
+fn encoded_forms(secret: &str) -> [String; 2] {
+    fn encode(secret: &str, all: bool) -> String {
+        let mut out = String::new();
+        for b in secret.bytes() {
+            let unreserved =
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+            if !all && unreserved {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+    [encode(secret, false), encode(secret, true)]
 }
 
 fn node_strings(landing: &LandingConfig, front: Option<&ProxyNode>) -> Vec<String> {
@@ -703,7 +741,12 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         self.plan_authority.session_changed();
         let plan = self.plan(params, caller)?;
-        let secrets = node_strings(&plan.landing, plan.front.as_ref());
+        let mut secrets = node_strings(&plan.landing, plan.front.as_ref());
+        // P1-20: the exit file's check_url can carry a token; an error
+        // echoing it (plain or percent-encoded) must be withheld too.
+        if let Some(url) = &plan.check_url {
+            secrets.push(url.clone());
+        }
         let target = (plan.check_url.clone(), plan.landing.server.clone());
         self.owner = Some(crate::diagnostics::OwnerKey::default());
         self.setup_context = self.observation_context.clone();
@@ -2217,7 +2260,12 @@ mod tests {
 
     #[test]
     fn redact_rules() {
-        let secrets = vec!["my-vps".to_string(), "example.com".to_string()];
+        let secrets = vec![
+            "my-vps".to_string(),
+            "example.com".to_string(),
+            "p@ss w0rd".to_string(),
+            "https://check.example.com/ip?token=s3cret".to_string(),
+        ];
         assert_eq!(
             redact("guard phase 1 failed", &secrets),
             "guard phase 1 failed"
@@ -2225,6 +2273,23 @@ mod tests {
         assert!(redact("MY-VPS unreachable", &secrets).contains("withheld"));
         assert!(redact("sni example.com", &secrets).contains("withheld"));
         assert!(redact("addr 2001:db8::1", &secrets).contains("withheld"));
+        // Percent-encoded echoes of a secret are withheld in both forms.
+        assert!(redact("echo p%40ss%20w0rd", &secrets).contains("withheld"));
+        assert!(
+            redact("echo %70%40%73%73%20%77%30%72%64", &secrets).contains("withheld")
+        );
+        // The check_url itself, plain or encoded, is withheld.
+        assert!(
+            redact("probe https://check.example.com/ip?token=s3cret failed", &secrets)
+                .contains("withheld")
+        );
+        assert!(
+            redact(
+                "probe https%3A%2F%2Fcheck.example.com%2Fip%3Ftoken%3Ds3cret failed",
+                &secrets
+            )
+            .contains("withheld")
+        );
     }
 
     const SUB_URL: &str = "https://sub.example.com/link?token=s3cret-token";
