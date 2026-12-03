@@ -897,7 +897,9 @@ impl NextfoApp {
     }
 
     fn failure_line(&self, ui: &mut egui::Ui) {
-        if let Some(f) = self.vm.last_failure() {
+        // A failed front-list read is shown here too when no command
+        // failure takes precedence.
+        if let Some(f) = self.vm.last_failure().or(self.vm.list_failure()) {
             let lang = self.vm.lang;
             let text = match f.code() {
                 Some(code) => format!("{} ({code})", f.key().text(lang)),
@@ -1013,6 +1015,14 @@ impl NextfoApp {
             let text = match p.code() {
                 Some(code) => format!("{} ({code})", p.key().text(lang)),
                 None => p.key().text(lang).to_string(),
+            };
+            ui.label(RichText::new(text).size(12.0).color(c(palette::OCHRE_RED)));
+        } else if let Some(f) = self.vm.list_failure() {
+            // The same failure the main window shows; the panel only
+            // repeats it when it has no problem of its own.
+            let text = match f.code() {
+                Some(code) => format!("{} ({code})", f.key().text(lang)),
+                None => f.key().text(lang).to_string(),
             };
             ui.label(RichText::new(text).size(12.0).color(c(palette::OCHRE_RED)));
         }

@@ -759,6 +759,9 @@ pub struct ViewModel {
     fronts: Option<FrontsView>,
     panel_busy: Option<PanelBusy>,
     panel_problem: Option<PanelProblem>,
+    /// The last `list_fronts` failure, in every view (the panel-only
+    /// `panel_problem` hid it from the main window).
+    list_failure: Option<Failure>,
     pending_file: Option<String>,
 }
 
@@ -919,6 +922,7 @@ impl ViewModel {
             fronts: None,
             panel_busy: None,
             panel_problem: None,
+            list_failure: None,
             pending_file: None,
         }
     }
@@ -1278,6 +1282,7 @@ impl ViewModel {
 
     /// `list_fronts` was sent.
     pub fn start_list(&mut self) {
+        self.list_failure = None;
         if self.panel_busy.is_none() {
             self.panel_busy = Some(PanelBusy::List);
         }
@@ -1296,6 +1301,7 @@ impl ViewModel {
         }
         match result {
             Ok(list) => {
+                self.list_failure = None;
                 self.meta.sub_usable = Some(list.fronts.len() + list.unlisted);
                 let keep = self
                     .meta
@@ -1314,6 +1320,7 @@ impl ViewModel {
             // Failed also includes an unreadable store, not proof of no copy.
             // Only a successful list may invalidate the remembered selection.
             Err(f) => {
+                self.list_failure = Some(f);
                 if self.view == View::AccelPanel {
                     self.panel_problem = Some(PanelProblem::Service(f));
                 }
@@ -1480,6 +1487,11 @@ impl ViewModel {
     }
 
     /// Last failure (fixed text plus code).
+    /// The last `list_fronts` failure, if the last read failed.
+    pub fn list_failure(&self) -> Option<Failure> {
+        self.list_failure
+    }
+
     pub fn last_failure(&self) -> Option<Failure> {
         self.last_failure.or(self.link_failure)
     }
@@ -2617,6 +2629,29 @@ pub(crate) mod tests {
         assert!(vm.apply_outcome(Outcome::Done(Command::UpdateSubscription), 6));
         assert!(!vm.meta.sub_failed);
         assert_eq!(vm.meta.sub_updated_at, Some(6));
+    }
+
+    #[test]
+    fn a_failed_list_read_is_visible_outside_the_accel_panel() {
+        // In the main view the panel problem stays empty, but the
+        // failure is still recorded for the main window.
+        let mut vm = vm_in(UiState::Unprotected);
+        assert_eq!(vm.list_failure(), None);
+        assert_eq!(vm.apply_fronts(Err(Failure::Unreachable)), None);
+        assert_eq!(vm.list_failure(), Some(Failure::Unreachable));
+        assert_eq!(vm.panel_problem(), None);
+        assert_eq!(vm.last_failure(), None);
+        // A successful read clears it.
+        assert_eq!(vm.apply_fronts(Ok(fronts(3))), None);
+        assert_eq!(vm.list_failure(), None);
+        // In the accel panel the same failure also sets the panel problem.
+        vm.show(View::AccelPanel);
+        assert_eq!(vm.apply_fronts(Err(Failure::Timeout)), None);
+        assert_eq!(vm.list_failure(), Some(Failure::Timeout));
+        assert_eq!(
+            vm.panel_problem(),
+            Some(PanelProblem::Service(Failure::Timeout))
+        );
     }
 
     #[test]
