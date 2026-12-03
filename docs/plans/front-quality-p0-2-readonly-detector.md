@@ -1,0 +1,53 @@
+# P0-2：只读 detector / validation 阶段计划
+
+日期：2026-12-04（Perth）；基线 main `ab5d872b5455a5d3275cd11292a1d07401c706de`。
+**仅计划；P0-2 未实现、未验收。** 本 PR 不决定绑定物理 NIC，不授权实现或现场观测。
+
+## 依赖与合同对照
+
+- [质量设计 §2.1–2.2](../design/front-quality-ranking.md#21-在哪测服务侧localsystem-一次性的探测-sidecar)：clean / 无会话才允许全部候选；connected + blocking 只测当前隧道路径；blocking / partial 无会话或 unreadable 拒绝测量，连接中取消测量。P0-2 不扩大 WFP 例外。
+- 设计要求识别非直连路径并不给分档；默认路由非物理时为 `path_not_direct`。是否需要且足以使用 sidecar `interface-name` 是待验证问题，不是已选择的产品方案。显式 named proxy 只指向自有入站，不证明 sidecar 出站未被截流；订阅 NO_PROXY 合同保持独立。
+- [当前状态快照](../reports/front-quality-p0-2-current-state.md)只包含既有接口/默认路由索引和代理布尔值。HKCU 与 WinHTTP 设置不同，设置存在不证明实际流量路径，也不能归因 Clash Verge；Hyper-V 标签不证明物理身份或 TUN 模式。
+- 快照中 `Get-NetRoute` access denied；没有绕过权限或补测。单次快照没有受控 TUN 样本，也不能估计漏报/误报。P0-1 的[失败记录](../reports/front-quality-p0-1-runtime-failure.md)及[离线工具证据](../reports/front-quality-p0-1-offline-diagnostics.md)不接受任何 P0-2 路径。
+
+## 当前源码可复用边界
+
+| 来源（本基线） | 可复用事实 / 不足 |
+| --- | --- |
+| [netwatch windows.rs](../../crates/nextfo-netwatch/src/windows.rs)，`enumerate_adapters`（24–67）、通知（119 起） | GetAdaptersAddresses 与接口/地址通知；不查询默认路由或代理模式。通知不能当路径证明 |
+| [netwatch lan.rs](../../crates/nextfo-netwatch/src/lan.rs)，`classify`（91 起） | Up/type/tunnel/name/description 过滤与可选 ifIndex；用于缩小 LAN 例外，不是经过验证的拦截检测器，文字标签只是启发式 |
+| [dataplane tun_windows.rs](../../crates/nextfo-dataplane/src/tun_windows.rs)，`preflight_default_route`（287）、`read_selected_physical_nic`（320） | 已有 TUN 连接准入及路由复核；前者要求管理员，不直接调用为本计划的只读检测器 |
+| 同文件 `list_default_routes_with`（1076–1101） | PowerShell Get-NetRoute / Get-NetAdapter，HardwareInterface、默认/拆分默认、metric 与 ifIndex；当前 silenced-error/空结果不能升级为“直连”。不是目的地特定路径或进程截流证明 |
+| [session windows.rs](../../crates/nextfo-session/src/windows.rs)，`prepare` 中（105） | 真实连接调用前述 preflight；准备路径含解析及后续副作用，不能整体复用作只读 detector |
+
+此轮只读取上述源码，没有调用这些 API、shell 查询或产品入口。
+
+## 分步、交付与离线测试
+
+| 小步 / 依赖 | 唯一范围与交付物 | 验证 / 停止点 |
+| --- | --- | --- |
+| A：现有设计与快照证据 | 本 PR 的阶段计划及源码边界；不产出 schema 或代码 | 离线核链接/隐私/依赖与停止门，Root 审查、必需 CI 通过后合并；契约矛盾未解则 HOLD，不授权后继 |
+| B：A 通过，另获契约设计阶段释放 | 独立文档交付输入 schema（接口身份/代际、路由族/选择/完整性、失败和旁证来源）、Unknown/error 合同、候选 UI 提示/拒绝/retry 行为及待产品决定清单；输出仅 enum/count | 离线逐项对照设计与失败样例；缺字段不得判 direct，已观察/未知/冲突须区分。文档审过才接受该产物；产品行为仍待决定，不编码、不启动 OS 查询 |
+| C：B 交付审过，产品负责人明确决定 Unknown/UI/error/retry 合同，另获实现释放 | 单独交付纯 classifier、fake reader、输入新鲜性校验及测试；不能先按建议编码，不得整体 no-op guard | 纯合成测试覆盖物理/虚拟标签冲突、多默认/拆分默认、metric 平局、无 NIC、IPv6 不足、索引复用/代际变化、access denied/空/畸形、代理布尔冲突；fmt/strict clippy/相关测试及源审通过。未知不给可靠档位，决定缺失或语义不符即 HOLD |
+| D1：B 合同和 C 源审通过，另获 collector 设计释放 | 单独文档交付生产只读 Windows collector 设计、字段白名单、API/即时错误捕获、权限和部分观测模型、fake 测试边界、精确依赖/feature/license/NOTICE 审计 | 仅离线源审；证明错误/部分/空观测和 silent PowerShell errors 均保留 Unknown，不判 direct、不改设置、不接测量网络入口；API/来源/隔离不清即 HOLD |
+| D2：D1 设计/依赖审过，另获代码实现释放 | 单独交付新增生产只读 Windows collector 代码、fake API 测试、源码与输入摘要；不执行真实 collector | fake 测拒绝/部分结果/变化，fmt/strict clippy/定向测试及源审通过；若依赖图或权限范围变更先 HOLD 另审，不以元数据代替许可证材料 |
+| E：D2 代码/离线验证通过，ground-truth 来源审过且单独现场释放 | 下表固定有限只读矩阵、允许查询/token/权限白名单及脱敏结果；模式准备另案授权操作者负责，工具不读取/切换第三方模式 | 每格固定 3 次独立完整快照，最多 9 次，不是遇错重试至绿。按下表验收；缺样本、ground truth 不足、一次 false-direct 或输入变化均 HOLD，默认无网络探测 |
+| F：E 证据审过且必要产品裁定完成，另获方案评估释放 | 汇总误判/Unknown，交付 interface binding 必要性/充分性及固定版本支持的独立评估文档；不自动选择或实现绑定 | 离线核证据与待验项；绑定效果/真实流量另计划授权，没有数据路径证据不宣称直连。未证明项 HOLD；P0-1、P0-2 均通过后才可另释放 N1–N4 |
+
+### E 的有限 ground-truth 矩阵（未授权执行）
+
+| 受控格 / 预先确认的独立事实 | 每格 3 次的预期与记录 |
+| --- | --- |
+| clean physical default：独立审过的物理身份、选中路由与无已知截流控制条件，不能只复用 detector 自己的结论 | direct control；三次应一致判 direct。若无法独立证明实际路径，则 ground_truth_unknown，该格 missing，不能拿 physical default 本身当实际直连证明 |
+| 受控系统代理状态：操作者确认的控制条件；代理布尔仅旁证，不等于已发生截流 | 有独立非直连证据时应明确非直连或 Unknown，绝不 false-direct；没有路径证据则只记录设置观察/ground_truth_unknown，不把 direct 或 Unknown 计作该格能力通过 |
+| 受控 TUN 状态：操作者确认的控制条件，加独立审过的接口身份/路由与路径证据；不观察 Clash Verge 进程/配置/端口 | 已证非直连应明确非直连或 Unknown，绝不 false-direct；只有标签/默认路由不足时保留 ground_truth_unknown，该格 missing |
+
+false-direct 是独立证实非直连却输出 direct，安全接受条件为 **0**；Unknown 不算 false-direct，但必须单列次数，不能算可靠识别成功。已证 direct control 被判非直连是 false-positive，逐次记录理由/输入代际与次数，不删样本或重试冲淡；任一次出现则检测准确性 HOLD，另审改进。此有限组通过还要求三格 ground truth 完整、每格 3 次齐全、direct control 无 false-positive；非直连格若仅 Unknown，只能接受安全拒绝子门，P0-2 检测能力仍未验收。实际路径证据若需要网络试验，必须另行计划/授权，本矩阵不隐含放行。
+
+## 待决建议、验收与硬停止
+
+- 技术建议待产品裁定：读取失败/歧义时不执行本轮测量并保留 unknown；不能擅自把 unknown 当 `path_not_direct` 的已证归因，或自动改绑物理 NIC。需决定 UI 提示与可重试条件，不能放宽现有 guard admission。
+- 验收必须有可复现的身份/路由输入、完整失败传播、受控状态证据及明确覆盖限制；系统代理开关不是路径 ground truth。IPv6、分流、多 NIC/权限不足若未覆盖必须保留 unknown，不伪称全模式可靠。
+- 不读取/修改 Clash Verge 配置、进程、端口；不读取代理值、不修改代理或路由设置；此阶段不运行网络探测，不写实现，不安装、不调用服务/WFP、不提升权限。未来 collector 若需额外权限或数据先 HOLD 另审。
+- 原始名称/地址/SID/代理值不入公开报告；只保留必要白名单 enum/count 和脱敏证明。API/许可证、实际路径或安全隔离无法证明即 HOLD，不以重试、降级或更改设置凑绿。
+- 本文文档链接/隐私/空白检查和仓库 CI 仅接受计划质量，不是 P0-2 实机验收，也不授权下一小步。
