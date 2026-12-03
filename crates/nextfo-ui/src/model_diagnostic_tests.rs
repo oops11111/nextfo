@@ -1,7 +1,7 @@
 use nextfo_service::diagnostic_client::{DiagnosticRead, Compatibility, ReadFailure};
 use nextfo_service::diagnostics::{Freshness, DiagnosticSession};
 
-fn checked(generation: u64) -> Outcome { Outcome::Checked(EgressCheck::MatchesLanding, CountryCode::parse("NL"), stamp(1, generation)) }
+fn checked(generation: u64) -> Outcome { Outcome::Checked(report(EgressCheck::MatchesLanding, CountryCode::parse("NL")), stamp(1, generation)) }
 fn fallback() -> DiagnosticRead { DiagnosticRead::Fallback { compatibility: Compatibility::Unconfirmed, diagnostic_failure: ReadFailure::Rejected(ErrorCode::BadRequest), status: Err(ReadFailure::Rejected(ErrorCode::BadRequest)) } }
 fn confirmed_vm() -> ViewModel {
     let mut vm = vm_in(UiState::Protected);
@@ -36,7 +36,7 @@ fn instance_and_generation_changes_clear_old_country_but_fresh_proof_allows_new_
         assert_eq!(vm.exit_card().unwrap().country, None);
         // Last mismatched outcome cleared evidence: a fresh after-proof is required.
         vm.apply_diagnostic(ticket, diagnostic(seed, 2));
-        vm.apply_ticketed_outcome(ticket, Outcome::Checked(EgressCheck::MatchesLanding, CountryCode::parse("NL"), stamp(seed, 2)), 0);
+        vm.apply_ticketed_outcome(ticket, Outcome::Checked(report(EgressCheck::MatchesLanding, CountryCode::parse("NL")), stamp(seed, 2)), 0);
         assert!(vm.exit_card().unwrap().country.is_some());
     }
 }

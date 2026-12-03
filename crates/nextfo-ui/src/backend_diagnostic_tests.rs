@@ -6,6 +6,20 @@ fn check_reply() -> Response {
         first_hop: FirstHopCheck::Pinned, egress: EgressCheck::MatchesLanding, egress_country: nextfo_service::protocol::CountryCode::parse("NL") } }
 }
 
+fn report_for(
+    egress: EgressCheck,
+    country: Option<nextfo_service::protocol::CountryCode>,
+) -> CheckReport {
+    CheckReport {
+        service: ServiceCheck::Ok,
+        guard: GuardCheck::Blocking,
+        session: SessionState::Connected,
+        first_hop: FirstHopCheck::Pinned,
+        egress,
+        egress_country: country,
+    }
+}
+
 #[test]
 fn preflight_rejects_every_missing_proof_without_issuing_active_check() {
     for mode in 0..9 {
@@ -57,7 +71,12 @@ fn worker_publishes_after_proof_before_checked_with_matching_ticket() {
     run_worker(&mut backend, &rx, &up, &|| {}, Duration::ZERO);
     assert_eq!(backend.calls, ["diagnose", "check", "diagnose"]);
     let out: Vec<_> = updates.try_iter().collect();
-    assert!(matches!(&out[..], [Ticketed { ticket: 7, value: Update::Diagnostic(_) }, Ticketed { ticket: 7, value: Update::Diagnostic(_) }, Ticketed { ticket: 7, value: Update::Outcome(Outcome::Checked(_, Some(_), _)) }]));
+    assert!(matches!(&out[..], [Ticketed { ticket: 7, value: Update::Diagnostic(_) }, Ticketed { ticket: 7, value: Update::Diagnostic(_) }, Ticketed { ticket: 7, value: Update::Outcome(Outcome::Checked(_, _)) }]));
+    if let Update::Outcome(Outcome::Checked(report, _)) = &out[2].value {
+        assert!(report.egress_country.is_some());
+    } else {
+        panic!("third update is not a check outcome");
+    }
     assert!(matches!(&out[0].value, Update::Diagnostic(read) if eligible_stamp(read) == Some(stamp(1, 2))));
 }
 
@@ -124,7 +143,7 @@ fn preflight_is_published_and_clears_old_country_while_active_check_is_still_blo
     let before = updates.try_recv();
     let mut vm = ViewModel::new(); vm.apply_status(Some(status(UiState::Protected, 1)));
     vm.apply_diagnostic(vm.ticket(), diagnostic(1, 1));
-    vm.apply_outcome(Outcome::Checked(EgressCheck::MatchesLanding, nextfo_service::protocol::CountryCode::parse("NL"), stamp(1, 1)), 0);
+    vm.apply_outcome(Outcome::Checked(report_for(EgressCheck::MatchesLanding, nextfo_service::protocol::CountryCode::parse("NL")), stamp(1, 1)), 0);
     vm.start_ticketed(Command::Check).unwrap();
     if let Ok(Ticketed { ticket, value: Update::Diagnostic(read) }) = before { vm.apply_diagnostic(ticket, read); }
     else { release.send(()).unwrap(); thread.join().unwrap(); panic!("preflight was not published before entering check"); }

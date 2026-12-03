@@ -172,6 +172,14 @@ copy_table! {
     CheckFailed => "检查未通过：出口不是你的落地", "Check failed: the exit is not your landing";
     CheckNoUrl => "无法检查；不会改用第三方", "Cannot check; no third-party fallback";
     CheckIncomplete => "检查未完成", "Check did not complete";
+    CheckNoSession => "没有会话，无法检查", "No session; cannot check";
+    CheckNotRequested => "未请求出口检查", "Egress check was not requested";
+    CheckNotProtected => "未受保护，检查未运行", "Not protected; the check did not run";
+    CheckUnverified => "检查地址有应答，但落地地址未知", "The check address answered, but the landing addresses are unknown";
+    CheckUnrecognized => "检查地址未返回可识别的地址", "The check address returned no recognizable address";
+    CheckProbeFailed => "出口检查请求失败", "The egress probe request failed";
+    CheckNotAvailable => "此后端不支持出口检查", "Egress checks are not available in this backend";
+    CheckUnconfirmed => "检查证据不完整，出口未确认", "Check evidence is incomplete; the exit is unconfirmed";
 
     // Errors from a command (fixed texts; service messages are not shown).
     ErrUnreachable => "无法连接守卫服务", "Cannot reach the guard service";

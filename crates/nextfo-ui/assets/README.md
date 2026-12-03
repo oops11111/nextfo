@@ -1,10 +1,10 @@
 # Embedded CJK font
 
-`noto-sans-cjk-sc-subset.ttf` (about 68 KB) is a subset of Noto Sans
+`noto-sans-cjk-sc-subset.ttf` (about 70 KB) is a subset of Noto Sans
 CJK SC Regular, embedded in the UI binary (`fonts::embedded_cjk`) and
 loaded first. It covers every character in the zh/en copy table
 (`crates/nextfo-ui/src/copy.rs`), the hardcoded marks the renderer
-draws, and printable ASCII — 420 code points, listed in
+draws, and printable ASCII — 428 code points, listed in
 `subset-unicodes.txt` (taken from the subset's own cmap). Glyphs
 outside the subset (file names, node names, other user-supplied text)
 render through the system-font fallback (`fonts::load_first`), so a

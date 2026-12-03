@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use nextfo_service::protocol::{
-    BlockReason, CountryCode, EgressCheck, ErrorCode, FrontEntry, LandingSummary, SecretUrl,
-    StatusReport, UiState,
+    BlockReason, CheckReport, CountryCode, EgressCheck, ErrorCode, FirstHopCheck, FrontEntry,
+    GuardCheck, LandingSummary, SecretUrl, ServiceCheck, SessionState, StatusReport, UiState,
 };
 
 use crate::copy::{Key, Lang};
@@ -307,24 +307,54 @@ pub enum SecondaryAction {
 /// Result of the last check, as one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckLine {
-    /// Passed.
     Passed,
-    /// The exit is not the landing.
     Failed,
-    /// No check address in the exit file.
     NoCheckUrl,
-    /// Anything else.
-    Incomplete,
+    NoSession,
+    NotRequested,
+    NotProtected,
+    Unverified,
+    Unrecognized,
+    ProbeFailed,
+    NotAvailable,
+    /// The egress probe matched, but the rest of the check report does
+    /// not confirm the session (service, guard, session, first hop).
+    Unconfirmed,
 }
 
 impl CheckLine {
-    /// From the service's enum.
+    /// One line per probe outcome; every `EgressCheck` variant maps to
+    /// exactly one line.
     pub fn from_egress(e: EgressCheck) -> Self {
         match e {
             EgressCheck::MatchesLanding => CheckLine::Passed,
             EgressCheck::DiffersFromLanding => CheckLine::Failed,
             EgressCheck::NoCheckUrl => CheckLine::NoCheckUrl,
-            _ => CheckLine::Incomplete,
+            EgressCheck::NoSession => CheckLine::NoSession,
+            EgressCheck::NotRequested => CheckLine::NotRequested,
+            EgressCheck::NotProtected => CheckLine::NotProtected,
+            EgressCheck::Unverified => CheckLine::Unverified,
+            EgressCheck::Unrecognized => CheckLine::Unrecognized,
+            EgressCheck::Failed => CheckLine::ProbeFailed,
+            EgressCheck::NotAvailable => CheckLine::NotAvailable,
+        }
+    }
+
+    /// The whole report decides "passed": a matching egress probe alone
+    /// is not a pass when the service, guard, session, or first-hop
+    /// evidence does not confirm it.
+    pub fn from_report(report: &CheckReport) -> Self {
+        if report.egress == EgressCheck::MatchesLanding
+            && report.service == ServiceCheck::Ok
+            && report.guard == GuardCheck::Blocking
+            && report.session == SessionState::Connected
+            && report.first_hop == FirstHopCheck::Pinned
+        {
+            CheckLine::Passed
+        } else if report.egress == EgressCheck::MatchesLanding {
+            CheckLine::Unconfirmed
+        } else {
+            CheckLine::from_egress(report.egress)
         }
     }
 
@@ -334,7 +364,14 @@ impl CheckLine {
             CheckLine::Passed => Key::CheckPassed,
             CheckLine::Failed => Key::CheckFailed,
             CheckLine::NoCheckUrl => Key::CheckNoUrl,
-            CheckLine::Incomplete => Key::CheckIncomplete,
+            CheckLine::NoSession => Key::CheckNoSession,
+            CheckLine::NotRequested => Key::CheckNotRequested,
+            CheckLine::NotProtected => Key::CheckNotProtected,
+            CheckLine::Unverified => Key::CheckUnverified,
+            CheckLine::Unrecognized => Key::CheckUnrecognized,
+            CheckLine::ProbeFailed => Key::CheckProbeFailed,
+            CheckLine::NotAvailable => Key::CheckNotAvailable,
+            CheckLine::Unconfirmed => Key::CheckUnconfirmed,
         }
     }
 }
@@ -417,12 +454,9 @@ pub fn error_code_name(c: ErrorCode) -> &'static str {
 pub enum Outcome {
     /// Done.
     Done(Command),
-    /// Check finished: the result enum and the geo-database country code.
-    Checked(
-        EgressCheck,
-        Option<CountryCode>,
-        nextfo_service::diagnostics::SnapshotStamp,
-    ),
+    /// Check finished: the whole check report (service, guard, session,
+    /// first hop, egress probe) and the snapshot stamp it was gated on.
+    Checked(CheckReport, nextfo_service::diagnostics::SnapshotStamp),
     /// Log directory path (the client opens it).
     LogDir(String),
     /// Did not happen.
@@ -702,6 +736,10 @@ pub struct ViewModel {
     link_failure: Option<Failure>,
     may_need_unlock: bool,
     check: Option<CheckLine>,
+    /// The full report behind `check` (service, guard, session, first
+    /// hop, egress), retained so a "passed" line never hides a failed
+    /// part of the report.
+    check_report: Option<CheckReport>,
     country: Option<CountryCode>,
     view: View,
     fronts: Option<FrontsView>,
@@ -730,6 +768,7 @@ impl ViewModel {
         self.evidence_stamp = None;
         self.check_stamp = None;
         self.check = None;
+        self.check_report = None;
         self.country = None;
     }
     pub fn diagnostic(&self) -> Option<&nextfo_service::diagnostic_client::DiagnosticRead> {
@@ -856,6 +895,7 @@ impl ViewModel {
             link_failure: None,
             may_need_unlock: false,
             check: None,
+            check_report: None,
             country: None,
             view: View::Main,
             fronts: None,
@@ -905,6 +945,7 @@ impl ViewModel {
                     self.revision = Some(status.revision);
                     if Resident::from(status.ui) != Resident::Protected {
                         self.check = None;
+                        self.check_report = None;
                         self.country = None;
                     }
                     if matches!(status.ui, UiState::Unprotected) {
@@ -921,6 +962,7 @@ impl ViewModel {
                 self.link = Link::Unreachable;
                 self.revision = None;
                 self.check = None;
+                self.check_report = None;
                 self.country = None;
                 changed
             }
@@ -978,7 +1020,7 @@ impl ViewModel {
                 return true;
             }
             Outcome::Done(_) | Outcome::LogDir(_) => self.last_failure = None,
-            Outcome::Checked(e, country, stamp) => {
+            Outcome::Checked(report, stamp) => {
                 if self.evidence_stamp.as_ref() != Some(&stamp) || !self.diagnostic_current() {
                     self.clear_evidence();
                     self.last_failure = Some(Failure::StateUnconfirmed);
@@ -987,8 +1029,9 @@ impl ViewModel {
                 self.evidence_stamp = Some(stamp.clone());
                 self.check_stamp = Some(stamp);
                 self.last_failure = None;
-                self.check = Some(CheckLine::from_egress(e));
-                self.country = country;
+                self.check = Some(CheckLine::from_report(&report));
+                self.country = report.egress_country;
+                self.check_report = Some(report);
             }
             Outcome::Failed(Command::UpdateSubscription, f) => {
                 self.meta.sub_failed = true;
@@ -1326,6 +1369,11 @@ impl ViewModel {
     }
 
     /// Check line (protected only).
+    /// The full check report behind `check_line`, if any.
+    pub fn check_report(&self) -> Option<&CheckReport> {
+        self.check_report.as_ref()
+    }
+
     pub fn check_line(&self) -> Option<CheckLine> {
         match self.resident() {
             Some(Resident::Protected) => self.check,
@@ -1631,6 +1679,17 @@ pub(crate) mod tests {
     include!("model_subscription_tests.rs");
     include!("model_unlock_tests.rs");
     use nextfo_service::protocol::SessionState;
+
+    pub(crate) fn report(egress: EgressCheck, country: Option<CountryCode>) -> CheckReport {
+        CheckReport {
+            service: ServiceCheck::Ok,
+            guard: GuardCheck::Blocking,
+            session: SessionState::Connected,
+            first_hop: FirstHopCheck::Pinned,
+            egress,
+            egress_country: country,
+        }
+    }
 
     pub(crate) fn stamp(seed: u8, generation: u64) -> nextfo_service::diagnostics::SnapshotStamp {
         nextfo_service::diagnostics::SnapshotStamp {
@@ -2000,7 +2059,7 @@ pub(crate) mod tests {
         let mut vm = vm_in(UiState::Protected);
         assert_eq!(vm.footer(), Some(Key::FooterProtected));
         vm.apply_outcome(
-            Outcome::Checked(EgressCheck::MatchesLanding, None, stamp(1, 1)),
+            Outcome::Checked(report(EgressCheck::MatchesLanding, None), stamp(1, 1)),
             0,
         );
         assert_eq!(vm.check_line(), Some(CheckLine::Passed));
@@ -2017,7 +2076,87 @@ pub(crate) mod tests {
         );
         assert_eq!(
             CheckLine::from_egress(EgressCheck::Failed),
-            CheckLine::Incomplete
+            CheckLine::ProbeFailed
+        );
+    }
+
+    #[test]
+    fn every_egress_variant_has_its_own_check_line() {
+        let mapped = [
+            (
+                EgressCheck::MatchesLanding,
+                CheckLine::Passed,
+                Key::CheckPassed,
+            ),
+            (
+                EgressCheck::DiffersFromLanding,
+                CheckLine::Failed,
+                Key::CheckFailed,
+            ),
+            (
+                EgressCheck::NoCheckUrl,
+                CheckLine::NoCheckUrl,
+                Key::CheckNoUrl,
+            ),
+            (
+                EgressCheck::NoSession,
+                CheckLine::NoSession,
+                Key::CheckNoSession,
+            ),
+            (
+                EgressCheck::NotRequested,
+                CheckLine::NotRequested,
+                Key::CheckNotRequested,
+            ),
+            (
+                EgressCheck::NotProtected,
+                CheckLine::NotProtected,
+                Key::CheckNotProtected,
+            ),
+            (
+                EgressCheck::Unverified,
+                CheckLine::Unverified,
+                Key::CheckUnverified,
+            ),
+            (
+                EgressCheck::Unrecognized,
+                CheckLine::Unrecognized,
+                Key::CheckUnrecognized,
+            ),
+            (
+                EgressCheck::Failed,
+                CheckLine::ProbeFailed,
+                Key::CheckProbeFailed,
+            ),
+            (
+                EgressCheck::NotAvailable,
+                CheckLine::NotAvailable,
+                Key::CheckNotAvailable,
+            ),
+        ];
+        let mut lines = Vec::new();
+        for (egress, line, key) in mapped {
+            assert_eq!(CheckLine::from_egress(egress), line);
+            assert_eq!(line.key(), key);
+            lines.push(line);
+        }
+        lines.sort_by_key(|l| *l as u8);
+        lines.dedup();
+        assert_eq!(lines.len(), mapped.len(), "each variant has its own line");
+    }
+
+    #[test]
+    fn matching_egress_without_guard_evidence_is_not_shown_as_passed() {
+        let mut vm = vm_in(UiState::Protected);
+        let mut bad_guard = report(EgressCheck::MatchesLanding, CountryCode::parse("NL"));
+        bad_guard.guard = GuardCheck::Clean;
+        vm.apply_outcome(Outcome::Checked(bad_guard, stamp(1, 1)), 0);
+        assert_eq!(vm.check_line(), Some(CheckLine::Unconfirmed));
+        // The full report is retained behind the line.
+        assert_eq!(vm.check_report().unwrap().guard, GuardCheck::Clean);
+        assert_eq!(
+            vm.check_report().unwrap().egress,
+            EgressCheck::MatchesLanding
         );
     }
 
@@ -2226,8 +2365,7 @@ pub(crate) mod tests {
         let mut vm = vm_in(UiState::Protected);
         vm.apply_outcome(
             Outcome::Checked(
-                EgressCheck::MatchesLanding,
-                CountryCode::parse("NL"),
+                report(EgressCheck::MatchesLanding, CountryCode::parse("NL")),
                 stamp(1, 1),
             ),
             0,
@@ -2251,8 +2389,7 @@ pub(crate) mod tests {
             let mut vm = vm_in(UiState::Protected);
             vm.apply_outcome(
                 Outcome::Checked(
-                    EgressCheck::MatchesLanding,
-                    CountryCode::parse("NL"),
+                    report(EgressCheck::MatchesLanding, CountryCode::parse("NL")),
                     stamp(1, 1),
                 ),
                 0,
@@ -2271,7 +2408,7 @@ pub(crate) mod tests {
         vm.start(Command::Check);
         vm.apply_diagnostic(vm.ticket(), diagnostic(1, 1));
         vm.apply_outcome(
-            Outcome::Checked(EgressCheck::MatchesLanding, None, stamp(1, 1)),
+            Outcome::Checked(report(EgressCheck::MatchesLanding, None), stamp(1, 1)),
             0,
         );
         assert_eq!(vm.last_failure(), Some(Failure::Unconfirmed));
@@ -2292,8 +2429,7 @@ pub(crate) mod tests {
         );
         vm.apply_outcome(
             Outcome::Checked(
-                EgressCheck::MatchesLanding,
-                CountryCode::parse("nl"),
+                report(EgressCheck::MatchesLanding, CountryCode::parse("nl")),
                 stamp(1, 1),
             ),
             0,

@@ -224,11 +224,7 @@ fn run_command_observed(
             if stamp != before {
                 return Outcome::Failed(cmd, Failure::StateUnconfirmed);
             }
-            Outcome::Checked(
-                report.egress,
-                report.egress_country,
-                before.expect("check preflight"),
-            )
+            Outcome::Checked(report, before.expect("check preflight"))
         }
         Ok(Response::LogDir { path }) if cmd == Command::OpenLogDir => Outcome::LogDir(path),
         Ok(resp) if reply_matches(cmd, &resp) => Outcome::Done(cmd),
@@ -694,8 +690,14 @@ mod tests {
         assert_eq!(
             run_command(&mut fake, Command::Check, None),
             Outcome::Checked(
-                EgressCheck::MatchesLanding,
-                None,
+                CheckReport {
+                    service: ServiceCheck::Ok,
+                    guard: GuardCheck::Blocking,
+                    session: SessionState::Connected,
+                    first_hop: FirstHopCheck::Pinned,
+                    egress: EgressCheck::MatchesLanding,
+                    egress_country: None,
+                },
                 crate::model::tests::stamp(1, 1)
             )
         );
