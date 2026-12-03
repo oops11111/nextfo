@@ -365,7 +365,17 @@ fn failure_outcome(
     match load(store, sid) {
         Ok(Some(saved)) if saved.phase == Phase::Prepared => {
             match read_published(store, sid, expected) {
-                Ok(current) if current.phase == Phase::Prepared => Error::Failed,
+                // A digest match alone does not prove the rollback: the
+                // stored pair itself must equal the journal's old pair,
+                // or the outcome stays Unconfirmed and the journal is
+                // retained for retry.
+                Ok(current) if current.phase == Phase::Prepared => {
+                    if old_pair_matches(store, sid, j).is_ok() {
+                        Error::Failed
+                    } else {
+                        Error::Unconfirmed
+                    }
+                }
                 _ => Error::Unconfirmed,
             }
         }

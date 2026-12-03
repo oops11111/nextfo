@@ -156,45 +156,96 @@ fn subscription_store_commit_failure_keeps_old_view_across_restart() {
 }
 #[test]
 fn subscription_store_restore_second_failure_retains_trusted_old_snapshot() {
-    for rollback in [Fault::RollbackUrl, Fault::RollbackCopy] {
-        let t = Temp::new();
-        let s = t.store();
-        seed(&s);
-        s.inject_subscription_faults(&[Fault::WriteCopy, rollback]);
-        assert_eq!(
-            checked_save(&s, SID, b"new-copy", Some(b"new-url")),
-            Err(Error::Failed)
-        );
-        old_view(&s);
-        let restarted = t.store();
-        old_view(&restarted);
-        assert!(load(&restarted, SID).unwrap().is_some());
-        assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
-        new_view(&restarted);
-    }
+    // The URL rollback fails first: the stored URL still holds the new
+    // value, so the pair does not verify and the outcome is Unconfirmed
+    // (C-2) even though the journal's old snapshot is intact. The
+    // journal is retained, reads show the old pair, and a retry
+    // settles it.
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    s.inject_subscription_faults(&[Fault::WriteCopy, Fault::RollbackUrl]);
+    assert_eq!(
+        checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+        Err(Error::Unconfirmed)
+    );
+    old_view(&s);
+    let restarted = t.store();
+    old_view(&restarted);
+    assert!(load(&restarted, SID).unwrap().is_some());
+    assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
+    new_view(&restarted);
+}
+
+#[test]
+fn subscription_store_restore_copy_failure_with_verified_pair_is_failed() {
+    // The URL rollback succeeds and the copy was never overwritten
+    // (the write faulted first), so the stored pair verifies against
+    // the journal's old pair and the outcome is Failed.
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    s.inject_subscription_faults(&[Fault::WriteCopy, Fault::RollbackCopy]);
+    assert_eq!(
+        checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+        Err(Error::Failed)
+    );
+    old_view(&s);
+    let restarted = t.store();
+    old_view(&restarted);
+    assert!(load(&restarted, SID).unwrap().is_some());
+    assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
+    new_view(&restarted);
 }
 #[test]
 fn subscription_store_none_snapshot_and_failed_removal_stay_none() {
-    for remove in [Fault::RemoveUrl, Fault::RemoveCopy] {
-        let t = Temp::new();
-        let s = t.store();
-        s.inject_subscription_faults(&[Fault::WriteCopy, remove]);
-        assert_eq!(
-            checked_save(&s, SID, b"new-copy", Some(b"new-url")),
-            Err(Error::Failed)
-        );
-        let restarted = t.store();
-        assert!(restarted
-            .read(SID, StoreItem::SubscriptionCopy)
-            .unwrap()
-            .is_none());
-        assert!(restarted
-            .read(SID, StoreItem::SubscriptionUrl)
-            .unwrap()
-            .is_none());
-        assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
-        new_view(&restarted);
-    }
+    // The URL removal fails: the new URL file is still present, so the
+    // stored pair (absent copy, new URL) does not match the empty old
+    // snapshot and the outcome is Unconfirmed (C-2). Reads still show
+    // nothing, and a retry settles it.
+    let t = Temp::new();
+    let s = t.store();
+    s.inject_subscription_faults(&[Fault::WriteCopy, Fault::RemoveUrl]);
+    assert_eq!(
+        checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+        Err(Error::Unconfirmed)
+    );
+    let restarted = t.store();
+    assert!(restarted
+        .read(SID, StoreItem::SubscriptionCopy)
+        .unwrap()
+        .is_none());
+    assert!(restarted
+        .read(SID, StoreItem::SubscriptionUrl)
+        .unwrap()
+        .is_none());
+    assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
+    new_view(&restarted);
+}
+
+#[test]
+fn subscription_store_none_snapshot_and_failed_copy_removal_is_failed() {
+    // The URL removal succeeds and the copy was never written, so the
+    // stored pair (both absent) matches the empty old snapshot and the
+    // outcome is Failed.
+    let t = Temp::new();
+    let s = t.store();
+    s.inject_subscription_faults(&[Fault::WriteCopy, Fault::RemoveCopy]);
+    assert_eq!(
+        checked_save(&s, SID, b"new-copy", Some(b"new-url")),
+        Err(Error::Failed)
+    );
+    let restarted = t.store();
+    assert!(restarted
+        .read(SID, StoreItem::SubscriptionCopy)
+        .unwrap()
+        .is_none());
+    assert!(restarted
+        .read(SID, StoreItem::SubscriptionUrl)
+        .unwrap()
+        .is_none());
+    assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
+    new_view(&restarted);
 }
 #[test]
 fn subscription_store_confirmed_commit_cleanup_failure_is_success_not_failed() {
