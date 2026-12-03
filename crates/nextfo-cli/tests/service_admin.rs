@@ -4,7 +4,10 @@
 //!
 //! `cargo test -p nextfo-cli --test service_admin -- --ignored --test-threads=1`
 //!
-//! Stopping / uninstalling the service must not remove WFP filters.
+//! Stop preserves WFP filters. Uninstall clears them only after SCM deletion
+//! succeeds; merely marking the service for deletion preserves the guard.
+//! This test requires a clean VM and never applies a guard or connects. Its
+//! idle/clean checks do not prove preservation of previously installed filters.
 
 #![cfg(windows)]
 
@@ -24,9 +27,19 @@ fn run(args: &[&str]) -> (Option<i32>, String) {
     (out.status.code(), text)
 }
 
+fn assert_no_guard_objects() {
+    let (code, text) = run(&["guard", "status"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("state: no Nextfo WFP objects (guard off)"),
+        "{text}"
+    );
+}
+
 #[test]
 #[ignore = "installs a real Windows service; elevated disposable VM only"]
 fn install_status_pipe_uninstall() {
+    assert_no_guard_objects();
     let (code, text) = run(&["service", "install", "--i-understand"]);
     assert_eq!(code, Some(0), "{text}");
     let (code, text) = run(&["service", "status"]);
@@ -36,7 +49,16 @@ fn install_status_pipe_uninstall() {
     let (code, text) = run(&["guard", "status", "--via-service"]);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("session: idle"), "{text}");
+    assert!(
+        text.contains("guard: no Nextfo WFP objects (guard off)"),
+        "{text}"
+    );
     let (code, text) = run(&["service", "uninstall", "--i-understand"]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("NOT unlocked"), "{text}");
+    let deleted_and_cleared = text.contains("service NextfoGuard removed.")
+        && text.contains("guard rules cleared by uninstall:");
+    let marked_and_preserved = text.contains("service NextfoGuard marked for deletion.")
+        && text.contains("the WFP guard was NOT unlocked: the service deletion has not completed.");
+    assert!(deleted_and_cleared ^ marked_and_preserved, "{text}");
+    assert_no_guard_objects();
 }
