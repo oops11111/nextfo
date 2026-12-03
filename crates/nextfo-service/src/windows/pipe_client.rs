@@ -151,6 +151,9 @@ fn connect_named_until(name: &str, deadline: Instant) -> io::Result<PipeClient> 
             Err(error) => return Err(error),
         }
     };
+    if name == PIPE_NAME {
+        verify_pipe_server(&file)?;
+    }
     let deadline = Arc::new(Mutex::new(deadline));
     let transport = Transport {
         file: Arc::new(file),
@@ -161,6 +164,107 @@ fn connect_named_until(name: &str, deadline: Instant) -> io::Result<PipeClient> 
         deadline,
         first_request: true,
     })
+}
+
+/// Fail-closed server-identity check for the production pipe (S-1): the
+/// process at the other end of the pipe must run as LocalSystem, i.e. the
+/// Nextfo Guard service. A same-named pipe created by any other process
+/// (for example while the service is stopped) is refused before hello or
+/// any business request is sent, so no subscription URL or file path is
+/// ever handed to an impersonator. Test pipes (any name other than
+/// [`PIPE_NAME`]) are not verified: their server is the test process
+/// itself, not the service.
+///
+/// Partial: whether a standard (non-elevated) user can query a SYSTEM
+/// process token with `PROCESS_QUERY_LIMITED_INFORMATION` + `TOKEN_QUERY`
+/// has not been established statically. If the query is denied for a
+/// standard user, this check refuses every connection for that user
+/// (fail-closed, loudly) instead of connecting. A live test as a standard
+/// user against the real service is required before this is claimed to
+/// prevent impersonation on a standard-user desktop.
+fn verify_pipe_server(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, IsWellKnownSid, TokenUser, TOKEN_QUERY, TOKEN_USER,
+        WinLocalSystemSid,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: we own the handle.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    fn refused() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the pipe server is not the LocalSystem Nextfo Guard service; refusing to send any request",
+        )
+    }
+
+    let mut pid = 0u32;
+    // SAFETY: valid pipe handle and output pointer.
+    let ok = unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) };
+    if ok == 0 || pid == 0 {
+        return Err(refused());
+    }
+    // SAFETY: process id from the pipe query.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process == INVALID_HANDLE_VALUE || process.is_null() {
+        return Err(refused());
+    }
+    let process = OwnedHandle(process);
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: valid process handle and output pointer.
+    let ok = unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) };
+    if ok == 0 || token.is_null() {
+        return Err(refused());
+    }
+    let token = OwnedHandle(token);
+    let mut buf = vec![0u8; 256];
+    let mut len = 0u32;
+    // SAFETY: buffer and length are valid; retried once with the size asked for.
+    let mut ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut len,
+        )
+    };
+    if ok == 0 && len as usize > buf.len() {
+        buf.resize(len as usize, 0);
+        // SAFETY: as above with the larger buffer.
+        ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut len,
+            )
+        };
+    }
+    if ok == 0 {
+        return Err(refused());
+    }
+    // SAFETY: on success the buffer starts with a TOKEN_USER; read unaligned.
+    let user: TOKEN_USER = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+    // SAFETY: SID pointer from a successful TokenUser query.
+    let is_system = unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) } != 0;
+    if !is_system {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
