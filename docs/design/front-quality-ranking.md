@@ -75,7 +75,7 @@
 
 **P0 前置验证（两项待实测；不阻挡离线 PR，未通过前不得开始原生阶段）：**
 
-1. **v0.10.12 HTTP 入站可用性**：WinHTTP 不支持 SOCKS 代理，只支持 HTTP 代理。探测 sidecar 需要 HTTP/mixed 入站，服务端以 `WINHTTP_ACCESS_TYPE_NAMED_PROXY` 只指向自身随机 loopback 端口。这是对「订阅走 WinHTTP NO_PROXY」惯例的**局部例外**（仅探测、不读系统 / 用户代理），已写入 m5-service 正文改写（7.3）。须分别验证：钉版 sidecar 离线 `-t` 接受入站字段与两跳 `connect-via` 配置；实际数据路径能完成 HTTPS CONNECT。前者已有[配置解析子门有限通过](../reports/front-quality-p0-1-parser.md)，不证明后者，**完整 P0-1 尚未验收**；数据路径须另行计划、审查和授权，不能从解析成功推断。若实际不支持，才评估原降级方案：服务自写最小 SOCKS5 CONNECT（std `TcpStream`，不加依赖）到 `check_url` 的 host:port，只测「CONNECT 成功 + 往返」，并说明该指标不含 TLS；本解析子门不触发降级或产品修改。
+1. **v0.10.12 HTTP 入站可用性**：WinHTTP 不支持 SOCKS 代理，只支持 HTTP 代理。探测 sidecar 需要 HTTP/mixed 入站，服务端以 `WINHTTP_ACCESS_TYPE_NAMED_PROXY` 只指向自身随机 loopback 端口。这是对「订阅走 WinHTTP NO_PROXY」惯例的**局部例外**（仅探测、不读系统 / 用户代理），已写入 m5-service 正文改写（7.3）。须分别验证：钉版 sidecar 离线 `-t` 接受入站字段与两跳 `connect-via` 配置；实际数据路径能完成 HTTPS CONNECT。前者已有[配置解析子门有限通过](../reports/front-quality-p0-1-parser.md)，不证明后者，**完整 P0-1 尚未验收**；数据路径须另行计划、审查和授权，不能从解析成功推断。一次已授权的[合成环回运行失败](../reports/front-quality-p0-1-runtime-failure.md)，固定错误为 `winhttp_send`，两跳及 TLS 完成计数均为零，清理汇总未通过；Root 后查进程及配置已不存在，但四端口独立核验缺失。此证据不判定入站不兼容，也不解除后续门禁。若实际不支持，才评估原降级方案：服务自写最小 SOCKS5 CONNECT（std `TcpStream`，不加依赖）到 `check_url` 的 host:port，只测「CONNECT 成功 + 往返」，并说明该指标不含 TLS；本解析子门不触发降级或产品修改。
 2. **Clash Verge TUN / 系统代理截流检测**：未保护时若用户开着 Clash Verge 的 TUN 或系统级全局代理，探测流量可能被其截走（见 2.2）。须在实机上确认：用现有 netwatch 的物理网卡信息判断默认路由是否指向物理网卡，能否可靠识别这两种情况；识别不了时是否需要给探测 sidecar 绑定物理出口网卡（`interface-name`，v0.10.12 是否支持同样要验证）。检测只读，不读取或修改 Clash Verge 的配置、进程、端口或系统代理设置。
 
    已记录一次[脱敏当前状态快照](../reports/front-quality-p0-2-current-state.md)，仅含接口 / 默认路由索引及代理布尔值。它不能归因用户代理、不含受控 TUN-mode 样本，也不能证明检测可靠或决定接口绑定需求；**P0-2 尚未验收**。当前 netwatch 的适配器枚举 / 通知不等于该检测器，此记录不启动后续现场或 N1–N4。
