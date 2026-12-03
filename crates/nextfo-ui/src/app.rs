@@ -562,6 +562,8 @@ impl NextfoApp {
             match reply {
                 DataReply::Imported(r) => self.vm.panel_imported(r, t),
                 DataReply::Subscribed(r) => {
+                    #[cfg(all(test, feature = "subscription-input-harness"))]
+                    subscription_input_harness::completed(ctx, r.is_ok());
                     if self.vm.panel_subscribed(r, t) {
                         self.list_fronts();
                     }
@@ -1090,6 +1092,8 @@ impl NextfoApp {
         let m = self.vm.meta.clone();
         let dash = t(Key::RowEmpty).to_string();
         let idle = self.vm.panel_busy().is_none() && self.vm.pending().is_none();
+        #[cfg(all(test, feature = "subscription-input-harness"))]
+        subscription_input_harness::prefill(ui.ctx(), idle, &mut self.sub_input);
         card(ui, |ui| {
             let saved = if m.has_subscription() {
                 MASKED_SUB_URL
@@ -1122,12 +1126,14 @@ impl NextfoApp {
                 .password(true)
                 .desired_width(ui.available_width()),
         );
-        let update = ui
-            .add_enabled(idle, egui::Button::new(t(Key::FrUpdateSub)))
-            .clicked();
-        if update {
+        let update = ui.add_enabled(idle, egui::Button::new(t(Key::FrUpdateSub)));
+        #[cfg(all(test, feature = "subscription-input-harness"))]
+        subscription_input_harness::update_rect(ui.ctx(), update.rect);
+        if update.clicked() {
             let input = std::mem::take(&mut self.sub_input);
             if let Some(url) = self.vm.panel_subscribe(&input) {
+                #[cfg(all(test, feature = "subscription-input-harness"))]
+                subscription_input_harness::submitted(ui.ctx(), &input);
                 let _ = self.queue(Job::Data(DataCall::Subscribe(url)));
             }
         }
@@ -2017,6 +2023,8 @@ impl NextfoApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.vm.overlay().is_some() {
             self.vm.cancel_unlock();
         }
+        #[cfg(all(test, feature = "subscription-input-harness"))]
+        subscription_input_harness::on_window_close(&ctx, self);
     }
 }
 
@@ -2174,3 +2182,7 @@ mod ui_submit_integration_tests;
 #[cfg(test)]
 #[path = "ui_reconnect_integration_tests.rs"]
 mod ui_reconnect_integration_tests;
+
+#[cfg(all(test, feature = "subscription-input-harness"))]
+#[path = "subscription_input_harness.rs"]
+mod subscription_input_harness;
