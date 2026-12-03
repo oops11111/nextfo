@@ -167,10 +167,16 @@ impl PipeServer {
     }
 
     /// Borrowed I/O; only this server owns and closes the pipe handle.
+    /// Served reads/writes share a sliding idle deadline (S-2): a client
+    /// that sends nothing for this long loses the instance instead of
+    /// occupying it silently. The deadline resets after every successful
+    /// transfer carrying data, so a client in the middle of a request is
+    /// never cut off for being slow; only a silent one is.
     pub fn io(&self) -> PipeIo<'_> {
         PipeIo {
             server: self,
-            deadline: None,
+            deadline: Some(Instant::now() + SERVE_IDLE_TIMEOUT),
+            slide: true,
         }
     }
 
@@ -204,6 +210,7 @@ impl PipeServer {
                 let mut drain = PipeIo {
                     server: self,
                     deadline: Some(Instant::now() + Duration::from_secs(2)),
+                    slide: false,
                 };
                 let mut discard = [0u8; 1024];
                 while matches!(drain.read(&mut discard), Ok(n) if n != 0) {}
@@ -213,10 +220,19 @@ impl PipeServer {
     }
 }
 
+/// Idle time after which a served connection that sent nothing loses the
+/// pipe instance (S-2). Long enough that no legitimate requester holding
+/// one connection between requests is cut off; short enough that a silent
+/// client cannot deny the management plane indefinitely.
+const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Borrowed server I/O, cancellable by the service's latched stop event.
 pub struct PipeIo<'a> {
     server: &'a PipeServer,
     deadline: Option<Instant>,
+    /// Whether a successful transfer carrying data moves the deadline
+    /// forward. The post-reply drain keeps its fixed deadline.
+    slide: bool,
 }
 
 impl PipeIo<'_> {
@@ -250,7 +266,11 @@ impl Read for PipeIo<'_> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.transfer_after_check(Buffer::Read(bytes), || {})
+        let n = self.transfer_after_check(Buffer::Read(bytes), || {})?;
+        if n > 0 && self.slide {
+            self.deadline = Some(Instant::now() + SERVE_IDLE_TIMEOUT);
+        }
+        Ok(n)
     }
 }
 
@@ -259,7 +279,11 @@ impl Write for PipeIo<'_> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.transfer_after_check(Buffer::Write(bytes), || {})
+        let n = self.transfer_after_check(Buffer::Write(bytes), || {})?;
+        if n > 0 && self.slide {
+            self.deadline = Some(Instant::now() + SERVE_IDLE_TIMEOUT);
+        }
+        Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.server.stop.check()

@@ -23,8 +23,7 @@ pub enum LineRead {
 
 /// Reads one line into `buf` (cleared first), never buffering more than
 /// [`MAX_LINE_BYTES`] + 2 bytes.
-pub fn read_line_limited<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<LineRead> {
-    buf.clear();
+pub fn read_line_limited<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<LineRead> {    buf.clear();
     let limit = (MAX_LINE_BYTES + 2) as u64;
     let n = reader.by_ref().take(limit).read_until(b'\n', buf)?;
     if n == 0 {
@@ -41,6 +40,11 @@ fn send<W: Write>(writer: &mut W, line: &ResponseLine) -> io::Result<()> {
     writer.write_all(encode_response(line).as_bytes())?;
     writer.flush()
 }
+
+/// Consecutive blank (all-whitespace) lines after which the connection is
+/// closed without a reply (S-2). Blank lines carry no request; without a
+/// cap one client could hold the single pipe instance forever.
+const MAX_CONSECUTIVE_BLANK_LINES: usize = 100;
 
 /// Shared admission point for decoded requests and network refreshes.
 /// A caller waiting for the core lock must recheck stop after acquiring it.
@@ -118,6 +122,10 @@ where
     let mut timing_tag = crate::service_timing::ConnectionTag::default();
     let mut resolve = Some(resolve_caller);
     let mut buf = Vec::new();
+    // A client that sends only blank lines forever must not hold the one
+    // pipe instance (S-2). The cap counts consecutive blank lines; any
+    // real line resets it.
+    let mut blank_lines = 0usize;
     loop {
         check_stop()?;
         match read_line_limited(&mut reader, &mut buf)? {
@@ -137,8 +145,13 @@ where
             conn.set_caller(f());
         }
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
+            blank_lines += 1;
+            if blank_lines > MAX_CONSECUTIVE_BLANK_LINES {
+                return Ok(());
+            }
             continue;
         }
+        blank_lines = 0;
         let mut timing_scope = None;
         let (line, close) = match decode_request(&buf) {
             Decoded::Reject { id, error, close } => {
@@ -297,6 +310,20 @@ mod tests {
         let (result, out) = worker.join().unwrap();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn blank_line_flood_closes_the_connection_before_any_request() {
+        let mut input = vec![b'\n'; MAX_CONSECUTIVE_BLANK_LINES + 1];
+        input.extend_from_slice(hello_line().as_bytes());
+        input.extend_from_slice(
+            encode_request(&RequestLine::new(2, Request::Status)).as_bytes(),
+        );
+        let out = run(&core(), &input);
+        assert!(
+            out.is_empty(),
+            "blank-line flood must close the connection, not reach hello/status"
+        );
     }
 
     #[test]
