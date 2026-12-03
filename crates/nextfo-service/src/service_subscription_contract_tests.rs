@@ -284,7 +284,7 @@ fn e_compat_golden_reorder_add_remove_reject_old_refs_and_map_new_refs() {
 }
 
 #[test]
-fn e_compat_golden_ss_admission_is_strict_but_direct_render_normalizes() {
+fn e_compat_golden_ss_cipher_case_is_normalized_in_both_contexts() {
     use nextfo_core::ProxyKind;
     use nextfo_dataplane::{render_clash_rs_config, ChainConfig, ConfigGenError, Inbound};
     const CIPHERS: [&str; 5] = ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm"];
@@ -309,14 +309,15 @@ fn e_compat_golden_ss_admission_is_strict_but_direct_render_normalizes() {
         assert!(expected.contains(*method));
         let upper_method = method.to_ascii_uppercase();
         let mut upper = node(&upper_method);
-        assert_eq!(nextfo_session::front::front_skip_reason(&upper.kind).as_deref(), Some("unsupported shadowsocks cipher as a front hop"));
+        // P1-22: admission and render normalize the same way (trim +
+        // lowercase), so an uppercase cipher is usable in both contexts
+        // and renders to the lowercase form.
+        assert!(nextfo_session::front::front_skip_reason(&upper.kind).is_none());
         assert_eq!(render(upper.clone()).unwrap(), expected);
         assert!(!expected.contains(&upper_method));
-        // Current direct model/render API also trims; admission must not inherit
-        // that normalization, or the same stored copy's usable indices change.
         let ProxyKind::Shadowsocks { method: raw, .. } = &mut upper.kind else { unreachable!() };
         *raw = format!(" {upper_method} ");
-        assert!(nextfo_session::front::front_skip_reason(&upper.kind).is_some());
+        assert!(nextfo_session::front::front_skip_reason(&upper.kind).is_none());
         assert_eq!(render(upper).unwrap(), expected);
         // Landing is a distinct role: exactly the3 classic lowercase AEADs.
         assert_eq!(nextfo_exitfile::parse_str(&SS_LANDING.replace("aes-256-gcm", method)).is_ok(), index < 3);
@@ -369,6 +370,6 @@ fn e_compat_golden_fixture_output_snapshot() {
             }
         }
     }
-    assert_eq!(profiles, 96);
-    assert_eq!(format!("{:x}", hash.finalize()), "d490d58716d74db1852c63a93f3bf83c9449c1bb76f613c0734b2a2861066a83");
+    assert_eq!(profiles, 72);
+    assert_eq!(format!("{:x}", hash.finalize()), "3cf7b1c752a4204a796647d91ccaf7aa3f3350dc443e039d39dcd2e26b45cedd");
 }

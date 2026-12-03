@@ -154,6 +154,24 @@ pub(crate) mod fixtures {
             },
         }
     }
+
+    /// A usable two-hop front (P1-25: Hysteria2 is rejected as a front, so
+    /// plan tests that need a working second hop use AnyTLS, TCP transport).
+    pub fn anytls_front(server: &str, sni: Option<&str>) -> ProxyNode {
+        ProxyNode {
+            id: nextfo_core::NodeId::from_hex("0123456789abcdef0123456789abcdef"),
+            name: "front".into(),
+            server: server.into(),
+            port: 8443,
+            kind: ProxyKind::Anytls {
+                password: Secret::new("fixture-password"),
+                sni: sni.map(str::to_string),
+                skip_cert_verify: None,
+                alpn: None,
+                udp: None,
+            },
+        }
+    }
 }
 
 #[cfg(test)]

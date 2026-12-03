@@ -1,5 +1,5 @@
 use super::*;
-use crate::hop::fixtures::{hy2_front, ip, landing};
+use crate::hop::fixtures::{anytls_front, hy2_front, ip, landing};
 use nextfo_dataplane::route_exceptions::ExceptionKind;
 use nextfo_guard::{HopRole, Transport};
 
@@ -26,7 +26,7 @@ fn build(authority: &PlanAuthority, two: bool) -> ConnectionPlan {
         revision(two),
         physical,
         &landing("landing.example.invalid"),
-        two.then(|| hy2_front("front.example.invalid", None))
+        two.then(|| anytls_front("front.example.invalid", None))
             .as_ref(),
         &[ip("2001:db8::10"), ip("192.0.2.10"), ip("192.0.2.11")],
         &[ip("2001:db8::20"), ip("192.0.2.20")],
@@ -63,10 +63,7 @@ fn fixtures_share_targets_policy_routes_and_effective_interface() {
                 HopRole::Landing
             }
         );
-        assert_eq!(
-            policy.transport,
-            if two { Transport::Udp } else { Transport::Tcp }
-        );
+        assert_eq!(policy.transport, Transport::Tcp);
         assert_eq!(plan.chain().landing.server, "192.0.2.10");
         if two {
             assert!(!policy.first_hop_addrs.contains(&ip("192.0.2.10")));
@@ -89,6 +86,28 @@ fn fixtures_share_targets_policy_routes_and_effective_interface() {
         assert_eq!(yaml.replace("127.0.0.1:1053", "127.0.0.1:49152"), alternate);
         plan.validate(&revision(two), &nic()).unwrap();
     }
+}
+
+#[test]
+fn hysteria2_front_plan_is_rejected() {
+    // P1-25: clash-rs v0.10.12 cannot use Hysteria2 as a connect-via
+    // front, so a two-hop plan with a Hysteria2 front must not build.
+    let physical = nic();
+    assert_eq!(
+        ConnectionPlan::build(
+            PlanAuthority::default().ticket().unwrap(),
+            revision(true),
+            physical.clone(),
+            &landing("landing.example.invalid"),
+            Some(&hy2_front("front.example.invalid", None)),
+            &[ip("192.0.2.10")],
+            &[ip("192.0.2.20")],
+            nextfo_netwatch::select_lan_prefixes(&physical.subnets),
+            "127.0.0.1:17890".into()
+        )
+        .unwrap_err(),
+        PlanError::Unsupported
+    );
 }
 
 #[test]
