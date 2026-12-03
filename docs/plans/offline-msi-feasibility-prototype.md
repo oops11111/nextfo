@@ -19,17 +19,17 @@
 4. 生成只存在于自有测试目录的 MSI，然后用 Rust MSI reader 解析实际数据库、CAB/文件内容及属性；文件存在或 build 返回成功不作通过依据。
 5. 保留产物摘要、固定输入、命令/退出及表检查结果；仅合成材料可留测试输出，MSI 不入仓库、不发布、不执行。
 
-## 修订：精确移除上游快捷方式 marker（未放宽 registry 合同）
+## 修订：精确移除上游快捷方式关联组（未放宽 registry 合同）
 
 修订依赖：main `9429ae7d3ee37f6ccbc9861c58435a51ef5cd36a` 的本计划及固定 embala commit；本次仍只改文档，合并后才另行实现。
 上游 [`tables.rs:363–375`](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L363-L375)无条件写 `ShortcutRegistry`：HKCU、`Software\\<publisher>\\<name>`、`installed`、DWORD 1、`ShortcutComponent`。即使 `registry=[]` 仍存在，不能当作 ARP 标准 Property 豁免。
 [`Component:249–258`](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L249-L258)以该行作为 Registry KeyPath；仅删除行可能留下失效引用，不能只数 Registry 行就声称一致。
 
-- 范围/交付：在自有合成 MSI authoring 后，以 Rust MSI 表编辑精确识别并删除这一条固定 marker；不改上游源码，不按表名批量删除未知行，不接受额外注册表写入。
-- 删除前验证 marker 全字段及唯一性；缺失、重复、字段/组件不符或出现其它 Registry 行即拒绝，保留失败输出、不安装。编辑只允许该固定行，不借机删除快捷方式、组件或 ARP 行以筛绿。
-- 删除后重新打开最终 MSI：Registry 表必须零行；ServiceInstall/ServiceControl/CustomAction 仍不存在；文件/CAB/ProgramFiles、快捷方式目标、Component/FeatureComponents 和 ARP Property 的预期行为/关系保持。
-- 依赖一致性必须显式核对，包括 Component KeyPath/attributes 与 Shortcut 的关联。若仅移除 marker 无法证明 MSI 一致性，立即停止并报告精确引用/约束；不擅自改 KeyPath、属性或降级标准，不把“可解析”冒充“可安装”。必要的组件修订须再经计划审查。
-- 测试增加实际 writer→精确编辑→重新解析的正向证据，以及 marker 缺失/重复/篡改/额外行拒绝；任何残余引用不一致必须红灯，不能为完成原型放行。
+- 范围/交付：在自有合成 MSI authoring 后，以 Rust MSI 表编辑精确识别并删除完整固定关联组：`Shortcut.AppShortcut` 行、`FeatureComponents` 中 MainFeature→ShortcutComponent 行、`Component.ShortcutComponent` 行及匹配的 `Registry.ShortcutRegistry` 行；不改上游源码、不批量删除未知行、不新增 MSI 动作。
+- 删除前验证四项全字段、关联及唯一性；任一缺失、重复、篡改、外部引用或额外 Registry 行即拒绝，保留失败输出、不安装。文件组件、其 feature 关系与 ARP Property 必须原样保留。
+- 删除后重新打开最终 MSI：Registry 表必须零行，Shortcut 无行；ServiceInstall/ServiceControl/CustomAction 仍不存在。文件/CAB/ProgramFiles 与 ARP 属性符合原固定预期，所有 FeatureComponents/Component/KeyPath 外键无孤立引用。
+- 本可行性原型**明确不包含 Start Menu shortcut**；不是发行版启动入口决策。不能只删 Registry 行、遗留失效 KeyPath，不能换成额外 Registry 写入或擅自改属性规避一致性。
+- 测试增加实际 writer→固定四项删除→重新解析的正向证据，以及四项缺失/重复/篡改/额外引用拒绝。若 writer/表 API 无法安全编辑完整关联组或不能证明一致性，立即停止并报告，不把“可解析”冒充“可安装”。
 - 合成 manifest 与输出保持 **SHA-256** 完整性要求，不以 CRC/SHA-1 替代。若实现需新增包/版本/feature，先更新计划/审计记录、锁定并审清扩展图原始许可/NOTICE，再开始使用；不兼容或未知即停，产品 Cargo.lock 不改。
 
 ## 测试与通过条件
