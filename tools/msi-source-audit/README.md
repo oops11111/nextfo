@@ -19,6 +19,10 @@ Source files and build scripts can still contain additional notices/resources;
 the copied root-level license files do not prove their absence. Review every
 active source before any later prototype PR. No DLL/binary is downloaded or
 published, no Lua/stub is selected intentionally, and no MSI is installed.
+Before copying either enumerated or declared license material, the collector
+rejects missing/outside paths and symlink/reparse files or package ancestors.
+This check is not a handle-based atomic no-follow guarantee against a concurrently
+hostile writer; the dedicated audit runner must not run untrusted build scripts.
 
 This workflow requires ordinary CI source/index access. A resolution failure
 preserves diagnostics; do not change TLS or substitute an installer to bypass it.

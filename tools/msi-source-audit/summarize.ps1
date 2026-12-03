@@ -24,6 +24,26 @@ function Get-AuditSelection($Metadata) {
     return [pscustomobject]@{selected=$selected; edges=$edges; nodes=$nodes}
 }
 
+function Assert-AuditMaterialPath([string]$Root, [string]$Path, [scriptblock]$ReadItem = { param($p) Get-Item -LiteralPath $p -Force -ErrorAction Stop }) {
+    $rootPath = [IO.Path]::GetFullPath($Root)
+    $filePath = [IO.Path]::GetFullPath($Path)
+    $relative = [IO.Path]::GetRelativePath($rootPath, $filePath)
+    if ($relative -eq '.' -or $relative -eq '..' -or $relative.StartsWith('../') -or $relative.StartsWith('..\') -or [IO.Path]::IsPathRooted($relative)) { throw 'license_outside_package' }
+    $paths = [Collections.Generic.List[string]]::new()
+    $paths.Add($rootPath)
+    $current = $rootPath
+    foreach ($part in ($relative -split '[/\\]')) {
+        $current = Join-Path $current $part
+        $paths.Add($current)
+    }
+    for ($i = 0; $i -lt $paths.Count; $i++) {
+        try { $item = & $ReadItem $paths[$i] } catch { throw 'license_material_missing' }
+        if ($null -eq $item) { throw 'license_material_missing' }
+        if (([IO.FileAttributes]$item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'license_link_rejected' }
+        if (($i -lt $paths.Count - 1) -ne [bool]$item.PSIsContainer) { throw 'license_material_wrong_kind' }
+    }
+}
+
 if (-not $Run) { return } # Dot-source definitions for synthetic tests only.
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) { throw 'output_required' }
 $output = [IO.Path]::GetFullPath($OutputRoot)
@@ -59,8 +79,7 @@ foreach ($package in ($metadata.packages | Sort-Object id)) {
     $materials = [Collections.Generic.List[object]]::new()
     $number = 0
     foreach ($path in ($candidates | Sort-Object)) {
-        $relative = [IO.Path]::GetRelativePath($root, $path)
-        if ($relative -eq '..' -or $relative.StartsWith('../') -or $relative.StartsWith('..\') -or [IO.Path]::IsPathRooted($relative)) { throw 'license_outside_package' }
+        Assert-AuditMaterialPath $root $path
         $destRelative = 'licenses/{0:D3}/{1:D3}-{2}' -f $index,$number,[IO.Path]::GetFileName($path)
         $dest = Join-Path $output $destRelative
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
