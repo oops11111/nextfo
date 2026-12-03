@@ -1,6 +1,6 @@
 # 单阶段计划：embala-msi 离线可行性原型
 
-基线 main `58a966eb507f287d119058614a88ce6b7d1eb5a0`；状态：**计划待审，尚未实现或验收**。
+基线 main `9429ae7d3ee37f6ccbc9861c58435a51ef5cd36a`；状态：**计划待审，尚未实现或验收**。
 本 PR 只交计划。Root 审查、必需 CI 通过并合并后，另开代码 PR；不据本稿运行安装器。
 
 ## 依赖与范围
@@ -9,7 +9,7 @@
 - PR #136 已合并；Root 已审 Windows x64 normal/build 图及原始许可材料，未见 GPL-family 许可，保留 MIT/Apache/BSD-3/Unicode-3.0 等适用声明。这仅支持本次工具原型，不是整个产品包许可放行。
 - 只用全新工作目录中的已知合成 payload，不读取或装包真实 UI/CLI/sidecar/DLL、用户配置、证书或密钥；不产生可发布候选。
 - 固定 `service=None`、关闭 PATH 修改、无自定义 registry/脚本动作；只研究 x86_64 MSI 的文件、ProgramFiles 目录及 ARP/启动入口元数据。
-- 保持全 Rust，不引入 Lua、WiX、外部可执行工具或新依赖；必要的 MSI 读取使用已审图内现有 crate，直接依赖声明须与锁定版本一致，不改变解析图。
+- 保持全 Rust，不引入 Lua、WiX、外部可执行工具或未经审查的新依赖；必要的 MSI 读取/表编辑使用已审图内现有 crate，直接依赖声明须与锁定版本一致。
 
 ## 交付物（后继单独代码 PR）
 
@@ -18,6 +18,19 @@
 3. 固定合成 manifest，精确约束允许的文件名、相对目录、文件数/大小/摘要和输出位置；无任意产品路径或命令参数入口。
 4. 生成只存在于自有测试目录的 MSI，然后用 Rust MSI reader 解析实际数据库、CAB/文件内容及属性；文件存在或 build 返回成功不作通过依据。
 5. 保留产物摘要、固定输入、命令/退出及表检查结果；仅合成材料可留测试输出，MSI 不入仓库、不发布、不执行。
+
+## 修订：精确移除上游快捷方式关联组（未放宽 registry 合同）
+
+修订依赖：main `9429ae7d3ee37f6ccbc9861c58435a51ef5cd36a` 的本计划及固定 embala commit；本次仍只改文档，合并后才另行实现。
+上游 [`tables.rs:363–375`](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L363-L375)无条件写 `ShortcutRegistry`：HKCU、`Software\\<publisher>\\<name>`、`installed`、DWORD 1、`ShortcutComponent`。即使 `registry=[]` 仍存在，不能当作 ARP 标准 Property 豁免。
+[`Component:249–258`](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L249-L258)以该行作为 Registry KeyPath；仅删除行可能留下失效引用，不能只数 Registry 行就声称一致。
+
+- 范围/交付：在自有合成 MSI authoring 后，以 Rust MSI 表编辑精确识别并删除完整固定关联组：`Shortcut.AppShortcut` 行、`FeatureComponents` 中 MainFeature→ShortcutComponent 行、`Component.ShortcutComponent` 行及匹配的 `Registry.ShortcutRegistry` 行；不改上游源码、不批量删除未知行、不新增 MSI 动作。
+- 删除前验证四项全字段、关联及唯一性；任一缺失、重复、篡改、外部引用或额外 Registry 行即拒绝，保留失败输出、不安装。文件组件、其 feature 关系与 ARP Property 必须原样保留。
+- 删除后重新打开最终 MSI：Registry 表必须零行，Shortcut 无行；ServiceInstall/ServiceControl/CustomAction 仍不存在。文件/CAB/ProgramFiles 与 ARP 属性符合原固定预期，所有 FeatureComponents/Component/KeyPath 外键无孤立引用。
+- 本可行性原型**明确不包含 Start Menu shortcut**；不是发行版启动入口决策。不能只删 Registry 行、遗留失效 KeyPath，不能换成额外 Registry 写入或擅自改属性规避一致性。
+- 测试增加实际 writer→固定四项删除→重新解析的正向证据，以及四项缺失/重复/篡改/额外引用拒绝。若 writer/表 API 无法安全编辑完整关联组或不能证明一致性，立即停止并报告，不把“可解析”冒充“可安装”。
+- 合成 manifest 与输出保持 **SHA-256** 完整性要求，不以 CRC/SHA-1 替代。若实现需新增包/版本/feature，先更新计划/审计记录、锁定并审清扩展图原始许可/NOTICE，再开始使用；不兼容或未知即停，产品 Cargo.lock 不改。
 
 ## 测试与通过条件
 
