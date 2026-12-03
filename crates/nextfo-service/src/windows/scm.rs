@@ -3,6 +3,7 @@
 //! default test (real-install tests are `#[ignore]`).
 
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ use windows_service::service::{
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
 
+use crate::fs_trust::BinRefusal;
 use crate::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
 
 /// Arguments the SCM passes to the registered executable.
@@ -52,6 +54,7 @@ fn is_not_installed(e: &windows_service::Error) -> bool {
 
 /// Registers and starts the service (Administrator).
 pub fn install(executable: &Path) -> windows_service::Result<()> {
+    verify_install_executable(executable)?;
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -64,6 +67,65 @@ pub fn install(executable: &Path) -> windows_service::Result<()> {
         "Nextfo Guard: fail-closed WFP guard and local control pipe. Stopping it does not unlock.",
     )?;
     service.start::<&str>(&[])?;
+    Ok(())
+}
+
+/// Refuses to register an executable that a non-administrator could
+/// replace before the SCM starts it (S-5): the executable must pass the
+/// same location / ownership / DACL decision as a clash-rs binary, over
+/// the trust roots from the admin-owned service config. Only already
+/// public `fs_trust` APIs are used; no `fs_trust.rs` change was needed.
+/// The check is point-in-time and the verified location is
+/// admin-only-writable, so a non-administrator cannot swap the file in
+/// the window between verification and the first start; an administrator
+/// could, which is outside this threat model.
+fn verify_install_executable(executable: &Path) -> windows_service::Result<()> {
+    let path = executable.to_str().ok_or_else(|| {
+        windows_service::Error::Winapi(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "service executable path is not valid UTF-8",
+        ))
+    })?;
+    let config = super::session_host::service_config_path();
+    let config = config.to_str().ok_or_else(|| {
+        windows_service::Error::Winapi(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "service config path is not valid UTF-8",
+        ))
+    })?;
+    let roots = super::fs_trust::trust_roots(config).map_err(|message| {
+        windows_service::Error::Winapi(io::Error::new(io::ErrorKind::PermissionDenied, message))
+    })?;
+    super::fs_trust::verify_clash_bin(path, &roots).map_err(|refusal| {
+        let reason = match refusal {
+            BinRefusal::Path(_) => {
+                "the service executable path must be an absolute local path (X:\\...)"
+            }
+            BinRefusal::NotInTrustedLocation => {
+                "the service executable must be under Program Files or registered in the admin-owned service config"
+            }
+            BinRefusal::ReparsePoint => {
+                "the service executable path contains a symlink or junction; refused"
+            }
+            BinRefusal::NotAFile => "the service executable is not a regular file",
+            BinRefusal::OwnerNotAdmin => {
+                "the service executable path is not owned by SYSTEM / Administrators / TrustedInstaller"
+            }
+            BinRefusal::WritableByNonAdmin => {
+                "the service executable or one of its directories is writable by a non-administrator; refused"
+            }
+            BinRefusal::NullDacl => {
+                "the service executable path has no access control list; refused"
+            }
+            BinRefusal::Unreadable => "the service executable path could not be inspected",
+        };
+        windows_service::Error::Winapi(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to register the service executable: {reason}; move nextfo-cli.exe under %ProgramFiles% (or register its location in the admin-owned service config) so only administrators can replace it"
+            ),
+        ))
+    })?;
     Ok(())
 }
 
