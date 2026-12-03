@@ -38,6 +38,12 @@ pub mod diagnostic_client;
 pub mod diagnostics;
 #[cfg(test)]
 mod diagnostics_compat_tests;
+// L3 is intentionally not wired into the live request path yet.
+#[expect(
+    dead_code,
+    reason = "pure L3 policy awaits separately reviewed integration"
+)]
+pub(crate) mod front_quality;
 pub mod fs_trust;
 pub mod http;
 pub mod logdir_policy;
