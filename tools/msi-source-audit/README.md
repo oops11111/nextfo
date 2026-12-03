@@ -3,6 +3,10 @@
 This isolated Cargo root is not a product dependency or installer prototype.
 It pins embala-msi to upstream commit `a9da33563504e8b9848b8159d95e817aa5cb18d5`
 with root default features disabled. Do not build or execute it.
+The pending SHA-256 expansion adds exact `sha2=0.10.9`, default features off
+and `std` on, only for source/license review. No prototype uses it yet.
+Its full Windows normal/build graph and original materials require Root review;
+the package's name or previous permissive graph does not clear this expansion.
 
 The dedicated CI runs only Cargo metadata/tree, not compilation or build scripts.
 It filters the Windows x86_64 target, follows normal/build edges, and preserves
