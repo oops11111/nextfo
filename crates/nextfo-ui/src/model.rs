@@ -1032,6 +1032,22 @@ impl ViewModel {
                 self.check = Some(CheckLine::from_report(&report));
                 self.country = report.egress_country;
                 self.check_report = Some(report);
+                // Learn whether this exit carries a check address from
+                // the check that just ran. Other outcomes say nothing
+                // about it and leave the learned value alone.
+                match report.egress {
+                    EgressCheck::NoCheckUrl => {
+                        self.meta.check_url_present = Some(false);
+                    }
+                    EgressCheck::MatchesLanding
+                    | EgressCheck::DiffersFromLanding
+                    | EgressCheck::Unverified
+                    | EgressCheck::Unrecognized
+                    | EgressCheck::Failed => {
+                        self.meta.check_url_present = Some(true);
+                    }
+                    _ => {}
+                }
             }
             Outcome::Failed(Command::UpdateSubscription, f) => {
                 self.meta.sub_failed = true;
@@ -1147,6 +1163,9 @@ impl ViewModel {
         self.meta.landing_file = file_name;
         self.meta.landing_protocol = Some(s.protocol.clone());
         self.meta.landing_imported_at = Some(now);
+        // A new file may carry a check address even if the old one did
+        // not: what a past check learned no longer applies.
+        self.meta.check_url_present = None;
     }
 
     /// 「更新订阅」 in the accel panel. An empty box updates from the stored
@@ -1284,7 +1303,11 @@ impl ViewModel {
                     country: self.country,
                 },
                 None => ExitCard {
-                    result: Key::CardUnchecked,
+                    result: if self.check_url_absent() {
+                        Key::CheckNoUrl
+                    } else {
+                        Key::CardUnchecked
+                    },
                     country: None,
                 },
             },
@@ -1369,6 +1392,12 @@ impl ViewModel {
     }
 
     /// Check line (protected only).
+    /// True when a past check learned this exit has no check address,
+    /// so the Check action is greyed out until a new import.
+    pub fn check_url_absent(&self) -> bool {
+        self.meta.check_url_present == Some(false)
+    }
+
     /// The full check report behind `check_line`, if any.
     pub fn check_report(&self) -> Option<&CheckReport> {
         self.check_report.as_ref()
@@ -1499,7 +1528,7 @@ impl ViewModel {
             },
             Secondary {
                 label: Key::ActCheck,
-                enabled: idle && resident == Some(Resident::Protected),
+                enabled: idle && resident == Some(Resident::Protected) && !self.check_url_absent(),
                 danger: false,
                 action: SecondaryAction::Send(Command::Check),
             },
@@ -1624,7 +1653,7 @@ impl ViewModel {
         out.push(TrayEntry::Item {
             id: TrayId::Check,
             label: Key::ActCheck,
-            enabled: idle && resident == Some(Resident::Protected),
+            enabled: idle && resident == Some(Resident::Protected) && !self.check_url_absent(),
         });
         out.push(TrayEntry::Subtitle(Key::TraySubCheck));
         if self.unlock_available() {
@@ -2158,6 +2187,65 @@ pub(crate) mod tests {
             vm.check_report().unwrap().egress,
             EgressCheck::MatchesLanding
         );
+    }
+
+    #[test]
+    fn check_url_absence_is_learned_from_a_finished_check() {
+        let mut vm = vm_in(UiState::Protected);
+        assert!(!vm.check_url_absent());
+        vm.apply_outcome(
+            Outcome::Checked(report(EgressCheck::NoCheckUrl, None), stamp(1, 1)),
+            0,
+        );
+        assert!(vm.check_url_absent());
+        assert_eq!(vm.meta.check_url_present, Some(false));
+        // The Check action is greyed out in the main window and the tray.
+        assert!(
+            vm.secondary()
+                .iter()
+                .find(|s| s.label == Key::ActCheck)
+                .unwrap()
+                .enabled
+                == false
+        );
+        assert!(vm.tray_entries().iter().any(|e| matches!(
+            e,
+            TrayEntry::Item {
+                id: TrayId::Check,
+                enabled: false,
+                ..
+            }
+        )));
+        assert_eq!(vm.exit_card().unwrap().result, Key::CheckNoUrl);
+        // A check that ran against an address teaches presence; an
+        // inconclusive outcome teaches nothing.
+        let mut vm = vm_in(UiState::Protected);
+        vm.apply_outcome(
+            Outcome::Checked(report(EgressCheck::DiffersFromLanding, None), stamp(1, 1)),
+            0,
+        );
+        assert_eq!(vm.meta.check_url_present, Some(true));
+        let mut vm = vm_in(UiState::Protected);
+        vm.apply_outcome(
+            Outcome::Checked(report(EgressCheck::NoSession, None), stamp(1, 1)),
+            0,
+        );
+        assert_eq!(vm.meta.check_url_present, None);
+        // A new import invalidates what was learned.
+        vm.apply_outcome(
+            Outcome::Checked(report(EgressCheck::NoCheckUrl, None), stamp(1, 1)),
+            0,
+        );
+        assert!(vm.check_url_absent());
+        vm.record_import(
+            Some("other.yaml".into()),
+            &LandingSummary {
+                protocol: "vless-reality".into(),
+                connect_ready: true,
+            },
+            9,
+        );
+        assert_eq!(vm.meta.check_url_present, None);
     }
 
     #[test]

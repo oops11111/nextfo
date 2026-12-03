@@ -33,6 +33,13 @@ pub struct Meta {
     /// Opaque front id from `list_fronts`; `None` = no acceleration
     /// (straight to the VPS, the default).
     pub front_ref: Option<String>,
+    /// Whether the imported exit is known to carry a check address,
+    /// learned from a check that already ran: `Some(false)` means a
+    /// check returned `NoCheckUrl`, `Some(true)` means a check ran
+    /// against an address, `None` means no check has run since the
+    /// last import. The service does not report `check_url`, so the
+    /// UI learns it this way until the protocol carries it.
+    pub check_url_present: Option<bool>,
 }
 
 /// Longest value kept (file names are short; anything longer is dropped).
@@ -66,6 +73,11 @@ impl Meta {
         put("sub_usable", self.sub_usable.map(|n| n.to_string()));
         put("sub_failed", self.sub_failed.then(|| "1".to_string()));
         put("front_ref", self.front_ref.clone());
+        put(
+            "check_url_present",
+            self.check_url_present
+                .map(|b| if b { "1" } else { "0" }.to_string()),
+        );
         out
     }
 
@@ -84,6 +96,13 @@ impl Meta {
                 "sub_updated_at" => m.sub_updated_at = v.parse().ok(),
                 "sub_usable" => m.sub_usable = v.parse().ok(),
                 "sub_failed" => m.sub_failed = v == "1",
+                "check_url_present" => {
+                    m.check_url_present = match v.as_str() {
+                        "1" => Some(true),
+                        "0" => Some(false),
+                        _ => None,
+                    }
+                }
                 "front_ref" => m.front_ref = Some(v),
                 _ => {}
             }
@@ -143,6 +162,7 @@ mod tests {
             sub_usable: Some(24),
             sub_failed: true,
             front_ref: Some("0a1b2c3d4e5f-3".into()),
+            check_url_present: Some(false),
         };
         assert_eq!(Meta::from_text(&m.to_text()), m);
         assert_eq!(Meta::from_text(""), Meta::default());
