@@ -947,7 +947,16 @@ fn parse_hysteria2_link(line: &str) -> Result<ProxyNode, String> {
     let port = url
         .port()
         .ok_or_else(|| "hysteria2 missing port".to_string())?;
-    let password = percent_decode(url.username());
+    // The password is `url.password()` when present
+    // (scheme://user:password@host); otherwise the username is the
+    // password (scheme://password@host). The `url` crate puts the whole
+    // userinfo in `username` for the second form, and puts nothing in
+    // `username` for scheme://:password@host.
+    let password = url
+        .password()
+        .map(percent_decode)
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| percent_decode(url.username()));
     if password.is_empty() {
         return Err("hysteria2 missing userinfo".into());
     }
@@ -1037,9 +1046,6 @@ fn parse_uri_link(
         .port()
         .ok_or_else(|| format!("{protocol} missing port"))?;
     let userinfo = percent_decode(url.username());
-    if userinfo.is_empty() {
-        return Err(format!("{protocol} missing userinfo"));
-    }
     let password = url.password().map(percent_decode).unwrap_or_default();
     let sni = url
         .query_pairs()
@@ -1052,11 +1058,24 @@ fn parse_uri_link(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| protocol.to_string());
     let kind = if protocol == "vless" {
+        if userinfo.is_empty() {
+            return Err(format!("{protocol} missing userinfo"));
+        }
         kind(userinfo, sni, password)?
     } else {
-        // trojan / hysteria2: userinfo is the password. `url` puts it in username
-        // when written as scheme://password@host.
-        kind(String::new(), sni, userinfo)?
+        // trojan: the password is `url.password()` when present
+        // (scheme://user:password@host); otherwise the username is the
+        // password (scheme://password@host). The previously computed
+        // password was silently discarded.
+        let password = if password.is_empty() {
+            userinfo
+        } else {
+            password
+        };
+        if password.is_empty() {
+            return Err(format!("{protocol} missing userinfo"));
+        }
+        kind(String::new(), sni, password)?
     };
     Ok(proxy_node(name, host, port, kind))
 }
@@ -1728,6 +1747,57 @@ mod tests {
             assert!(!dbg.contains("example-password-not-real"));
             assert!(!dbg.contains("example-obfs-password"));
         }
+    }
+
+    #[test]
+    fn trojan_and_hysteria2_password_forms() {
+        fn trojan_password(line: &str) -> String {
+            match parse_share_links(line).unwrap().nodes.pop().unwrap().kind {
+                ProxyKind::Trojan { password } => password.expose().to_string(),
+                other => panic!("expected trojan, got {other:?}"),
+            }
+        }
+        fn hy2_password(line: &str) -> String {
+            match parse_share_links(line).unwrap().nodes.pop().unwrap().kind {
+                ProxyKind::Hysteria2 { password, .. } => password.expose().to_string(),
+                other => panic!("expected hysteria2, got {other:?}"),
+            }
+        }
+        // user:password form: the password part wins, the username is not it.
+        assert_eq!(
+            trojan_password("trojan://alice:secret-pw@203.0.113.21:443#t\n"),
+            "secret-pw"
+        );
+        assert_eq!(
+            hy2_password("hysteria2://alice:secret-pw@203.0.113.21:443#h\n"),
+            "secret-pw"
+        );
+        // Bare password form: the username is the password.
+        assert_eq!(
+            trojan_password("trojan://secret-pw@203.0.113.21:443#t\n"),
+            "secret-pw"
+        );
+        assert_eq!(
+            hy2_password("hy2://secret-pw@203.0.113.21:443#h\n"),
+            "secret-pw"
+        );
+        // Empty username with a password part.
+        assert_eq!(
+            trojan_password("trojan://:secret-pw@203.0.113.21:443#t\n"),
+            "secret-pw"
+        );
+        assert_eq!(
+            hy2_password("hysteria2://:secret-pw@203.0.113.21:443#h\n"),
+            "secret-pw"
+        );
+        // Percent-decoding applies to the password part too.
+        assert_eq!(
+            trojan_password("trojan://alice:p%40ss%3Aw0rd@203.0.113.21:443#t\n"),
+            "p@ss:w0rd"
+        );
+        // No userinfo at all is still an error, not an empty password.
+        assert!(parse_share_links("trojan://203.0.113.21:443#t\n").is_err());
+        assert!(parse_share_links("hysteria2://203.0.113.21:443#h\n").is_err());
     }
 
     #[test]
