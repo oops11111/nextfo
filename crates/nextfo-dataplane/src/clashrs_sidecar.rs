@@ -11,11 +11,11 @@ use std::fs;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::clashrs_config::render_clash_rs_config;
 #[cfg(test)]
 use crate::clashrs_config::render_with_tun_runtime;
+use crate::clashrs_config::{render_clash_rs_config, CLASH_RS_TAG};
 use crate::{ChainConfig, Dataplane, DataplaneError, DataplaneStatus, Inbound};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -226,6 +226,9 @@ impl Dataplane for ClashRsSidecar {
                 self.bin.display()
             )));
         }
+        // Banner check before any secret-bearing profile is written:
+        // a stale or wrong binary must not be spawned with the chain.
+        verify_clash_rs_version(&self.bin)?;
 
         let protected = self.protected_base.is_some();
         let base = self.protected_base.clone();
@@ -444,6 +447,111 @@ fn control_socks_addr(inbound: &Inbound) -> Result<SocketAddr, DataplaneError> {
     listen
         .parse::<SocketAddr>()
         .map_err(|_| DataplaneError::StartFailed("invalid socks listen address".into()))
+}
+
+/// How long the version probe may run in total (both flag spellings).
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum VersionProbe {
+    /// The binary printed the pinned release banner.
+    Verified,
+    /// The binary answered the flag but named another release.
+    WrongBanner,
+    /// The flag spelling was rejected (nonzero exit); try the other.
+    FlagRejected,
+    /// The probe could not run or timed out.
+    Failed(String),
+}
+
+/// Runs `<bin> -v` (falling back to `--version`) and requires the output
+/// to name the pinned clash-rs release ([`CLASH_RS_TAG`]).
+///
+/// Partial verification only (P1-23): no binary digest is pinned in
+/// this repository, so a same-version foreign binary would pass. The
+/// service-side location/ACL pin remains the trust anchor; this probe
+/// only stops a stale or wrong binary from being spawned with a
+/// secret-bearing profile. The probe output is never logged: a foreign
+/// binary could print anything.
+fn verify_clash_rs_version(bin: &Path) -> Result<(), DataplaneError> {
+    verify_clash_rs_version_with_timeout(bin, VERSION_PROBE_TIMEOUT)
+}
+
+fn verify_clash_rs_version_with_timeout(
+    bin: &Path,
+    timeout: Duration,
+) -> Result<(), DataplaneError> {
+    let deadline = Instant::now() + timeout;
+    for args in [&["-v"][..], &["--version"][..]] {
+        match run_version_probe(bin, args, deadline) {
+            VersionProbe::Verified => return Ok(()),
+            VersionProbe::WrongBanner => {
+                return Err(DataplaneError::StartFailed(format!(
+                    "clash-rs binary is not the pinned release {CLASH_RS_TAG}"
+                )));
+            }
+            VersionProbe::FlagRejected => continue,
+            VersionProbe::Failed(message) => {
+                return Err(DataplaneError::StartFailed(message));
+            }
+        }
+    }
+    Err(DataplaneError::StartFailed(format!(
+        "could not verify the clash-rs version banner (expected {CLASH_RS_TAG})"
+    )))
+}
+
+fn run_version_probe(bin: &Path, args: &[&str], deadline: Instant) -> VersionProbe {
+    let mut child = match Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return VersionProbe::Failed(format!(
+                "failed to run the clash-rs version probe: {error}"
+            ));
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = match child.wait_with_output() {
+                    Ok(output) => output,
+                    Err(error) => {
+                        return VersionProbe::Failed(format!(
+                            "failed to read the clash-rs version probe output: {error}"
+                        ));
+                    }
+                };
+                if !status.success() {
+                    return VersionProbe::FlagRejected;
+                }
+                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&output.stderr));
+                let version = CLASH_RS_TAG.strip_prefix('v').unwrap_or(CLASH_RS_TAG);
+                if text.contains("clash-rs") && text.contains(version) {
+                    return VersionProbe::Verified;
+                }
+                return VersionProbe::WrongBanner;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return VersionProbe::Failed("clash-rs version probe timed out".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                return VersionProbe::Failed(format!(
+                    "failed to wait for the clash-rs version probe: {error}"
+                ));
+            }
+        }
+    }
 }
 
 fn arrange_tun_binaries(
@@ -1197,6 +1305,48 @@ mod tests {
         );
         assert_eq!(dp.status(), DataplaneStatus::Stopped);
         assert!(!PathBuf::from("clash-rs-not-a-real-binary").is_file());
+    }
+
+    #[cfg(unix)]
+    fn fake_bin(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_accepts_pinned_banner_rejects_other_releases_and_times_out() {
+        let dir = tempfile_dir();
+        // Pinned banner on the first flag spelling.
+        let good = fake_bin(
+            &dir,
+            "good",
+            "#!/bin/sh\necho 'clash-rs 0.10.12 (commit fixture)'\n",
+        );
+        assert!(verify_clash_rs_version(&good).is_ok());
+        // Wrong release answering the flag: fatal, no fallback.
+        let stale = fake_bin(&dir, "stale", "#!/bin/sh\necho 'clash-rs 0.9.0'\n");
+        let err = verify_clash_rs_version(&stale).unwrap_err();
+        assert!(err.to_string().contains("not the pinned release"), "{err}");
+        // Rejected flag spelling falls back to --version.
+        let long_only = fake_bin(
+            &dir,
+            "long-only",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'clash-rs 0.10.12'; else exit 2; fi\n",
+        );
+        assert!(verify_clash_rs_version(&long_only).is_ok());
+        // Both spellings rejected.
+        let rejects = fake_bin(&dir, "rejects", "#!/bin/sh\nexit 2\n");
+        assert!(verify_clash_rs_version(&rejects).is_err());
+        // A hanging binary is killed at the deadline, not waited out.
+        let hangs = fake_bin(&dir, "hangs", "#!/bin/sh\nsleep 30\n");
+        let err =
+            verify_clash_rs_version_with_timeout(&hangs, Duration::from_millis(100)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
