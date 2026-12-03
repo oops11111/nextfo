@@ -47,6 +47,12 @@ pub(crate) mod front_quality;
 pub mod fs_trust;
 pub mod http;
 pub mod logdir_policy;
+// P0-2 C has no collector or live consumer; all observations are explicit inputs.
+#[expect(
+    dead_code,
+    reason = "pure observation policy awaits reviewed collector integration"
+)]
+pub(crate) mod path_observation;
 pub mod pipe_security;
 pub mod protocol;
 pub mod server;
