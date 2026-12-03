@@ -305,10 +305,12 @@ impl ProxyKind {
 
     /// Display label for a usable front, or a skip reason when the hop is not connectable.
     ///
-    /// SS cipher allowlisting is applied by the caller; this method only checks
-    /// VLESS combinations and Hysteria2 obfs rules. AnyTLS with required
-    /// fields already parsed is always a usable front. VMess and Trojan are
-    /// never usable fronts in this milestone.
+    /// SS cipher allowlisting is applied by the caller; this method only
+    /// checks VLESS combinations. Hysteria2 is always a skip: the pinned
+    /// clash-rs build cannot use it as a TCP-relay front (see
+    /// [`crate::capability::HYSTERIA2_FRONT_REJECTED`]). AnyTLS with
+    /// required fields already parsed is always a usable front. VMess and
+    /// Trojan are never usable fronts in this milestone.
     pub fn front_protocol_or_skip(&self) -> Result<String, String> {
         crate::capability::legacy_front_label(self)
     }
@@ -431,45 +433,45 @@ mod tests {
     }
 
     #[test]
-    fn hysteria2_front_obfs_rules() {
-        let ok = ProxyKind::hysteria2(
-            Secret::new("example-password-not-real"),
-            Some("example.com".into()),
-        );
-        assert_eq!(ok.front_protocol_or_skip().unwrap(), "hysteria2");
-
-        let bad = ProxyKind::Hysteria2 {
-            password: Secret::new("example-password-not-real"),
-            sni: None,
-            skip_cert_verify: None,
-            obfs: Some("plain".into()),
-            obfs_password: Some(Secret::new("example-obfs-password")),
-            ports: None,
-            hop_interval: None,
-            up: None,
-            down: None,
-        };
-        assert_eq!(
-            bad.front_protocol_or_skip().unwrap_err(),
-            "unsupported hysteria2 obfs"
-        );
-
-        let missing_pw = ProxyKind::Hysteria2 {
-            password: Secret::new("example-password-not-real"),
-            sni: None,
-            skip_cert_verify: None,
-            obfs: Some("salamander".into()),
-            obfs_password: None,
-            ports: None,
-            hop_interval: None,
-            up: None,
-            down: None,
-        };
-        assert_eq!(
-            missing_pw.front_protocol_or_skip().unwrap_err(),
-            "hysteria2 obfs missing obfs-password"
-        );
-        assert!(!format!("{missing_pw:?}").contains("example-password-not-real"));
+    fn hysteria2_front_is_rejected() {
+        // Every Hysteria2 shape is a front skip, including a well-formed
+        // salamander-obfs node: the pinned clash-rs build cannot relay
+        // TCP through Hysteria2. Parsing is unaffected (see
+        // hysteria2_is_parsed_only); only front admission rejects.
+        for kind in [
+            ProxyKind::hysteria2(
+                Secret::new("example-password-not-real"),
+                Some("example.com".into()),
+            ),
+            ProxyKind::Hysteria2 {
+                password: Secret::new("example-password-not-real"),
+                sni: None,
+                skip_cert_verify: None,
+                obfs: Some("plain".into()),
+                obfs_password: Some(Secret::new("example-obfs-password")),
+                ports: None,
+                hop_interval: None,
+                up: None,
+                down: None,
+            },
+            ProxyKind::Hysteria2 {
+                password: Secret::new("example-password-not-real"),
+                sni: None,
+                skip_cert_verify: None,
+                obfs: Some("salamander".into()),
+                obfs_password: None,
+                ports: None,
+                hop_interval: None,
+                up: None,
+                down: None,
+            },
+        ] {
+            assert_eq!(
+                kind.front_protocol_or_skip().unwrap_err(),
+                crate::capability::HYSTERIA2_FRONT_REJECTED
+            );
+            assert!(!format!("{kind:?}").contains("example-password-not-real"));
+        }
     }
 
     #[test]

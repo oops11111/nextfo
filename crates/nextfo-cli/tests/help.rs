@@ -150,7 +150,7 @@ fn list_fronts_skips_plugin_ss_and_incomplete_vless() {
 }
 
 #[test]
-fn list_fronts_prints_vless_and_hysteria2_variants() {
+fn list_fronts_prints_vless_variants_and_hysteria2_skips() {
     let output = bin()
         .arg("smoke")
         .arg("--sub-file")
@@ -169,10 +169,9 @@ fn list_fronts_prints_vless_and_hysteria2_variants() {
         "vless (tcp+reality)",
         "vless (ws+tls)",
         "vless (grpc+tls)",
-        "hysteria2",
+        "does not support hysteria2 as a TCP-relay front",
         "unsupported vless network: xhttp",
         "vless ws missing path",
-        "unsupported hysteria2 obfs",
         "unsupported vless flow",
     ] {
         assert!(stdout.contains(label), "missing {label} in {stdout}");

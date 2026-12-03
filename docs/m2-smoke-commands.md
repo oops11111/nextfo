@@ -63,7 +63,7 @@ curl.exe -sS --max-time 25 --socks5-hostname 127.0.0.1:17890 "<check_url>"
 
 ## 7.2 两跳（PR-d）
 
-可用前置包括：**无插件 SS AEAD/TCP**、传输字段完整的 **VLESS**（`tcp+tls` / `tcp+reality` / `ws+tls` / `grpc+tls`）、以及 **Hysteria2**。`--list-fronts` 会打印可用前置的 `id` / `name` / 协议变体，以及 `skipped` 摘要（类型 + 原因，无密钥）。VMess、Trojan、带 `plugin` / `plugin-opts` 或非 TCP `network` 的 SS、以及传输字段不完整或未支持的 VLESS / 非法 HY2 obfs，只用于跳过，不会拿去拨号。链式字段是 clash-rs v0.10.12 的 `connect-via`（写在 Reality 落地上，指向 `nextfo-front`；不要写在 HY2 前置上）。失败时 CLI **不会**降级成单跳、直连或只走机场。
+可用前置包括：**无插件 SS AEAD/TCP**、传输字段完整的 **VLESS**（`tcp+tls` / `tcp+reality` / `ws+tls` / `grpc+tls`）、以及 **AnyTLS**。`--list-fronts` 会打印可用前置的 `id` / `name` / 协议变体，以及 `skipped` 摘要（类型 + 原因，无密钥）。VMess、Trojan、带 `plugin` / `plugin-opts` 或非 TCP `network` 的 SS、传输字段不完整或未支持的 VLESS、以及 **Hysteria2**（试验报告：clash-rs v0.10.12 不能把 Hysteria2 用作 TCP 中继 / `connect-via` 前置，解析保留、永不拿去拨号），只用于跳过，不会拿去拨号。链式字段是 clash-rs v0.10.12 的 `connect-via`（写在 Reality 落地上，指向 `nextfo-front`）。失败时 CLI **不会**降级成单跳、直连或只走机场。
 
 若列表里没有可用前置，输出会写「链式未测，等待协调方」，不要把它当成内核止损。
 

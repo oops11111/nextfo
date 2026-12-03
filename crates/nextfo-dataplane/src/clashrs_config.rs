@@ -308,8 +308,11 @@ fn landing_proxy(
 
 fn front_proxy(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError> {
     // Usable fronts: plugin-free SS AEAD/TCP, complete VLESS combinations,
-    // Hysteria2, and AnyTLS. connect-via is written only on the landing,
-    // never here. client-fingerprint and dialer-proxy are never written.
+    // and AnyTLS. Hysteria2 is never rendered: the pinned clash-rs build
+    // cannot use it as a TCP-relay front (front_capabilities rejects it
+    // before this match is reached). connect-via is written only on the
+    // landing, never here. client-fingerprint and dialer-proxy are never
+    // written.
     let caps =
         capability::front_capabilities(&front.kind, FrontContext::DirectRender).map_err(|_| {
             if matches!(front.kind, ProxyKind::Shadowsocks { .. }) {
@@ -336,7 +339,10 @@ fn front_proxy(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError
             Ok(m)
         }
         ProxyKind::Vless { .. } => front_vless(front, &caps),
-        ProxyKind::Hysteria2 { .. } => front_hysteria2(front),
+        // Unreachable through front_capabilities, which rejects Hysteria2
+        // first; kept explicit so a future capability change cannot
+        // silently re-enable Hy2 rendering.
+        ProxyKind::Hysteria2 { .. } => Err(ConfigGenError::UnsupportedFront("hysteria2")),
         ProxyKind::Anytls { .. } => front_anytls(front, &caps),
         ProxyKind::Vmess { .. } => Err(ConfigGenError::UnsupportedFront("vmess")),
         ProxyKind::Trojan { .. } => Err(ConfigGenError::UnsupportedFront("trojan")),
@@ -425,58 +431,6 @@ fn front_vless(
     Ok(m)
 }
 
-fn front_hysteria2(front: &nextfo_core::ProxyNode) -> Result<Mapping, ConfigGenError> {
-    let ProxyKind::Hysteria2 {
-        password,
-        sni,
-        skip_cert_verify,
-        obfs,
-        obfs_password,
-        ports,
-        hop_interval,
-        up,
-        down,
-    } = &front.kind
-    else {
-        return Err(ConfigGenError::UnsupportedFront("hysteria2"));
-    };
-    let mut m = Mapping::new();
-    insert(&mut m, "name", s(FRONT_PROXY_NAME));
-    insert(&mut m, "type", s("hysteria2"));
-    insert(&mut m, "server", s(&front.server));
-    insert(&mut m, "port", Value::from(front.port));
-    insert(&mut m, "password", s(password.expose()));
-    if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        insert(&mut m, "sni", s(sni));
-    }
-    if let Some(skip) = skip_cert_verify {
-        insert(&mut m, "skip-cert-verify", Value::Bool(*skip));
-    }
-    if let Some(obfs) = obfs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        insert(&mut m, "obfs", s(&obfs.to_ascii_lowercase()));
-    }
-    if let Some(pw) = obfs_password {
-        insert(&mut m, "obfs-password", s(pw.expose()));
-    }
-    if let Some(ports) = ports.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        insert(&mut m, "ports", s(ports));
-    }
-    if let Some(hop) = hop_interval
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        insert_numeric_or_string(&mut m, "hop-interval", hop);
-    }
-    if let Some(up) = up.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        insert_numeric_or_string(&mut m, "up", up);
-    }
-    if let Some(down) = down.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        insert_numeric_or_string(&mut m, "down", down);
-    }
-    Ok(m)
-}
-
 fn front_anytls(
     front: &nextfo_core::ProxyNode,
     caps: &FrontCapabilities<'_>,
@@ -518,14 +472,6 @@ fn front_anytls(
         insert(&mut m, "udp", Value::Bool(udp));
     }
     Ok(m)
-}
-
-fn insert_numeric_or_string(map: &mut Mapping, key: &str, raw: &str) {
-    if let Ok(n) = raw.parse::<u64>() {
-        insert(map, key, Value::from(n));
-    } else {
-        insert(map, key, s(raw));
-    }
 }
 
 fn insert(map: &mut Mapping, key: &str, value: Value) {
@@ -974,19 +920,17 @@ mod tests {
     }
 
     #[test]
-    fn two_hop_hysteria2_front_then_reality_landing() {
-        let text = render_clash_rs_config(&chain(
+    fn rejects_hysteria2_front() {
+        // The pinned clash-rs build cannot relay TCP through Hysteria2,
+        // so a Hy2 front must fail rendering instead of producing a
+        // profile whose chain silently degrades. Parsing the node is
+        // unaffected; only front use is rejected.
+        let err = render_clash_rs_config(&chain(
             exit_fixture("vless-reality-vision.yaml"),
             Some(hy2_front()),
         ))
-        .unwrap();
-        assert_chain_connect_via_on_landing_only(&text, "hysteria2");
-        let parsed = parse(&text);
-        let front = &proxies(&parsed)[0];
-        assert_eq!(get(front, "sni").as_str(), Some("example.com"));
-        assert!(front.get("skip-cert-verify").is_none());
-        assert!(front.get("connect-via").is_none());
-        assert_eq!(get(front, "server").as_str(), Some("203.0.113.40"));
+        .unwrap_err();
+        assert_eq!(err, ConfigGenError::UnsupportedFront("hysteria2"));
     }
 
     fn anytls_front(name: &str) -> ProxyNode {

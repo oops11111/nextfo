@@ -1189,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_fronts_keeps_complete_vless_and_hysteria2() {
+    fn classify_fronts_keeps_complete_vless_and_skips_hysteria2() {
         let parsed = parse_path(&fixtures().join("sub/clash-vless-hy2-fronts.yaml")).unwrap();
         let (usable, skipped) = classify_fronts(&parsed);
         let labels: Vec<String> = usable.iter().map(|n| front_protocol(&n.kind)).collect();
@@ -1197,16 +1197,18 @@ mod tests {
         assert!(labels.contains(&"vless (tcp+reality)".into()), "{labels:?}");
         assert!(labels.contains(&"vless (ws+tls)".into()), "{labels:?}");
         assert!(labels.contains(&"vless (grpc+tls)".into()), "{labels:?}");
-        assert_eq!(labels.iter().filter(|s| *s == "hysteria2").count(), 2);
+        // Hysteria2 nodes are parsed but never usable fronts: the pinned
+        // clash-rs build cannot relay TCP through them.
+        assert!(!labels.iter().any(|s| s == "hysteria2"), "{labels:?}");
+        assert!(skipped.iter().any(|s| s
+            .reason
+            .contains("does not support hysteria2 as a TCP-relay front")));
         assert!(skipped
             .iter()
             .any(|s| s.reason.contains("unsupported vless network: xhttp")));
         assert!(skipped
             .iter()
             .any(|s| s.reason.contains("vless ws missing path")));
-        assert!(skipped
-            .iter()
-            .any(|s| s.reason.contains("unsupported hysteria2 obfs")));
         assert!(skipped
             .iter()
             .any(|s| s.reason.contains("unsupported vless flow")));

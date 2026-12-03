@@ -117,6 +117,13 @@ pub fn protocol_name(kind: &ProxyKind) -> &'static str {
         ProxyKind::Anytls { .. } => "anytls",
     }
 }
+/// Reason [`front_capabilities`] rejects Hysteria2 in every context: the
+/// pinned clash-rs v0.10.12 build cannot use Hysteria2 as a TCP-relay /
+/// `connect-via` front (m2 trial report: "tcp relay not supported for
+/// Hysteria2"). Hysteria2 nodes are still parsed and stored; they are
+/// never admitted as fronts and never rendered into a profile.
+pub const HYSTERIA2_FRONT_REJECTED: &str = "hysteria2 is not a supported front: the pinned clash-rs v0.10.12 build does not support hysteria2 as a TCP-relay front";
+
 pub fn front_capabilities(
     kind: &ProxyKind,
     // Reserved: both contexts currently normalize the same way. Kept so
@@ -215,25 +222,8 @@ pub fn front_capabilities(
                 _ => return Err("vless is not a supported front combination".into()),
             };
         }
-        ProxyKind::Hysteria2 {
-            obfs,
-            obfs_password,
-            ..
-        } => {
-            if let Some(obfs) = obfs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if !obfs.eq_ignore_ascii_case("salamander") {
-                    return Err("unsupported hysteria2 obfs".into());
-                }
-                if obfs_password
-                    .as_ref()
-                    .map(|p| p.expose().trim().is_empty())
-                    .unwrap_or(true)
-                {
-                    return Err("hysteria2 obfs missing obfs-password".into());
-                }
-            }
-            result.label = "hysteria2";
-            result.tls = true;
+        ProxyKind::Hysteria2 { .. } => {
+            return Err(HYSTERIA2_FRONT_REJECTED.into());
         }
         ProxyKind::Anytls { udp, .. } => {
             result.label = "anytls";
@@ -339,7 +329,9 @@ mod tests {
             ),
             (
                 ProxyKind::hysteria2(Secret::new("fixture"), None),
-                true,
+                // Parsed and stored, but never admitted as a front
+                // (HYSTERIA2_FRONT_REJECTED). Wire metadata is still UDP.
+                false,
                 WireTransport::Udp,
                 true,
                 None,
@@ -442,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn cipher_context_and_hy2_obfs_table() {
+    fn cipher_context_table_and_hy2_front_rejected() {
         for method in FRONT_SS_CIPHERS {
             for token in [
                 method.to_string(),
@@ -465,13 +457,17 @@ mod tests {
                 );
             }
         }
-        for (obfs, password, accepted) in [
-            (None, None, true),
-            (Some(""), None, true),
-            (Some("SaLaMaNdEr"), Some("fixture"), true),
-            (Some("plain"), Some("fixture"), false),
-            (Some("salamander"), None, false),
-            (Some("salamander"), Some(" "), false),
+        // Hysteria2 is rejected as a front in both contexts regardless
+        // of obfs settings: the pinned clash-rs build cannot relay TCP
+        // through it. Obfs rules are no longer evaluated at the front
+        // decision point.
+        for (obfs, password) in [
+            (None, None),
+            (Some(""), None),
+            (Some("SaLaMaNdEr"), Some("fixture")),
+            (Some("plain"), Some("fixture")),
+            (Some("salamander"), None),
+            (Some("salamander"), Some(" ")),
         ] {
             let mut kind = ProxyKind::hysteria2(Secret::new("fixture"), None);
             if let ProxyKind::Hysteria2 {
@@ -484,7 +480,10 @@ mod tests {
                 *obfs_password = password.map(Secret::new);
             }
             for context in [FrontContext::Admission, FrontContext::DirectRender] {
-                assert_eq!(front_capabilities(&kind, context).is_ok(), accepted);
+                assert_eq!(
+                    front_capabilities(&kind, context).unwrap_err(),
+                    HYSTERIA2_FRONT_REJECTED
+                );
             }
         }
     }
