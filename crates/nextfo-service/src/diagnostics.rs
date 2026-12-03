@@ -57,6 +57,18 @@ pub struct RunningObservation {
     pub dns: DnsEvidence,
 }
 
+/// Per-process correlation identifier, NOT a secret and NOT an
+/// authentication token (S-15). In production it is 16 bytes from the
+/// Windows system RNG, generated once at service start
+/// (`windows::instance::generate`); `None` when the RNG fails, which
+/// makes every snapshot `IdentityUnavailable`. It is exposed to every
+/// admitted pipe caller in `SnapshotStamp` (32 hex chars) so clients
+/// can tell a stale diagnostic read from a current one. The service
+/// never accepts an `InstanceId` from a client as a credential: it is
+/// only compared for staleness against the stamp the service itself
+/// issued. A forged stamp can at most make a diagnostic read look
+/// stale or current; it grants nothing. `Debug` is opaque so the value
+/// never lands in a debug log by accident.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct InstanceId(String);
