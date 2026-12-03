@@ -360,12 +360,13 @@ impl NextfoApp {
         let meta_path = meta::meta_path(std::env::var_os("LOCALAPPDATA").as_deref());
         let saved_meta = load_meta(meta_path.as_deref());
         let vm = ViewModel::with_meta(saved_meta.clone());
-        // The worker connects with the remembered choice; the list check
-        // below drops it if the stored subscription changed meanwhile.
-        let _ = job_tx.send(Ticketed {
-            ticket: 0,
-            value: Job::SetFront(saved_meta.front_ref.clone()),
-        });
+        // No SetFront here: the saved id may be stale (the stored
+        // subscription may have changed while the UI was closed), and
+        // the worker must not connect through an id that was never
+        // validated against the list it just read. The worker starts
+        // with no front (straight to the VPS); only a front validated
+        // by a Fronts reply is ever sent, via set_front. The list read
+        // below is what validates the saved choice.
         let _ = job_tx.send(Ticketed {
             ticket: 0,
             value: Job::Data(DataCall::ListFronts),

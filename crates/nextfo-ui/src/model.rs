@@ -1283,6 +1283,11 @@ impl ViewModel {
 
     /// Reply to `list_fronts`. Returns `Some(new)` when the chosen front had
     /// to change (it is not in the new list): the app then tells the worker.
+    /// Applies a `list_fronts` reply. Returns the front the worker
+    /// must use, when the reply settles it: the saved choice, once
+    /// validated against this list; `Some(None)` when the saved choice
+    /// is gone from the list (back to direct); `None` when the reply
+    /// settles nothing (no saved choice, or the read failed).
     pub fn apply_fronts(&mut self, result: Result<FrontsView, Failure>) -> Option<Option<String>> {
         if self.panel_busy == Some(PanelBusy::List) {
             self.panel_busy = None;
@@ -1300,7 +1305,9 @@ impl ViewModel {
                     self.meta.front_ref = None;
                     return Some(None);
                 }
-                None
+                // The saved choice survived validation against this
+                // list: tell the worker, which starts with no front.
+                self.meta.front_ref.clone().map(Some)
             }
             // Failed also includes an unreadable store, not proof of no copy.
             // Only a successful list may invalidate the remembered selection.
@@ -2623,8 +2630,11 @@ pub(crate) mod tests {
         assert!(!vm.select_front(Some("other".into())));
         assert!(vm.select_front(Some("0a1b2c3d4e5f-2".into())));
         assert_eq!(vm.chosen_front_name(), Some("front-2"));
-        // Still listed: kept.
-        assert_eq!(vm.apply_fronts(Ok(fronts(3))), None);
+        // Still listed: kept, and the worker is told the validated choice.
+        assert_eq!(
+            vm.apply_fronts(Ok(fronts(3))),
+            Some(Some("0a1b2c3d4e5f-2".into()))
+        );
         // Gone from a new list: back to direct, and the worker is told.
         assert_eq!(vm.apply_fronts(Ok(fronts(2))), Some(None));
         assert_eq!(vm.meta.front_ref, None);
