@@ -1,8 +1,8 @@
 # P0-1：离线诊断工具修复阶段计划
 
 日期：2026-12-04（Perth）；基线 main `71ee62bfe22431bfcbb8ce5c6b1645c1e10e5229`。
-**仅计划，未实现；P0-1 仍 NOT ACCEPTED。** 本文不授权数据路径、HTTPS CONNECT、联网或现场试验。
-Root 审查本计划、必需 Windows/Ubuntu CI 双绿并合并后，才另开限定实现阶段；不提前实施。
+**离线工具修订已有有限验证；P0-1 仍 NOT ACCEPTED / incomplete。** 本文不授权数据路径、HTTPS CONNECT、联网或现场试验。
+计划由 #143 合并；后续私有副本的源码审查、六项纯 lib 测试与 compile-only 检查见[离线证据报告](../reports/front-quality-p0-1-offline-diagnostics.md)。源码保持私有；这不是可执行验证路径或数据路径验收。
 
 ## 依赖与已知缺口
 
@@ -28,7 +28,7 @@ Root 审查本计划、必需 Windows/Ubuntu CI 双绿并合并后，才另开�
 | child / 配置边界 | query/kill/wait 固定失败的分项诚实保留；wait 未确认不得删除配置，不能按名称/PID猜清理 |
 | 汇总与隐私 | 任一端口/终态 unknown 不得报完整 cleanup；业务失败即使安全清理通过也不报功能成功；只输出白名单字段且有界 |
 
-所有测试只执行纯函数/选定函数体与明确 fake 依赖，记录 **0 socket / 0 process / 0 真实 WinHTTP 调用**；不以 fake 结果冒充 native。
+所有测试只执行纯函数/选定函数体与明确 fake 依赖，边界为 **0 harness/sidecar/child spawn、0 socket、0 真实 WinHTTP 调用**；Cargo、rustc、既有 build scripts 与 test runner 自身进程不计作 harness actor，不以 fake 结果冒充 native。
 运行有限针对性 tests、fmt、strict clippy 及必要 compile-only；依赖图/feature 不变，若需要新增依赖先停止另审；不运行旧 native suite 或 harness 正常入口。
 
 ## 接受与停止门
@@ -37,3 +37,4 @@ Root 审查本计划、必需 Windows/Ubuntu CI 双绿并合并后，才另开�
 - 若必须执行真实 API/进程/套接字才能判断修复、无法保持严格目的地/TLS/owner 合同、发现依赖变化或未知清理行为，立即 HOLD；不放宽门槛、延时筛绿或扩大框架。
 - **任何新的真实 HTTPS CONNECT 必须另形成单次有界运行计划，固定新源码/可执行文件/来源、目的地 allowlist、真实 owner 与独立清理，并另获具体现场授权；本阶段不实施。**
 - 不触及用户代理、Clash Verge、服务、WFP、安装目录或系统设置；不启动 P0-2、N1–N4，不把质量范围建议当现场许可。
+- 本轮 main 接线只经过静态审查和编译；其错误捕获/worker/资源记录尚无 native 行为证据。下一步须先审定可执行验证路径及私有源码是否释放的决定，不能因本报告或仓库 CI 通过而自动运行。
