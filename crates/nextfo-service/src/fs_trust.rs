@@ -9,7 +9,9 @@
 //! [`check_path_text`] then [`check_client_file`]. The object at the path
 //! itself (opened without following links) must be a regular file, not a
 //! reparse point, at most a size cap, and owned by the caller's SID or by
-//! BUILTIN\Administrators. Anything else is refused with a message that
+//! BUILTIN\Administrators; its DACL must not be NULL and must grant no
+//! dangerous write-type right ([`dangerous_mask`]) to anyone other than
+//! the caller or an admin trustee. Anything else is refused with a message that
 //! carries no path and no file content. Connect requests carry references
 //! (paths), never the secrets themselves.
 //!
@@ -129,6 +131,11 @@ pub enum FileRefusal {
     TooLarge,
     /// Could not be opened or inspected.
     Unreadable,
+    /// The DACL is NULL (everyone has full access).
+    NullDacl,
+    /// A non-administrator other than the caller holds a dangerous
+    /// (write-type) right on the file.
+    DangerousAcl,
 }
 
 impl fmt::Display for FileRefusal {
@@ -154,6 +161,10 @@ impl fmt::Display for FileRefusal {
             }
             FileRefusal::TooLarge => "file is too large",
             FileRefusal::Unreadable => "file could not be opened or inspected",
+            FileRefusal::NullDacl => "file has no access control list; refused",
+            FileRefusal::DangerousAcl => {
+                "file grants write access to an untrusted account; refused"
+            }
         })
     }
 }
@@ -172,6 +183,9 @@ pub fn check_client_file(
     if facts.is_directory {
         return Err(FileRefusal::NotAFile);
     }
+    if facts.null_dacl {
+        return Err(FileRefusal::NullDacl);
+    }
     let owner = facts.owner_sid.as_str();
     let by_caller = caller_sid.is_some_and(|c| {
         crate::authz::sanitize_sid(c) != "unknown" && c.eq_ignore_ascii_case(owner)
@@ -181,6 +195,19 @@ pub fn check_client_file(
     }
     if facts.size > max_bytes {
         return Err(FileRefusal::TooLarge);
+    }
+    // The collected facts already carry the DACL: a NULL DACL was
+    // rejected above, and a dangerous write-type right held by anyone
+    // other than the caller or an admin trustee is refused, mirroring
+    // the clash-rs binary check. Without this, a world-writable client
+    // file would let another user swap its contents between the check
+    // and the service's read.
+    let bad = dangerous_mask(ComponentRole::Binary);
+    let caller = caller_sid.unwrap_or("");
+    if facts.allow_aces.iter().any(|(sid, mask)| {
+        mask & bad != 0 && !is_admin_trustee(sid) && !sid.eq_ignore_ascii_case(caller)
+    }) {
+        return Err(FileRefusal::DangerousAcl);
     }
     Ok(())
 }
@@ -565,6 +592,54 @@ mod tests {
     }
 
     #[test]
+    fn client_file_acl_matrix() {
+        let max = MAX_CLIENT_FILE_BYTES;
+        // NULL DACL is refused even for a caller-owned file.
+        let mut f = file(USER);
+        f.null_dacl = true;
+        assert_eq!(
+            check_client_file(&f, Some(USER), max),
+            Err(FileRefusal::NullDacl)
+        );
+        // A write-type right held by anyone else is refused.
+        for (trustee, mask) in [
+            (USERS, FILE_WRITE_DATA),
+            (AUTH_USERS, FILE_APPEND_DATA),
+            (OTHER, WRITE_DAC),
+            (OTHER, GENERIC_WRITE),
+        ] {
+            let mut f = file(USER);
+            f.allow_aces = vec![(trustee.into(), mask)];
+            assert_eq!(
+                check_client_file(&f, Some(USER), max),
+                Err(FileRefusal::DangerousAcl),
+                "{trustee} {mask:x}"
+            );
+        }
+        // The caller may hold full control, others may only read/execute,
+        // and admin trustees may hold anything.
+        let mut f = file(USER);
+        f.allow_aces = vec![
+            (USER.into(), FULL),
+            (USERS.into(), READ_EXECUTE),
+            (SID_SYSTEM.into(), FULL),
+            (SID_ADMINISTRATORS.into(), FULL),
+        ];
+        assert_eq!(check_client_file(&f, Some(USER), max), Ok(()));
+        // With an unknown caller, only admin trustees may hold
+        // dangerous rights on an Administrators-owned file.
+        let mut f = file(SID_ADMINISTRATORS);
+        f.allow_aces = vec![(SID_SYSTEM.into(), FULL)];
+        assert_eq!(check_client_file(&f, None, max), Ok(()));
+        let mut f = file(SID_ADMINISTRATORS);
+        f.allow_aces = vec![(USERS.into(), FILE_WRITE_DATA)];
+        assert_eq!(
+            check_client_file(&f, None, max),
+            Err(FileRefusal::DangerousAcl)
+        );
+    }
+
+    #[test]
     fn client_file_links_dirs_and_size() {
         let mut f = file(USER);
         f.is_reparse_point = true;
@@ -599,6 +674,8 @@ mod tests {
             FileRefusal::OwnerNotAllowed,
             FileRefusal::TooLarge,
             FileRefusal::Unreadable,
+            FileRefusal::NullDacl,
+            FileRefusal::DangerousAcl,
         ];
         for r in all {
             let t = r.to_string();
