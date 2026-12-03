@@ -1,0 +1,42 @@
+# R4：固定 MSI 工具源码 / 材料审计检查点
+
+日期：2026-12-04（Perth）；公开 main `3b406b37035e11993887ae5e339fa988b4b486ee`。
+**结论：只闭合既有工具图的材料身份复核子项；完整发行 MSI 源码/生成物审计仍 HOLD。** MSI 工作首选仍有条件；没有确定不兼容许可的新证据，也不把元数据/材料存在当法律兼容性放行。
+
+## 固定范围及本轮方法
+
+依据[审计根 README](../../tools/msi-source-audit/README.md)、[manifest](../../tools/msi-source-audit/Cargo.toml)、[42 包身份/features 基线](../../tools/msi-source-audit/expected-packages.json)、
+[合成原型记录](offline-msi-feasibility.md)和[已采纳 R1 门](../plans/release-r1-adopted-planning-baseline.md)。
+工具锁 SHA-256 为 `5EFEAFFFEA3BF242879B3C9EB4237C43D7BDB6E417556FDCF3D387BA5322A71F`。
+使用既有 run `47151407955` / artifact `15750515056` 的 audit/metadata/tree/锁，以及早期 SHA2/locked/baseline 已提取材料；未运行 Cargo、第三方 build script、编译或测试。
+只读缓存及公开固定 Git tree，未改变本地工作树、审计源或依赖，未下载二进制、安装、联系维护者或进行现场操作。
+
+## 证据与精确限制
+
+| 子项 | 本轮实际核验 | 状态 / 不可外推 |
+| --- | --- | --- |
+| 工具 selected 图 | 既有 Windows `x86_64-pc-windows-msvc` normal/build 元数据是 42 外部包加审计根；embala-msi 固定 `a9da33563504e8b9848b8159d95e817aa5cb18d5`，根 default features 关闭，sha2 仅既定 std、无 asm；直接 cab/msi 只复用原图 | 沿既有 CI 图，不新解析、不把 upstream workspace 全锁或其它 target 当选中图。它不是最终发行 installer 的全 tool/stub/payload 图 |
+| 原始许可材料身份 | 本地合成 artifact 目录只保留一项材料；按该 audit.json 的 SHA-256 跨既有提取 artifact 查找，**85/85** 原始 license/NOTICE/COPYRIGHT 材料均存在且摘要匹配 | 此“材料身份可复核”子项闭合；不是声称这一个提取目录完整，也不是所有源码/嵌入资源都已授权 |
+| 精确 writer 来源 | 本地 embala 根 LICENSE、包 manifest 和 7 个正常 src 模块，CRLF→LF 后的 Git blob 与[固定上游 tree](https://github.com/hurricanehrndz/embala/tree/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi)九项相符 | 原始 CRLF 文件直接 blob 比较失败，LF 规范化才相符；未修改文件，不把规范化匹配说成原字节相同。仅这九项，不外推整个 workspace |
+| writer 第三方归属 | 固定 [lib.rs:12–14](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/lib.rs#L12-L14)及 cabinet/guids/resort/summary/tables 共六文件写明 portions ported from Deno desktop、Deno authors、MIT；根 LICENSE 为 Carlos Hernandez MIT | 必须保留并复核第三方归属，不能只附 Carlos 根 MIT 抹掉 Deno。确切 port 来源 revision/范围及完整适用 MIT 材料未在本轮独立闭合；未发现/未判定不兼容，保留此具体门 |
+| 正常 writer / stub | 固定 manifest 无自身 custom-build；7 个正常模块未检出 include_bytes/include_str、Command 或预制 setup stub 的引用；[cabinet.rs](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/cabinet.rs)读取调用者 staged payload 并生成 MSZIP CAB | 这是选中 library 的有限静态观察，不是全图无资源证明。`tests/build.rs` 是集成测试源，不是此 library 的 Cargo build script；embala CLI/setup/runtime/Lua 不在此既有工具图，若以后选入须另审，不能继承本结论 |
+| registry 完整源可用性 | 41 个选中 registry 包中，本地规范 cache 有 **36** 个完整目录，缺下表 **5** 个；另有 embala Git 包 | cache 目录存在也不等于逐文件审过。既有零散源码/许可阅读及另存 msi 源副本不替代与发布 checksum 绑定的完整源；本轮不 fetch 补齐 |
+| 选中 build targets | metadata 列 8 个：crc32fast 1.5.6、encoding_rs 0.8.44、generic-array 0.14.7、proc-macro2 1.0.107、quote 1.0.47、rustversion 1.0.23、serde_core 1.0.229、thiserror 2.0.21；对应脚本均可读（rustversion 是 build/build.rs） | 均未执行。generic-array 既有审查是 version_check 后打印 cfg；其它脚本及其 probe/生成代码/资源必须逐项形成源级记录，不能以“脚本文件存在”或原测试成功当本轮审计完成 |
+| 生成/嵌入 payload | #140 的两合成 TXT、实际表/CAB 重读及四项测试只证明技术 authoring；本轮未生成 MSI | 最终 UI/CLI/sidecar/DLL/图标/字体/custom action/stub 清单尚未固定/审计；不能假定工具许可自动覆盖 payload，或反向假定所有生成表必然带同一许可。每项实际来源/字节/声明须另核；R2 HOLD 不变 |
+
+### 缺少与发布 checksum 绑定的完整 registry 源
+
+| 固定包 | 当前可用但不能替代的证据 | 下一门 |
+| --- | --- | --- |
+| byteorder 1.5.1 | 已捕获原始 COPYING/MIT 材料与图身份 | 补齐精确完整发布源，核 checksum、逐文件/资源/归属 |
+| cab 0.6.0 | 已捕获 MIT 材料，旧 source/license 阅读记录 | 同上；另核压缩/解压与所选 feature 的实际资源来源 |
+| cfb 0.16.0 | 已捕获 MIT 材料，固定 upstream tag 的既有证据 | 同上，tag 文字不替代 registry 发布源核验 |
+| lzxd 0.2.7 | 已捕获 Apache/MIT 材料及旧 exact-version 证据 | 同上，不因 decoder 包名推导实际使用或授权闭合 |
+| msi 0.11.1 | 已捕获 MIT 材料及另存上游源码 | 同上，另存源码须绑定固定发布内容/checksum，不默认等价 |
+
+## 接受 / 停止与唯一后继
+
+本轮未新增依赖或执行不可信脚本；既有 license 表达式/材料未出现可证明的不兼容项，但这不是完整兼容性结论。
+**不释放发行 installer 实施或发布。** 下一步是另行审查精确源补齐方法：只取上述五包的固定源码/校验材料并绑定 checksum，补齐八个 build target 的源级副作用/生成物记录和 Deno 归属材料；不编译、不执行脚本、不自动选择其它 installer。
+随后仍须定义最终完整 tool/stub/payload 图并审全部原始许可/NOTICE及 R2 来源；任一不兼容许可停止 MSI 路线，未知继续 HOLD，不自动改用 bootstrapper/WiX。
+文档验收只核引用、隐私、空白与证据范围；本地初次“单一 artifact 材料完整”和“原字节 blob 相同”的断言失败保留，已用跨 artifact SHA 与 LF 规范化准确限定，没有修写材料凑绿。
