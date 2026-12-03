@@ -1,0 +1,50 @@
+name: Synthetic MSI feasibility (never install)
+
+on:
+  pull_request:
+    paths:
+      - tools/msi-source-audit/**
+      - .github/workflows/msi-prototype.yml
+
+permissions:
+  contents: read
+
+jobs:
+  prototype:
+    # Only the reviewed Windows x64 tool graph may be compiled in this stage.
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_NET_OFFLINE: "false"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Refresh direct-root edges only, check before compilation
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory prototype-evidence | Out-Null
+          # First run only: Cargo records existing cab/msi as direct root edges.
+          # Commit that generated lock and restore --locked before merge.
+          cargo metadata --manifest-path tools/msi-source-audit/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc > prototype-evidence/metadata.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo tree --locked --manifest-path tools/msi-source-audit/Cargo.toml --target x86_64-pc-windows-msvc -e normal,build,features > prototype-evidence/tree.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/msi-source-audit/summarize.ps1 -Run -OutputRoot prototype-evidence
+          ./tools/msi-source-audit/check-packages.ps1 -AuditJson prototype-evidence/audit.json
+          git diff --exit-code -- Cargo.toml Cargo.lock
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Format
+        run: cargo fmt --manifest-path tools/msi-source-audit/Cargo.toml -- --check
+      - name: Strict Clippy
+        run: cargo clippy --locked --manifest-path tools/msi-source-audit/Cargo.toml --all-targets -- -D warnings
+      - name: Author and parse synthetic fixtures only
+        run: cargo test --locked --manifest-path tools/msi-source-audit/Cargo.toml -- --nocapture
+      - name: Preserve evidence, never publish MSI
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-msi-windows-x64
+          path: prototype-evidence/
+          retention-days: 14
