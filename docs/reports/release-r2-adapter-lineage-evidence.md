@@ -33,3 +33,8 @@ Windows API 名称、标准 PID/FILETIME 类型或通用状态检查本身不证
 
 本轮接受项仅为固定源链接/属性数值相同、流程及关键差异的可复核记录。**来源仍未闭合，R2 HOLD 不变**；需可核验的实际来源/授权材料，或另审不复制相关实现的合法等价方案，不能靠重复文本扫描、补根许可、升级同源码版本或构建通过替代。
 报告不复印第三方实现、GUID 字面量、原始本地材料或私人 session 元数据。文档验证只核引用、隐私、空白和声称范围；没有 product/live/安装/联网试验或发布授权，dirty checkout 保持不变。
+
+### issue #33 / PR #34 的同期讨论补记
+
+[issue #33](https://github.com/tun-rs/tun-rs/issues/33)报告异常终止后 orphaned Wintun adapter 使后继创建失败；[维护者评论](https://github.com/tun-rs/tun-rs/issues/33#issuecomment-2951546717)称少数边界情况下 WintunOpenAdapter 不可靠；[贡献者回复](https://github.com/tun-rs/tun-rs/issues/33#issuecomment-2952292765)提出是否自行检查 orphan adapter。[PR #34](https://github.com/tun-rs/tun-rs/pull/34)正文仅写 fixes #33。
+这建立当时的问题与方案讨论背景，但讨论没有指出具体实现来源，不能证明独立实现或派生关系，也不清除许可门；上述固定源码证据和 **R2 HOLD** 保持不变。
