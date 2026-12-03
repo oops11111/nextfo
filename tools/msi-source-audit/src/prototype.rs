@@ -546,6 +546,7 @@ mod tests {
         println!(
             "synthetic_files=2; byte_reproducible=true; owned_cleanup=true; msi_executed=false"
         );
+        println!("synthetic_msi_sha256={}", first.sha256);
     }
 
     #[test]
@@ -564,6 +565,7 @@ mod tests {
             let mut entries = manifest();
             entries[0].destination = bad.into();
             assert!(validate(&case.root, &entries, "fixture.msi").is_err());
+            assert!(validate(&case.root, &manifest(), bad).is_err());
         }
         for change in 0..5 {
             let mut entries = manifest();
@@ -578,9 +580,22 @@ mod tests {
             }
             assert!(validate(&case.root, &entries, "fixture.msi").is_err());
         }
-        fs::write(case.root.join("fixture.txt"), b"changed").unwrap();
-        assert!(validate(&case.root, &manifest(), "fixture.msi").is_err());
+        let mut altered = PAYLOADS[0].1.to_vec();
+        altered[0] ^= 1; // Same length: exercises actual payload digest refusal.
+        fs::write(case.root.join("fixture.txt"), altered).unwrap();
+        assert_eq!(
+            validate(&case.root, &manifest(), "fixture.msi")
+                .unwrap_err()
+                .to_string(),
+            "payload_digest"
+        );
         assert!(!case.root.join("fixture.msi").exists());
+        case.create("fixture.msi", b"owned sentinel").unwrap();
+        assert!(validate(&case.root, &manifest(), "fixture.msi").is_err());
+        assert_eq!(
+            fs::read(case.root.join("fixture.msi")).unwrap(),
+            b"owned sentinel"
+        );
         case.cleanup().unwrap();
     }
 
