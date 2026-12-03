@@ -370,10 +370,12 @@ pub const TUN_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// adapter (`name`, see `clashrs_config::TUN_ADAPTER_NAME`), polled for up
 /// to `timeout`. Used for the WFP guard's TUN permit. Read-only.
 ///
-/// "Adapter not there yet" is not an error: `Get-NetAdapter` exits 1 when
-/// the adapter does not exist, so a failed probe with no LUID in its output
-/// just means "poll again". Only the timeout (or failing to start
-/// PowerShell at all) is an error.
+/// One probe returns the adapter count, the LUID, and the operational
+/// state together, so the LUID can never come from a different adapter
+/// than the one the readiness probe saw: exactly one same-named adapter
+/// that is operational supplies a LUID. A missing, duplicated, or
+/// not-yet-up adapter is not an error, it just means "poll again".
+/// Only the timeout (or failing to start PowerShell at all) is an error.
 pub fn tun_adapter_luid(name: &str, timeout: Duration) -> Result<u64, TunSessionError> {
     tun_adapter_luid_with(
         &SystemRunner,
@@ -398,10 +400,19 @@ fn tun_adapter_luid_with(
         return Err(TunSessionError::Command("invalid TUN adapter name".into()));
     }
     let script = format!(
-        "{PS_UTF8}try {{\n\
-           $a = Get-NetAdapter -Name '{name}' -IncludeHidden -ErrorAction Stop | Select-Object -First 1\n\
-           if ($a) {{ [string]$a.NetLuid }}\n\
-         }} catch {{ }}\n\
+        "{PS_UTF8}$ErrorActionPreference = 'Stop'\n\
+         try {{\n\
+           $adapters = @(Get-NetAdapter -Name '{name}' -IncludeHidden -ErrorAction Stop)\n\
+           if ($adapters.Count -eq 1) {{\n\
+             $a = $adapters[0]\n\
+             $up = ([int]$a.InterfaceOperationalStatus -eq 1)\n\
+             @{{ count = 1; luid = [string]$a.NetLuid; up = $up }} | ConvertTo-Json -Compress\n\
+           }} else {{\n\
+             @{{ count = $adapters.Count; luid = $null; up = $false }} | ConvertTo-Json -Compress\n\
+           }}\n\
+         }} catch {{\n\
+           @{{ count = 0; luid = $null; up = $false }} | ConvertTo-Json -Compress\n\
+         }}\n\
          exit 0"
     );
     let stage = Stage::new(crate::windows_helper::current_context(), timeout, clock);
@@ -434,7 +445,7 @@ fn tun_adapter_luid_with(
             TunSessionError::Command("failed to spawn PowerShell readiness helper".into())
         })?;
         if output.status.success() {
-            if let Some(luid) = parse_luid(&decode_console(&output.stdout)) {
+            if let Some(luid) = parse_luid_probe(&decode_console(&output.stdout)) {
                 return Ok(luid);
             }
         }
@@ -652,8 +663,21 @@ exit 0
     }
 }
 
-fn parse_luid(text: &str) -> Option<u64> {
-    text.trim().parse::<u64>().ok().filter(|v| *v != 0)
+/// Accepts a LUID probe only when exactly one same-named adapter exists
+/// and it is operational. Anything else (missing, duplicated, down,
+/// malformed) means "poll again", never a LUID.
+fn parse_luid_probe(text: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        count: u32,
+        luid: Option<String>,
+        up: bool,
+    }
+    let probe: Probe = serde_json::from_str(text.trim()).ok()?;
+    if probe.count != 1 || !probe.up {
+        return None;
+    }
+    probe.luid?.trim().parse::<u64>().ok().filter(|v| *v != 0)
 }
 
 /// Snapshots DNS, adds landing/front/LAN bypass routes and IPv6 unreachability.
@@ -1489,7 +1513,11 @@ mod tests {
         for _ in 0..4 {
             fake.push(1, b"", b"");
         }
-        fake.push(0, b"1689399632855040\r\n", b"");
+        fake.push(
+            0,
+            br#"{"count":1,"luid":"1689399632855040","up":true}"#,
+            b"",
+        );
         let slept = Mutex::new(0u32);
         let luid = tun_adapter_luid_with(
             &fake,
@@ -1509,6 +1537,11 @@ mod tests {
             assert_eq!(prog, "powershell");
             let script = args.last().unwrap();
             assert!(script.contains("Get-NetAdapter -Name 'nextfo'"));
+            assert!(script.contains("Count -eq 1"), "probe requires uniqueness");
+            assert!(
+                script.contains("InterfaceOperationalStatus"),
+                "probe requires an operational adapter"
+            );
             assert!(script.contains("exit 0"), "probe exits 0 when not found");
             assert!(script.contains("catch"));
         }
@@ -1620,7 +1653,7 @@ mod tests {
     fn failed_luid_probe_cannot_supply_successful_evidence() {
         let runner = FakeRunner::default();
         runner.push(1, b"123", b"sensitive helper stderr");
-        runner.push(0, b"456", b"");
+        runner.push(0, br#"{"count":1,"luid":"456","up":true}"#, b"");
         assert_eq!(
             tun_adapter_luid_with(
                 &runner,
@@ -1701,7 +1734,9 @@ mod tests {
         };
         runner.outputs.push(0, b"", b"");
         runner.outputs.push(0, b"", b"");
-        runner.outputs.push(0, b"123", b"");
+        runner
+            .outputs
+            .push(0, br#"{"count":1,"luid":"123","up":true}"#, b"");
         assert_eq!(
             tun_adapter_luid_with(
                 &runner,
@@ -1880,14 +1915,30 @@ mod tests {
     }
 
     #[test]
-    fn luid_parse_rejects_empty_and_zero() {
+    fn luid_probe_requires_a_unique_operational_adapter() {
+        // Duplicated, down, zero-LUID, and malformed probes supply nothing.
         assert_eq!(
-            parse_luid(" 1689399632855040\r\n"),
+            parse_luid_probe(r#"{"count":2,"luid":"1689399632855040","up":true}"#),
+            None
+        );
+        assert_eq!(
+            parse_luid_probe(r#"{"count":1,"luid":"1689399632855040","up":false}"#),
+            None
+        );
+        assert_eq!(
+            parse_luid_probe(r#"{"count":1,"luid":"0","up":true}"#),
+            None
+        );
+        assert_eq!(
+            parse_luid_probe(r#"{"count":0,"luid":null,"up":false}"#),
+            None
+        );
+        assert_eq!(parse_luid_probe(""), None);
+        assert_eq!(parse_luid_probe("1689399632855040"), None);
+        assert_eq!(
+            parse_luid_probe(r#"{"count":1,"luid":"1689399632855040","up":true}"#),
             Some(1_689_399_632_855_040)
         );
-        assert_eq!(parse_luid(""), None);
-        assert_eq!(parse_luid("0"), None);
-        assert_eq!(parse_luid("not-a-number"), None);
     }
 
     #[test]
