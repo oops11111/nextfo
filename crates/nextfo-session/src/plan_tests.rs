@@ -209,6 +209,58 @@ fn invalid_inputs_do_not_produce_a_plan_and_debug_is_redacted() {
 }
 
 #[test]
+fn ipv6_only_first_hop_is_rejected_before_any_change() {
+    let physical = nic();
+    let lan = nextfo_netwatch::select_lan_prefixes(&physical.subnets);
+    // Single-hop, IPv6-only landing resolution.
+    assert_eq!(
+        ConnectionPlan::build(
+            PlanAuthority::default().ticket().unwrap(),
+            revision(false),
+            physical.clone(),
+            &landing("landing.example.invalid"),
+            None,
+            &[ip("2001:db8::10")],
+            &[],
+            lan.clone(),
+            "127.0.0.1:17890".into()
+        )
+        .unwrap_err(),
+        PlanError::Ipv6OnlyFirstHop
+    );
+    // Two-hop, IPv6-only front resolution: the front is the first hop.
+    let front = hy2_front("front.example.invalid", None);
+    assert_eq!(
+        ConnectionPlan::build(
+            PlanAuthority::default().ticket().unwrap(),
+            revision(true),
+            physical.clone(),
+            &landing("landing.example.invalid"),
+            Some(&front),
+            &[ip("192.0.2.10")],
+            &[ip("2001:db8::20")],
+            lan.clone(),
+            "127.0.0.1:17890".into()
+        )
+        .unwrap_err(),
+        PlanError::Ipv6OnlyFirstHop
+    );
+    // Dual-stack resolutions still build: pinning prefers IPv4.
+    assert!(ConnectionPlan::build(
+        PlanAuthority::default().ticket().unwrap(),
+        revision(false),
+        physical,
+        &landing("landing.example.invalid"),
+        None,
+        &[ip("2001:db8::10"), ip("192.0.2.10")],
+        &[],
+        lan,
+        "127.0.0.1:17890".into()
+    )
+    .is_ok());
+}
+
+#[test]
 fn poison_and_exhaustion_fail_closed() {
     let authority = PlanAuthority::default();
     let ticket = authority.ticket().unwrap();

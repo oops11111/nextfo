@@ -128,11 +128,23 @@ pub enum PlanError {
     NoPhysicalEgress,
     EgressChanged,
     Unsupported,
+    /// The first hop resolved to IPv6 addresses only. IPv6 bypass
+    /// routing is unsupported (the IPv6 block route would blackhole the
+    /// hop), so the plan is refused before any guard or route change.
+    Ipv6OnlyFirstHop,
     PolicyMismatch,
 }
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "connection plan rejected: {self:?}")
+        match self {
+            PlanError::Ipv6OnlyFirstHop => write!(
+                f,
+                "connection plan rejected: the first hop resolved to IPv6 addresses only; \
+                 IPv6 bypass routing is unsupported, so the connection is refused before \
+                 any guard or route change"
+            ),
+            other => write!(f, "connection plan rejected: {other:?}"),
+        }
     }
 }
 impl std::error::Error for PlanError {}
@@ -181,6 +193,20 @@ impl ConnectionPlan {
             || (front.is_some() && front_resolved.is_empty())
         {
             return Err(PlanError::Unsupported);
+        }
+        // Fail-safe, before any side effect: an IPv6-only first hop would
+        // be blackholed by the IPv6 unreachability route installed later,
+        // because IPv6 bypass routes are never installed (see
+        // `tun_windows::add_exceptions`). Refuse here, while `build` is
+        // still pure and the guard is not yet applied. Dual-stack
+        // resolutions proceed: pinning prefers the IPv4 address.
+        let first_hop_resolved = if front.is_some() {
+            front_resolved
+        } else {
+            landing_resolved
+        };
+        if first_hop_resolved.iter().all(|ip| ip.is_ipv6()) {
+            return Err(PlanError::Ipv6OnlyFirstHop);
         }
         let physical_lan = nextfo_netwatch::select_lan_prefixes(&egress.subnets).accepted;
         if physical_lan.len() != lan.accepted.len()
