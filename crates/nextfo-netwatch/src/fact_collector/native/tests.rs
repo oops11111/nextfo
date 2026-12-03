@@ -135,3 +135,54 @@ fn null_alias_and_overflow_are_rejected_before_any_owner_is_created() {
         Err(Unknown::Malformed)
     );
 }
+
+#[test]
+fn owned_interface_flag_byte_layout_and_all_combinations_are_preserved() {
+    use windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2_0;
+
+    assert_eq!(std::mem::size_of::<MIB_IF_ROW2_0>(), 1);
+    assert_eq!(std::mem::align_of::<MIB_IF_ROW2_0>(), 1);
+    assert_eq!(std::mem::offset_of!(MIB_IF_ROW2_0, _bitfield), 0);
+    let flag_offset = std::mem::offset_of!(MIB_IF_ROW2, InterfaceAndOperStatusFlags);
+    assert_eq!(
+        flag_offset,
+        std::mem::offset_of!(MIB_IF_ROW2, DirectionType) + std::mem::size_of::<i32>()
+    );
+    assert_eq!(
+        std::mem::offset_of!(MIB_IF_ROW2, OperStatus),
+        flag_offset + std::mem::size_of::<i32>()
+    );
+    assert_eq!(
+        std::mem::offset_of!(IfFixture, rows),
+        std::mem::offset_of!(MIB_IF_TABLE2, Table)
+    );
+    for bits in 0..=u8::MAX {
+        let mut rows = [MIB_IF_ROW2::default(); 2];
+        rows[1].InterfaceLuid.Value = 8;
+        rows[1].InterfaceIndex = 3;
+        rows[1].InterfaceAndOperStatusFlags._bitfield = bits;
+        let base = Box::into_raw(Box::new(IfFixture { count: 2, rows }));
+        let before = RELEASED.with(Cell::get);
+        // SAFETY: owned repr(C) fixture, generated offsets and paired Rust free.
+        let table =
+            Interfaces(unsafe { Owned::new(NonNull::new(base.cast()).unwrap(), free_interfaces) });
+        let fact = table.row(1).unwrap_or_else(|_| panic!("flag fixture"));
+        let flags = fact.os_reported_flags;
+        let observed = [
+            flags.hardware_interface,
+            flags.filter_interface,
+            flags.connector_present,
+            flags.not_authenticated,
+            flags.not_media_connected,
+            flags.paused,
+            flags.low_power,
+            flags.end_point_interface,
+        ];
+        for (bit, value) in observed.into_iter().enumerate() {
+            assert_eq!(value, bits & (1 << bit) != 0);
+        }
+        assert!(fact.physical().is_none());
+        drop(table);
+        assert_eq!(RELEASED.with(Cell::get), before + 1);
+    }
+}

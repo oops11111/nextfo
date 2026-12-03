@@ -100,6 +100,9 @@ impl Rows<InterfaceFact> for Interfaces {
             if_type: row.Type,
             tunnel_type: row.TunnelType,
             up: row.OperStatus == IfOperStatusUp,
+            os_reported_flags: OsReportedFlags::from_bits(
+                row.InterfaceAndOperStatusFlags._bitfield,
+            ),
         })
     }
 }

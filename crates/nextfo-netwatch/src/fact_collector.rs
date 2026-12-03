@@ -30,17 +30,46 @@ impl Identity {
     }
 }
 
+/// Raw OS-reported bits only; no physical-interface or path classification.
+#[derive(Clone, Copy)]
+pub struct OsReportedFlags {
+    pub hardware_interface: bool,
+    pub filter_interface: bool,
+    pub connector_present: bool,
+    pub not_authenticated: bool,
+    pub not_media_connected: bool,
+    pub paused: bool,
+    pub low_power: bool,
+    pub end_point_interface: bool,
+}
+
+impl OsReportedFlags {
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            hardware_interface: bits & 0x01 != 0,
+            filter_interface: bits & 0x02 != 0,
+            connector_present: bits & 0x04 != 0,
+            not_authenticated: bits & 0x08 != 0,
+            not_media_connected: bits & 0x10 != 0,
+            paused: bits & 0x20 != 0,
+            low_power: bits & 0x40 != 0,
+            end_point_interface: bits & 0x80 != 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct InterfaceFact {
     pub identity: Identity,
     pub if_type: u32,
     pub tunnel_type: i32,
     pub up: bool,
+    pub os_reported_flags: OsReportedFlags,
 }
 
 impl InterfaceFact {
     pub fn physical(&self) -> Option<bool> {
-        None // No SDK bit mapping or physical classification is claimed in D2.
+        None // OS-reported bits do not establish physical identity or path.
     }
 }
 
