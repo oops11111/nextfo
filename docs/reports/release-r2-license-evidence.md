@@ -62,7 +62,7 @@ cargo tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-d
 ## 不能核实与发行停止条件
 
 1. tun-rs 两个 Windows adapter helper 与 GPL 实现的结构对应需要来源澄清；现有包声明、补 NOTICE 或升级到相同文件的 2.8.20 均不足以关闭门槛。
-2. 既有 normal/build 图审计见 M2；本轮只核对固定锁和相关来源，不运行 Cargo 或声称重新完成全部依赖许可文件审计。
+2. 既有 normal/build 图审计见 M2；上述固定补丁图补记已用 locked/offline Cargo tree 复核选中图元数据，但完整逐包源码、许可文件及 NOTICE 审计仍未完成，不据此宣称发行许可闭合。
 3. 最终发行图、每个独立依赖版权/许可、上游 NOTICE、补丁修改说明、字体 OFL、DLL 原字节/签名及适用条款须绑定实际包；缺任一项不得分发。
 4. 若后续发现选中实现明确适用不符合发行方案的许可证，停止集成并交 Root 审查，不以 metadata、删声明或外部供应绕行。
 5. 来源澄清或合法等价替代必须另审；本报告不选替代方案、不联系上游，也不授权二进制发布。
