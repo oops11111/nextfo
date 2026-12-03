@@ -38,3 +38,20 @@ Windows API 名称、标准 PID/FILETIME 类型或通用状态检查本身不证
 
 [issue #33](https://github.com/tun-rs/tun-rs/issues/33)报告异常终止后 orphaned Wintun adapter 使后继创建失败；[维护者评论](https://github.com/tun-rs/tun-rs/issues/33#issuecomment-2951546717)称少数边界情况下 WintunOpenAdapter 不可靠；[贡献者回复](https://github.com/tun-rs/tun-rs/issues/33#issuecomment-2952292765)提出是否自行检查 orphan adapter。[PR #34](https://github.com/tun-rs/tun-rs/pull/34)正文仅写 fixes #33。
 这建立当时的问题与方案讨论背景，但讨论没有指出具体实现来源，不能证明独立实现或派生关系，也不清除许可门；上述固定源码证据和 **R2 HOLD** 保持不变。
+
+## 引入至选中版本的逐文件历史覆盖（2026-12-04）
+
+依赖/范围：main `293d5dd02d2b9915a7aefe8b2d0c2c8e4cc320bd` 的既有结论；只核 tun-rs `319409c70675d889505d067b840036d3bc852166` → `97eeaedbb76a9149d7445ec82de96ddbeffc9f9a` 中上述两个 helper 的路径历史、相关提交/PR 与同提交 manifest/许可变更，不重跑图或相似度扫描。
+
+| 固定提交 / 日期（UTC） | 两文件范围的实际记录 / 相关材料 |
+| --- | --- |
+| [319409c70675d889505d067b840036d3bc852166](https://github.com/tun-rs/tun-rs/commit/319409c70675d889505d067b840036d3bc852166) / 2025-06-06 | 两 helper 均为 added；同提交 manifest 增 Windows Properties/SystemInformation features，没有 LICENSE 文件变更。#34/问题讨论已由上节覆盖，不重复作为新授权证据 |
+| [cc73862c5d4d1ecea53de62c26c96bc95b96b8c9](https://github.com/tun-rs/tun-rs/commit/cc73862c5d4d1ecea53de62c26c96bc95b96b8c9) / 2025-06-09 | 仅 adapter_win7.rs 为 modified：比较借用与尾表达式整理；无 manifest/LICENSE 变更。关联 API 返回 PR #34，无新增来源声明 |
+| [8fa58d1d24aeb0b546bb0d46b568830c15c93d6a](https://github.com/tun-rs/tun-rs/commit/8fa58d1d24aeb0b546bb0d46b568830c15c93d6a) / 2025-06-13 | adapter.rs 为 modified：DEVPROPKEY import 迁移；同提交 windows-sys 0.59→0.60，未改 LICENSE。[PR #46](https://github.com/tun-rs/tun-rs/pull/46)正文为空；本轮读取的 issue-comment 集合为空，不能据此声称所有历史讨论不存在 |
+| [24bc81ecd6024b1b2f366f5c5aad0960dacb3541](https://github.com/tun-rs/tun-rs/commit/24bc81ecd6024b1b2f366f5c5aad0960dacb3541) / 2026-07-02 | adapter_win7.rs 为 modified：以非对齐读取解码 OwningProcess；无 manifest/LICENSE 变更。[PR #156](https://github.com/tun-rs/tun-rs/pull/156)正文及本轮返回的 5 条 issue comments 描述修正/其它平台边界，不提供 helper 来源或新增授权；自动生成评论不作为来源保证 |
+
+源数据：GitHub commits API 固定 sha=97eeaed、path=src/platform/windows/tun/adapter.rs 或 adapter_win7.rs、per_page=100；page 1 分别返回 2/3 条（均止于引入 added），page 2 均返回空。相关 commit detail 中后续三项均为 modified，无 previous_filename。此为固定选中祖先/当前路径查询，不宣称 GitHub 路径 API 等同完整 git --follow、覆盖所有分支/删除后重建或未公开历史。
+
+验证：从引入提交的两文件全文，在内存施加上述相应变更，结果分别与固定选中 commit 全文逐字一致；这将查询到的变更绑定到选中内容，不证明此前生成过程或实际来源。没有复制实现入库、执行上游代码/构建/生成器、下载二进制或写本地文件。PR review/inline discussions 未作全历史穷举；现有源数据不支持“无其它授权”的绝对结论。
+
+接受项仅为这段历史/端点内容覆盖的增量证据；没有找到能闭合来源的新增材料，**未证明复制/GPL 派生，也未证明独立或兼容，R2 HOLD 不变**。确定不兼容时必须停止组件路线，不自行替换；历史无结论不能升级为许可通过。本文固定引用/相对链接/隐私/空白检查与最终 head Windows/Ubuntu CI、Root 审查是文档门，不是代码/发行授权。
