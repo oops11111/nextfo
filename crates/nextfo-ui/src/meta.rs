@@ -92,8 +92,11 @@ impl Meta {
     }
 
     /// Whether a subscription is known to be stored (the UI saw it).
+    /// A failed update is not a subscription: only a recorded success
+    /// (time or usable count) means a stored link exists. `sub_failed`
+    /// is kept separately for the failure note; it never implies one.
     pub fn has_subscription(&self) -> bool {
-        self.sub_updated_at.is_some() || self.sub_usable.is_some() || self.sub_failed
+        self.sub_updated_at.is_some() || self.sub_usable.is_some()
     }
 }
 
@@ -153,6 +156,23 @@ mod tests {
         };
         assert_eq!(bad.to_text(), "");
         assert!(!Meta::default().has_subscription());
+        assert!(m.has_subscription());
+    }
+
+    #[test]
+    fn a_failed_update_alone_is_not_a_subscription() {
+        let m = Meta {
+            sub_failed: true,
+            ..Meta::default()
+        };
+        assert!(!m.has_subscription());
+        assert_eq!(Meta::from_text(&m.to_text()), m);
+        // A past success still counts after a later failure.
+        let m = Meta {
+            sub_updated_at: Some(1),
+            sub_failed: true,
+            ..Meta::default()
+        };
         assert!(m.has_subscription());
     }
 
