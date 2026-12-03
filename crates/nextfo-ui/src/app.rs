@@ -495,10 +495,8 @@ impl NextfoApp {
                 self.persist_meta();
                 self.set_front(front);
                 self.send(Command::Connect);
-                if let Some(m) = &self.marker {
-                    write_marker(m);
-                }
-                self.first_run = None;
+                // First run completes in handle_outcome, only when the
+                // connect outcome arrives: the marker is written there.
             }
         }
     }
@@ -657,9 +655,19 @@ impl NextfoApp {
                 let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
             }
         }
+        let finished_first_run = match &mut self.first_run {
+            Some(fr) => fr.connect_finished(&outcome),
+            None => false,
+        };
         if self.vm.apply_outcome(outcome, now()) {
             // A tray update stored a new copy: the opaque ids changed.
             self.list_fronts();
+        }
+        if finished_first_run {
+            if let Some(m) = &self.marker {
+                write_marker(m);
+            }
+            self.first_run = None;
         }
         self.persist_meta();
     }

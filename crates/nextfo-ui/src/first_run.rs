@@ -21,11 +21,11 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use nextfo_service::protocol::GuardSummary;
-use nextfo_service::protocol::{LandingSummary, StatusReport};
+use nextfo_service::protocol::{ErrorCode, LandingSummary, StatusReport};
 
 use crate::copy::Key;
 use crate::elevate::InstallError;
-use crate::model::{Failure, FrontsView};
+use crate::model::{Command, Failure, FrontsView, Outcome};
 
 /// The five steps, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -184,6 +184,8 @@ pub enum Busy {
     Subscribe,
     /// `list_fronts` sent.
     List,
+    /// `connect` sent; first run completes only on its outcome.
+    Connect,
 }
 
 /// First-run state.
@@ -522,8 +524,37 @@ impl FirstRun {
         if self.step != Step::Ready || self.busy.is_some() || self.done {
             return None;
         }
-        self.done = true;
+        self.busy = Some(Busy::Connect);
         Some(Action::Connect(self.chosen.clone()))
+    }
+
+    /// Settles the step-5 connect. Returns true when first run is
+    /// complete: the connect succeeded, or the service reported a
+    /// session already connected. Any other failure leaves first run
+    /// on step 5 with the failure shown, so the user can retry; the
+    /// completion marker is not written.
+    pub fn connect_finished(&mut self, outcome: &Outcome) -> bool {
+        if self.busy != Some(Busy::Connect) {
+            return false;
+        }
+        match outcome {
+            Outcome::Done(Command::Connect) => {
+                self.busy = None;
+                self.done = true;
+                true
+            }
+            Outcome::Failed(Command::Connect, Failure::Rejected(ErrorCode::AlreadyConnected)) => {
+                self.busy = None;
+                self.done = true;
+                true
+            }
+            Outcome::Failed(Command::Connect, f) => {
+                self.busy = None;
+                self.problem = Some(Problem::Service(*f));
+                false
+            }
+            _ => false,
+        }
     }
 }
 
@@ -927,12 +958,42 @@ mod tests {
     }
 
     #[test]
-    fn ready_connects_once() {
+    fn ready_connect_completes_only_on_its_outcome() {
+        use crate::model::{Command, Outcome};
+        use nextfo_service::protocol::ErrorCode;
         let mut fr = at(Step::Ready);
         assert!(!fr.is_done());
         assert_eq!(fr.connect(), Some(Action::Connect(None)));
+        assert!(!fr.is_done(), "sending is not completing");
+        assert_eq!(fr.connect(), None, "one connect at a time");
+        // An unrelated outcome does not settle it.
+        assert!(!fr.connect_finished(&Outcome::Done(Command::Check)));
+        assert!(!fr.is_done());
+        // A failed connect stays on step 5 with the failure shown, and
+        // can be retried.
+        assert!(!fr.connect_finished(&Outcome::Failed(
+            Command::Connect,
+            Failure::Rejected(ErrorCode::Failed)
+        )));
+        assert!(!fr.is_done());
+        assert_eq!(fr.problem().unwrap().key(), Key::ErrRejected);
+        assert_eq!(fr.connect(), Some(Action::Connect(None)));
+        // Success completes it.
+        assert!(fr.connect_finished(&Outcome::Done(Command::Connect)));
         assert!(fr.is_done());
         assert_eq!(fr.connect(), None);
+    }
+
+    #[test]
+    fn already_connected_completes_first_run() {
+        use crate::model::{Command, Outcome};
+        let mut fr = at(Step::Ready);
+        assert_eq!(fr.connect(), Some(Action::Connect(None)));
+        assert!(fr.connect_finished(&Outcome::Failed(
+            Command::Connect,
+            Failure::Rejected(ErrorCode::AlreadyConnected)
+        )));
+        assert!(fr.is_done());
     }
     #[test]
     fn known_cleanup_pending_can_open_diagnostics_and_return_to_same_ready_step() {
@@ -962,6 +1023,8 @@ mod tests {
             Some(Action::Connect(None)),
             "only the user's later Connect completes the original flow"
         );
+        assert!(!fr.is_done(), "sending is not completing");
+        assert!(fr.connect_finished(&Outcome::Done(Command::Connect)));
         assert!(fr.is_done());
     }
 
