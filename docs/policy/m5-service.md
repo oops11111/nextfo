@@ -74,9 +74,12 @@ pulls in the `windows-sys` 0.61 line already in the lockfile. No GPL code.
   `nextfo-cli service run` (hidden subcommand; outside the SCM it only
   prints an error).
 - `nextfo-cli service install --i-understand` registers and starts it;
-  `service uninstall --i-understand` stops and deletes it; `service status`
-  is read-only. Without `--i-understand`, install / uninstall exit 2 before
-  any SCM call. All three need Administrator for real changes.
+  `service uninstall --i-understand` stops and deletes it and, once the
+  deletion succeeds, clears the WFP guard rules (uninstall restores
+  public network access; a merely marked-for-deletion service keeps the
+  block); `service status` is read-only. Without `--i-understand`,
+  install / uninstall exit 2 before any SCM call. All three need
+  Administrator for real changes.
 
 ## Fail-closed: stop and crash never unlock
 
@@ -85,15 +88,21 @@ pulls in the `windows-sys` 0.61 line already in the lockfile. No GPL code.
 | `disconnect` request | stopped, routes / DNS restored | **kept** (removed only if the session was started with `unlock_on_exit`) |
 | Service stop / system shutdown | stopped by `ServiceCore::on_stop` | **kept**, even with `unlock_on_exit` |
 | Service crash / kill | not cleaned up by the service | **kept** (persistent WFP filters survive the process) |
-| `service uninstall` | stopped | **kept** |
+| `service uninstall` (deletion completed) | stopped | **cleared** (guard rules removed; public access restored) |
+| `service uninstall` (only marked for deletion, or SCM call failed) | stopped | **kept** (clear it with `guard unlock --i-understand`) |
 | `unlock` request with the exact `confirm` text, from an elevated Administrator | must be idle | removed |
 | `unlock` (or unlocking `disconnect`) from anyone else | unchanged | **kept** (`forbidden_not_elevated_admin`) |
 | Network change / resume from sleep, re-apply fails | keeps running | previous policy **kept** (`KeptPrevious`), never unlocked |
 | `nextfo-cli guard unlock --i-understand` (no service) | n/a | removed |
 
 The stop handler only signals the service loop; the loop stops accepting
-clients, calls `on_stop` (which never calls `GuardBackend::unlock`), and
-reports `Stopped`. Unit tests: `stop_never_unlocks_even_with_unlock_on_exit`,
+clients, joins the pipe worker, then finalizes the core owner and calls
+`on_stop` (which never calls `GuardBackend::unlock`). A heartbeat keeps
+`StopPending` observable while the worker and the cleanup finish, and
+`Stopped` is reported only after both are done: an extra core owner or a
+worker that never releases leaves `StopPending` at its last checkpoint
+rather than reporting `Stopped` behind unfinished cleanup. Unit tests:
+`stop_never_unlocks_even_with_unlock_on_exit`,
 `stop_when_idle_touches_nothing`, `stop_with_failed_disconnect_still_keeps_block`.
 
 Recovery when the service is gone or broken is unchanged: run
@@ -113,6 +122,17 @@ directly and needs no service, pipe, UI, or state file.
   instance while the service runs).
 - One client at a time; the core lock is held only while a request is
   handled.
+- The client verifies the pipe server before sending anything: the
+  process at the other end must run as LocalSystem (queried through
+  `GetNamedPipeServerProcessId` and its token SID). Any other server,
+  or a server whose identity cannot be established, is refused before
+  hello. Whether a standard user can query a SYSTEM process token has
+  not been confirmed on a live machine; if the query is denied, the
+  client refuses the connection rather than connecting.
+- A served connection has a sliding 300-second idle deadline (reset by
+  every transfer carrying data) and closes after 100 consecutive blank
+  lines, so a silent client cannot hold the single pipe instance
+  forever.
 
 ## Protocol (version 2 since PR-e1; version 1 below is historical)
 
@@ -169,6 +189,8 @@ always upgraded together; the M6 UI must speak v2.
 {"v":2,"id":11,"request":{"type":"connect","params":{"imported_landing":true,"stored_subscription":true}}}
 {"v":2,"id":12,"request":{"type":"list_fronts"}}
 {"v":2,"id":13,"request":{"type":"connect","params":{"imported_landing":true,"stored_subscription":true,"front_ref":"0a1b2c3d4e5f-3"}}}
+{"v":2,"id":14,"request":{"type":"diagnose"}}
+{"v":2,"id":15,"request":{"type":"read_snapshot"}}
 ```
 
 New requests and replies:
@@ -276,6 +298,7 @@ interactive user). Each request is then checked against the caller's token:
 | Request | Allowed for |
 | --- | --- |
 | `hello`, `status` | every admitted client |
+| `diagnose`, `read_snapshot` (v2) | every admitted client (read-only, not audited; see Diagnostics below) |
 | `connect` with `unlock_on_exit: false` (keep the block on exit) | every admitted client |
 | `connect` with `unlock_on_exit: true` | elevated member of BUILTIN\Administrators |
 | `disconnect` of a session started without `unlock_on_exit` | every admitted client |
@@ -316,15 +339,38 @@ impersonated before that):
    `CheckTokenMembership(BUILTIN\Administrators)`. In a UAC-filtered token the
    Administrators group is deny-only, so membership is false.
 
-If any step fails (for example an anonymous client), the caller is unknown
-and treated as unprivileged.
+If any step fails, the connection is refused without serving any
+request: an identity that cannot be established is never silently
+treated as unprivileged. (An admitted client whose token genuinely
+cannot be queried is therefore refused, not served.)
+
+### Diagnostics (`diagnose`, `read_snapshot`)
+
+Read-only, open to every admitted client, at the same tier as `status`:
+neither is audited (auditing poll-frequency reads would flood the log).
+`diagnose` returns the current diagnostic report; `read_snapshot` returns
+the report together with a `status` reply. Both carry a `SnapshotStamp`
+(`instance` + `generation`): `instance` is a per-process correlation
+identifier — 16 bytes from the system RNG at service start, serialized as
+32 hex chars — not a secret and never an authentication token (the
+service never accepts one from a client as a credential; a forged stamp
+can at most mislabel a read as stale or current). `generation` grows on
+every session / block change; a stamp from an older generation (or a
+missing instance) marks the read stale. A plain `status` reply reuses the
+same passive dataplane observation, so a dead child process downgrades
+the reported state from `protected` to `blocked` instead of claiming the
+tunnel is up; the block itself is never touched by this observation.
 
 ## Audit log
 
-Every `connect`, `disconnect` and `unlock` that reaches the service is
-recorded, whatever the outcome. That includes requests refused by the
+Every `connect`, `disconnect` and `unlock` request that reaches the service
+is recorded, whatever the outcome. That includes requests refused by the
 decoder (missing `confirm`, bad request), by authorization, or by the state
-machine.
+machine. Two exceptions: an over-long line (> 64 KiB) is recorded only
+when its request type can be identified from the readable head of the
+line — a line with no identifiable type leaves no record; and the
+disconnect the service itself performs on stop (`on_stop`) is a lifecycle
+transition, not a request, and is not recorded.
 
 - Location: `%ProgramData%\Nextfo\logs\audit.log`. At startup the service
   checks `Nextfo`, then `logs` (`logdir_policy::secure_log_dirs`), without
@@ -337,10 +383,11 @@ machine.
   | reparse point (junction / symlink / mount point) | **file logging disabled**, `audit_degraded` |
   | not a directory, or probe / create / reset fails | file logging disabled, `audit_degraded` |
 
-  The reset opens the object with `FILE_FLAG_OPEN_REPARSE_POINT |
-  FILE_FLAG_BACKUP_SEMANTICS`, refuses it if that handle is a reparse point,
-  and calls `SetSecurityInfo` on the handle, so a link swapped in after the
-  check is never followed. Each level is probed again afterwards. Existing
+  The reset opens the object with `FILE_FLAG_OPEN_REPARSE_POINT` (plus
+  `FILE_FLAG_BACKUP_SEMANTICS` for directories), refuses it if the
+  handle's attributes mark it a reparse point, and calls `SetSecurityInfo`
+  on the handle, so a link swapped in after the check is never followed.
+  Each level is probed again afterwards. Existing
   `audit.log*` files get the same owner / protected DACL (no inheritance
   flags), or disable file logging if one is a reparse point.
 - Format: one JSON object per line:
@@ -391,8 +438,12 @@ the physical NIC only if
 
 Their unicast addresses with `OnLinkPrefixLength` become network prefixes,
 which then go through the PR-b private-range whitelist and minimum prefix
-(/16, /48). If enumeration fails the CLI falls back to the preflight
-snapshot; a smaller LAN exception is always the fail-closed direction.
+(/16, /48). At initial prepare, if enumeration fails the preflight
+snapshot is used as the LAN fallback; on a later refresh (network change
+/ resume) an enumeration or validation failure instead invalidates the
+plan and the session is stopped — the block stays, reconnecting is
+manual, and there is no fallback to the preflight snapshot there. A
+smaller LAN exception is always the fail-closed direction.
 
 Service events: `NotifyIpInterfaceChange` + `NotifyUnicastIpAddressChange`
 (callbacks only post an event; registration changes nothing on the system)
@@ -621,7 +672,11 @@ unchanged). A released v2 will not change incompatibly again.
 **Which path the fetch takes.** WinHTTP is opened with
 `WINHTTP_ACCESS_TYPE_NO_PROXY` (no system or user proxy, no auto-proxy),
 with cookies and automatic authentication disabled and 10 / 10 / 10 / 15 s
-timeouts. The request is an ordinary socket in the service process, so the
+timeouts. Redirects are never followed
+(`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`); a 3xx answer fails the fetch
+instead of being followed to another host. Certificate revocation
+checking is not explicitly configured; whether WinHTTP's default checks
+it is unverified. The request is an ordinary socket in the service process, so the
 routing table and the WFP filters decide where it goes:
 
 | State | Fetch |
