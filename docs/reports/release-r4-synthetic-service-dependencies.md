@@ -17,7 +17,8 @@
 未验证Windows Installer展开或实际SCM依赖。
 
 更新前要求ServiceInstall总计唯一AppService，并校验全部13列固定原值，
-再核Component/File及完整ServiceControl关系。仅按固定主键条件更新Dependencies。
+再核固定完整Component（3行）、File（2行）、FeatureComponents（3行）及ServiceControl关系，
+逐列包括GUID/版本/属性/序号；重复、缺失、无关行或任意列变异均拒绝。仅按固定主键条件更新Dependencies。
 显式flush、drop、重新打开后，全部逻辑表必须仅该列变化；比较全部表schema的
 公开列属性（外键等约束亦由完整_Validation表快照覆盖）、所有公开SummaryInfo
 字段及数据库codepage、所有公开binary streams字节。读取CAB并逐成员检查固定
@@ -30,8 +31,8 @@
 ## 实际验证与保留失败
 
 Windows本地、现有固定缓存，所有Cargo命令使用`--locked --offline`：
-`cargo test --manifest-path tools/msi-source-audit/Cargo.toml --lib`最终 **7 passed，0 failed/ignored**，
-其中3项为本阶段新增；fmt/check与`clippy --all-targets -- -D warnings`最终exit0。
+`cargo test --manifest-path tools/msi-source-audit/Cargo.toml --lib`最终 **8 passed，0 failed/ignored**，
+其中4项为本阶段新增；fmt/check与`clippy --all-targets -- -D warnings`最终exit0。
 首次编译因Column无Debug失败，改为公开属性快照；首次strict clippy因复杂返回类型
 失败，改为命名类型别名；均保留为本轮失败，未抑制lint或缩减断言。
 产品/审计Cargo.toml、Cargo.lock和活动/legacy基线均无变更；新增依赖/feature为0。

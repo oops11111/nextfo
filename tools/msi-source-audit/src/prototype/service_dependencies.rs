@@ -40,27 +40,46 @@ fn expected_edit(before: &Snapshot) -> io::Result<Snapshot> {
     if before.get("ServiceInstall") != Some(&vec![expected_service()]) {
         return Err(invalid("service_full_row_or_cardinality"));
     }
-    let component = before
-        .get("Component")
-        .and_then(|rows| rows.iter().find(|r| r[0] == Value::from("c0")))
-        .ok_or_else(|| invalid("service_component"))?;
-    if component.len() != 6
-        || component[2] != Value::from("INSTALLDIR")
-        || component[3] != Value::Int(256)
-        || component[4] != Value::Null
-        || component[5] != Value::from("f0")
-    {
-        return Err(invalid("service_component"));
+    // Entire fixed relation tables, not a first matching c0/f0 row.
+    let mut components = vec![shortcut_tuple().remove("Component").unwrap()];
+    let mut files = Vec::new();
+    let mut features = vec![strings(&["MainFeature", "ShortcutComponent"])];
+    let guids = [
+        "{38469480-0394-5159-927A-5DD2C5DBEA99}",
+        "{71F33209-6C6E-5A63-B2C2-74E22AA5B58E}",
+    ];
+    for (i, (name, bytes, _)) in PAYLOADS.iter().enumerate() {
+        let c = format!("c{i}");
+        let f = format!("f{i}");
+        components.push(vec![
+            Value::from(c.clone()),
+            Value::from(guids[i]),
+            Value::from("INSTALLDIR"),
+            Value::Int(256),
+            Value::Null,
+            Value::from(f.clone()),
+        ]);
+        files.push(vec![
+            Value::from(f),
+            Value::from(c.clone()),
+            Value::from(format!("F{}.TXT|{name}", i + 2)),
+            Value::Int(bytes.len() as i32),
+            Value::Null,
+            Value::Null,
+            Value::Int(512),
+            Value::Int(i as i32 + 1),
+        ]);
+        features.push(strings(&["MainFeature", &c]));
     }
-    let file = before
-        .get("File")
-        .and_then(|rows| rows.iter().find(|r| r[0] == Value::from("f0")))
-        .ok_or_else(|| invalid("service_file"))?;
-    if file[1] != Value::from("c0")
-        || file[2] != Value::from("F2.TXT|fixture.txt")
-        || file[3] != Value::Int(PAYLOADS[0].1.len() as i32)
-    {
-        return Err(invalid("service_file"));
+    for (table, mut expected) in [
+        ("Component", components),
+        ("File", files),
+        ("FeatureComponents", features),
+    ] {
+        expected.sort();
+        if before.get(table) != Some(&expected) {
+            return Err(invalid("fixed_relationship_table"));
+        }
     }
     let control = vec![
         Value::from("AppServiceControl"),
@@ -314,5 +333,49 @@ fn update_and_flush_failures_are_errors_and_corrupt_reopen_refuses() {
     }
     assert!(Package::open(Cursor::new(b"malformed synthetic database".to_vec())).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
+    case.cleanup().unwrap();
+}
+
+#[test]
+fn all_relationship_rows_must_be_unique_complete_and_exact() {
+    let mut case = OwnedCase::new().unwrap();
+    case.create("fixture.msi", b"").unwrap();
+    let path = case.root.join("fixture.msi");
+    embala_msi::build(&service_spec(&case.root), &path).unwrap();
+    let original = fs::read(&path).unwrap();
+    let before = snapshot(&mut msi::open(&path).unwrap()).unwrap();
+    assert_eq!(before["Component"].len(), 3);
+    assert_eq!(before["File"].len(), 2);
+    assert_eq!(before["FeatureComponents"].len(), 3);
+    assert!(expected_edit(&before).is_ok());
+    for table in ["Component", "File", "FeatureComponents", "ServiceControl"] {
+        for (index, row) in before[table].iter().enumerate() {
+            for mode in 0..3 {
+                let mut bad = before.clone();
+                let rows = bad.get_mut(table).unwrap();
+                match mode {
+                    0 => {
+                        rows.remove(index);
+                    }
+                    1 => rows.push(row.clone()),
+                    _ => {
+                        let mut unrelated = row.clone();
+                        unrelated[0] = Value::from("Unrelated");
+                        rows.push(unrelated);
+                    }
+                }
+                rows.sort();
+                assert!(expected_edit(&bad).is_err());
+            }
+            for col in 0..row.len() {
+                let mut bad = before.clone();
+                let rows = bad.get_mut(table).unwrap();
+                rows[index][col] = Value::from("mutated");
+                rows.sort();
+                assert!(expected_edit(&bad).is_err());
+            }
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
     case.cleanup().unwrap();
 }
