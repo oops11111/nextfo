@@ -54,9 +54,12 @@ pub mod logdir_policy;
 )]
 pub(crate) mod path_observation;
 // Synthetic lifecycle reports are not native completion or release evidence.
-#[expect(
-    dead_code,
-    reason = "unconnected source lifecycle model awaits native ownership proof"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "unconnected source lifecycle model awaits native ownership proof"
+    )
 )]
 pub(crate) mod path_source_lifecycle;
 pub mod pipe_security;

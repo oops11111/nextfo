@@ -265,7 +265,7 @@ fn registration_failure_cannot_be_closed_by_cancelling_the_other_sources() {
 
 #[test]
 fn change_during_registration_invalidates_and_latches_unknown_continuity() {
-    for pending in 0..SOURCES.len() {
+    for (pending, pending_source) in SOURCES.into_iter().enumerate() {
         let mut model = Model::default();
         for (index, source) in SOURCES.into_iter().enumerate() {
             model.apply(source, Event::BeginRegistration);
@@ -273,7 +273,7 @@ fn change_during_registration_invalidates_and_latches_unknown_continuity() {
                 model.apply(source, Event::RegistrationSucceeded);
             }
         }
-        let source = SOURCES[pending];
+        let source = pending_source;
         model.apply(source, Event::CallbackEntered);
         assert_eq!(
             model.apply(source, Event::ChangeObserved),
