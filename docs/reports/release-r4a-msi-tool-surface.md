@@ -84,3 +84,37 @@ MsiSpec/staged files、实际File/Media/CAB及目的目录绑定后核对，本�
 不兼容即停止路线；未知保留，不自动换installer，不下载受限服务材料或二进制绕门。
 
 本PR只新增本文；链接、隐私、空白和必需CI仅验证文档，不将CI写成安装/法律验收。
+
+## 固定 library API 与 Nextfo 服务/生命周期合同的静态矩阵
+
+日期：2026-12-04；本补记基线 main `539708e02091c5705b64e684bbc4cebda76dcc33`。
+依赖[发行门](../plans/release-and-installer.md)、[R4生命周期合同](../plans/release-r4-packaging-options.md)
+及[M5服务策略](../policy/m5-service.md)。仅技术可表达性，不生成MSI或执行安装。
+
+固定writer [ServiceSpec/API](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/lib.rs#L51-L80)
+blob `d8538ead171a968f77fa631a37aca912a31bdf96`；
+[tables.rs](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs)
+blob `7dbb496613fc40868397f8abd92f1c52d36b233d`。
+当前[SCM注册合同](../../crates/nextfo-service/src/windows/scm.rs#L34-L47)可与下表交叉核对。
+
+| Nextfo合同 | 固定writer事实 | 静态判定/调用方差额 |
+| --- | --- | --- |
+| 固定名称、own-process、LocalSystem、自启 | ServiceSpec含name/start/executable/arguments；write_service写ServiceType=16、Auto=2、StartName=NULL | 可表达这些字段；不证明实际注册/权限或可执行文件信任通过 |
+| BFE启动依赖 | tables.rs L649无条件Dependencies=NULL；ServiceSpec无依赖输入 | **现API不能表达现有BFE依赖**。不得把默认服务表等同当前SCM合同；不在本阶段改writer/后处理表 |
+| 服务exe与UI分离 | service.executable可选独立payload，服务关联该文件component | 可表达文件选择；固定image、参数、ACL/可信路径及升级时owner校验仍须另审 |
+| stop/卸载的实际终态及guard保留 | ServiceControl安装时start/stop、卸载时stop/delete，Wait=1；没有Nextfo guard/journal调用 | 标准动作不证明session/child实际Wait、SCM真删除或marked-for-deletion区分；不能替代M5显式卸载/guard合同 |
+| MajorUpgrade/回滚 | Upgrade与降级LaunchCondition存在；RemoveExistingProducts=1401，在InstallInitialize=1500前 | 是先移除旧产品的固定排序，不证明新版本失败时旧部署/SCM/WFP恢复；无Nextfo持久journal、旧owner退出及版本目录切换协议 |
+| ProgramData/用户数据/ACL | 本次API及write路径未提供Nextfo配置/journal/ACL生命周期输入 | 缺实现合同映射；不能从“未把用户数据列入payload”推定保留/权限/恢复通过，调用方仍须精确清单及独立验证 |
+| 无CustomAction边界 | 固定library写标准service/upgrade表，既有R4a未见Binary/CustomAction表；未接CLI/setup/runtime | 可记录此源码范围的未见；缺失的guard/依赖/journal工作不因此自动完成，也未证明必须增加CustomAction |
+
+标准语义仅以 Microsoft [ServiceInstall](https://learn.microsoft.com/en-us/windows/win32/msi/serviceinstall-table)、
+[ServiceControl](https://learn.microsoft.com/en-us/windows/win32/msi/servicecontrol-table)及
+[RemoveExistingProducts](https://learn.microsoft.com/en-us/windows/win32/msi/removeexistingproducts-action)
+为准：StartName空对应LocalSystem；Wait=1最多等30秒；旧产品移除位于
+InstallValidate与InstallInitialize之间时先移除旧应用。writer注释不能把这些
+提升为Nextfo有界停止、完整owner终态或跨SCM/WFP/网络事务的证明。
+
+新增接受仅此API/表/合同差额矩阵。BFE依赖为具体可表达性缺口，其余生命周期、
+权限/数据保留和实际回滚仍未证明；**不是选型否决、实现授权或运行时验收**。
+无Cargo、构建、测试、MSI生成、系统/服务操作、产品/依赖/锁变更。
+R2/R4来源许可、生成数据、最终tool/stub/payload、签名及clean-VM门均继续HOLD。
