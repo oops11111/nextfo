@@ -46,7 +46,7 @@
 | 2 Guard/UAC | 先真实取消提升，确认仍在Guard且没有安装成功推断；复核终态后另一次显式同意，核相邻CLI helper及服务应答 | UAC-off不算取消；helper启动未知/退出未知不重放；只有M6定义的阻断状态才完成，不以SCM Running代替 |
 | 3 承诺 | 按中/EN合同确认内容后显式继续 | 不跳步；记录实际widget/动作，不用日志推人工选择 |
 | 4 picker/import | 先取消系统picker，独立比较原配置字节/存在性/ACL不变；再选择已审私有文件并确认导入结果 | 文件名/路径/内容不公开；取消不能冒充Import调用；失败保留当前步及原数据，不写成功 |
-| 5 加速 | 主路径显式Skip None，绑定UI选择、实际请求metadata和worker；订阅成功/失败保留需另列同组受控子例及显式次数 | 不自动选节点；成功不代表实际两跳；失败保留旧列表/ref且不直连回退；未释放网络则订阅项未覆盖 |
+| 5 加速 | 主路径显式Skip None，确认UI选择None、不发订阅请求且不启动订阅worker；订阅成功/失败证据只来自另行绑定并授权的子例，固定次数，先确认前例owner终态并按已审基线重置，结束后独立闭合 | 不自动选节点；子例成功不代表实际两跳，失败保留旧列表/ref且不直连回退；缺子例授权、重置或终态证据则不执行并标未覆盖，不混入Skip主路径 |
 | 6 Connect/marker | 明确本次front_ref=None，显式连接；记录request ticket、matching outcome及当前service/guard/session，前后marker存在性/摘要 | 成功或AlreadyConnected回执才按既定合同完成；失败/未知/pending不写完成，不因页面变化声称成功 |
 | 7 关闭/终态 | 观察真实窗口关闭/托盘行为，独立确认确切UI/helper进程Wait/exit及请求终态；保留service owner | 关闭窗口不等于退出，UI退出不等于service/网络清理；不增加原D未要求的tray门 |
 | 8 独立安全闭合 | 按批准路线检查所有本轮actor、服务/guard/DNS/routes、任务、临时文件与原数据/ACL恢复；分别记录结果 | stop不解锁；marked deletion不视为删除成功；卸载清guard仅按既有SCM真删除合同。Unknown留owner/阻断，不盲删/回滚 |
