@@ -53,6 +53,15 @@ pub mod logdir_policy;
     reason = "pure observation policy awaits reviewed collector integration"
 )]
 pub(crate) mod path_observation;
+// Synthetic lifecycle reports are not native completion or release evidence.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "unconnected source lifecycle model awaits native ownership proof"
+    )
+)]
+pub(crate) mod path_source_lifecycle;
 pub mod pipe_security;
 pub mod protocol;
 pub mod server;
