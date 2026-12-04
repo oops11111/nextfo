@@ -115,3 +115,42 @@ LSTM v0.1.0；这是该候选包的自述，不证明 cfb 实际使用它。
 新增证据仅发布身份、范围关系和固定历史通知的组成。四归档字节/原材料摘要、
 实际生成算法/data patch、Rust工具链及最终通知映射仍缺证；**R2/R4 HOLD**。
 无 Cargo、依赖/锁/产品变更、构建/生成器/测试、二进制下载或上游联系。
+
+## flate2 1.1.11：缓存归档与实际通知材料对账
+
+日期：2026-12-04；基线 main `3bafc0b711c401a5928b30551e2ccbc3370161ba`。
+依赖既有批次/四链证据；本轮仅只读核验缓存归档、固定图/锁及历史文本，不执行
+Cargo、crate、构建、测试或生成器，不下载、联系上游或改变产品依赖。
+
+独立复算缓存 .crate SHA-256 为
+`626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4`，
+与固定 [expected 图](../../tools/msi-source-audit/expected-packages.json)及
+[工具 Cargo.lock](../../tools/msi-source-audit/Cargo.lock)的 flate2 1.1.11 一致。
+选中 features 为 any_impl、miniz_oxide、rust_backend；不是 zlib-rs 后端。
+只在内存读取 gzip-tar 成员，没有解包或执行成员。
+
+| 归档内实际材料 | SHA-256 / 观察 |
+| --- | --- |
+| LICENSE-APACHE | a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 |
+| LICENSE-MIT | 025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112；署 Alex Crichton 2014–2026 |
+| src/bufreader.rs | 20ffc9cb16f0b01ae50be49aaf33f3592e2805b7d6bd76b7ea04da72c428d281 |
+| .cargo_vcs_info.json | 7c920633a29403ef5bc20bb95212ec413a95e4f6b5471b7ab20c63421fa37c64；VCS cd06529164c5447958f309e649ffe6c9d6329865 |
+
+根目录许可材料只有上述 LICENSE-APACHE / LICENSE-MIT；归档成员名未发现
+COPYRIGHT 或 NOTICE。解压缓存中这三份源码/许可材料的摘要亦一致。
+BufReader 头仍署 Rust Project Developers 2013，并指向本发行根 COPYRIGHT
+及 Rust HEAD/COPYRIGHT，再声明 Apache/MIT 选择；该归档没有它引用的COPYRIGHT。
+这是一项实际材料映射缺口，不据缺文件认定无授权或必然不兼容。
+
+固定 [flate2 b91748a BufReader](https://github.com/rust-lang/flate2-rs/blob/b91748acd93c023c2bf374094afb7fca7c55aea5/src/bufreader.rs)
+与 [Rust cb343c33 buffered.rs](https://github.com/rust-lang/rust/blob/cb343c33acf0f9833d8d6eb637234acf4321976b/src/libstd/io/buffered.rs)
+均保留相同的 Rust Project 2013 头部/材料引用。
+同一历史 Rust [COPYRIGHT](https://github.com/rust-lang/rust/blob/cb343c33acf0f9833d8d6eb637234acf4321976b/COPYRIGHT)
+说明项目Apache/MIT双许可，且另列第三方材料；[MIT](https://github.com/rust-lang/rust/blob/cb343c33acf0f9833d8d6eb637234acf4321976b/LICENSE-MIT)
+署 Rust Project Developers 2016，[Apache](https://github.com/rust-lang/rust/blob/cb343c33acf0f9833d8d6eb637234acf4321976b/LICENSE-APACHE)
+文本可读取。不能把整个历史COPYRIGHT列出的所有第三方组件都归到BufReader，
+也不能用当前flate2的Alex署名替代BufReader已保留的Rust署名。
+
+本轮闭合归档身份、实际材料库存及明确头部引用；**实际port revision、历史改写
+范围和最终应保留的适用通知映射仍HOLD**。历史源候选可读不等于作者确认取用
+该revision；不以此作法律判断或发行放行。原失败和其他链缺口不改，R2/R4 HOLD。
