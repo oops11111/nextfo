@@ -58,6 +58,26 @@
       "materials": [],
       "name": "boring-noise",
       "package_id": "git+https://github.com/Watfaq/boring-noise.git?rev=9ddf1b5#boring-noise@0.1.0",
+      "repository_redirect_followup": {
+        "base_commit": "58c69df5e02e0a2bfbb51a2d00c8f949f81f4abd",
+        "canonical_repository": "Watfaq-legacy/boring-noise",
+        "commit": "9ddf1b54d0c9679e7bc50e9151f72d526190db1a",
+        "manifest_verification": {
+          "git_blob": "6b69ab884b014793fc6619201e7e6f4476edfc23",
+          "name_literal": true,
+          "read": true,
+          "version_literal": true,
+          "version_workspace": false
+        },
+        "materials": [],
+        "old_response": "Moved Permanently",
+        "path_in_vcs": "",
+        "prior_status": "tree_incomplete",
+        "repository_id": "931669192",
+        "scope_limit": "Repository redirect and exact-tree evidence only; original archive filename scan and license HOLD retained",
+        "status": "exact_tree_read_after_repository_redirect",
+        "tree": "1b06d63ee636fee98f247b28fe7cdec98f2940ac"
+      },
       "source": "git+https://github.com/Watfaq/boring-noise.git?rev=9ddf1b5#9ddf1b54d0c9679e7bc50e9151f72d526190db1a",
       "status": "identity_verified_no_named_material",
       "vcs_material_followup": {
@@ -6918,6 +6938,36 @@
       "materials": [],
       "name": "pageant",
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#pageant@0.2.5",
+      "repository_redirect_followup": {
+        "base_commit": "58c69df5e02e0a2bfbb51a2d00c8f949f81f4abd",
+        "canonical_repository": "Eugeny/russh",
+        "commit": "183a22e8f8f490fa09b6eb7bd044ef99d8c4414f",
+        "manifest_verification": {
+          "git_blob": "b0d1871b2a57ae42581c231d46ff8b1ac5686ae5",
+          "name_literal": true,
+          "read": true,
+          "version_literal": true,
+          "version_workspace": false
+        },
+        "materials": [
+          {
+            "bytes": 11358,
+            "fixed_source_url": "https://github.com/Eugeny/russh/blob/183a22e8f8f490fa09b6eb7bd044ef99d8c4414f/LICENSE.txt",
+            "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+            "mode": "100644",
+            "path": "LICENSE.txt",
+            "read_status": "regular_blob_read",
+            "scope": "repository-root"
+          }
+        ],
+        "old_response": "Moved Permanently",
+        "path_in_vcs": "pageant",
+        "prior_status": "tree_incomplete",
+        "repository_id": "456693383",
+        "scope_limit": "Repository redirect and exact-tree evidence only; original archive filename scan and license HOLD retained",
+        "status": "exact_tree_read_after_repository_redirect",
+        "tree": "bdef286b7fe230fc0de4060474dfaa686421ed6c"
+      },
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
       "vcs_material_followup": {
@@ -8566,6 +8616,36 @@
       "materials": [],
       "name": "russh-cryptovec",
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#russh-cryptovec@0.61.0",
+      "repository_redirect_followup": {
+        "base_commit": "58c69df5e02e0a2bfbb51a2d00c8f949f81f4abd",
+        "canonical_repository": "Eugeny/russh",
+        "commit": "1947d6b1bb3a9d79840b5adf7eb9b33df2c6e4a7",
+        "manifest_verification": {
+          "git_blob": "6f13ba0cfea42c331ba55d07d41a98875d8f18d0",
+          "name_literal": true,
+          "read": true,
+          "version_literal": true,
+          "version_workspace": false
+        },
+        "materials": [
+          {
+            "bytes": 11358,
+            "fixed_source_url": "https://github.com/Eugeny/russh/blob/1947d6b1bb3a9d79840b5adf7eb9b33df2c6e4a7/LICENSE.txt",
+            "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+            "mode": "100644",
+            "path": "LICENSE.txt",
+            "read_status": "regular_blob_read",
+            "scope": "repository-root"
+          }
+        ],
+        "old_response": "Moved Permanently",
+        "path_in_vcs": "cryptovec",
+        "prior_status": "tree_incomplete",
+        "repository_id": "456693383",
+        "scope_limit": "Repository redirect and exact-tree evidence only; original archive filename scan and license HOLD retained",
+        "status": "exact_tree_read_after_repository_redirect",
+        "tree": "6ae5d9fb7cad741532f23cff3afdbaa8363673f7"
+      },
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
       "vcs_material_followup": {
@@ -8695,6 +8775,36 @@
       "materials": [],
       "name": "russh",
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#russh@0.61.1",
+      "repository_redirect_followup": {
+        "base_commit": "58c69df5e02e0a2bfbb51a2d00c8f949f81f4abd",
+        "canonical_repository": "Eugeny/russh",
+        "commit": "a2ffd0fafd2522793761b12ebc9496007e4b287a",
+        "manifest_verification": {
+          "git_blob": "f58b138d6fc2ea5611cfdc6571c33f4709db056d",
+          "name_literal": true,
+          "read": true,
+          "version_literal": true,
+          "version_workspace": false
+        },
+        "materials": [
+          {
+            "bytes": 11358,
+            "fixed_source_url": "https://github.com/Eugeny/russh/blob/a2ffd0fafd2522793761b12ebc9496007e4b287a/LICENSE.txt",
+            "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+            "mode": "100644",
+            "path": "LICENSE.txt",
+            "read_status": "regular_blob_read",
+            "scope": "repository-root"
+          }
+        ],
+        "old_response": "Moved Permanently",
+        "path_in_vcs": "russh",
+        "prior_status": "tree_incomplete",
+        "repository_id": "456693383",
+        "scope_limit": "Repository redirect and exact-tree evidence only; original archive filename scan and license HOLD retained",
+        "status": "exact_tree_read_after_repository_redirect",
+        "tree": "f5d16ff755c4b8496bfcd2a236f8bdd960fe4f6d"
+      },
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
       "vcs_material_followup": {
@@ -10982,6 +11092,36 @@
       "materials": [],
       "name": "tonic-prost",
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#tonic-prost@0.14.6",
+      "repository_redirect_followup": {
+        "base_commit": "58c69df5e02e0a2bfbb51a2d00c8f949f81f4abd",
+        "canonical_repository": "grpc/grpc-rust",
+        "commit": "6cb6056b5a748bc5a29bd48f4602dbc4e552bb7d",
+        "manifest_verification": {
+          "git_blob": "abbabe843105d65bda1d6a5386feb533b093d60e",
+          "name_literal": true,
+          "read": true,
+          "version_literal": true,
+          "version_workspace": false
+        },
+        "materials": [
+          {
+            "bytes": 1056,
+            "fixed_source_url": "https://github.com/grpc/grpc-rust/blob/6cb6056b5a748bc5a29bd48f4602dbc4e552bb7d/LICENSE",
+            "git_blob": "c7f571db6142050277458e1e29e9a6398c889567",
+            "mode": "100644",
+            "path": "LICENSE",
+            "read_status": "regular_blob_read",
+            "scope": "repository-root"
+          }
+        ],
+        "old_response": "Moved Permanently",
+        "path_in_vcs": "tonic-prost",
+        "prior_status": "tree_incomplete",
+        "repository_id": "201517171",
+        "scope_limit": "Repository redirect and exact-tree evidence only; original archive filename scan and license HOLD retained",
+        "status": "exact_tree_read_after_repository_redirect",
+        "tree": "0c734355aae871551e2bfdd0b879f4c0c449f117"
+      },
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
       "vcs_material_followup": {
@@ -13312,6 +13452,22 @@
     }
   ],
   "per_material_read_cap_bytes": 2097152,
+  "repository_redirect_followup_summary": {
+    "base_commit": "58c69df5e02e0a2bfbb51a2d00c8f949f81f4abd",
+    "complete_trees_read": 5,
+    "dirty_russh_util_excluded": true,
+    "fixed_commits_unchanged": true,
+    "legal_clearance": false,
+    "no_named_material_after_tree_read": [
+      "boring-noise@0.1.0"
+    ],
+    "old_observations_retained": true,
+    "old_response_kind": "Moved Permanently",
+    "package_material_associations": 4,
+    "package_root_manifest_names_versions_verified": 5,
+    "scope_packages": 5,
+    "unique_new_material_blobs": 2
+  },
   "schema": "nextfo-sidecar-license-material-availability-v1",
   "selected_graph_sha256": "96cb72e3944bd9c611f7427704c789115daae74dc3b5534e131b816e84bb572a",
   "vcs_material_followup_summary": {
