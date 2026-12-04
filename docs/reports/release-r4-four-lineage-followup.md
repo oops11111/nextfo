@@ -43,3 +43,36 @@ simdutf8 0.1.5 已绑定 archive 的 README SHA `b18ebf5fe19bbf67999aebac62f7498
 交付仅本报告；实际检查为公开固定 commit/tag/文件读取、既有发布文件摘要重算及三文件 LCS，未运行 Cargo、生成器、build script、宏或测试。相对链接/隐私/空白另验；无依赖/产品/dirty 工作区/现场改变、二进制下载或上游联系。
 一个默认 Cargo cache 下 cfb archive 路径读取 FileNotFound/exit 1 保留，不据此推断先前隔离 archive/证据不存在；不下载补齐。flate2/simdutf8 缓存摘要读取 exit 0，历史源码匹配统计来自本轮独立内存比较。
 只接受上列新的来源线索/材料读取和候选对应度；不接受全部历史输入、法律归类或 notice 放行。后继须按实际缺证逐项核材料/通知映射；明确不兼容停止 MSI，未知 HOLD，不自动换路线。最终 tool/stub/payload、R2 TUN、质量 P0/N、实机/签名与发行门全部保持。
+
+## cfb/ICU 来源补核：固定表未变不等于生成输入已锁定
+
+补核日期：2026-12-04；本补记基线 main `59cebcd1e66fef6c7f68ab10f94e2c1cfbfd3dce`。
+仅补充本链的来源/材料边界，不重做其余三链或固定依赖图。
+
+- [首次生成表提交](https://github.com/mdsteele/rust-cfb/commit/d48a87a0d3aad015e620f2f09c91a79d892ee372)
+  与 [0.16.0 发布 VCS 的表](https://github.com/mdsteele/rust-cfb/blob/70992603d1c8fe34098e078ae139f68e6b69d0e9/src/internal/uppercase.txt)
+  返回同一 Git blob `6f91c67c658cede3d2146f24ca5e7f93196e1380`。
+  这闭合了这两个固定 tree 之间的表内容延续，不证明实际生成所用 ICU patch/data。
+- 首次提交的 path.rs diff 保留了 icu_casemap 来源注释及 ignored 生成测试：
+  它比较 ICU simple_uppercase 与 Rust char::to_uppercase 的结果，输出差异表。
+  因而实际 ICU 数据和 Rust Unicode 行为/工具链均属于待绑定输入；本轮只读，
+  没有执行该测试或写出生成数据。父 manifest 的 `"1.5"` 仍是范围。
+- 首次提交根 tree 没有 Cargo.lock；[发布 VCS 的 Cargo.lock](https://github.com/mdsteele/rust-cfb/blob/70992603d1c8fe34098e078ae139f68e6b69d0e9/Cargo.lock)
+  虽存在，但已不含 icu_casemap。不能用该较晚锁反推先前生成时解析到 1.5.0
+  还是 1.5.1，也不能据此锁定 CLDR/ICU 数据版本。
+- 发布 VCS [manifest](https://github.com/mdsteele/rust-cfb/blob/70992603d1c8fe34098e078ae139f68e6b69d0e9/Cargo.toml)
+  为 0.16.0/MIT；根 [LICENSE](https://github.com/mdsteele/rust-cfb/blob/70992603d1c8fe34098e078ae139f68e6b69d0e9/LICENSE)
+  为 Matthew D. Steele 的 MIT 材料。根 tree 未列单独 Unicode LICENSE/NOTICE。
+  这是固定源码 tree 的观察，**不是本轮重新核验发布归档全部材料**，也不能由
+  根 MIT 覆盖派生数据可能适用的通知条件。
+
+本轮标准缓存未找到 cfb 0.16.0、icu_casemap 1.5.x 或 icu_casemap_data 1.5.x；
+未下载补齐，因此没有新增发布归档 checksum/材料摘要证明。
+精确 1.5.1 的 docs.rs manifest、data README 与 LICENSE 页面读取均失败，
+不能将其记为材料不存在或核验通过。既有固定 1.5.0 Unicode License V3
+证据保留，但仍不能证明它是实际生成输入；精确 patch/data、原始版权与 Unicode
+通知在发布物/最终材料中的传递映射继续 **HOLD**。
+
+验证限于 GitHub 固定文件/tree/blob/提交 diff 只读核对及文档链接、隐私、空白检查。
+无 Cargo、crate/生成器/构建/测试执行，无依赖/锁/产品变更、上游联系或二进制下载。
+**R2/R4 HOLD 不变；此补核不是法律意见或 MSI/发行放行。**
