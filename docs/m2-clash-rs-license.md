@@ -20,7 +20,7 @@
 
 **结论：在下述 feature 约束下，未发现 GPL / LGPL / AGPL / MPL 等需要本仓改许可证的依赖；有一个待处理缺口（`sock2proc` 无许可证声明），需协调方决定。**
 
-**发行现况（2026-12-03）：上句及下文早期统计是历史依赖元数据结论，不是逐段源码授权证明。PR #121 仅在固定补丁构建中移除了 `sock2proc`，不改变未打补丁的源码或既有二进制。§2.7 的 Windows TUN 辅助实现来源仍待澄清，完整 TUN 包发行保持 HOLD。**
+**发行现况（2026-12-03）：上句及下文早期统计是历史依赖元数据结论，不是逐段源码授权证明。PR #121 仅在固定补丁构建中移除了 `sock2proc`，不改变未打补丁的源码或既有二进制。§2.8 的 Windows TUN 辅助实现来源仍待澄清，完整 TUN 包发行保持 HOLD。**
 
 ### 2.1 clash-rs 本身
 
@@ -60,7 +60,7 @@
 - `clash-lib` 在 Linux / macOS / **Windows** 上无条件依赖它（`[target.'cfg(any(target_os="linux", target_os="macos", target_os="windows"))'.dependencies]`），用于按进程匹配规则。库模式试验与 sidecar 二进制都会编进它。
 - 该仓库 **没有根 LICENSE 文件，`Cargo.toml` 也没有 `license` 字段**。后续逐文件复核发现 Windows / Linux 平台文件有 MIT SPDX 标记，但公共 `lib.rs` / `utils.rs` 等未发现整包授权声明；不能据平台文件标记认定整个包已获 MIT 授权。
 - 这不是「必须整仓改 GPL」那种不兼容，但也不能算已确认兼容。本仓库默认构建不引入它；审查后也不再以可选 feature 引入 `clash-lib`。`cargo tree -p nextfo-dataplane` 只有 `nextfo-core`、`serde_yaml`、`thiserror`。未打补丁的上游 sidecar 构建图仍包含 `sock2proc`。
-- 对未打补丁的上游构建，原建议为：(a) 请上游 Watfaq 为 `sock2proc` 补许可证；(b) 分发前用补丁替换或移除该依赖。方案 (b) 的本地移除配方现已按 §2.6 验证，但不构成分发许可；未解除其余许可与打包门槛前，不分发相关二进制。
+- 对未打补丁的上游构建，原建议为：(a) 请上游 Watfaq 为 `sock2proc` 补许可证；(b) 分发前用补丁替换或移除该依赖。方案 (b) 的本地移除配方现已按 §2.7 验证，但不构成分发许可；未解除其余许可与打包门槛前，不分发相关二进制。
 
 ### 2.4 TUN feature 增量审查（2026-11-28）
 
@@ -93,12 +93,40 @@ feature 增量；仍无 wind-tuic / wind-quic / shadowquic。分发须附带相�
 本审查不豁免 §2.3 的 sock2proc 既有授权缺口，也不审定外置 wintun.dll 的分发授权；
 tun-rs 在运行时动态加载该 DLL，本次不拷贝或分发 DLL。
 
-### 2.5 禁止项核对
+### 2.5 Windows TUN 源码来源复核（2026-12-04）
+
+固定构建图中 `tun-rs` 是 crates.io `2.8.16`，Cargo.lock checksum 为
+`280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aae86e8b9d0b45dcd43`；解包源码的
+`.cargo_vcs_info.json` 指向上游提交 `97eeaedbb76a9149d7445ec82de96ddbeffc9f9a`。
+包元数据声明 Apache-2.0，仓库为
+[tun-rs/tun-rs](https://github.com/tun-rs/tun-rs)。
+
+本次检查发现 Windows TUN 目录内带有 Wintun `wintun.h`。正式源码仓库为
+[`git.zx2c4.com/wintun`](https://git.zx2c4.com/wintun)；GitHub 上的
+`WireGuard/wintun` 是镜像。正式头文件明确写
+`SPDX-License-Identifier: GPL-2.0 OR MIT`，因此该头文件有 MIT 的独立授权选项；
+`bindings_x86_64.rs` 标为 bindgen 自动生成。保留并按 MIT 授权路径处理该接口头及
+其生成绑定，不把它误记为 GPL-only。Wintun 官网也区分 GPL 源码和另行授权的预编译
+DLL；本项目没有随本轮构建分发该 DLL。
+
+另外，tun-rs 的 `adapter.rs` / `adapter_win7.rs` 提供 Windows adapter 枚举和残留
+adapter 处理，功能形态与 Wintun [`api/adapter.c`](https://git.zx2c4.com/wintun/tree/api/adapter.c) /
+Win7 实现有重合；该 Wintun C
+实现标为 GPL-2.0-only。仅凭相似功能与 API 使用不能证明代码复制，也不能证明
+tun-rs Rust 实现独立编写；本次未取得这些 Rust 文件的逐文件来源说明或上游版权
+确认。因此结论是 **来源待核，TUN 分发仍 HOLD**，不是认定 tun-rs 或 Nextfo 已违反
+许可证。不得以包级 Apache-2.0 声明覆盖上述逐文件来源问题，也不得把该构建产物
+对外分发。后续需取得上游关于这两个 Rust 文件来源 / 授权的明确说明，再复核并更新
+本节；若确认来自 GPL-only 实现，则停止集成该路径。
+
+证据摘要与哈希见 [tun-rs 来源复核记录](reports/tun-rs-provenance-review-2026-12-04.md)。
+
+### 2.6 禁止项核对
 
 - 实际构建图与 `Cargo.lock` 中都 **没有** Go、mihomo、sing-box、golang 相关包。
 - 没有 `windows-wfp`、leaf、shoes、tun2proxy。
 
-### 2.6 Nextfo 专用无进程规则补丁（本地构建范围）
+### 2.7 Nextfo 专用无进程规则补丁（本地构建范围）
 
 [钉版补丁与复现说明](../patches/clash-rs/README.md)针对同一 `2f624526…`
 源移除 `sock2proc` 及进程规则实现，不引入替代库或复制其代码。
@@ -110,7 +138,7 @@ tun-rs 在运行时动态加载该 DLL，本次不拷贝或分发 DLL。
 也不是分发许可。原审计、构建及实机记录仍对应原产物。后继部署须固定补丁、
 实际依赖图和新产物哈希；第三方声明、Wintun、签名及现场安装另审。
 
-### 2.7 Windows TUN 辅助实现来源：发行 HOLD（2026-12-03）
+### 2.8 Windows TUN 辅助实现来源：发行 HOLD（2026-12-03）
 
 固定图中的 crates.io `tun-rs` 为 **2.8.16**，包 checksum 为
 `280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aae86e8b9d0b45dcd43`，
