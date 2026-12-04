@@ -12,3 +12,6 @@ embala-msi = { git = "https://github.com/hurricanehrndz/embala", rev = "a9da3356
 sha2 = { version = "=0.10.9", default-features = false, features = ["std"] }
 msi = "=0.11.1"
 cab = "=0.6.0"
+
+[dev-dependencies]
+cfb = { version = "=0.16.0", default-features = false }
