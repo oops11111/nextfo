@@ -98,6 +98,7 @@ That history supplies design context, not an independent-source or permissive-li
 
 The pinned [Rust Win7 helper](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter_win7.rs)
 and fixed [Wintun Win7 implementation](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter_win7.h)
+([official Wintun source](https://git.zx2c4.com/wintun/tree/api/adapter_win7.h))
 use the same private owning-process property identifier, PID plus FILETIME
 layout, and OpenProcess/GetProcessTimes stale-process check. The property GUID
 is defined in the pinned Rust adapter module and the Wintun implementation.
