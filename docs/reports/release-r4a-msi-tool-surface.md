@@ -153,3 +153,9 @@ AppService行并校验名称、全部原列及component关系，缺失/重复/�
 实现授权或BFE实际注册证明**；没有代码/依赖/feature/锁变更、Cargo、构建、测试、
 MSI生成、下载或系统操作。原BFE缺口尚未实现，输出正确性、生命周期与R2/R4
 来源/许可/payload门继续HOLD。
+
+## 后续活动覆盖状态索引
+
+[R4d后41项覆盖对账](release-r4-active-source-coverage.md)区分当前活动图与本报告历史
+42项metadata范围：serde_core inactive、syn feature收窄，其余身份不变。原exit101/
+36归档等本轮历史结果不改写；后续缓存/解析证据见R4b–R4d，材料与最终通知/发行门仍HOLD。
