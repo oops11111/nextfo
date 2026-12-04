@@ -12,7 +12,7 @@
     "format": "{p}|{f}",
     "no_dedupe": true
   },
-  "lock_sha256": "5efeafffea3bf242879b3c9eb4237c43d7bdb6e417556fdcf3d387ba5322a71f",
+  "lock_sha256": "df31fc78179a726a3bd49d8fad327f8e66aea4ebf4ab08de41c729a1dc3df1c5",
   "legacy_expected_sha256": "cdc198a2dd55649c479434fb1e3b86e0926ec66c1171b8b2182f5baf0f4357b5",
   "packages": [
     {
