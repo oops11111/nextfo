@@ -36,6 +36,8 @@ cargo build --offline --locked --bin p0-loopback-check
 cargo build --offline --locked --bin p0-supervisor
 ~~~
 
+CARGO_TARGET_DIR指向经审阅的私有target目录（绝对路径不公开）。
+
 纯/fake lib测试 **56通过、0失败、0忽略**。测试目标不调用装配native loader、
 socket、WinHTTP或子进程启动；此隔离边界不是全机API/网络监控证明。
 Cargo、编译/构建工具和测试runner与候选正常入口不同；**未启动worker、
@@ -43,8 +45,14 @@ supervisor或sidecar候选EXE，未执行网络/端口或产品runtime操作**�
 
 | 固定角色 | SHA-256 |
 | --- | --- |
-| Worker源码 | c4e56ed669fd8b22be3610ead9135f24fe212fd41fa811993bc4fb90c8cf88e2 |
-| Supervisor最终源码 | 853cdc4ac35d47fade3ce8c75ff47c9f00ad8073be44b76cd83ed65b7fd73683 |
+| Worker入口源码（main） | c4e56ed669fd8b22be3610ead9135f24fe212fd41fa811993bc4fb90c8cf88e2 |
+| 共享lib源码 | 73f2eeb4987b674f041301f3bfb966b43c78f423bc5b00052f718f756546128a |
+| 装配binding源码 | 8647175e310f17e37089ac4fe7e7b645f6f54c4dd8a864e95f8feaf8844e07b6 |
+| 装配native源码 | d5e1b3a477de7c3f962c2c3a6aab354574fabc0570aa336aae3446733cc1604d |
+| Worker诊断源码 | a407d51687c951f7e8dc62ee4469f3b9a418bce098af2a643222c88fb9155b07 |
+| Port诊断源码 | 38ad3b0c07bc256a958b15f27bc82677219fb14a63b6f4fbb12c67c3bb4600d3 |
+| 静态input-spec | e2b5c0dc1928380374d279f707e809dcd791db8a956399d00bc206fe3b59da05 |
+| Supervisor入口最终源码 | 853cdc4ac35d47fade3ce8c75ff47c9f00ad8073be44b76cd83ed65b7fd73683 |
 | 私有Cargo manifest | 167ece9223aa332441d0aee7884d50bdbcab242732d538119e51afa3cf211498 |
 | 私有Cargo lock | 41d739bedf2953b7db0b91315647aa29019f0164c401d217103e84b60e8deb0a |
 | Worker EXE（2956288 bytes） | 10c4ffa4fd399d317e58b5c1463334047d90c84ce5bc7486501f28451f95b508 |
