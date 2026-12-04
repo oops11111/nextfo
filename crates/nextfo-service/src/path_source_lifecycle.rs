@@ -120,7 +120,6 @@ impl Model {
         self.closing = true;
         for slot in &mut self.slots {
             slot.state = match slot.state {
-                State::Unavailable if !slot.acquired => State::Closed,
                 State::Registered => State::Closing,
                 _ => {
                     // Missing/in-flight registration has no known cancellation owner.
@@ -146,7 +145,7 @@ impl Model {
             }
             Event::RegistrationFailed if !self.closing && slot.state == State::Registering => {
                 slot.state = State::Unavailable;
-                true
+                false // Failure does not establish absence of native resources.
             }
             Event::InitialNotification
                 if !self.closing
@@ -156,12 +155,18 @@ impl Model {
                 slot.initial_seen = true;
                 true
             }
-            Event::ChangeObserved if slot.state == State::Registered && !self.closing => {
-                return if self.rejected {
-                    Effect::Rejected
-                } else {
-                    Effect::Invalidate
-                };
+            Event::ChangeObserved
+                if !self.closing
+                    && matches!(slot.state, State::Registering | State::Registered) =>
+            {
+                if self.rejected {
+                    return Effect::Rejected;
+                }
+                if slot.state == State::Registering {
+                    // Invalidate immediately, but continuity during registration is unknown.
+                    self.rejected = true;
+                }
+                return Effect::Invalidate;
             }
             Event::CallbackEntered
                 if matches!(

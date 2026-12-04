@@ -235,3 +235,67 @@ fn closing_during_registration_and_counter_overflow_remain_unconfirmed() {
     model.begin_close();
     assert_eq!(model.close_state(), CloseState::Unconfirmed);
 }
+
+#[test]
+fn registration_failure_cannot_be_closed_by_cancelling_the_other_sources() {
+    for failed in 0..SOURCES.len() {
+        let mut model = Model::default();
+        for (index, source) in SOURCES.into_iter().enumerate() {
+            model.apply(source, Event::BeginRegistration);
+            model.apply(
+                source,
+                if index == failed {
+                    Event::RegistrationFailed
+                } else {
+                    Event::RegistrationSucceeded
+                },
+            );
+        }
+        model.begin_close();
+        for source in SOURCES {
+            model.apply(source, Event::CancellationReturnedSuccess);
+        }
+        assert_eq!(model.close_state(), CloseState::Unconfirmed);
+        assert_eq!(
+            model.registration_reports(),
+            RegistrationReports::Incomplete
+        );
+    }
+}
+
+#[test]
+fn change_during_registration_invalidates_and_latches_unknown_continuity() {
+    for pending in 0..SOURCES.len() {
+        let mut model = Model::default();
+        for (index, source) in SOURCES.into_iter().enumerate() {
+            model.apply(source, Event::BeginRegistration);
+            if index != pending {
+                model.apply(source, Event::RegistrationSucceeded);
+            }
+        }
+        let source = SOURCES[pending];
+        model.apply(source, Event::CallbackEntered);
+        assert_eq!(
+            model.apply(source, Event::ChangeObserved),
+            Effect::Invalidate
+        );
+        assert_eq!(
+            model.registration_reports(),
+            RegistrationReports::Incomplete
+        );
+        model.apply(source, Event::CallbackLeft);
+        model.apply(source, Event::RegistrationSucceeded);
+        model.begin_close();
+        for source in SOURCES {
+            model.apply(source, Event::CancellationReturnedSuccess);
+        }
+        assert_eq!(model.close_state(), CloseState::Unconfirmed);
+    }
+    let mut failed = Model::default();
+    failed.apply(Source::Route, Event::BeginRegistration);
+    failed.apply(Source::Route, Event::RegistrationFailed);
+    assert_eq!(
+        failed.apply(Source::Route, Event::ChangeObserved),
+        Effect::Rejected
+    );
+}
