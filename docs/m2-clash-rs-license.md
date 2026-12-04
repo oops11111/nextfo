@@ -134,7 +134,6 @@ memcmp-difference 在时间不同时才为 true；两方调用者均跳过非 st
 按本项目“不引入 GPL”策略视为未清权风险，Windows TUN sidecar 对外分发维持
 **STOP/HOLD**。
 
-
 ### 2.6 禁止项核对
 
 - 实际构建图与 `Cargo.lock` 中都 **没有** Go、mihomo、sing-box、golang 相关包。
