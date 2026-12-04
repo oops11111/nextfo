@@ -154,3 +154,39 @@ BufReader 头仍署 Rust Project Developers 2013，并指向本发行根 COPYRIG
 本轮闭合归档身份、实际材料库存及明确头部引用；**实际port revision、历史改写
 范围和最终应保留的适用通知映射仍HOLD**。历史源候选可读不等于作者确认取用
 该revision；不以此作法律判断或发行放行。原失败和其他链缺口不改，R2/R4 HOLD。
+
+## flate2 BufReader：固定单路径演化与通知引用补核
+
+日期：2026-12-04；基线 main `aac267ec7bd26a76ec961a48cd7b4f1157fae04a`。
+仅补固定文件历史，不重新核验归档，也不改变既有材料/许可结论。
+
+[发布 VCS 的路径历史](https://api.github.com/repos/rust-lang/flate2-rs/commits?sha=cd06529164c5447958f309e649ffe6c9d6329865&path=src/bufreader.rs&per_page=100&page=1)
+返回14项，page=2为空。逐项读取提交的该文件变更：引入提交为 added，其余返回
+modified，未返回 renamed/previous_filename；这是该固定路径查询的覆盖，不冒称
+追踪了所有可能的旧路径、分支或合并父历史。
+
+- [引入文件](https://github.com/rust-lang/flate2-rs/blob/b91748acd93c023c2bf374094afb7fca7c55aea5/src/bufreader.rs)
+  blob `6919f1affaa7cde9869dae6271271cb61d080d68`；
+  [发布 VCS 文件](https://github.com/rust-lang/flate2-rs/blob/cd06529164c5447958f309e649ffe6c9d6329865/src/bufreader.rs)
+  blob `bf2c2dea6be22aaad4991c6f164d712143fd7b91`。
+  两者不同，不把发布文件当成未修改的历史 Rust 文件。
+- [6a8352e](https://github.com/rust-lang/flate2-rs/commit/6a8352edb05d095ea67c4f715b553a03f3ada131)
+  将该头部的材料 URL 改为 HTTPS；文件 blob
+  `1bc79e64969c61b6168aa75f91cc37d7b0d81323`。
+  [c4d7ed7](https://github.com/rust-lang/flate2-rs/commit/c4d7ed7c5537327769994c54a3c517ca597c5ad3)
+  再将 Rust COPYRIGHT 链接改指 GitHub HEAD；文件 blob
+  `7e6f89d6881003f7e224a12503470f450edade2a`。
+  两项均保留 Rust Project Developers 2013 署名及双许可头；移动链接不是
+  固定实际采用 revision，也不补出归档中缺失的 COPYRIGHT。
+- 后续历史包含访问器、泛型约束/Debug、格式化、try! 替换及 std/core 导入调整；
+  固定末次 [3fe1126](https://github.com/rust-lang/flate2-rs/commit/3fe11268ccbb777e22a8352aa95307af72fa8ee9)
+  的该文件 blob 与上述发布 VCS 相同。这只绑定文件演化终点，不是完整行为等价审计。
+
+Rust 候选 [cb343c33 buffered.rs](https://github.com/rust-lang/rust/blob/cb343c33acf0f9833d8d6eb637234acf4321976b/src/libstd/io/buffered.rs)
+blob 为 `ccebf3682c217c2683dc2a6450566d59915cc531`，包含超出 flate2
+单文件的标准库实现；不与引入文件构成整文件字节相等绑定。其前10项路径历史
+仅用作紧邻上下文，未继续分页，不宣称完整 Rust 历史或唯一来源版本。
+
+新增接受范围仅上述固定文件/blob及通知引用演化；实际取用 Rust revision、
+完整改写范围和最终适用通知映射仍 **HOLD**。没有新增独立来源/法律兼容结论，
+R2/R4 HOLD 不变；无 Cargo、构建、测试、生成器、归档下载、代码复制或上游联系。
