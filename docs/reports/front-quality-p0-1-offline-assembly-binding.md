@@ -55,6 +55,7 @@ supervisor或sidecar候选EXE，未执行网络/端口或产品runtime操作**�
 | Supervisor入口最终源码 | 853cdc4ac35d47fade3ce8c75ff47c9f00ad8073be44b76cd83ed65b7fd73683 |
 | 私有Cargo manifest | 167ece9223aa332441d0aee7884d50bdbcab242732d538119e51afa3cf211498 |
 | 私有Cargo lock | 41d739bedf2953b7db0b91315647aa29019f0164c401d217103e84b60e8deb0a |
+| 私有assembly-manifest（仅摘要） | 3a8515a72ee6f60131c20227df59ea5a7243a163859f2edfb9bb549b86dea092 |
 | Worker EXE（2956288 bytes） | 10c4ffa4fd399d317e58b5c1463334047d90c84ce5bc7486501f28451f95b508 |
 | Supervisor EXE（1402880 bytes） | a82ce847bbdd45ab6c33cb7684120443d0a8cd957470b83eff4bec2ed5e118fb |
 | 既有patched sidecar EXE | 653e90422d663c60c7a8c6f74198bdb5f816c4f97126df5e5ac436800836d760 |
