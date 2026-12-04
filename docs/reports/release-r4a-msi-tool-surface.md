@@ -1,0 +1,86 @@
+# R4a：MSI library 与 CLI/setup 构建面边界
+
+2026-12-04（Perth）；Nextfo main `ac41f01b7815a977a50d1fe2ec239193a9042a8b`。
+**只接受本次静态范围区分和缓存身份观察；最终 selected 图未解析，R4/R2 HOLD。**
+没有构建、生成 MSI/EXE、执行脚本/测试/安装、签名或下载二进制，也不作法律清权结论。
+
+## 依赖、范围与本次结果
+
+依赖[发行计划 R4](../plans/release-and-installer.md#r4包形态签名与产物方案)、
+[已采纳的条件 MSI 优先级](../plans/release-r1-adopted-planning-baseline.md)、
+[既有材料审计](release-r4-msi-source-material-audit.md)和[最终库存缺口](release-r4-final-payload-inventory.md)。
+固定上游 `hurricanehrndz/embala@a9da33563504e8b9848b8159d95e817aa5cb18d5`；
+版本0.17.1来自该commit的workspace manifest及本地工具Git pin；本轮没有独立核验同名crates.io发布归档或其checksum，不采用搜索索引版本信息。
+只读 GitHub 固定文本/tree及本地既有发布归档，工作在独立干净 worktree。
+本报告不重开已接受的合成原型或逐包审计，不把历史工具图变成最终发行图。
+
+实际运行的唯一 Cargo 查询为：
+
+~~~text
+cargo tree --manifest-path tools/msi-source-audit/Cargo.toml --locked --offline --target x86_64-pc-windows-msvc -e normal,build --prefix none --format '{p} | {l}'
+~~~
+
+**exit 101**：无法在 offline 模式 checkout 固定 embala Git 依赖，本地缺可用 Git checkout。
+原错误阶段为 failed to get/load source for embala-msi，随后提示 can't checkout / offline。
+私有保留完整错误，不公开其中绝对路径；没有放宽 offline、fetch 依赖或改 TLS。
+这不是 selected 图成功，更没有完成 CLI/setup/runtime 的 normal/build/dev/target 图解析。
+早先本地 clone 也因 Git signal-pipe error 5 失败；随后在干净 clone fetch main并新建独立 worktree成功，
+该仓库准备动作不代表依赖下载或 Cargo 查询成功。
+
+## 三层图与材料证据
+
+| 层次 | 可核验事实 | 不可外推 / 下一门 |
+| --- | --- | --- |
+| 既有 library 审计根 | [manifest](../../tools/msi-source-audit/Cargo.toml)只选 embala-msi 固定 rev/default-features=false，另有已审 sha2/std、cab/msi；[expected](../../tools/msi-source-audit/expected-packages.json)为历史 Windows normal/build 的42外部包 | 不是完整 embala CLI、dev union、其它 target 或最终 installer 图；本次未重现 feature/edge 解析 |
+| 固定锁对应 | Git对象内工具锁 SHA-256 `5efeafffea3bf242879b3c9eb4237c43d7bdb6e417556fdcf3d387ba5322a71f`；expected JSON SHA-256 `cdc198a2dd55649c479434fb1e3b86e0926ec66c1171b8b2182f5baf0f4357b5`；42项 name/version及适用registry checksum与锁逐一一致 | 锁身份匹配不证明 target/features 精确选中；上游 workspace 锁也不能替代 Cargo 解析 |
+| 当前 registry cache | 对expected中的41 registry包逐个查找原 .crate，36个SHA-256与expected一致，无已检查归档checksum不符；读取这些归档实际manifest及根命名材料，计算78项摘要 | 此为名称扫描/内容摘要，不是78项适用性或完整源级授权审查，不包括所有子目录/源码内通知 |
+| 当前缺失 | byteorder 1.5.1、cab 0.6.0、cfb 0.16.0、lzxd 0.2.7、msi 0.11.1的原归档在本轮规范cache缺失；另有固定Git包无法offline checkout | 不是没有许可证或不兼容结论；[既有发布源报告](release-r4-published-source-followup.md)及历史artifact证据仍保留，但不能称本轮从cache重验了缺失包 |
+| 原始材料 | 私有逐项记录包含包/version/expected与actual checksum、根材料相对名/字节数/SHA、manifest声明；33906 bytes，SHA-256 `f4bb457ebbe65bd30e669e642f9f208ad61201c244751c1482fa6025079ea19f` | 不公开许可全文/源代码或本机路径，不生成最终NOTICE；材料是否存在与可分发是不同问题 |
+
+36包中实际manifest声明分组如下，仅供材料定位，不作兼容性推论：
+
+| 包 / 精确版本 | 实际声明 |
+| --- | --- |
+| adler2 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| block-buffer 0.10.4、cfg-if 1.0.5、cpufeatures 0.2.17、crc32fast 1.5.6、crypto-common 0.1.7、deranged 0.5.9、digest 0.10.7、flate2 1.1.11 | MIT OR Apache-2.0 |
+| num-conv 0.2.2、powerfmt 0.2.1、proc-macro2 1.0.107、quote 1.0.47、rustversion 1.0.23、scopeguard 1.2.0、serde_core 1.0.229、sha2 0.10.9、simdutf8 0.1.5、syn 3.0.10、thiserror 2.0.21、thiserror-impl 2.0.21、time 0.3.55、time-core 0.1.9、typenum 1.20.1、web-time 1.1.0 | MIT OR Apache-2.0 |
+| core_detect 1.0.0、version_check 0.9.5；fnv 1.0.7 | 分别原样为 MIT/Apache-2.0；Apache-2.0 / MIT |
+| multiversion_no_op 1.0.0、uuid 1.29.3 | Apache-2.0 OR MIT |
+| generic-array 0.14.7、simd-adler32 0.3.10；sha1_smol 1.0.1 | 分别为MIT；BSD-3-Clause |
+| miniz_oxide 0.9.1 | MIT OR Zlib OR Apache-2.0 |
+| encoding_rs 0.8.44；unicode-ident 1.0.27 | 分别为 (Apache-2.0 OR MIT) AND BSD-3-Clause；(MIT OR Apache-2.0) AND Unicode-3.0 |
+
+版权、文件级不同许可和生成数据通知仍以[逐包源审查](release-r4-source-audit-batch-8.md)及其链接、
+[四链报告](release-r4-four-lineage-followup.md)为限；不能用上表覆盖sha1_smol文件级MIT、
+encoding_rs数据BSD、Unicode或Deno等独立材料。cfb/ICU等来源/notice映射未知继续HOLD。
+
+## 固定源码：library-only 不等于完整工具链
+
+所有上游链接均固定同一commit；完整tree响应未截断。
+
+| 对象 / 固定主源 | 实际静态观察 | 分发/审计边界 |
+| --- | --- | --- |
+| [embala-msi manifest](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/Cargo.toml) | 只有cab/cfb/msi/thiserror/time/uuid正常依赖，无自己的build.rs、feature或dev-dependencies声明；tests/build.rs是集成测试源 | 无声明不等于已解析host/proc-macro/dev feature图；其传递依赖仍有build targets |
+| [library build](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/lib.rs#L190-L221) / [cabinet](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/cabinet.rs) | 核七个正常src模块：读取调用者staged文件，生成内部MSZIP CAB并写MSI数据库；未见include_bytes/include_str/Command或setup stub引用 | 此library路径不要求嵌入setup EXE；工具Rust代码不自动成为MSI安装文件，但输出表/数据的通知适用范围不能据此全部豁免 |
+| [tables](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs) | 创建File/Media/Component/Feature、ARP属性、Shortcut/Registry/Upgrade等；可选ServiceInstall/ServiceControl，未见Binary/CustomAction表 | 通用writer会写shortcut marker；#140只对固定合成例删除四元组。原生service表不证明Nextfo guard/journal/rollback合同 |
+| [embala CLI manifest](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala/Cargo.toml) | 普通依赖同时包含embala-msi/nupkg/pkg/setup及其它工具包；dev另有overlay/apple-xar/flate2/zip | 仅选择MSI命令不能据manifest声称CLI构建排除了setup；尚无完整CLI精确图/全部原始许可审查 |
+| [setup manifest](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-setup/Cargo.toml) / [source](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-setup/src/lib.rs#L35-L38) | compile-time include_bytes两架构setup-stub.exe，输出可含payload ZIP、Lua及卸载stub overlay；[build.rs](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-setup/build.rs)要求预制stub存在 | 固定Git tree无这两EXE；build说明其为生成物，源码注释却称committed，以实际tree/build门为准。本轮不生成/下载stub，缺实际字节/源/构建/声明即HOLD |
+| [runtime manifest](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-setup-runtime/Cargo.toml) / [build.rs](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-setup-runtime/build.rs) | 正常mlua lua54+vendored及serde/overlay，Windows另有winsafe/zip/sha2/windows-sys；build调用zig处理资源 | 不是library的42包图；涉及vendored C/Lua、GNU/gnullvm stub及外部工具。没有完整工具/生成物许可审查，不接入或沿用Rust-only放行 |
+| [包LICENSE](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/LICENSE) / [根LICENSE](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/LICENSE) | 同blob `8dde1c3eba41e2d4e0537bff1944d763620e70f7`，MIT/Carlos Hernandez；六src另声明Deno authors/MIT | 不能抹去第三方归属；固定tree命名扫描无NOTICE/COPYRIGHT对象也不证明没有源码内义务，Deno确切port revision仍按四链HOLD |
+
+## 实际进入 MSI 的对象与停止门
+
+library把调用者文件清单打入CAB，另生成表、summary及可选图标/入口等数据；
+它不自动提供Nextfo UI/CLI/sidecar/DLL或随包声明。实际“哪些文件被安装”必须由最终
+MsiSpec/staged files、实际File/Media/CAB及目的目录绑定后核对，本轮没有这样的最终候选，
+也没有新生成MSI。setup EXE分支的stub、Lua、overlay不能混称MSI library输出。
+历史两TXT合成包与真实产品包、构建工具和会被分发的stub三者严格分离。
+
+本次可接受：固定源码分支/嵌入边界、36归档身份与78根材料摘要、离线解析失败的精确限制。
+不能接受：最终normal/build/dev/target全图、全部源码/版权/NOTICE适用性、stub/payload字节、
+生命周期/API、签名、clean-VM或发行就绪。**R4/R2仍HOLD，不释放installer实施。**
+下一门先补齐可审的固定Git source/index缓存后另行offline locked解析（不执行build scripts），
+分别固定library与任何拟选tool/stub的图；再逐包/生成物映射完整许可及最终payload。
+不兼容即停止路线；未知保留，不自动换installer，不下载受限服务材料或二进制绕门。
+
+本PR只新增本文；链接、隐私、空白和必需CI仅验证文档，不将CI写成安装/法律验收。
