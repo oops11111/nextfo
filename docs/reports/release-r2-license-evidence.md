@@ -59,6 +59,35 @@ cargo tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-d
 完整源码/版权/NOTICE 审计及实际候选材料仍未闭合，**R2 / 完整 Windows TUN 包发行 HOLD 不变**。
 不能由元数据零命中推定 Rust helper 独立实现、判定其适用或不适用 GPL，或放行既有未补丁二进制。
 
+
+### 2026-12-04 上游固定文件未变与未接入候选
+
+核对 [tun-rs 主仓](https://github.com/tun-rs/tun-rs)的指定上游提交
+[`2214eb2bf07361bc325f007a201e2d75608b358b`](https://github.com/tun-rs/tun-rs/tree/2214eb2bf07361bc325f007a201e2d75608b358b)
+中 [adapter_win7.rs](https://github.com/tun-rs/tun-rs/blob/2214eb2bf07361bc325f007a201e2d75608b358b/src/platform/windows/tun/adapter_win7.rs)，
+GitHub 返回 blob `be33ec2f6e91b16a90e5cdbed84fb817006810e0`。
+本地固定 crates.io 2.8.16 缓存文件使用 CRLF，原始 git blob 为
+`98b2444f0d7483597d125090e70031a1ba6c229f`；只在内存将 CRLF 转为 LF 后，
+按 Git blob 格式计算得到同一 `be33ec2f6e91b16a90e5cdbed84fb817006810e0`。
+因此是换行规范化后全文相同，**不是本地原始字节/blob 相同**；未改缓存文件。
+截至本次核验，指定上游版本仍含该 helper，已审文件中未见新增来源声明；
+本轮没有重新证明该提交是上游所有分支的最新 HEAD，也不把文件未变解释为
+起源、独立实现或侵权结论。既有来源审计与 R2 HOLD 不变。
+
+另只读查看了缓存的 `wintun 0.5.1` manifest 与 API：Rust wrapper 声明 MIT，
+通过 load/load_from_path 动态加载 Wintun DLL；直接依赖为 c2rust-bitfields、
+libloading、log、thiserror、windows-sys。公开核对入口为
+[精确版本 metadata/manifest](https://docs.rs/crate/wintun/0.5.1/source/Cargo.toml)
+及 [API](https://docs.rs/wintun/0.5.1/wintun/)；这两个 docs.rs 页面本轮在线访问
+未成功，以上实际核对来源为缓存发布包，不声称本轮在线链接验证通过。
+
+该 wrapper **未接入**，不是 clash-rs/tun-rs 当前 DeviceBuilder/async_framed
+后端的直接替换；适配器配置、异步封装、取消与清理语义仍需独立实现及验证。
+新增未使用依赖不能关闭 R2。本轮未运行 Cargo 或完整 normal/build 许可证图审计；
+此前因缺 dotenvy 的离线解析失败不得记为通过。包级 MIT 也不覆盖包内 DLL 的
+独立预制二进制许可；DLL 原字节、签名、供应及 notices 仍须另审。
+无依赖/产品代码变更，无构建、运行、下载二进制或上游联系；**发行 HOLD 保持**。
+
 ## 不能核实与发行停止条件
 
 1. tun-rs 两个 Windows adapter helper 与 GPL 实现的结构对应需要来源澄清；现有包声明、补 NOTICE 或升级到相同文件的 2.8.20 均不足以关闭门槛。
