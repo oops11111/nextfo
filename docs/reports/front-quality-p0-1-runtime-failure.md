@@ -60,3 +60,33 @@ checks, but that source path cannot replace missing per-check execution evidence
 The original failure and cleanup limits remain unchanged. Further diagnosis or
 another runtime case requires a separately reviewed bounded plan; none is
 authorized by this report. P0-2 and N1–N4 remain gated. No product code changed.
+
+## R3 follow-up: one valid attempt (2026-12-04)
+
+The separately reviewed R3 synthetic follow-up had exactly one valid invocation.
+It exited **1** and reported **accepted=false**. An earlier incorrect opt-in was
+rejected before output-root creation; it did not count as a run. The one-run
+claim remains retained, and the valid attempt was not repeated.
+
+The worker's actual terminal state was confirmed. No `prepared`,
+`create-sidecar-inflight` or `sidecar-started` record appeared. A subsequent
+read-only check found the exact worker identity absent and the synthetic
+configuration absent. These observations do not identify the worker's failure
+stage or establish completed cleanup.
+
+The owned ports were **not observed**. The supervisor's false-valued port and
+configuration-absence fields were unobserved defaults on this path, not evidence
+of an attempted rebind failure or an observed configuration-presence result.
+The independent later configuration-absence observation does not retroactively
+turn those fields into executed checks. **Cleanup is not accepted.**
+
+There is no HTTP CONNECT, TLS or two-hop result from this attempt. The cause is
+not established; neither the stage-record absence nor the exit code proves a
+network, sidecar or product defect. Earlier failure evidence remains unchanged.
+
+The [R3 offline diagnosis repair plan](../plans/front-quality-p0-1-r3-offline-diagnostics.md)
+covers private diagnostic preparation only. It authorizes no runtime, dependency
+or product change. Any next runtime requires a new plan, fresh reviewed
+source/owner/input bindings and a specific one-shot release. **P0-1 remains
+NOT ACCEPTED; P0-2 and N1–N4 remain gated.** Private source, artifacts, raw receipts
+and configuration are not published here.
