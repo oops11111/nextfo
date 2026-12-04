@@ -190,3 +190,36 @@ blob 为 `ccebf3682c217c2683dc2a6450566d59915cc531`，包含超出 flate2
 新增接受范围仅上述固定文件/blob及通知引用演化；实际取用 Rust revision、
 完整改写范围和最终适用通知映射仍 **HOLD**。没有新增独立来源/法律兼容结论，
 R2/R4 HOLD 不变；无 Cargo、构建、测试、生成器、归档下载、代码复制或上游联系。
+
+## simdutf8 common validator：精确 blob 对应与路径边界
+
+日期：2026-12-04；基线 main `b614c1ef9acfb824f4eedcd7a6ee2e62ec9c8405`。
+仅核两仓对应三文件的固定历史，不重算LCS、不延伸至第三仓。
+
+[simdutf8 首提交的 src/utf8check.rs](https://github.com/rusticstuff/simdutf8/blob/de96b4df3741c8c5c32d5c6551b2f670b2919ae6/src/utf8check.rs)
+与 [simd-json 候选同路径](https://github.com/simd-lite/simd-json/blob/ce7ef5e614363c9fca9e38ab954842d09e75263f/src/utf8check.rs)
+返回同一 Git blob `3c8a99c8113087a2aeddf68bbf6fb87fb59d5bdd`。
+这是完整文件内容相同的绑定，比既有剥注释LCS更精确；**不证明作者实际从
+ce7ef5e 取用**，也不排除其他包含同一文件的revision或共同来源。
+SSE候选文件可读，blob `fc186913a196a4acb787d778ac8aebb5980fbed0`，
+不同于simdutf8首提交的 `2d2ec1303941b5d42f403fabdad62ee1f7fe6b7d`；
+本轮AVX候选读取未获得可核文件对象，不作相等/不相等结论。
+
+以发布VCS `87ee8d9d20b849eae1974a82b248ee6fe7491bcc` 查询原三路径历史，
+AVX/SSE/common分别返回5/5/4项，每页上限100，三个第二页均为空。
+[重构 df0adc4](https://github.com/rusticstuff/simdutf8/commit/df0adc4fcd7809df9c98a7e91e8a9013c931f053)
+明确将AVX/SSE路径改名为各自 implementation.rs；AVX改名结果blob
+`260bcbc15ef44468d8606c1b30e6c259a6f5f9cd` 与前次修改相同，
+SSE改名结果为 `94d0d4c297397b513a5b336ab87cd567177ba94f`，不宣称纯改名。
+[6df2d1c](https://github.com/rusticstuff/simdutf8/commit/6df2d1ced2092e68ded2cef8e2ff16c8771eb955)
+将common移为 src/implementation/utf8check.rs，结果blob
+`8228357fe53c73d47bec01448431fcd6290f6b92` 与前次修改相同。
+
+上述三个移动后路径在发布VCS下的路径历史查询均返回空；不能据此认为文件
+未继续变化、已删除或证明一直延续至发布物。本轮未重建后续全路径迁移链。
+simd-json候选common路径历史第一页返回9项，未取第二页，不冒称其完整历史；
+未得到明确点名实际import revision的新增声明。新证据仅为common精确内容对应
+及上述明确路径变更，不关闭实际取用revision、完整改写范围或适用通知映射。
+
+无源码/许可全文复制、归档下载、Cargo/构建/测试/代码执行或上游联系。
+**R2/R4 HOLD 不变；相同blob不是法律归类或最终分发许可清除。**
