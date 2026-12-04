@@ -266,6 +266,7 @@ copy_table! {
     FrParseResult => "解析结果", "Parse result";
     FrParseOk => "可以用于连接", "Ready to connect";
     FrParseNotReady => "不能用于连接，请换一个出口文件", "Cannot be used to connect; choose another exit file";
+    FrPickerNotStarted => "文件选择未启动，请重试", "File selection did not start. Please try again";
     FrBadFile => "请选择 .yaml、.yml 或 .json 文件", "Choose a .yaml, .yml or .json file";
 
     // Step 4: optional acceleration, only from a subscription link.

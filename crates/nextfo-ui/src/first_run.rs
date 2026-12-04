@@ -135,6 +135,18 @@ pub enum Accel {
     },
 }
 
+/// Inject only local thread creation; Err must not run the supplied work.
+#[cfg(any(windows, test))]
+pub(crate) fn start_picker_worker<W, E>(
+    start: impl FnOnce(W) -> Result<(), E>,
+    work: W,
+) -> Result<(), ()>
+where
+    W: FnOnce() + Send + 'static,
+{
+    start(work).map_err(|_| ())
+}
+
 /// The last problem, shown under the step (fixed texts only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
@@ -144,6 +156,8 @@ pub enum Problem {
     Service(Failure),
     /// Not a `.yaml` / `.yml` / `.json` file, or not an absolute path.
     BadFile,
+    /// The local file-dialog worker was not created.
+    PickerNotStarted,
     /// The subscription link is not an https URL.
     BadUrl,
 }
@@ -160,6 +174,7 @@ impl Problem {
             Problem::Install(_) => Key::FrInstallFailed,
             Problem::Service(f) => f.key(),
             Problem::BadFile => Key::FrBadFile,
+            Problem::PickerNotStarted => Key::FrPickerNotStarted,
             Problem::BadUrl => Key::FrSubBadUrl,
         }
     }
@@ -169,7 +184,7 @@ impl Problem {
         match self {
             Problem::Install(e) => e.code(),
             Problem::Service(f) => f.code().map(str::to_string),
-            Problem::BadFile | Problem::BadUrl => None,
+            Problem::BadFile | Problem::BadUrl | Problem::PickerNotStarted => None,
         }
     }
 }
@@ -374,6 +389,14 @@ impl FirstRun {
         self.busy = Some(Busy::Pick);
         self.problem = None;
         Some(Action::PickExitFile)
+    }
+
+    /// Local worker creation failed; no dialog or picker result exists.
+    pub fn picker_start_failed(&mut self) {
+        if self.step == Step::Exit && self.busy == Some(Busy::Pick) {
+            self.busy = None;
+            self.problem = Some(Problem::PickerNotStarted);
+        }
     }
 
     /// The picker closed: `None` when cancelled.
@@ -660,6 +683,63 @@ mod tests {
         }
         fr.skip_accel();
         fr
+    }
+
+    #[test]
+    fn picker_not_started_is_retryable_without_dialog_import_or_advancement() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fr = FirstRun::new();
+        fr.step = Step::Exit;
+        assert_eq!(fr.pick_exit_file(), Some(Action::PickExitFile));
+        let work_calls = calls.clone();
+        let started = super::start_picker_worker(
+            |_work| Err(()),
+            move || {
+                work_calls.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert!(started.is_err());
+        fr.picker_start_failed();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fr.busy, None);
+        assert_eq!(fr.step(), Step::Exit);
+        assert_eq!(fr.problem().unwrap().key(), Key::FrPickerNotStarted);
+        assert_eq!(fr.problem().unwrap().code(), None);
+        assert!(fr.pending_file.is_none() && fr.exit.is_none() && !fr.done);
+        // A stale/unsolicited completion cannot import without Busy::Pick.
+        assert_eq!(fr.file_picked(Some(abs("exit.yaml"))), None);
+        fr.exit_continue();
+        assert_eq!(fr.step(), Step::Exit);
+        // No automatic retry. This explicit action alone starts another attempt.
+        assert_eq!(fr.pick_exit_file(), Some(Action::PickExitFile));
+        assert_eq!(fr.file_picked(None), None); // Existing cancellation semantics.
+        assert_eq!(fr.problem(), None);
+        assert_eq!(fr.busy, None);
+        fr.picker_start_failed(); // Late failure cannot replace a settled result.
+        assert_eq!(fr.problem(), None);
+        assert_eq!(fr.pick_exit_file(), Some(Action::PickExitFile));
+        fn run_inline<W: FnOnce()>(work: W) -> Result<(), ()> {
+            work();
+            Ok(())
+        }
+        let work_calls = calls.clone();
+        assert!(super::start_picker_worker(run_inline, move || {
+            work_calls.fetch_add(1, Ordering::SeqCst);
+        })
+        .is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fr.busy, Some(Busy::Pick));
+        assert_eq!(
+            fr.file_picked(Some(abs("exit.yaml"))),
+            Some(Action::Import(abs("exit.yaml")))
+        );
+        fr.picker_start_failed(); // Cannot clear an import owner.
+        assert_eq!(fr.busy, Some(Busy::Import));
+        assert_eq!(fr.problem(), None);
     }
 
     #[test]

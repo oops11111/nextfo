@@ -437,24 +437,35 @@ impl NextfoApp {
         let _ = self.queue(Job::Data(DataCall::ListFronts));
     }
 
+    // Preserve the existing main-panel/fixture call contract.
     fn pick_file(&self, ctx: &egui::Context) {
+        let _ = self.try_pick_file(ctx);
+    }
+
+    fn try_pick_file(&self, ctx: &egui::Context) -> Result<(), ()> {
         #[cfg(test)]
         if self.suppress_fixture_effect("file_dialog") {
-            return;
+            return Ok(());
         }
         let tx = self.side_tx.clone();
         let wake = ctx.clone();
         let lang = self.vm.lang;
         let ticket = self.vm.ticket();
-        let _ = std::thread::Builder::new()
-            .name("nextfo-ui-pick".into())
-            .spawn(move || {
+        first_run::start_picker_worker(
+            |work| {
+                std::thread::Builder::new()
+                    .name("nextfo-ui-pick".into())
+                    .spawn(work)
+                    .map(|_| ())
+            },
+            move || {
                 let _ = tx.send(SideMsg::Picked {
                     ticket,
                     path: pick_exit_file(lang),
                 });
                 wake.request_repaint();
-            });
+            },
+        )
     }
 
     /// Performs what first run asked for.
@@ -487,7 +498,13 @@ impl NextfoApp {
                     self.handle_side(ctx, SideMsg::Installed(Err(error)));
                 }
             }
-            Action::PickExitFile => self.pick_file(ctx),
+            Action::PickExitFile => {
+                if self.try_pick_file(ctx).is_err() {
+                    if let Some(fr) = &mut self.first_run {
+                        fr.picker_start_failed();
+                    }
+                }
+            }
             Action::Import(path) => {
                 let _ = self.queue(Job::Data(DataCall::Import(
                     path.to_string_lossy().into_owned(),
