@@ -20,6 +20,28 @@ Cargo-generated lock from run 47151407955/artifact 15750515056 has SHA-256
 All package records except the audit root remain byte-for-byte TOML-equivalent;
 the pre-compilation guard also checks all external selected features/checksums.
 
+## Active graph versus legacy metadata projection
+
+The release-graph guard now uses `active-packages.json`: Windows x64 `cargo tree`
+normal/build package-and-feature union, uniquely mapped to metadata identities and
+locked source/checksums. It currently records 41 external packages. The exact
+formatter is `--prefix none --no-dedupe --format '{p}|{f}'`; every query records
+Cargo/rustc, target/edge/format contract, lock and raw tree/metadata hashes.
+`active-graph.ps1` rejects ambiguous identities, absent source qualifiers (except
+the root), unknown format/features, duplicate feature tokens and incomplete text.
+Repeated dependency entries merge only features actually printed by this tree.
+Metadata enabled-node features and optional edges never decide active membership.
+
+`expected-packages.json` remains byte-for-byte historical evidence (42 metadata
+projection packages, SHA-256 `cdc198a2dd55649c479434fb1e3b86e0926ec66c1171b8b2182f5baf0f4357b5`);
+it is NOT the release graph gate. Active comparison omits inactive serde_core
+and the four syn features not printed by normal/build tree. This does not undo
+historical license/material review or establish a final compiler unit graph.
+Pure parser/comparator fixtures never run package code. Existing authorized
+synthetic MSI CI retains its format/clippy/test steps and never installs MSI.
+Source audit itself remains source-only. A graph match is not license clearance,
+installer lifecycle acceptance or permission to distribute a final payload.
+
 ## Synthetic feasibility prototype
 
 `prototype::synthetic_fixture()` accepts no payload/path/command parameters.
@@ -33,9 +55,10 @@ differences, and decompresses the actual cabinet back to the exact fixture bytes
 No Start Menu shortcut or registry row remains. No MSI is installed or launched.
 
 Exact direct `msi=0.11.1` and `cab=0.6.0` reuse existing audited packages/features.
-`expected-packages.json` records the 42 reviewed external package identities,
-checksums and features from artifact 15742939826. The prototype CI compares its
-resolved graph to this baseline before any compilation; mismatch stops the job.
+`expected-packages.json` records the historical metadata projection from artifact
+15742939826; it is preserved, not used as the active release gate. Prototype CI
+compares the active tree-derived identities/checksums/features to
+`active-packages.json` before compilation; mismatch stops the job.
 Standard product CI remains unchanged. Linux prototype compilation is not part
 of this Windows-only graph clearance; it could activate lock-only libc.
 
