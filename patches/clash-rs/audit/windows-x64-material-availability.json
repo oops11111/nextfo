@@ -1,5 +1,20 @@
 {
   "base_commit": "a3529fa56d4821b818e2bf925a25a10f68d741e5",
+  "followup": {
+    "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+    "git_package_link_targets_bound": 3,
+    "limitations": [
+      "README choices are declarations, not replacement copyright/license text",
+      "Git links resolved only within exact commit via blobs; no filesystem symlink followed",
+      "No legal clearance, final NOTICE or product change"
+    ],
+    "no_explicit_license_file_packages": 11,
+    "no_named_material_packages": 10,
+    "original_statuses_retained": true,
+    "packages_reviewed": 11,
+    "prior_inventory_sha256": "ac34a18efde956333b1e3984eb22f06ef11e7f448f8fc32598c8cc9c68f04e7d",
+    "readme_explicit_choice_packages": 4
+  },
   "limitations": [
     "Availability and identity only; no legal clearance",
     "Filename inventory does not discover all inline notices/source-derived obligations",
@@ -13,6 +28,29 @@
   "packages": [
     {
       "checksum": null,
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "git_blob": "6b69ab884b014793fc6619201e7e6f4476edfc23",
+            "package_fields": {
+              "license": "BSD-3-Clause",
+              "license-file": null,
+              "license_file": null,
+              "name": "boring-noise",
+              "readme": null,
+              "repository": "https://github.com/watfaq/boring-noise",
+              "version": "0.1.0"
+            },
+            "path": "Cargo.toml",
+            "sha256": "4e40590cc934d4e3a7cb8eb46b78cbae14b72086e1e670c167fa3745a06817cb"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "BSD-3-Clause",
+        "readme_license_statement": "not_established",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "git_commit": "9ddf1b54d0c9679e7bc50e9151f72d526190db1a"
       },
@@ -26,6 +64,68 @@
     },
     {
       "checksum": null,
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "git_blob": "e1e8da8babec5b6e630b22417b48e68cb9e5d30e",
+            "package_fields": {
+              "license": "Apache-2.0 OR ISC OR MIT",
+              "license-file": null,
+              "license_file": null,
+              "name": "rustls",
+              "readme": "../README.md",
+              "repository": "https://github.com/Watfaq/rustls",
+              "version": "0.23.45"
+            },
+            "path": "Cargo.toml",
+            "sha256": "c7e436123dc6abfce4d9957374b761a7bc02a514ee82e2a3c6d6d9c6c88a360f"
+          },
+          {
+            "git_blob": "94a7405654cb97c8d18809f3368f158651ddfc9d",
+            "path": "README.md",
+            "scope": "repository-root",
+            "scope_limit": "Bound repository-root README context; not a package license_file",
+            "sha256": "8908158d30b2641561f3d8b76f6cfeb95bc3e4c9ea2686e594f9867200423f2d"
+          }
+        ],
+        "explicit_license_file": null,
+        "git_link_resolutions": [
+          {
+            "source_git_blob": "965b606f331b51d566b46025f9ff311a7aad0c12",
+            "source_path": "LICENSE-APACHE",
+            "source_scope": "package",
+            "target_git_blob": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+            "target_path": "LICENSE-APACHE",
+            "target_regular_blob_verified": true,
+            "target_scope": "repository-root",
+            "target_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+          },
+          {
+            "source_git_blob": "c302b2e216178519691ac71743d24fa50b0698e2",
+            "source_path": "LICENSE-ISC",
+            "source_scope": "package",
+            "target_git_blob": "03acf1bd2c44c9c10429d0ee4d05ee1e92f9e3f9",
+            "target_path": "LICENSE-ISC",
+            "target_regular_blob_verified": true,
+            "target_scope": "repository-root",
+            "target_sha256": "7cfafc877eccc46c0e346ccbaa5c51bb6b894d2b818e617d970211e232785ad4"
+          },
+          {
+            "source_git_blob": "76219eb72e8524f15c21ec93b9b2592da49b5460",
+            "source_path": "LICENSE-MIT",
+            "source_scope": "package",
+            "target_git_blob": "ef480e6f0936ef5d006d6e3ce9ea8536232b3c88",
+            "target_path": "LICENSE-MIT",
+            "target_regular_blob_verified": true,
+            "target_scope": "repository-root",
+            "target_sha256": "709e3175b4212f7b13aa93971c9f62ff8c69ec45ad8c6532a7e0c41d7a7d6f8c"
+          }
+        ],
+        "manifest_license": "Apache-2.0 OR ISC OR MIT",
+        "readme_license_statement": "not_established",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "git_commit": "63d10d50f2308478f366f14f9f81e378f5911e3c"
       },
@@ -2610,6 +2710,46 @@
     },
     {
       "checksum": "780eb241654bf097afb00fc5f054a09b687dad862e485fdcf8399bb056565370",
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "package_fields": {
+              "license": "MIT OR Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "delegate",
+              "readme": "README.md",
+              "repository": "https://github.com/kobzol/rust-delegate",
+              "version": "0.13.5"
+            },
+            "path": "Cargo.toml",
+            "sha256": "95caf890d66a74e0f26f1e7f04ae392c85065b03d0f702eb4fbe2de32e7f91f6"
+          },
+          {
+            "package_fields": {
+              "license": "MIT OR Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "delegate",
+              "readme": "README.md",
+              "repository": "https://github.com/kobzol/rust-delegate",
+              "version": "0.13.5"
+            },
+            "path": "Cargo.toml.orig",
+            "sha256": "42d8d439b03ca6b4340c03c86c96e21ca91c7eb64167dc5cfbeaffea10a4af46"
+          },
+          {
+            "path": "README.md",
+            "readme_license_statement": "explicit_license_choice",
+            "sha256": "d6ed995b649e247fc5e3deb556da4a1f254a3bf8e1bdfc37f3eda8ad4d8486eb"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "MIT OR Apache-2.0",
+        "readme_license_statement": "explicit_license_choice",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "archive_sha256": "780eb241654bf097afb00fc5f054a09b687dad862e485fdcf8399bb056565370"
       },
@@ -3139,6 +3279,46 @@
     },
     {
       "checksum": "17304d06addb3283cdc4bd528e42dd95e73c8ee2d6492ffce415e93660885449",
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "package_fields": {
+              "license": "MIT OR Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "etherparse",
+              "readme": "README.md",
+              "repository": "https://github.com/JulianSchmid/etherparse",
+              "version": "0.21.0"
+            },
+            "path": "Cargo.toml",
+            "sha256": "f9273c73d50129334071e4e67f4fc8ea42814af978afcf1e725a31d433b37b0d"
+          },
+          {
+            "package_fields": {
+              "license": "MIT OR Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "etherparse",
+              "readme": "../README.md",
+              "repository": "https://github.com/JulianSchmid/etherparse",
+              "version": "0.21.0"
+            },
+            "path": "Cargo.toml.orig",
+            "sha256": "0f9bdf149e410f77b5ac5314636f67ae6b00d63ecfb8bca97a71850cee155d6f"
+          },
+          {
+            "path": "README.md",
+            "readme_license_statement": "explicit_license_choice",
+            "sha256": "5ebadb9dff9b2dd7342115ea05bdd510c6dbfb6cfc658b95397a32dbc2d07255"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "MIT OR Apache-2.0",
+        "readme_license_statement": "explicit_license_choice",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "archive_sha256": "17304d06addb3283cdc4bd528e42dd95e73c8ee2d6492ffce415e93660885449"
       },
@@ -6598,6 +6778,41 @@
     },
     {
       "checksum": "e0bc922d9aa8cfcf598de27b3c6122cb2eeda9d6fe71527a22ebcb7f633540ff",
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "package_fields": {
+              "license": "Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "pageant",
+              "readme": false,
+              "repository": "https://github.com/warp-tech/russh",
+              "version": "0.2.5"
+            },
+            "path": "Cargo.toml",
+            "sha256": "621a8c232215119cf23d84568d771274405456907f989138cbfcb4ecc3f4f0b0"
+          },
+          {
+            "package_fields": {
+              "license": "Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "pageant",
+              "readme": null,
+              "repository": "https://github.com/warp-tech/russh",
+              "version": "0.2.5"
+            },
+            "path": "Cargo.toml.orig",
+            "sha256": "f12de477fe0ea661814edad978a1543bbf9d5f2c22dc3fab40ee7b524d91b781"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "Apache-2.0",
+        "readme_license_statement": "not_established",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "archive_sha256": "e0bc922d9aa8cfcf598de27b3c6122cb2eeda9d6fe71527a22ebcb7f633540ff"
       },
@@ -7523,6 +7738,50 @@
     },
     {
       "checksum": "51315bca45305dd8aa64b831b33e71abac528ca8058c0651346a39b8d3009498",
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "package_fields": {
+              "license": "MIT OR Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "public-suffix",
+              "readme": "README.md",
+              "repository": "https://github.com/1Password/passkey-rs",
+              "version": "0.1.3"
+            },
+            "path": "Cargo.toml",
+            "sha256": "98e011b184439e31adf0ac4763755f7464d0f14ab95c1077ea2c6e5ae9fddf72"
+          },
+          {
+            "package_fields": {
+              "license": {
+                "workspace": true
+              },
+              "license-file": null,
+              "license_file": null,
+              "name": "public-suffix",
+              "readme": "README.md",
+              "repository": {
+                "workspace": true
+              },
+              "version": "0.1.3"
+            },
+            "path": "Cargo.toml.orig",
+            "sha256": "95e7da4dfefb87ed7cb7b099f3498a04ea43393d0b7aa3034f926b21fc05a640"
+          },
+          {
+            "path": "README.md",
+            "readme_license_statement": "explicit_license_choice",
+            "sha256": "ab5339f17bed772b10aefb892f1740d4acc174fe6ac88c5a8ad2b7b2113e904e"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "MIT OR Apache-2.0",
+        "readme_license_statement": "explicit_license_choice",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "archive_sha256": "51315bca45305dd8aa64b831b33e71abac528ca8058c0651346a39b8d3009498"
       },
@@ -8092,6 +8351,41 @@
     },
     {
       "checksum": "443f6bbcfacb34a1aab2b12b99bf08e0c63abdc5a0db261901365df9d57fff51",
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "package_fields": {
+              "license": "Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "russh-cryptovec",
+              "readme": false,
+              "repository": "https://github.com/warp-tech/russh",
+              "version": "0.61.0"
+            },
+            "path": "Cargo.toml",
+            "sha256": "951dabff6c964e64c58066bf71918b544111bdad18c4b199fa896acb899cc276"
+          },
+          {
+            "package_fields": {
+              "license": "Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "russh-cryptovec",
+              "readme": null,
+              "repository": "https://github.com/warp-tech/russh",
+              "version": "0.61.0"
+            },
+            "path": "Cargo.toml.orig",
+            "sha256": "78f25fb6c30d99c3173870f34eab6089154da53138ed4df56e010ddad35ebc12"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "Apache-2.0",
+        "readme_license_statement": "not_established",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "archive_sha256": "443f6bbcfacb34a1aab2b12b99bf08e0c63abdc5a0db261901365df9d57fff51"
       },
@@ -8105,6 +8399,41 @@
     },
     {
       "checksum": "668424a5dde0bcb45b55ba7de8476b93831b4aa2fa6947e145f3b053e22c60b6",
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "package_fields": {
+              "license": "Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "russh-util",
+              "readme": false,
+              "repository": "https://github.com/warp-tech/russh",
+              "version": "0.52.0"
+            },
+            "path": "Cargo.toml",
+            "sha256": "6db855f526024b4a7384bbdc3d35515dbc4e6597c3f47189657683e26a777c54"
+          },
+          {
+            "package_fields": {
+              "license": "Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "russh-util",
+              "readme": null,
+              "repository": "https://github.com/warp-tech/russh",
+              "version": "0.52.0"
+            },
+            "path": "Cargo.toml.orig",
+            "sha256": "4bb59fc5468939da7a73e8c7356da3632b7686d08b08d43eb5d0a3c63447849f"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "Apache-2.0",
+        "readme_license_statement": "not_established",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "archive_sha256": "668424a5dde0bcb45b55ba7de8476b93831b4aa2fa6947e145f3b053e22c60b6"
       },
@@ -8118,6 +8447,46 @@
     },
     {
       "checksum": "f67013f080c226e5a34db1c71f2567f44d95a6300005bb6cd4e2c8fe3c326d1b",
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "package_fields": {
+              "license": "Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "russh",
+              "readme": "README.md",
+              "repository": "https://github.com/warp-tech/russh",
+              "version": "0.61.1"
+            },
+            "path": "Cargo.toml",
+            "sha256": "3fbc31c2518da5a746cc15f2f6551def835b0f03e74db194ca5ce2a97b9d0457"
+          },
+          {
+            "package_fields": {
+              "license": "Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "russh",
+              "readme": "../README.md",
+              "repository": "https://github.com/warp-tech/russh",
+              "version": "0.61.1"
+            },
+            "path": "Cargo.toml.orig",
+            "sha256": "d0cca52f0c3e671d0bbe37cbd1f6caa2cefc2492ca4a0e0a85aa25a2669fab30"
+          },
+          {
+            "path": "README.md",
+            "readme_license_statement": "no_explicit_license_statement_identified_in_review",
+            "sha256": "fdeab9b31178d54977f8629bd32db7e6c3abe5a05e1229be05fcff9f8b1bb1cf"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "Apache-2.0",
+        "readme_license_statement": "not_established",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "archive_sha256": "f67013f080c226e5a34db1c71f2567f44d95a6300005bb6cd4e2c8fe3c326d1b"
       },
@@ -10351,6 +10720,46 @@
     },
     {
       "checksum": "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0",
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "package_fields": {
+              "license": "MIT",
+              "license-file": null,
+              "license_file": null,
+              "name": "tonic-prost",
+              "readme": "README.md",
+              "repository": "https://github.com/hyperium/tonic",
+              "version": "0.14.6"
+            },
+            "path": "Cargo.toml",
+            "sha256": "b5c6433586cd7372abe61329d065e5ccdacb106b721e6bef8e8b23a0bb20a07c"
+          },
+          {
+            "package_fields": {
+              "license": "MIT",
+              "license-file": null,
+              "license_file": null,
+              "name": "tonic-prost",
+              "readme": "README.md",
+              "repository": "https://github.com/hyperium/tonic",
+              "version": "0.14.6"
+            },
+            "path": "Cargo.toml.orig",
+            "sha256": "b64110b06afb7da61fcde053087eb6d2dbc478b6d5bf3472f8272e3e29076155"
+          },
+          {
+            "path": "README.md",
+            "readme_license_statement": "no_explicit_license_statement_identified_in_review",
+            "sha256": "b0404fdcac9993d42bbb58d41c7fa1aaa708c5eac3774dfb20f413191f814ca8"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "MIT",
+        "readme_license_statement": "not_established",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "archive_sha256": "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0"
       },
@@ -10590,6 +10999,50 @@
     },
     {
       "checksum": "70977707304198400eb4835a78f6a9f928bf41bba420deb8fdb175cd965d77a7",
+      "declaration_followup": {
+        "base_commit": "d06e72e46ded3fc873ad1fcdefde46ec8b5f809d",
+        "documents": [
+          {
+            "package_fields": {
+              "license": "MIT OR Apache-2.0",
+              "license-file": null,
+              "license_file": null,
+              "name": "trait-variant",
+              "readme": "README.md",
+              "repository": "https://github.com/rust-lang/impl-trait-utils",
+              "version": "0.1.2"
+            },
+            "path": "Cargo.toml",
+            "sha256": "fda34935e3f6e2d760903328447adf626e4580b09425841592ac456e248ebd4d"
+          },
+          {
+            "package_fields": {
+              "license": {
+                "workspace": true
+              },
+              "license-file": null,
+              "license_file": null,
+              "name": "trait-variant",
+              "readme": null,
+              "repository": {
+                "workspace": true
+              },
+              "version": "0.1.2"
+            },
+            "path": "Cargo.toml.orig",
+            "sha256": "e8c03f54d6519df57a9a770c705e3680060aae06c6d282181bc0d580834391c2"
+          },
+          {
+            "path": "README.md",
+            "readme_license_statement": "explicit_license_choice",
+            "sha256": "3a657c1e24f3e0d51a0ef8bfee68f8a6a3c81727db0d782aba43a88f3978b082"
+          }
+        ],
+        "explicit_license_file": null,
+        "manifest_license": "MIT OR Apache-2.0",
+        "readme_license_statement": "explicit_license_choice",
+        "scope_limit": "Declaration/material mapping only; prior filename inventory status retained; no rights clearance"
+      },
       "identity": {
         "archive_sha256": "70977707304198400eb4835a78f6a9f928bf41bba420deb8fdb175cd965d77a7"
       },
