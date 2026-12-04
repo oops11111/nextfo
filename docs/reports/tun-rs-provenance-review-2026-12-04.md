@@ -87,3 +87,36 @@ This review stage is accepted as a **provenance finding and release gate**, not 
 license clearance. License clearance acceptance requires source/license evidence
 for both Rust helper files and a separate license decision for any redistributed
 `wintun.dll`.
+
+## Fixed Win7 source comparison supplement (2026-12-04)
+
+The fixed package/revision above includes helpers introduced by
+[PR #34](https://github.com/tun-rs/tun-rs/pull/34), through
+[commit 319409c](https://github.com/tun-rs/tun-rs/commit/319409c70675d889505d067b840036d3bc852166),
+which links the orphan-adapter problem in [issue #33](https://github.com/tun-rs/tun-rs/issues/33).
+That history supplies design context, not an independent-source or permissive-license grant.
+
+The pinned [Rust Win7 helper](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/adapter_win7.rs)
+and fixed [Wintun Win7 implementation](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/adapter_win7.h)
+use the same private owning-process property identifier, PID plus FILETIME
+layout, and OpenProcess/GetProcessTimes stale-process check. The property GUID
+is defined in the pinned Rust adapter module and the Wintun implementation.
+The Wintun implementation's SPDX marker is GPL-2.0; the public header's MIT
+alternative does not grant permission for that implementation file.
+
+There is also a concrete behavioral difference: Rust process_is_stale returns
+true when the queried and recorded creation times are equal, whereas Wintun
+ProcessIsStale uses a nonzero memcmp result, meaning different creation times.
+Both callers skip an entry when the stale predicate is false. Consequently,
+a successful query for the same live owning process can reach the Rust
+orphan-name match instead of being skipped. This is a **static inference of a
+possible Win7 live-process misclassification**, not an executed reproduction;
+no effect on a current Windows runtime or deletion outcome is established.
+
+Shared identifiers and control flow raise a source-lineage concern but prove
+neither GPL derivation nor independent implementation. Under Nextfo's no-GPL
+policy, treat the selected helpers as an uncleared provenance risk until
+verifiable independent-source/permissive-license evidence is available.
+**External distribution of the Windows TUN sidecar remains STOP/HOLD.**
+No upstream contact, code/dependency change, build, runtime or installation was
+performed for this supplement.
