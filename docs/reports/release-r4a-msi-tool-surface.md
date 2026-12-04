@@ -118,3 +118,38 @@ InstallValidate与InstallInitialize之间时先移除旧应用。writer注释不
 权限/数据保留和实际回滚仍未证明；**不是选型否决、实现授权或运行时验收**。
 无Cargo、构建、测试、MSI生成、系统/服务操作、产品/依赖/锁变更。
 R2/R4来源许可、生成数据、最终tool/stub/payload、签名及clean-VM门均继续HOLD。
+
+## BFE Dependencies：已锁定 msi API 的静态补表达边界
+
+日期：2026-12-04；基线 main `a8d131ea9d7940895d3d9eb3ea6a2153745ffa17`。
+[工具锁](../../tools/msi-source-audit/Cargo.lock)与[活动基线](../../tools/msi-source-audit/active-packages.json)
+均选中 msi 0.11.1、features为空，registry checksum
+`d152e3015f63c656d51617047e0516ffa055874fc11e7bdbda83b7a96cb84354`。
+现有缓存原归档SHA-256独立复算匹配；仅内存读取gzip-tar，不展开或执行。
+归档VCS指向 `d9d54af0a1682de73052e115b7729122a8bbf4b2`；
+下列三个固定上游文件blob与归档原始文件Git摘要相同：
+
+| 源文件/API | 固定blob / 静态事实 |
+| --- | --- |
+| [src/lib.rs L37–44](https://github.com/mdsteele/rust-msi/blob/d9d54af0a1682de73052e115b7729122a8bbf4b2/src/lib.rs#L37-L44) | `21013b26f5be4a92864430d6060b178e4d1ce53a`；open_rw以read/write打开既有文件，不create |
+| [package.rs update/flush](https://github.com/mdsteele/rust-msi/blob/d9d54af0a1682de73052e115b7729122a8bbf4b2/src/internal/package.rs#L740-L810) | `a6f23bb0c448d9e4d6f7b039863584b67d156a67`；update_rows接受Update，flush返回错误；Drop会忽略finisher错误，不能只依赖Drop验收持久化 |
+| [query.rs Update](https://github.com/mdsteele/rust-msi/blob/d9d54af0a1682de73052e115b7729122a8bbf4b2/src/internal/query.rs#L611-L731) | `d1b8949c80c62af3ba9d24d0ed7b1776001b0389`；table/set/with可限定列和条件；无条件会更新所有行，返回值不提供影响行数；源码明确尚未验证外键 |
+
+Microsoft [Dependencies格式](https://learn.microsoft.com/en-us/windows/win32/msi/serviceinstall-table#dependencies)
+规定服务列表的Null分隔及Formatted `[~]`表示法。故BFE值可以作为该字符串列的
+authoring输入表达；不是把原始NUL随意写入字符串，也未实测格式展开/SCM结果。
+
+现有API提供“重开后只设Dependencies”的技术机制，但调用方必须先读出唯一固定
+AppService行并校验名称、全部原列及component关系，缺失/重复/变异即拒绝；
+不能只靠Update成功推断只改一行。必须显式flush、关闭并重新读取验证，
+以及比较所有其他表/流、CAB/payload和summary；本轮未编写或执行这些验证。
+
+固定embala在flush/drop后调用[resort::finalize](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/resort.rs#L115-L117)
+修表行string-id排序及时间戳，但该函数是pub(crate)，模块亦非公开API。
+因此不能假定外部工具可调用它；reopen/update后的string pool、表排序/可读性和
+可重复字节仍须另审合成验证，不能由列API存在就认定writer输出不受破坏。
+
+本轮增量仅为checksum绑定的API机制及具体安全验证差额。**不是获批补丁设计、
+实现授权或BFE实际注册证明**；没有代码/依赖/feature/锁变更、Cargo、构建、测试、
+MSI生成、下载或系统操作。原BFE缺口尚未实现，输出正确性、生命周期与R2/R4
+来源/许可/payload门继续HOLD。
