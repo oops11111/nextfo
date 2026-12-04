@@ -121,6 +121,20 @@ tun-rs Rust 实现独立编写；本次未取得这些 Rust 文件的逐文件�
 
 证据摘要与哈希见 [tun-rs 来源复核记录](reports/tun-rs-provenance-review-2026-12-04.md)。
 
+补充固定 Win7 静态核对：上述 PR #34 / issue #33 只提供设计背景，不提供独立来源或
+宽松授权证明。固定 Rust 与 Wintun Win7 实现具有相同的私有
+DEVPKEY_Wintun_OwningProcess 标识、PID + FILETIME 布局和
+OpenProcess/GetProcessTimes 检查；Wintun adapter_win7.h 的 SPDX 为 GPL-2.0。
+Rust process_is_stale 在创建时间相等时返回 true，Wintun ProcessIsStale 的
+memcmp-difference 在时间不同时才为 true；两方调用者均跳过非 stale 条目。
+因此 Rust 可能将同一活进程拥有的 Win7 适配器判为 orphan 候选，这是静态推断，
+未实机验证，不证明实际删除或当前系统影响。固定源链接及边界见
+[Win7 来源比较补记](reports/tun-rs-provenance-review-2026-12-04.md#fixed-win7-source-comparison-supplement-2026-12-04)。
+不据此认定 GPL 派生或独立实现；在可核验的独立来源/宽松授权证据出现前，
+按本项目“不引入 GPL”策略视为未清权风险，Windows TUN sidecar 对外分发维持
+**STOP/HOLD**。
+
+
 ### 2.6 禁止项核对
 
 - 实际构建图与 `Cargo.lock` 中都 **没有** Go、mihomo、sing-box、golang 相关包。
