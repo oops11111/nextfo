@@ -1,8 +1,12 @@
 # Local tun-rs removal review checkpoint
 
 Date: 2026-12-05 (Perth). Nextfo base:
-`f6e70a4e36ae681968e48e6f8184a9d90d19dac2`. Local candidate only; no
-fork integration, public push, release or runtime acceptance is claimed.
+`f6e70a4e36ae681968e48e6f8184a9d90d19dac2` for the original review.
+Nextfo candidate/evidence PR [#216](https://github.com/oops11111/nextfo/pull/216)
+merged on 2026-12-05 (Perth) as
+`481772cfbe1cc84d7af5ae9608afc98f214c755b`.
+The candidate patches and evidence are public in Nextfo; the tun-rs fork,
+dependency integration, release and runtime acceptance remain incomplete.
 
 ## Historical review and communication boundary
 

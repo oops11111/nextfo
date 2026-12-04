@@ -1,5 +1,5 @@
 {
-  "status": "public-candidate-pr-open-not-integrated",
+  "status": "public-candidate-merged-not-integrated",
   "version": "2.8.16",
   "upstream_commit": "97eeaedbb76a9149d7445ec82de96ddbeffc9f9a",
   "crate_sha256": "280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aae86e8b9d0b45dcd43",
