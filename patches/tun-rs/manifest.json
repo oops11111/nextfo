@@ -1,0 +1,39 @@
+{
+  "status": "public-candidate-pr-open-not-integrated",
+  "version": "2.8.16",
+  "upstream_commit": "97eeaedbb76a9149d7445ec82de96ddbeffc9f9a",
+  "crate_sha256": "280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aae86e8b9d0b45dcd43",
+  "canonicalization": "UTF-8 LF; Cargo.toml uses Cargo.toml.orig from published archive",
+  "patch": "97eeaed-no-orphan-helper.patch",
+  "patch_sha256": "8d5b53714c72f7d5499df10e8344be781c389ca4f0874aeb5b9e1c745438c540",
+  "remove_after_patch": [
+    "src/platform/windows/tun/adapter.rs",
+    "src/platform/windows/tun/adapter_win7.rs"
+  ],
+  "files": {
+    "Cargo.toml": {
+      "before_sha256": "82d86cffb262d258fc5d4acf4b888fcede69dbc64404c09039fcf1f92220730a",
+      "after_sha256": "35eb09255134d4e87146366ebbacfee40e305c997ea27cc7fdb88e03925999da"
+    },
+    "src/platform/windows/device.rs": {
+      "before_sha256": "7c659e0d3bdac6c297a4330ea06f48be2a7f1284cc47c4824db10e4d65b04265",
+      "after_sha256": "07c56cc59872be0e82435e90710194afe54fe36200f441292195321fc8aed926"
+    },
+    "src/platform/windows/tun/mod.rs": {
+      "before_sha256": "3a4a3249cfca2ef8b11836437963fafa34f2dfbf7aea5ca46c55dc5b8cacd77a",
+      "after_sha256": "1bdc91407a50af1fd94a20cbbe8cb2dae959a4352c6efaab7f1b0337271a2546"
+    },
+    "src/platform/windows/tun/adapter.rs": {
+      "before_sha256": "00e9631373b17a0f60845ba1838de42ae09d8dbcbd4fe6e5639ff5ad774a68c9",
+      "after_sha256": null
+    },
+    "src/platform/windows/tun/adapter_win7.rs": {
+      "before_sha256": "0f3295815a4af587bc4694830d7010baa45ef7d21c947031e5f0737f2f211ff2",
+      "after_sha256": null
+    },
+    "src/platform/windows/tap/iface.rs": {
+      "before_sha256": "e56367b087375ab8eec9767ed12cf7577bf94a0350fd2a208294ce649701070b",
+      "after_sha256": "6c33145def9b7a5021775a1e553487e7fa701415f8c1901851ec0407d07d0e9c"
+    }
+  }
+}
