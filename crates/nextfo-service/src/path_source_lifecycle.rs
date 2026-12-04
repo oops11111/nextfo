@@ -139,8 +139,7 @@ impl Model {
                 slot.state = State::Registering;
                 true
             }
-            Event::RegistrationSucceeded if !self.closing && slot.state == State::Registering =>
-            {
+            Event::RegistrationSucceeded if !self.closing && slot.state == State::Registering => {
                 slot.state = State::Registered;
                 slot.acquired = true;
                 true
@@ -165,7 +164,10 @@ impl Model {
                 };
             }
             Event::CallbackEntered
-                if matches!(slot.state, State::Registering | State::Registered | State::Closing) =>
+                if matches!(
+                    slot.state,
+                    State::Registering | State::Registered | State::Closing
+                ) =>
             {
                 if let Some(next) = slot.callbacks.checked_add(1) {
                     slot.callbacks = next;

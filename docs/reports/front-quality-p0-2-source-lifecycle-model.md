@@ -20,6 +20,8 @@ BeginClose 后不再返回 AllReported；未知/在途注册、取消失败/未�
 
 新增 8 项纯合成测试：每源缺失/失败，初始与变化，取消未返回/失败，活跃 callback，quiet 后迟到 callback，关闭期间 callback，乱序/重复，注册中关闭/计数溢出。仅测试模型输入及状态，不调用 OS、socket、WinHTTP、sidecar 或 native owner；计数溢出用私有内存夹具注入，不伪造操作系统报告。
 
+首轮 CI run 47233336109 的 Ubuntu rustfmt exit 1，clippy/tests 被跳过；按 formatter 输出修正排版，失败记录保留，不声称该轮执行过测试。后续最终 head 结果以 CI 为准。
+
 本地系统盘仍不可用，按 Root 指示 connector-only：未写盘/清理，未执行 Cargo/fmt/clippy/tests。8 项是待 CI 的测试清单，不宣称本地通过。CI 必须执行最终 head 的 fmt、strict clippy、tests，Windows/Ubuntu 全部必需检查及 Root pinned review 后才接受纯模型；定向入口为 `cargo test --locked -p nextfo-service --lib path_source_lifecycle`。现有完整 CI 包含该模块，不运行 normal/native 入口。失败记录保留，不降门槛。
 
 文档相对链接/隐私/尾随空白与新增调用静态核验在内存完成；依赖/manifest/lock/feature 无变化。接受限于普通 Rust 模型合同，不证明无丢事件、真实权限、OS 取消时间或 context 安全；六项独立 D1 HOLD、P0/N、R2/R4/VM/发行门不变。若需要 runtime 接线、政策常量、公开字段或改变停止行为，立即停止另审。
