@@ -10,7 +10,7 @@
 
 新增无分配泛型启动边界，将生产spawn Err映射为WorkerNotStarted；
 app同步交给既有Installed错误处理，解除本次Install busy并留在Guard。
-固定中英提示为“后台工作未启动，请重试”/“Background work did not start. Please try again”，
+固定中英提示为“安装操作未启动，请重试”/“Background work did not start. Please try again”，
 不显示原始线程错误，不将其称为UAC取消、CLI失败或已启动但终态未知。
 成功spawn的工作closure、相邻CLI、提升/等待及StartedUnknown处理不变；
 不自动重试，后续明确点击才重新发起。picker、订阅worker和协议均未修改。
@@ -31,3 +31,12 @@ fmt/check与`cargo clippy --locked --offline -p nextfo-ui --all-targets -- -D wa
 
 接受仅限本地未启动分支的反馈与状态恢复；当前发行候选、实际UAC、clean-VM、
 服务/guard安全及正常退出仍需独立验收。R3未验收，P0/N与R2/R4 HOLD保持。
+
+## CI字形覆盖修正
+
+首个PR head的Windows/Ubuntu CI均在embedded_subset_covers_the_copy_table失败：
+新增中文含现有子集未覆盖的“台”“工”。保留该失败；仅将中文改为上文准确的
+“安装操作未启动，请重试”，全部字形来自既有子集，英文语义不变。
+没有添加/生成字体、修改字体材料或引入依赖；字体覆盖属于原固定文案硬门，不能跳过。
+修订后locked/offline重跑first_run 16、elevate 7、copy 8、fonts 5项全部通过，
+0失败/忽略；fmt/check和strict clippy exit0，最终head仍须等双CI。

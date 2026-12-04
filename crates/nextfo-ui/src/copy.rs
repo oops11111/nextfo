@@ -241,7 +241,7 @@ copy_table! {
     FrInstallCancelled => "你取消了管理员授权，守卫未安装", "You declined administrator rights; the guard is not installed";
     FrInstallCliMissing => "找不到 nextfo-cli.exe（应与本界面在同一文件夹）", "nextfo-cli.exe not found (it belongs in the same folder as this window)";
     FrInstallCliInvalid => "nextfo-cli.exe 不是可执行文件（应与本界面在同一文件夹）", "nextfo-cli.exe is not an executable file (it belongs in the same folder as this window)";
-    FrInstallWorkerNotStarted => "后台工作未启动，请重试", "Background work did not start. Please try again";
+    FrInstallWorkerNotStarted => "安装操作未启动，请重试", "Background work did not start. Please try again";
     FrInstallFailed => "安装未完成", "Installation did not complete";
     FrInstallTimeout => "安装等待超时，结果未确认", "The install wait timed out; the result is unconfirmed";
 
