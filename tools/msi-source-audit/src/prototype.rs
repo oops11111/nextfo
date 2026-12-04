@@ -525,6 +525,10 @@ pub fn synthetic_fixture() -> io::Result<FixtureSummary> {
     Ok(FixtureSummary { sha256, files: 2 })
 }
 
+// Separate test-only authoring experiment; never a release/runtime path.
+#[cfg(test)]
+mod service_dependencies;
+
 #[cfg(test)]
 mod tests {
     use super::*;
