@@ -121,3 +121,57 @@ verifiable independent-source/permissive-license evidence is available.
 **External distribution of the Windows TUN sidecar remains STOP/HOLD.**
 No upstream contact, code/dependency change, build, runtime or installation was
 performed for this supplement.
+
+## Apache contribution terms and exact package binding supplement
+
+Reviewed: 2026-12-04; base main `101f2379b6c545c308a89fcab6f28fe525d7823e`.
+This supplement distinguishes a traceable contribution/licensing path from
+proof of original authorship or third-party rights.
+
+[PR #34](https://github.com/tun-rs/tun-rs/pull/34) was submitted by GitHub
+account luoffei and merged; its body links issue #33.
+[Commit 319409c](https://github.com/tun-rs/tun-rs/commit/319409c70675d889505d067b840036d3bc852166)
+adds both helper files, with original blobs
+`9b4e31be48586436f38c19563dc5ff2997486ee0` (adapter.rs) and
+`2e1f0bb19254e03dd69d71abd96924b64fc8a9b9` (adapter_win7.rs).
+The same commit's [manifest](https://github.com/tun-rs/tun-rs/blob/319409c70675d889505d067b840036d3bc852166/Cargo.toml)
+declares Apache-2.0; its [LICENSE](https://github.com/tun-rs/tun-rs/blob/319409c70675d889505d067b840036d3bc852166/LICENSE)
+contains the Apache contribution terms. The reviewed PR body and issue-comment
+response disclosed no explicit contribution exclusion or separate license;
+this is a bounded observation, not proof that no other agreement exists.
+
+Under official [Apache-2.0 §§1, 2, 5 and 7](https://www.apache.org/licenses/LICENSE-2.0),
+intentional contributions default to Apache terms unless expressly stated
+otherwise, subject also to separate agreements. Section 1 defines a contribution
+as submitted by its copyright owner or an authorized submitter; §5 does not
+independently prove that prerequisite for any third-party material. The license
+also disclaims title/non-infringement warranties. The evidence supports a
+traceable contribution path and the applicable default Apache contribution
+terms, **not a demonstrated independent/original implementation or cleared
+third-party provenance**. No legal conclusion is made.
+
+The cached 2.8.16 archive independently hashes to the locked
+`280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aae86e8b9d0b45dcd43`.
+Its two raw file SHA-256 values match the earlier table above.
+Raw Git blobs are `d9e1485e419d6d7f66d40738ff9cb86fd5707445` and
+`98b2444f0d7483597d125090e70031a1ba6c229f`; these archive files use CRLF.
+Only after in-memory CRLF-to-LF normalization do their blobs exactly match
+the pinned upstream files: `4a05ae81a947fc02d9f978d42d9738aff3b9cf4e` and
+`be33ec2f6e91b16a90e5cdbed84fb817006810e0`. Thus normalized content matches;
+raw byte/blob equality is not claimed. No cache file was rewritten or vendored.
+
+At fixed endpoint 97eeaed, per-path history returned two commits for adapter.rs
+(319409c, then 8fa58d1 Windows bindings update) and three for adapter_win7.rs
+(319409c, cc73862 clippy, 24bc81e unaligned-read correction). Each response was
+below the 100-item page bound and reached the addition; no rename was reported
+in these reviewed paths. This supports the bounded history, not unseen branches.
+The pinned [wintun.h](https://github.com/tun-rs/tun-rs/blob/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a/src/platform/windows/tun/wintun.h)
+still has GPL-2.0 OR MIT; that separate public-header option is not evidence of
+a permissive grant over Wintun implementation files.
+
+No GPL copying or independent authorship was established by this review.
+Existing private-property/layout/control-flow correspondence and the static
+Win7 predicate concern remain unresolved; similar functions/APIs alone are not
+copying proof. **R2 and external Windows TUN distribution remain HOLD** pending
+the residual provenance/right-to-submit evidence and other release gates.
+No upstream contact, source/dependency change, vendoring, build or execution.
