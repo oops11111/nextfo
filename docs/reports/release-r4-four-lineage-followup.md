@@ -203,7 +203,19 @@ R2/R4 HOLD 不变；无 Cargo、构建、测试、生成器、归档下载、代
 ce7ef5e 取用**，也不排除其他包含同一文件的revision或共同来源。
 SSE候选文件可读，blob `fc186913a196a4acb787d778ac8aebb5980fbed0`，
 不同于simdutf8首提交的 `2d2ec1303941b5d42f403fabdad62ee1f7fe6b7d`；
-本轮AVX候选读取未获得可核文件对象，不作相等/不相等结论。
+前轮AVX文件正文读取未获得可核对象；随后仅用固定Git tree补核：
+[simdutf8首提交root tree](https://api.github.com/repos/rusticstuff/simdutf8/git/trees/dfd801c63a4d057a9a7a5f3db506fbf12c394bcc?recursive=1)
+和[simd-json候选root tree](https://api.github.com/repos/simd-lite/simd-json/git/trees/3deeafb863d4af3ef188ac3bf77a6fc298c161a4?recursive=1)
+均完整返回 `truncated=false`，同路径 src/avx2/utf8check.rs 均为100644 blob，
+分别是 `23919eb3ea66ceb63d47e8ca8183f9cee279bce1`（11891 bytes）与
+`fbb40cb627c3582553d93238398ee7401bdec59f`（11910 bytes）。
+不同blob及大小证明这两个固定文件对象字节不同；未读取候选正文或重算LCS，
+不证明来源独立、实际import revision或许可兼容。
+[明确rename提交root tree](https://api.github.com/repos/rusticstuff/simdutf8/git/trees/e05c32fddb7c50b8f1449eb35231a137ff3fed26?recursive=1)
+同样未截断，AVX implementation.rs 为下文的 `260bcbc…` blob；
+[发布VCS root tree](https://api.github.com/repos/rusticstuff/simdutf8/git/trees/f23af5f35ee7b55def803c2507fe40262e87a535?recursive=1)
+未截断，但两个限定AVX路径均不在其中，不猜后续路径或声称发布文件已绑定。
+本补核基线 main `248e493e6a9831b5f4d0104918d9cb6b35ab62bc`，R2/R4 HOLD不变。
 
 以发布VCS `87ee8d9d20b849eae1974a82b248ee6fe7491bcc` 查询原三路径历史，
 AVX/SSE/common分别返回5/5/4项，每页上限100，三个第二页均为空。
