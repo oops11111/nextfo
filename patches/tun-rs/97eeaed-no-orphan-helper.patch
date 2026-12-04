@@ -1,0 +1,126 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -74,8 +74,6 @@
+     "Win32_UI_WindowsAndMessaging",
+     "Win32_System_LibraryLoader",
+     "Win32_NetworkManagement_IpHelper",
+-    "Win32_Devices_Properties",
+-    "Win32_System_SystemInformation",
+ ] }
+ libloading = "0.9"
+ 
+--- a/src/platform/windows/device.rs
++++ b/src/platform/windows/device.rs
+@@ -2,7 +2,7 @@
+ use crate::platform::windows::dns;
+ use crate::platform::windows::netsh;
+ use crate::platform::windows::tap::TapDevice;
+-use crate::platform::windows::tun::{check_adapter_if_orphaned_devices, TunDevice};
++use crate::platform::windows::tun::TunDevice;
+ use crate::platform::ETHER_ADDR_LEN;
+ use crate::{Layer, ToIpv4Address, ToIpv4Netmask, ToIpv6Address, ToIpv6Netmask};
+ use bytes::buf::UninitSlice;
+@@ -13,15 +13,9 @@
+ use std::io;
+ use std::net::IpAddr;
+ use std::sync::RwLock;
+-use windows_sys::core::GUID;
+ use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+ 
+-pub(crate) const GUID_NETWORK_ADAPTER: GUID = GUID {
+-    data1: 0x4d36e972,
+-    data2: 0xe325,
+-    data3: 0x11ce,
+-    data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
+-};
++
+ 
+ pub(crate) enum Driver {
+     Tun(TunDevice),
+@@ -48,7 +42,6 @@
+             let wintun_file = config.wintun_file.as_deref().unwrap_or("wintun.dll");
+             let ring_capacity = config.ring_capacity.unwrap_or(0x20_0000);
+             let delete_driver = config.delete_driver.unwrap_or(false);
+-            let mut attempts = 0;
+             let tun_device = loop {
+                 let default_name = format!("tun{count}");
+                 count += 1;
+@@ -59,18 +52,15 @@
+                         continue;
+                     }
+ 
+-                    // Resolves an issue where there are orphaned adapters. fixes #33
+-                    let is_orphaned_adapter = check_adapter_if_orphaned_devices(name);
+-                    if !is_orphaned_adapter {
+-                        // Try to open an existing Wintun adapter.
+-                        break TunDevice::open(
+-                            wintun_file,
+-                            name,
+-                            ring_capacity,
+-                            delete_driver,
+-                            wintun_log,
+-                        )?;
+-                    }
++                    // Explicit same-name adapters are opened, never replaced after an
++                    // open failure. Delegate adapter lifetime to the official DLL.
++                    break TunDevice::open(
++                        wintun_file,
++                        name,
++                        ring_capacity,
++                        delete_driver,
++                        wintun_log,
++                    )?;
+                 }
+                 let description = config.description.as_deref().unwrap_or(name);
+                 match TunDevice::create(
+@@ -83,12 +73,7 @@
+                     wintun_log,
+                 ) {
+                     Ok(tun_device) => break tun_device,
+-                    Err(e) => {
+-                        if attempts > 3 {
+-                            Err(e)?
+-                        }
+-                        attempts += 1;
+-                    }
++                    Err(e) => return Err(e),
+                 }
+             };
+ 
+--- a/src/platform/windows/tap/iface.rs
++++ b/src/platform/windows/tap/iface.rs
+@@ -1,4 +1,4 @@
+-use crate::platform::windows::device::GUID_NETWORK_ADAPTER;
++use windows_sys::core::GUID;
+ use crate::platform::windows::ffi;
+ use crate::platform::windows::ffi::decode_utf16;
+ use scopeguard::{guard, ScopeGuard};
+@@ -23,6 +23,13 @@
+ };
+ use winreg::RegKey;
+ 
++const GUID_NETWORK_ADAPTER: GUID = GUID {
++    data1: 0x4d36e972,
++    data2: 0xe325,
++    data3: 0x11ce,
++    data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
++};
++
+ /// Builds a `NET_LUID_LH` from its `NetLuidIndex` and `IfType` bitfields.
+ ///
+ /// `Value` layout, matching the C bitfields `Reserved:24; NetLuidIndex:24;
+--- a/src/platform/windows/tun/mod.rs
++++ b/src/platform/windows/tun/mod.rs
+@@ -14,12 +14,9 @@
+ use crate::platform::windows::ffi;
+ use crate::platform::windows::ffi::encode_utf16;
+ 
+-mod adapter;
+-mod adapter_win7;
+ mod wintun_log;
+ mod wintun_raw;
+ 
+-pub use adapter::check_adapter_if_orphaned_devices;
+ 
+ /// The maximum size of wintun's internal ring buffer (in bytes)
+ pub const MAX_RING_CAPACITY: u32 = 0x400_0000;
