@@ -60,6 +60,18 @@
       "package_id": "git+https://github.com/Watfaq/boring-noise.git?rev=9ddf1b5#boring-noise@0.1.0",
       "source": "git+https://github.com/Watfaq/boring-noise.git?rev=9ddf1b5#9ddf1b54d0c9679e7bc50e9151f72d526190db1a",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "commit": "9ddf1b54d0c9679e7bc50e9151f72d526190db1a",
+        "commit_url": "https://github.com/watfaq/boring-noise/tree/9ddf1b54d0c9679e7bc50e9151f72d526190db1a",
+        "kind": "git",
+        "name": "boring-noise",
+        "path_in_vcs": "",
+        "repository": "https://github.com/watfaq/boring-noise",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "tree_incomplete",
+        "vcs_dirty": null,
+        "version": "0.1.0"
+      },
       "version": "0.1.0"
     },
     {
@@ -2759,6 +2771,49 @@
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#delegate@0.13.5",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "archive_sha256": "780eb241654bf097afb00fc5f054a09b687dad862e485fdcf8399bb056565370",
+        "commit": "b129d4cbf4cc499eff7743365dcb0fe5d8d2e820",
+        "commit_url": "https://github.com/kobzol/rust-delegate/tree/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820",
+        "kind": "registry",
+        "manifest_verification": {
+          "git_blob": "b963abba7bde921d7fb5e0ad9a6138404e0c0779",
+          "package_name_literal": true,
+          "read": true,
+          "version_literal": true,
+          "workspace_version_inheritance": false
+        },
+        "materials": [
+          {
+            "bytes": 11357,
+            "fixed_source_url": "https://github.com/kobzol/rust-delegate/blob/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-APACHE",
+            "git_blob": "8dada3edaf50dbc082c9a125058f25def75e625a",
+            "mode": "100644",
+            "path": "LICENSE-APACHE",
+            "read_status": "blob_read",
+            "scope": "package"
+          },
+          {
+            "bytes": 1078,
+            "fixed_source_url": "https://github.com/kobzol/rust-delegate/blob/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-MIT",
+            "git_blob": "688d43f92fad946c826ac49c4edf7ec280fdad66",
+            "mode": "100644",
+            "path": "LICENSE-MIT",
+            "read_status": "blob_read",
+            "scope": "package"
+          }
+        ],
+        "name": "delegate",
+        "package_manifest_blob": "b963abba7bde921d7fb5e0ad9a6138404e0c0779",
+        "path_in_vcs": "",
+        "repository": "kobzol/rust-delegate",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "exact_tree_read",
+        "tree": "b129d4cbf4cc499eff7743365dcb0fe5d8d2e820",
+        "vcs_dirty": null,
+        "vcs_sha256": "b3600d1ea4f6b24905e1c720c2dcee3af059ed2af45ed1e2a836124bb0bd3db2",
+        "version": "0.13.5"
+      },
       "version": "0.13.5"
     },
     {
@@ -3328,6 +3383,49 @@
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#etherparse@0.21.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "archive_sha256": "17304d06addb3283cdc4bd528e42dd95e73c8ee2d6492ffce415e93660885449",
+        "commit": "70f72bee542ae49efebb8d2106bde64f84f02a43",
+        "commit_url": "https://github.com/JulianSchmid/etherparse/tree/70f72bee542ae49efebb8d2106bde64f84f02a43",
+        "kind": "registry",
+        "manifest_verification": {
+          "git_blob": "27e7d03b6f9c54baf874437a2bf4d838a4cf08a5",
+          "package_name_literal": true,
+          "read": true,
+          "version_literal": true,
+          "workspace_version_inheritance": false
+        },
+        "materials": [
+          {
+            "bytes": 11342,
+            "fixed_source_url": "https://github.com/JulianSchmid/etherparse/blob/70f72bee542ae49efebb8d2106bde64f84f02a43/LICENSE-APACHE",
+            "git_blob": "4c889c70f896419182b65118caa1753f9f960b5a",
+            "mode": "100644",
+            "path": "LICENSE-APACHE",
+            "read_status": "blob_read",
+            "scope": "repository-root"
+          },
+          {
+            "bytes": 1069,
+            "fixed_source_url": "https://github.com/JulianSchmid/etherparse/blob/70f72bee542ae49efebb8d2106bde64f84f02a43/LICENSE-MIT",
+            "git_blob": "5f9b3332ed7952b2306944ab9b0d3af7431c0fa0",
+            "mode": "100644",
+            "path": "LICENSE-MIT",
+            "read_status": "blob_read",
+            "scope": "repository-root"
+          }
+        ],
+        "name": "etherparse",
+        "package_manifest_blob": "27e7d03b6f9c54baf874437a2bf4d838a4cf08a5",
+        "path_in_vcs": "etherparse",
+        "repository": "JulianSchmid/etherparse",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "exact_tree_read",
+        "tree": "70f72bee542ae49efebb8d2106bde64f84f02a43",
+        "vcs_dirty": null,
+        "vcs_sha256": "3f901ae15d25561ef0eb10c1115a5e833dc4dcea8239800d0f765c80d41d50cc",
+        "version": "0.21.0"
+      },
       "version": "0.21.0"
     },
     {
@@ -6822,6 +6920,20 @@
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#pageant@0.2.5",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "archive_sha256": "e0bc922d9aa8cfcf598de27b3c6122cb2eeda9d6fe71527a22ebcb7f633540ff",
+        "commit": "183a22e8f8f490fa09b6eb7bd044ef99d8c4414f",
+        "commit_url": "https://github.com/warp-tech/russh/tree/183a22e8f8f490fa09b6eb7bd044ef99d8c4414f",
+        "kind": "registry",
+        "name": "pageant",
+        "path_in_vcs": "pageant",
+        "repository": "https://github.com/warp-tech/russh",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "tree_incomplete",
+        "vcs_dirty": null,
+        "vcs_sha256": "a273317dac1523cb949babb904f270cf378449c9734bf6d7d1e4bec98a7b2899",
+        "version": "0.2.5"
+      },
       "version": "0.2.5"
     },
     {
@@ -7791,6 +7903,67 @@
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#public-suffix@0.1.3",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "archive_sha256": "51315bca45305dd8aa64b831b33e71abac528ca8058c0651346a39b8d3009498",
+        "commit": "9c2497dcca8184f04b9bd9f5b5c422e3e5466179",
+        "commit_url": "https://github.com/1Password/passkey-rs/tree/9c2497dcca8184f04b9bd9f5b5c422e3e5466179",
+        "kind": "registry",
+        "manifest_verification": {
+          "git_blob": "0bf2f1dd8aa35c5411299c9d21e7662b7a87e56e",
+          "package_name_literal": true,
+          "read": true,
+          "version_literal": true,
+          "workspace_version_inheritance": false
+        },
+        "materials": [
+          {
+            "bytes": 11357,
+            "fixed_source_url": "https://github.com/1Password/passkey-rs/blob/9c2497dcca8184f04b9bd9f5b5c422e3e5466179/LICENSE-APACHE",
+            "git_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+            "mode": "100644",
+            "path": "LICENSE-APACHE",
+            "read_status": "blob_read",
+            "scope": "repository-root"
+          },
+          {
+            "bytes": 1065,
+            "fixed_source_url": "https://github.com/1Password/passkey-rs/blob/9c2497dcca8184f04b9bd9f5b5c422e3e5466179/LICENSE-MIT",
+            "git_blob": "49641f3df47ca7094d74ff73c9ef12259223a84d",
+            "mode": "100644",
+            "path": "LICENSE-MIT",
+            "read_status": "blob_read",
+            "scope": "repository-root"
+          },
+          {
+            "bytes": 173,
+            "fixed_source_url": "https://github.com/1Password/passkey-rs/blob/9c2497dcca8184f04b9bd9f5b5c422e3e5466179/public-suffix/generator/AUTHORS",
+            "git_blob": "15167cd746c560e5b3d3b233a169aa64d3e9101e",
+            "mode": "100644",
+            "path": "generator/AUTHORS",
+            "read_status": "blob_read",
+            "scope": "package-subdirectory-context"
+          },
+          {
+            "bytes": 1479,
+            "fixed_source_url": "https://github.com/1Password/passkey-rs/blob/9c2497dcca8184f04b9bd9f5b5c422e3e5466179/public-suffix/generator/LICENSE",
+            "git_blob": "6a66aea5eafe0ca6a688840c47219556c552488e",
+            "mode": "100644",
+            "path": "generator/LICENSE",
+            "read_status": "blob_read",
+            "scope": "package-subdirectory-context"
+          }
+        ],
+        "name": "public-suffix",
+        "package_manifest_blob": "0bf2f1dd8aa35c5411299c9d21e7662b7a87e56e",
+        "path_in_vcs": "public-suffix",
+        "repository": "1Password/passkey-rs",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "exact_tree_read",
+        "tree": "9c2497dcca8184f04b9bd9f5b5c422e3e5466179",
+        "vcs_dirty": null,
+        "vcs_sha256": "1da857b0d9771b403658525aa5f3579f9579e6d225ac9d92ab6af4b9ddc79c62",
+        "version": "0.1.3"
+      },
       "version": "0.1.3"
     },
     {
@@ -8395,6 +8568,20 @@
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#russh-cryptovec@0.61.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "archive_sha256": "443f6bbcfacb34a1aab2b12b99bf08e0c63abdc5a0db261901365df9d57fff51",
+        "commit": "1947d6b1bb3a9d79840b5adf7eb9b33df2c6e4a7",
+        "commit_url": "https://github.com/warp-tech/russh/tree/1947d6b1bb3a9d79840b5adf7eb9b33df2c6e4a7",
+        "kind": "registry",
+        "name": "russh-cryptovec",
+        "path_in_vcs": "cryptovec",
+        "repository": "https://github.com/warp-tech/russh",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "tree_incomplete",
+        "vcs_dirty": null,
+        "vcs_sha256": "fead172172e60b3095791b0e4fa25d1313e5931011a68184d5f205f896a864a8",
+        "version": "0.61.0"
+      },
       "version": "0.61.0"
     },
     {
@@ -8443,6 +8630,20 @@
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#russh-util@0.52.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "archive_sha256": "668424a5dde0bcb45b55ba7de8476b93831b4aa2fa6947e145f3b053e22c60b6",
+        "commit": "3d09c20c52a542ffa327723d3a44cb1edd9b0ca4",
+        "commit_url": "https://github.com/warp-tech/russh/tree/3d09c20c52a542ffa327723d3a44cb1edd9b0ca4",
+        "kind": "registry",
+        "name": "russh-util",
+        "path_in_vcs": "russh-util",
+        "repository": "https://github.com/warp-tech/russh",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "dirty_vcs_source_unconfirmed",
+        "vcs_dirty": true,
+        "vcs_sha256": "9bbeb373423fbca22bfa4967ae8c327bc0567a5934ffcf2e4c07716d85ecc17f",
+        "version": "0.52.0"
+      },
       "version": "0.52.0"
     },
     {
@@ -8496,6 +8697,20 @@
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#russh@0.61.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "archive_sha256": "f67013f080c226e5a34db1c71f2567f44d95a6300005bb6cd4e2c8fe3c326d1b",
+        "commit": "a2ffd0fafd2522793761b12ebc9496007e4b287a",
+        "commit_url": "https://github.com/warp-tech/russh/tree/a2ffd0fafd2522793761b12ebc9496007e4b287a",
+        "kind": "registry",
+        "name": "russh",
+        "path_in_vcs": "russh",
+        "repository": "https://github.com/warp-tech/russh",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "tree_incomplete",
+        "vcs_dirty": null,
+        "vcs_sha256": "ef7a80da88391c6812e72c73d73f2840c38e857db19a8ba1ee7b160beb269f1c",
+        "version": "0.61.1"
+      },
       "version": "0.61.1"
     },
     {
@@ -10769,6 +10984,20 @@
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#tonic-prost@0.14.6",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "archive_sha256": "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0",
+        "commit": "6cb6056b5a748bc5a29bd48f4602dbc4e552bb7d",
+        "commit_url": "https://github.com/hyperium/tonic/tree/6cb6056b5a748bc5a29bd48f4602dbc4e552bb7d",
+        "kind": "registry",
+        "name": "tonic-prost",
+        "path_in_vcs": "tonic-prost",
+        "repository": "https://github.com/hyperium/tonic",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "tree_incomplete",
+        "vcs_dirty": null,
+        "vcs_sha256": "d93895cde08e1b2511b9ac1d6d38977770df600bc00c885af09679a8f18cd6ce",
+        "version": "0.14.6"
+      },
       "version": "0.14.6"
     },
     {
@@ -11052,6 +11281,49 @@
       "package_id": "registry+https://github.com/rust-lang/crates.io-index#trait-variant@0.1.2",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "status": "identity_verified_no_named_material",
+      "vcs_material_followup": {
+        "archive_sha256": "70977707304198400eb4835a78f6a9f928bf41bba420deb8fdb175cd965d77a7",
+        "commit": "a9bea3f025b2474c60b508408b09324642978e5a",
+        "commit_url": "https://github.com/rust-lang/impl-trait-utils/tree/a9bea3f025b2474c60b508408b09324642978e5a",
+        "kind": "registry",
+        "manifest_verification": {
+          "git_blob": "3340c3c094499683f508b60d099e0809e41d5fda",
+          "package_name_literal": true,
+          "read": true,
+          "version_literal": true,
+          "workspace_version_inheritance": false
+        },
+        "materials": [
+          {
+            "bytes": 11358,
+            "fixed_source_url": "https://github.com/rust-lang/impl-trait-utils/blob/a9bea3f025b2474c60b508408b09324642978e5a/LICENSE-APACHE",
+            "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+            "mode": "100644",
+            "path": "LICENSE-APACHE",
+            "read_status": "blob_read",
+            "scope": "repository-root"
+          },
+          {
+            "bytes": 1023,
+            "fixed_source_url": "https://github.com/rust-lang/impl-trait-utils/blob/a9bea3f025b2474c60b508408b09324642978e5a/LICENSE-MIT",
+            "git_blob": "31aa79387f27e730e33d871925e152e35e428031",
+            "mode": "100644",
+            "path": "LICENSE-MIT",
+            "read_status": "blob_read",
+            "scope": "repository-root"
+          }
+        ],
+        "name": "trait-variant",
+        "package_manifest_blob": "3340c3c094499683f508b60d099e0809e41d5fda",
+        "path_in_vcs": "trait-variant",
+        "repository": "rust-lang/impl-trait-utils",
+        "scope_limit": "VCS metadata/material-object evidence only; does not prove full crate/tree byte equality or legal clearance",
+        "status": "exact_tree_read",
+        "tree": "a9bea3f025b2474c60b508408b09324642978e5a",
+        "vcs_dirty": null,
+        "vcs_sha256": "d35443a85d27c8b196a4ed9385ba2c745f16b6c85e4c8f830cb0b07f422710dd",
+        "version": "0.1.2"
+      },
       "version": "0.1.2"
     },
     {
@@ -13041,5 +13313,22 @@
   ],
   "per_material_read_cap_bytes": 2097152,
   "schema": "nextfo-sidecar-license-material-availability-v1",
-  "selected_graph_sha256": "96cb72e3944bd9c611f7427704c789115daae74dc3b5534e131b816e84bb572a"
+  "selected_graph_sha256": "96cb72e3944bd9c611f7427704c789115daae74dc3b5534e131b816e84bb572a",
+  "vcs_material_followup_summary": {
+    "base_commit": "1b5c241d6de41c48f4c9ee0a8380462d1c6e1118",
+    "limits": [
+      "No final NOTICE or legal clearance",
+      "dirty=true prevents exact source binding",
+      "Absent dirty field is not independently proven clean generation state",
+      "Unavailable complete GitHub tree remains a gap"
+    ],
+    "original_filename_scan_states_preserved": true,
+    "packages_reviewed": 10,
+    "prior_inventory_sha256": "dab7e64b0efd627b7ade4352ec2b17d6461d8c0d1682db396c17df2c55b48081",
+    "statuses": {
+      "dirty_vcs_source_unconfirmed": 1,
+      "exact_tree_read": 4,
+      "tree_incomplete": 5
+    }
+  }
 }
