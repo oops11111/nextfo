@@ -2,7 +2,7 @@ param([switch]$Run, [string]$OutputRoot)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Pure graph selection: metadata is already filtered by Cargo for the target.
+# Legacy metadata projection, retained only for historical fixtures. Not an active graph gate.
 function Get-AuditSelection($Metadata) {
     $nodes = @{}
     foreach ($node in $Metadata.resolve.nodes) { $nodes[$node.id] = $node }
@@ -48,9 +48,11 @@ if (-not $Run) { return } # Dot-source definitions for synthetic tests only.
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) { throw 'output_required' }
 $output = [IO.Path]::GetFullPath($OutputRoot)
 $metadata = Get-Content -LiteralPath (Join-Path $output 'metadata.json') -Raw | ConvertFrom-Json
-$graph = Get-AuditSelection $metadata
+. (Join-Path $PSScriptRoot 'active-graph.ps1')
 $lockPath = Join-Path $PSScriptRoot 'Cargo.lock'
 $lockText = [IO.File]::ReadAllText($lockPath)
+$treeText = [IO.File]::ReadAllText((Join-Path $output 'tree.txt'))
+$graph = Get-ActiveSelection $metadata $treeText $lockText
 $lockPackages = @{}
 # Cargo-generated lock package identity/checksum fields, not a general TOML parser.
 foreach ($block in ($lockText -split '(?m)^\[\[package\]\]\s*$')) {
@@ -105,7 +107,11 @@ $report = [ordered]@{
     target='x86_64-pc-windows-msvc'; root_default_features=$false
     upstream_rev='a9da33563504e8b9848b8159d95e817aa5cb18d5'
     lock_sha256=(Get-FileHash -LiteralPath $lockPath).Hash
-    scope='filtered_metadata_normal_build_reachability_compare_feature_tree'
+    scope='active_tree_normal_build_package_feature_union'
+    tree_contract=@{prefix='none';format='{p}|{f}';no_dedupe=$true;edges=@('normal','build');target='x86_64-pc-windows-msvc'}
+    toolchain=@(Get-Content -LiteralPath (Join-Path $output 'toolchain.txt'))
+    metadata_sha256=(Get-FileHash -LiteralPath (Join-Path $output 'metadata.json')).Hash
+    tree_sha256=(Get-FileHash -LiteralPath (Join-Path $output 'tree.txt')).Hash
     license_compatibility_decided=$false; compiled=$false
     packages=@($records.ToArray()); edges=@($graph.edges | Sort-Object from,to,name)
 }
