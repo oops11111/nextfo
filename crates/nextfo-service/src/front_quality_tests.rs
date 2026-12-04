@@ -234,6 +234,62 @@ fn guard_gate_is_fail_closed_for_every_session_phase() {
     }
 }
 
+#[test]
+fn admission_equivalence_classes_allow_only_the_two_contract_pairings() {
+    let phases = [
+        SessionPhase::Idle,
+        SessionPhase::Connected,
+        SessionPhase::Transitioning,
+    ];
+    // Zero, ordinary nonzero and maximum counts represent the branches, not
+    // an exhaustive enumeration of usize. Cross every object-presence state
+    // with them so partial guards with blocks cannot gain an exit.
+    for provider in [false, true] {
+        for sublayer in [false, true] {
+            for permits in [0, 1, usize::MAX] {
+                for blocks in [0, 1, usize::MAX] {
+                    let guard = GuardSummary {
+                        provider_present: provider,
+                        sublayer_present: sublayer,
+                        permit_filters: permits,
+                        block_filters: blocks,
+                    };
+                    let clean = !provider && !sublayer && permits == 0 && blocks == 0;
+                    assert_eq!(guard.is_clean(), clean);
+                    for phase in phases {
+                        let expected = match phase {
+                            SessionPhase::Idle if clean => Ok(MeasureScope::All),
+                            SessionPhase::Connected if provider && sublayer && blocks != 0 => {
+                                Ok(MeasureScope::Current)
+                            }
+                            _ => Err(QualityErrorCode::BlockedNoSession),
+                        };
+                        assert_eq!(
+                            admit(Some(&guard), false, phase),
+                            expected,
+                            "provider={provider} sublayer={sublayer} permits={permits} blocks={blocks} phase={phase:?}"
+                        );
+                        // A read error overrides even an otherwise eligible
+                        // clean or connected/blocking snapshot.
+                        assert_eq!(
+                            admit(Some(&guard), true, phase),
+                            Err(QualityErrorCode::BlockedNoSession)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for phase in phases {
+        for error in [false, true] {
+            assert_eq!(
+                admit(None, error, phase),
+                Err(QualityErrorCode::BlockedNoSession)
+            );
+        }
+    }
+}
+
 fn candidates(n: usize) -> Vec<Candidate> {
     (0..n)
         .map(|i| Candidate {
