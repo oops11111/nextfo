@@ -67,6 +67,8 @@ pub trait Elevator {
 /// Why step 1 did not complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallError {
+    /// The local background worker was not created; no install work ran.
+    WorkerNotStarted,
     /// The user declined the UAC prompt.
     Cancelled,
     /// No `nextfo-cli.exe` next to the UI.
@@ -90,13 +92,27 @@ impl InstallError {
         match self {
             InstallError::Os(c) => Some(format!("os {c}")),
             InstallError::ExitCode(c) => Some(format!("exit {c}")),
-            InstallError::Cancelled
+            InstallError::WorkerNotStarted
+            | InstallError::Cancelled
             | InstallError::CliMissing
             | InstallError::CliInvalid
             | InstallError::StartedUnknown
             | InstallError::Timeout => None,
         }
     }
+}
+
+/// The injected starter must not invoke work when returning Err. Production
+/// uses Builder::spawn; fake tests reject or invoke the closure synchronously.
+#[cfg(any(windows, test))]
+pub(crate) fn start_install_worker<W, E>(
+    start: impl FnOnce(W) -> Result<(), E>,
+    work: W,
+) -> Result<(), InstallError>
+where
+    W: FnOnce() + Send + 'static,
+{
+    start(work).map_err(|_| InstallError::WorkerNotStarted)
 }
 
 /// Whether `path` looks like a Windows executable: a regular file

@@ -152,6 +152,7 @@ impl Problem {
     /// Fixed text.
     pub fn key(self) -> Key {
         match self {
+            Problem::Install(InstallError::WorkerNotStarted) => Key::FrInstallWorkerNotStarted,
             Problem::Install(InstallError::Cancelled) => Key::FrInstallCancelled,
             Problem::Install(InstallError::CliMissing) => Key::FrInstallCliMissing,
             Problem::Install(InstallError::CliInvalid) => Key::FrInstallCliInvalid,
@@ -662,6 +663,55 @@ mod tests {
     }
 
     #[test]
+    fn install_worker_start_failure_is_local_not_started_and_explicitly_retryable() {
+        use crate::elevate::start_install_worker;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let work_calls = calls.clone();
+        let mut fr = FirstRun::new();
+        assert_eq!(fr.install(), Some(Action::Install));
+        let result = start_install_worker(
+            |_work| Err(()),
+            move || {
+                work_calls.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(result, Err(InstallError::WorkerNotStarted));
+        fr.install_finished(result);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fr.busy, None);
+        assert_eq!(fr.step(), Step::Guard);
+        assert!(!fr.installed && !fr.done);
+        assert_eq!(fr.problem().unwrap().key(), Key::FrInstallWorkerNotStarted);
+        assert_eq!(fr.problem().unwrap().code(), None);
+        assert_eq!(fr.connect(), None);
+        // No callback schedules a retry: only this next explicit action does.
+        assert_eq!(fr.install(), Some(Action::Install));
+        let work_calls = calls.clone();
+        fn run_inline<W: FnOnce()>(work: W) -> Result<(), ()> {
+            work();
+            Ok(())
+        }
+        let result = start_install_worker(run_inline, move || {
+            work_calls.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fr.busy, Some(Busy::Install));
+        // Successful worker creation is not successful installation.
+        fr.install_finished(Err(InstallError::StartedUnknown));
+        assert_eq!(
+            fr.problem().unwrap(),
+            Problem::Install(InstallError::StartedUnknown)
+        );
+        assert_eq!(fr.step(), Step::Guard);
+        assert!(!fr.installed && !fr.done);
+    }
+
+    #[test]
     fn five_steps_in_the_fixed_order() {
         assert_eq!(
             Step::ORDER,
@@ -752,6 +802,11 @@ mod tests {
     #[test]
     fn install_errors_have_fixed_texts() {
         for (e, key, code) in [
+            (
+                InstallError::WorkerNotStarted,
+                Key::FrInstallWorkerNotStarted,
+                None,
+            ),
             (InstallError::CliMissing, Key::FrInstallCliMissing, None),
             (InstallError::CliInvalid, Key::FrInstallCliInvalid, None),
             (InstallError::Os(5), Key::FrInstallFailed, Some("os 5")),
