@@ -2211,6 +2211,10 @@ mod ui_submit_integration_tests;
 #[path = "ui_reconnect_integration_tests.rs"]
 mod ui_reconnect_integration_tests;
 
+#[cfg(test)]
+#[path = "first_run_skip_dispatch_tests.rs"]
+mod first_run_skip_dispatch_tests;
+
 #[cfg(all(test, feature = "subscription-input-harness"))]
 #[path = "subscription_input_harness.rs"]
 mod subscription_input_harness;
