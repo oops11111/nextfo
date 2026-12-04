@@ -90,3 +90,29 @@ or product change. Any next runtime requires a new plan, fresh reviewed
 source/owner/input bindings and a specific one-shot release. **P0-1 remains
 NOT ACCEPTED; P0-2 and N1–N4 remain gated.** Private source, artifacts, raw receipts
 and configuration are not published here.
+
+## Offline diagnostic preparation accepted (2026-12-04)
+
+Under the R3 offline diagnosis repair plan, Step A mapped the existing producer
+and consumer paths read-only. Steps B and C prepared private worker-stage,
+actual-exit and authenticated per-owned-port diagnostics. Missing or invalid
+observations remain NotObserved or Unknown. The reservation fact does not
+establish that the sidecar bound a listener; a failed rebind does not establish
+a leak or ownership. Diagnostic results do not change acceptance policy.
+
+Root reviewed the private source differences and accepted this offline
+preparation after validation: cargo fmt and its check exited 0; strict clippy
+exited 0; **47 pure library tests passed, 0 failed and 0 ignored**, offline and
+locked. The tests used pure/fake inputs. No cargo build, candidate executable,
+runtime harness, sidecar, network, port operation or native operation was run.
+Cargo, compiler and library-test runner processes are distinct from a harness
+or sidecar launch. Dependencies, manifests and lock remained unchanged.
+
+Source remains private and non-distributed. This section publishes no source,
+configuration or raw receipt. R3's one-shot claim is retained; no runtime was
+repeated. This is **not runtime acceptance**: cleanup, HTTP CONNECT, TLS and
+two-hop traversal remain unaccepted, and **P0-1 remains NOT ACCEPTED**.
+
+Any next runtime requires a separate plan, fresh source/artifact/input/owner
+binding, Root review and a specific one-shot release. This offline acceptance
+does not authorize that run or advance P0-2 or N1–N4.
