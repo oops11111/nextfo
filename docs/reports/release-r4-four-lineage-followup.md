@@ -76,3 +76,42 @@ simdutf8 0.1.5 已绑定 archive 的 README SHA `b18ebf5fe19bbf67999aebac62f7498
 验证限于 GitHub 固定文件/tree/blob/提交 diff 只读核对及文档链接、隐私、空白检查。
 无 Cargo、crate/生成器/构建/测试执行，无依赖/锁/产品变更、上游联系或二进制下载。
 **R2/R4 HOLD 不变；此补核不是法律意见或 MSI/发行放行。**
+
+## ICU 1.5 发布身份与通知材料补记
+
+日期：2026-12-04；基线 main `df3728775606d0299138cb250dad6b687df9d0b7`。
+只读取固定 registry/官方源码及文本页面，不下载发布归档或执行代码。
+
+下表为[固定 crates.io index 的 casemap](https://github.com/rust-lang/crates.io-index/blob/e8aab19476fead14641ae22e68ded691a7a19b88/ic/u_/icu_casemap)
+和[data](https://github.com/rust-lang/crates.io-index/blob/e8aab19476fead14641ae22e68ded691a7a19b88/ic/u_/icu_casemap_data)
+给出的发布归档 SHA-256 身份；**本轮未取得归档字节，未独立复算这些 checksum**。
+
+| 包 | 版本 | registry checksum |
+| --- | --- | --- |
+| icu_casemap | 1.5.0 | a7701c9ff229dae365623cfb1b24c86552fe3a8e82877f9a75400b95452a9c02 |
+| icu_casemap | 1.5.1 | 9ff0c8ae9f8d31b12e27fc385ff9ab1f3cd9b17417c665c49e4ec958c37da75f |
+| icu_casemap_data | 1.5.0 | 4d57966d5ab748f74513be4046867f9a20e801e2775d41f91d04a0f560b61f08 |
+| icu_casemap_data | 1.5.1 | 02bd9f6276270c85a5cd54611adbbf94e993ec464a2a86a452a6c565b7ded5d9 |
+
+两个 casemap 发布记录的 optional normal data 依赖均为 `~1.5.0`，关闭其
+default_features；因此即使算法包精确版本已知，也不能只由该范围唯一推定
+实际选中的 data patch。cfb 生成环境缺锁，问题仍未解决。
+
+官方 [icu@1.5.0 LICENSE](https://github.com/unicode-org/icu4x/blob/599f3366f901eb0cc0af9de6c9de99998734bb8a/LICENSE)
+的固定 blob 为 `c9be6012c53792604f970ffa54350c31fcbd4b3f`：
+Unicode License V3、Unicode Inc. 2020–2024 版权及其保留条件之外，
+末尾另保留可能改编自 ICU4C/ICU4J 的说明和 IBM 等 1995–2016 历史署名。
+对适用材料，许可要求版权/许可通知随副本或关联文档保留；最终应映射完整适用
+材料，不能只写 SPDX 名称或省略历史署名。此处是固定 tag 文本证据，
+不是四个发布归档中的实际 LICENSE/NOTICE 清单，也不判定其对 cfb 表的法律适用。
+
+[精确 data 1.5.1 发布页](https://docs.rs/crate/icu_casemap_data/1.5.1)
+的搜索可读正文声明 CLDR 46.0.0-BETA2、ICU icu4x/2024-05-16/75.x 和
+LSTM v0.1.0；这是该候选包的自述，不证明 cfb 实际使用它。
+直接页面、精确 VCS/许可文本读取仍失败；1.5.0 data 页面也未读取成功。
+官方 `icu@1.5` matching-refs 本轮只返回 1.5.0，不能据此否定1.5.1 registry
+发布存在。未用当前主分支许可替代缺失的精确发布材料。
+
+新增证据仅发布身份、范围关系和固定历史通知的组成。四归档字节/原材料摘要、
+实际生成算法/data patch、Rust工具链及最终通知映射仍缺证；**R2/R4 HOLD**。
+无 Cargo、依赖/锁/产品变更、构建/生成器/测试、二进制下载或上游联系。
