@@ -9,6 +9,8 @@ main `4d3925c4a8632a1dfb01beefb5d3c5166afa104e` 已接受 C（#170）、D1（#17
 
 [D3a publisher 来源/生命周期合同](../design/front-quality-p0-2-generation-source-contract.md)已由 #174 接受为设计子门；[D3b 同进程取消/停止决策](../design/front-quality-p0-2-service-publisher-lifecycle.md)仅记录 HOLD，不授权代码、注册或新架构。同步硬 timeout/cancel、完整 route/network/wake publisher、物理身份映射、生产 limits/age/span policy、独立 path proof、E ground-truth/权限矩阵分别 HOLD。D2/D2b 接受不等于完整 D 阶段或 P0-2 验收，也不释放 E/N 或 collector 生产接线。下表保留阶段依赖，不代表自动授权。
 
+[D3c #178](https://github.com/oops11111/nextfo/pull/178) 已于 merge [7978259c923cf2ab6a53c7f16b566ea0563c75af](https://github.com/oops11111/nextfo/commit/7978259c923cf2ab6a53c7f16b566ea0563c75af) 接受为未接线纯模型子门；[最终 CI 47233997086](https://github.com/oops11111/nextfo/actions/runs/47233997086) 的 Windows/Ubuntu 均通过，10 个唯一模型测试均通过，常规/feature 重复执行不累加。ModelQuiescent 不证明 OS 释放安全；P0-2 仍 NOT ACCEPTED，D3b 同进程有界取消/生命周期及上述各项独立 HOLD 不变，不授权真实 publisher、collector 或后继接线。
+
 ## 依赖与合同对照
 
 - [质量设计 §2.1–2.2](../design/front-quality-ranking.md#21-在哪测服务侧localsystem-一次性的探测-sidecar)：clean / 无会话才允许全部候选；connected + blocking 只测当前隧道路径；blocking / partial 无会话或 unreadable 拒绝测量，连接中取消测量。P0-2 不扩大 WFP 例外。
