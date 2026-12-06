@@ -40,3 +40,74 @@ Fixed blobs: DeviceImpl `1823b414f66cedc06da75cbe3466f2460610e70f`; tun/mod `5cd
 The map supports the narrow observation that the inspected x64 loader's Wintun symbol set is public-header-only and the two orphan helpers are removed in the selected recipe. It does not interpret whether every auxiliary OS operation satisfies the agreement's API-only integration condition, prove every retained fragment's authorship, or establish compliance of a final package. Retained TAP/OS source attribution and applicable header/tun-rs notices still need final material-to-payload mapping. Unknown lineage is neither proven GPL derivation nor proven independence.
 
 Actual official DLL bytes/architecture/signature, unchanged notices/agreement payload and complete final integration remain the [separate binary distribution gate](release-r2-wintun-binary-terms.md). The [sock2proc source/removal gap](../m2-clash-rs-license.md#23-待处理sock2proc) is independent. R2/R4 and runtime/release acceptance remain HOLD; no candidate was launched or re-built here.
+
+## Follow-up: candidate changed-source and notice readiness
+
+2026-12-06; Nextfo base `ec4e067e8909da1d3d815d6f37a8fff5c266bd93`.
+Dependencies: this fixed API map, #218's Git consumer recipe/material delta, upstream
+`97eeaedbb76a9149d7445ec82de96ddbeffc9f9a` and candidate `796bc563fb94b683763189f91d03d4db76749a6c`.
+Scope/deliverable: only the two fixed trees' named root materials and seven changed paths,
+plus an evidence checklist against published Apache redistribution text. No fork edit,
+source-origin re-audit, dependency graph rerun, final NOTICE or packaging change.
+Validation: complete tree/diff, raw fixed text and object identities, official terms,
+links/privacy/whitespace and Root/current-head CI review. Unknown notice/applicability stays
+HOLD; identity mismatch or confirmed incompatible material stops that component route.
+
+### Fixed source/material observations
+
+The [candidate tree](https://github.com/oops11111/tun-rs/tree/796bc563fb94b683763189f91d03d4db76749a6c) has 82 blobs;
+both recursive base/candidate tree responses were `truncated=false`.
+Named LICENSE/NOTICE/COPYRIGHT inventory finds root LICENSE only in these trees.
+[LICENSE](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/LICENSE)
+is unchanged from base: blob `81825a2dd0f94f54f181f8372fdef9e8c8a27e1e`,
+11,337 bytes, SHA-256 `71c1eb4a9b4476c4ce38f5d723fbdd3572a743fcc9338fa23a3c5b9d40a6547a`
+as bound by the existing [Git-material delta](../../patches/clash-rs/audit/windows-x64-tun-git-material-delta.json).
+That prior SHA observation was reused, not recomputed from an archive in this stage.
+
+The [complete two-commit comparison](https://github.com/oops11111/tun-rs/compare/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a...796bc563fb94b683763189f91d03d4db76749a6c)
+contains f998a785's reversal followed by 796bc563's bounded retry, seven paths,
+142 additions / 350 deletions. Removed-file hashes below are preimages, not candidate files.
+
+| Changed path | Status | Git blob | Bounded source-notice observation |
+| --- | --- | --- | --- |
+| `Cargo.toml` | modified | `f14c4b8786de45d2cb1074b0c222380b1881d4a0` | Apache-2.0 declaration; no explicit fork-modification notice observed. |
+| `src/platform/windows/device.rs` | modified | `1823b414f66cedc06da75cbe3466f2460610e70f` | No explicit fork attribution/modification notice observed in inspected file text. |
+| `src/platform/windows/tap/iface.rs` | modified | `e4e04231a8ce27e1e3840d4fdca30342416ed150` | No explicit fork attribution/modification notice observed in inspected file text. |
+| `src/platform/windows/tun/adapter.rs` | removed | `4a05ae81a947fc02d9f978d42d9738aff3b9cf4e` | Preimage identity only; absent from candidate tree. |
+| `src/platform/windows/tun/adapter_win7.rs` | removed | `be33ec2f6e91b16a90e5cdbed84fb817006810e0` | Preimage identity only; absent from candidate tree. |
+| `src/platform/windows/tun/create_retry.rs` | added | `3411b1e601e80292f548bc0489864b8d5862de4d` | New policy module/comment and fake tests; no explicit fork attribution/modification notice observed. |
+| `src/platform/windows/tun/mod.rs` | modified | `5cdc020651c3ba58287cd5e372a604cbf8ecbf17` | No explicit fork attribution/modification notice observed in inspected file text. |
+
+All five surviving changed/new files were read at the fixed head. The observations concern
+explicit modification/attribution statements, not an automatic license-compliance test.
+A code comment describing current behavior is not here assumed to be a prominent change
+notice; conversely this audit does not declare the public fork unlawful. The new file is
+separately identified rather than silently treated as an unchanged upstream file.
+No prior copyright text is authored, guessed or replaced by this report.
+
+### Published text versus delivery evidence
+
+The [official Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) §4 separately
+describes providing the license, marking modified files, retaining applicable source notices,
+and carrying applicable NOTICE attribution when the Work includes such a file.
+This is a summary of published conditions, not a compatibility/applicability determination.
+
+| Condition / boundary | Current evidence | Release readiness still required |
+| --- | --- | --- |
+| License copy | Exact root LICENSE exists unchanged. | Bind actual distributed source/object materials and recipient-facing license delivery. Source-file declarations alone do not establish complete release materials. |
+| Modified-file notices | Changed paths and commits are reproducible; no explicit fork-modification notice was observed in the inspected files as described above. | Review prominent notice content/placement for the actual changed-source delivery. Git history and a separate Nextfo report do not by themselves prove what exported/distributed files carry. No notice patch is made here. |
+| Retained attribution / NOTICE | No named NOTICE/COPYRIGHT file was found in these two fixed trees; that is only a named-file inventory. | Absence of that filename does not mean absence of attribution duties, embedded notices or third-party origin gaps. Retained TAP/OS/header source attribution and final applicability remain unresolved. |
+| Removed helpers / added retry | Exact removals/addition are bound independently. | Removal does not establish provenance of all retained code or grant additional permissions; new-source authorship/notice delivery is not inferred solely from commit attribution. |
+
+At this observation, [fork PR #1](https://github.com/oops11111/tun-rs/pull/1) remains OPEN,
+unmerged at the fixed head, with zero Actions runs and zero check runs for that head.
+This snapshot does not identify whether Actions is disabled; it is not a CI pass.
+The existing consumer is still a **candidate recipe**, not formal product dependency
+integration or permission to distribute a TUN package.
+
+This evidence exposes a changed-file notice/readiness gap independently of the Actions
+blocker; resolving it requires a separately reviewed source/material delivery change, not
+a binary or live test. No final NOTICE is generated. Official DLL terms/bytes/signature,
+other package materials, source permission, actual payload and **R2/R4 HOLD remain**.
+No archive/binary download, Cargo/build/test, upstream contact, system or runtime action
+was performed by this static audit; ordinary required repository CI is separate.
