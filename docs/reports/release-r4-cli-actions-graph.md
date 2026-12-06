@@ -72,8 +72,8 @@ MSVC runtime view and the prior #227 runtime record: **zero added/removed packag
 feature-set changes**. Canonical logs can contain retrieval/status text, so package equivalence
 is not inferred from an unrelated whole-log digest.
 
-Thus all 57 registry material identities reuse the [existing checksum-bound table](release-r4-cli-source-material-facts.json);
-no new package/material or license-ID delta was found. This is coverage reuse, not a new
+Thus all 57 registry identity records reuse the [existing checksum-bound table](release-r4-cli-source-material-facts.json);
+no new package identity, recorded material set or license-ID delta was found. This does not imply every record contains a package-local material. This is coverage reuse, not a new
 whole-source license clearance. Workspace root context is not package-local notice material.
 The runtime's selected `mlua 0.12.2` has `lua54,vendored`; `mlua-sys 0.13.0`
 has `lua-src,lua54,luajit-src,vendored`, without `luajit`. The existing
@@ -103,10 +103,18 @@ The other **47 identities** are outside that legacy inventory:
 
 | Population | Existing evidence mapping | Still not proved |
 | --- | --- | --- |
-| All 57 registry identities, including the 47 above | #228 [CLI source/material report](release-r4-cli-source-material-facts.md) and its linked JSON: lock/observed archive digest, manifest declaration, material paths/byte counts/SHA. Every selected checksum matched that table; no archive was reread in this stage. | Whole-source attribution, actual object inclusion, final notice obligations and distribution permission. Presence of material is not legal clearance. |
-| `mlua`, `mlua-sys`, `lua-src`, `luajit-src` (4 of the 47) | Same report's exact-VCS root-MIT follow-up and [Lua54 input mapping](release-r4-lua54-static-inputs.json), including source/notice scope distinctions. | GNU/gnullvm compiler/preprocessor/link outputs; LuaJIT remains a host dependency rather than selected native builder. |
+| All 57 registry identities, including the 47 above | #228 [CLI source/material report](release-r4-cli-source-material-facts.md) and its linked JSON: lock/observed archive digest, manifest declaration and available material paths/byte counts/SHA. Every selected checksum matched that table; no archive was reread in this stage. An identity row can have no observed package material, as mlua-sys does. | Whole-source attribution, actual object inclusion, final notice obligations and distribution permission. Presence of material is not legal clearance. |
+| `mlua`, `mlua-sys`, `lua-src`, `luajit-src` (4 of the 47) | Same report's exact-VCS root-MIT context and [Lua54 input mapping](release-r4-lua54-static-inputs.json), including source/notice scope distinctions; see the mlua-sys exception below. | GNU/gnullvm compiler/preprocessor/link outputs; LuaJIT remains a host dependency rather than selected native builder. |
 | Remaining 43 outside-legacy identities | Existing per-package records in the CLI material JSON; same package/features as #227 MSVC runtime. | No new whole-source or build-tool notice audit was performed here. |
 | 10 overlapping identities | Their CLI records plus applicable earlier MSI source evidence; existing flate2/Rust and Unicode/material limits remain. | The 42-row legacy inventory is neither the protected 41-row active MSI graph nor a stub-payload/material approval. |
+
+
+**mlua-sys material exception:** `mlua-sys@0.13.0` has an MIT manifest declaration,
+but its inventory `materials` array is empty: that archive inventory observed no independent
+package license material. The previously linked same-commit repository-root MIT context is
+separate evidence, not an archived package license/notice file. Lua54 mapping covers its build
+selector/native inputs; it does not establish that mlua-sys's own license text or notice delivery
+is complete. This package-specific **NOTICE/material HOLD remains**.
 
 Consequently the 59-package equality closes only this exact-target graph comparison.
 It does not close the 47-item difference against the MSI-library inventory or promote the
