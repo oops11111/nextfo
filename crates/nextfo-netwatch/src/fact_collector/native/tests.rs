@@ -186,3 +186,156 @@ fn owned_interface_flag_byte_layout_and_all_combinations_are_preserved() {
         assert_eq!(RELEASED.with(Cell::get), before + 1);
     }
 }
+
+thread_local! {
+    static PROJECTOR_RELEASES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+unsafe fn free_projector_interfaces(ptr: *const c_void) {
+    // SAFETY: this releaser receives exactly one owned IfFixture allocation.
+    drop(unsafe { Box::from_raw(ptr.cast_mut().cast::<IfFixture>()) });
+    PROJECTOR_RELEASES.with(|n| {
+        let (interfaces, routes) = n.get();
+        n.set((interfaces + 1, routes));
+    });
+}
+
+unsafe fn free_projector_routes(ptr: *const c_void) {
+    // SAFETY: this releaser receives exactly one owned RouteFixture allocation.
+    drop(unsafe { Box::from_raw(ptr.cast_mut().cast::<RouteFixture>()) });
+    PROJECTOR_RELEASES.with(|n| {
+        let (interfaces, routes) = n.get();
+        n.set((interfaces, routes + 1));
+    });
+}
+
+struct ProjectorApi {
+    interfaces: Option<Interfaces>,
+    routes: Option<Routes>,
+    calls: (usize, usize),
+}
+
+impl Api for ProjectorApi {
+    type Interfaces = Interfaces;
+    type Routes = Routes;
+
+    fn interfaces(&mut self) -> Result<Interfaces, Unknown> {
+        self.calls.0 += 1;
+        Ok(self.interfaces.take().expect("one interface fixture query"))
+    }
+
+    fn routes(&mut self) -> Result<Routes, Unknown> {
+        self.calls.1 += 1;
+        Ok(self.routes.take().expect("one route fixture query"))
+    }
+}
+
+fn projector_api(rows: [MIB_IPFORWARD_ROW2; 2]) -> ProjectorApi {
+    assert_eq!(
+        std::mem::offset_of!(IfFixture, rows),
+        std::mem::offset_of!(MIB_IF_TABLE2, Table)
+    );
+    assert_eq!(
+        std::mem::offset_of!(RouteFixture, rows),
+        std::mem::offset_of!(MIB_IPFORWARD_TABLE2, Table)
+    );
+    let mut interfaces = [MIB_IF_ROW2::default(); 2];
+    interfaces[0].InterfaceLuid.Value = 7;
+    interfaces[0].InterfaceIndex = 2;
+    let interface_ptr = Box::into_raw(Box::new(IfFixture {
+        count: 1,
+        rows: interfaces,
+    }));
+    let route_ptr = Box::into_raw(Box::new(RouteFixture { count: 2, rows }));
+    // SAFETY: the two distinct Rust allocations use the asserted repr(C)
+    // offsets, sufficient row storage, and their exact paired Rust releasers.
+    ProjectorApi {
+        interfaces: Some(Interfaces(unsafe {
+            Owned::new(
+                NonNull::new(interface_ptr.cast()).unwrap(),
+                free_projector_interfaces,
+            )
+        })),
+        routes: Some(Routes(unsafe {
+            Owned::new(
+                NonNull::new(route_ptr.cast()).unwrap(),
+                free_projector_routes,
+            )
+        })),
+        calls: (0, 0),
+    }
+}
+
+fn projector_route(family: u16, length: u8) -> MIB_IPFORWARD_ROW2 {
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    row.InterfaceLuid.Value = 7;
+    row.InterfaceIndex = 2;
+    row.DestinationPrefix.Prefix.si_family = family;
+    row.DestinationPrefix.PrefixLength = length;
+    row
+}
+
+#[test]
+fn owned_route_projector_rejects_malformed_rows_without_partial_facts() {
+    let good = projector_route(AF_INET, 0);
+    let mut bad_v4_host = projector_route(AF_INET, 24);
+    bad_v4_host
+        .DestinationPrefix
+        .Prefix
+        .Ipv4
+        .sin_addr
+        .S_un
+        .S_addr = u32::from_ne_bytes([0, 0, 0, 1]);
+    let mut bad_v6_host = projector_route(AF_INET6, 64);
+    let mut v6 = [0; 16];
+    v6[15] = 1;
+    bad_v6_host.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte = v6;
+    for bad in [
+        projector_route(AF_UNSPEC, 0),
+        projector_route(AF_INET, 33),
+        projector_route(AF_INET6, 129),
+        bad_v4_host,
+        bad_v6_host,
+    ] {
+        // Both positions: an invalid first row and a valid row followed by an
+        // invalid row must return only Malformed, never a partial Facts value.
+        for (bad_index, rows) in [(0, [bad, good]), (1, [good, bad])] {
+            let before = PROJECTOR_RELEASES.with(Cell::get);
+            let mut api = projector_api(rows);
+            let table = api.routes.as_ref().unwrap();
+            assert!(matches!(table.row(bad_index), Err(Unknown::Malformed)));
+            assert!(table.row(1 - bad_index).is_ok());
+            assert!(matches!(collect(&mut api), Err(Unknown::Malformed)));
+            assert_eq!(api.calls, (1, 1));
+            assert!(api.interfaces.is_none() && api.routes.is_none());
+            assert_eq!(
+                PROJECTOR_RELEASES.with(Cell::get),
+                (before.0 + 1, before.1 + 1)
+            );
+            drop(api);
+            assert_eq!(
+                PROJECTOR_RELEASES.with(Cell::get),
+                (before.0 + 1, before.1 + 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn owned_route_projector_accepts_exact_family_prefix_limits_as_unbound_facts() {
+    let before = PROJECTOR_RELEASES.with(Cell::get);
+    let mut api = projector_api([projector_route(AF_INET, 32), projector_route(AF_INET6, 128)]);
+    let facts = collect(&mut api).unwrap_or_else(|_| panic!("valid prefix limits"));
+    assert_eq!(facts.routes.len(), 2);
+    assert!(facts.routes[0].family == Family::V4 && facts.routes[1].family == Family::V6);
+    assert!(facts.routes.iter().all(|r| r.prefix == PrefixKind::Other));
+    assert!(facts.independent_path_evidence().is_none());
+    assert!(facts.generation_binding().is_none());
+    assert!(facts.age_policy().is_none());
+    assert_eq!(api.calls, (1, 1));
+    drop(api);
+    assert_eq!(
+        PROJECTOR_RELEASES.with(Cell::get),
+        (before.0 + 1, before.1 + 1)
+    );
+}
