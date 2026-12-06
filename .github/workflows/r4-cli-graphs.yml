@@ -95,6 +95,8 @@ jobs:
             $ledger.complete = $true
           } finally {
             $ledger | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'ledger.json') -Encoding utf8NoBOM
+            # Bounded ledger contains only fixed identities, exits and output digests; no raw paths/logs.
+            Get-Content -LiteralPath (Join-Path $evidence 'ledger.json') | Write-Output
           }
       - name: Preserve graph outputs and exact failures
         if: always()
