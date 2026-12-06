@@ -235,3 +235,18 @@ simd-json候选common路径历史第一页返回9项，未取第二页，不冒�
 
 无源码/许可全文复制、归档下载、Cargo/构建/测试/代码执行或上游联系。
 **R2/R4 HOLD 不变；相同blob不是法律归类或最终分发许可清除。**
+
+## simdutf8 AVX：后续 rename 与发布路径绑定
+
+2026-12-06；固定范围为已记录 df0adc4 到发布 VCS `87ee8d9d20b849eae1974a82b248ee6fe7491bcc` 的 AVX 路径演化。本次补充前轮未覆盖的移动后路径，不倒改此前空查询或有限历史记录，不展开 simd-json。
+
+| 固定提交 / 文件状态 | 可复核内容绑定 |
+| --- | --- |
+| [df0adc4](https://github.com/rusticstuff/simdutf8/commit/df0adc4fcd7809df9c98a7e91e8a9013c931f053) | `src/avx2/utf8check.rs` → `src/avx2/implementation.rs`，GitHub 明确 renamed；父提交旧路径与结果同 blob `260bcbc15ef44468d8606c1b30e6c259a6f5f9cd`，延续前轮证据。 |
+| [4299e00](https://github.com/rusticstuff/simdutf8/commit/4299e00f7d5f892630d114d105aa272fd59fa095) | 明确 renamed：`src/avx2/implementation.rs` → `src/implementation/avx2.rs`；父提交 `b765efb1b9056f0f50769208df9244f97f43411c` 的旧路径与结果同 blob `b915b2c43621a8ed65ee3583d73b111b297781b4`。 |
+| [ed30ffc](https://github.com/rusticstuff/simdutf8/commit/ed30ffc035ba253d7ccd80a205bec0258eff54af) | 明确 renamed 并修改：`src/implementation/avx2.rs` → `src/implementation/x86/avx2.rs`；父提交 `0743fcc3d1ba8e4d803659479c9cdd3d8b1dabbc` 旧路径 blob `6387adecbed2676d48eb3a20d48a950f820a0ef9`，结果为 `4fad847ee944b76fc341dbb9fbbbc8d37004d807`，不称纯改名。 |
+| [15a3e572](https://github.com/rusticstuff/simdutf8/commit/15a3e5726984fc73e24b46c693d14104a2c2b8f3) / [发布 root tree](https://api.github.com/repos/rusticstuff/simdutf8/git/trees/f23af5f35ee7b55def803c2507fe40262e87a535?recursive=1) | 该新路径的末次返回修改与发布 VCS 都是 blob `14483efdac891794477f9f9f269ce03e8315a79a`；发布条目为100644、7,088 bytes。同 blob 仅证明这两个文件对象完整字节相同。 |
+
+三段路径历史均设置 per_page=100：旧 implementation 路径在上述 b765efb1 父锚点查询返回2项，中间路径在0743fcc3父锚点返回12项，发布新路径在87ee8d9 VCS返回26项；各第二页均为空。共40个返回的路径提交逐项核 parents/files（单提交最多23个返回文件），并用 commit 指向的真实 root tree 核父端/发布端，相关 recursive tree 均 `truncated=false`。这是这些路径/锚点的有界覆盖，不冒称全仓、所有分支或全部合并父历史完整，也不把在发布锚点下旧路径的空查询解释为无历史。
+
+本次仅补足明确 rename 链及发布文件终点，不认定实际 import revision、内容相似度、作者归属或许可清权；既有完整来源/适用通知缺口及 **R2/R4 HOLD** 保持。仅读公开固定 GitHub 对象；无下载、代码执行、相似度重算、上游联系或产品/依赖/manifest 修改。
