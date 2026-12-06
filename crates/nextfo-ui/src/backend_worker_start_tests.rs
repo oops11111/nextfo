@@ -141,3 +141,66 @@ fn backend_failure_cannot_settle_independent_installer_or_picker_owner() {
     pick.backend_not_started();
     assert_eq!(pick, before);
 }
+
+#[test]
+fn normal_backend_actions_reject_before_pending_or_queue_and_exit_remains_available() {
+    let (jobs, job_rx) = mpsc::channel();
+    let (_updates, up_rx) = mpsc::channel();
+    let mut app = ui_submit_integration_tests::own_app(jobs, up_rx);
+    app.backend_started = false;
+    apply_backend_start(false, &mut app.vm, &mut app.first_run);
+    assert!(app.first_run.is_none());
+    let before_meta = app.vm.meta.clone();
+    let before_saved = app.saved_meta.clone();
+    let ticket = app.vm.ticket();
+    for command in [
+        Command::Connect,
+        Command::Disconnect,
+        Command::Retry,
+        Command::Check,
+        Command::Unlock,
+        Command::OpenLogDir,
+    ] {
+        app.send(command);
+        assert!(app.vm.pending().is_none());
+        assert_eq!(app.vm.ticket(), ticket);
+        assert_eq!(app.vm.last_failure(), Some(Failure::WorkerNotStarted));
+    }
+    app.refresh();
+    app.list_fronts();
+    app.set_front(Some("synthetic-unused".into()));
+    assert!(app.queue(Job::Refresh).is_err());
+    assert!(app.vm.pending().is_none() && app.vm.panel_busy().is_none());
+    assert_eq!(app.vm.meta, before_meta);
+    assert_eq!(app.saved_meta, before_saved);
+    assert_eq!(app.vm.last_failure(), Some(Failure::WorkerNotStarted));
+    assert!(job_rx.try_recv().is_err());
+    app.exit_ui(&egui::Context::default());
+    assert!(app.exiting);
+    assert!(job_rx.try_recv().is_err());
+}
+
+#[test]
+fn independent_panel_picker_can_finish_without_importing_when_backend_never_started() {
+    let (jobs, job_rx) = mpsc::channel();
+    let (_updates, up_rx) = mpsc::channel();
+    let mut app = ui_submit_integration_tests::own_app(jobs, up_rx);
+    // Synthetic pre-existing local picker owner; this is not a real constructor history.
+    app.vm.apply_poll(Ok(first_run::blocking_status()));
+    app.vm.show(View::ExitPanel);
+    assert!(app.vm.panel_pick());
+    app.backend_started = false;
+    apply_backend_start(false, &mut app.vm, &mut app.first_run);
+    let meta = app.vm.meta.clone();
+    app.handle_side(
+        &egui::Context::default(),
+        SideMsg::Picked {
+            ticket: app.vm.ticket(),
+            path: Some(PathBuf::from(r"Z:\synthetic-unused.yaml")),
+        },
+    );
+    assert!(app.vm.panel_busy().is_none());
+    assert_eq!(app.vm.meta, meta);
+    assert_eq!(app.vm.last_failure(), Some(Failure::WorkerNotStarted));
+    assert!(job_rx.try_recv().is_err());
+}

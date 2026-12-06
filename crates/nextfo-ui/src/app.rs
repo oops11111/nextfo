@@ -465,6 +465,9 @@ impl NextfoApp {
     }
 
     fn list_fronts(&mut self) {
+        if !self.backend_started {
+            return;
+        }
         self.vm.start_list();
         let _ = self.queue(Job::Data(DataCall::ListFronts));
     }
@@ -578,6 +581,11 @@ impl NextfoApp {
         let Some(fr) = &mut self.first_run else {
             // The exit panel's 「重新导入文件」.
             if let SideMsg::Picked { path, .. } = msg {
+                // Settle only the independent picker; no import is submitted.
+                if !self.backend_started {
+                    self.vm.panel_picked(None);
+                    return;
+                }
                 if let Some(path) = self.vm.panel_picked(path) {
                     let _ = self.queue(Job::Data(DataCall::Import(
                         path.to_string_lossy().into_owned(),
@@ -648,6 +656,12 @@ impl NextfoApp {
     }
 
     fn queue(&self, value: Job) -> Result<(), std::sync::mpsc::SendError<Ticketed<Job>>> {
+        if !self.backend_started {
+            return Err(std::sync::mpsc::SendError(Ticketed {
+                ticket: self.vm.ticket(),
+                value,
+            }));
+        }
         #[cfg(test)]
         if self.suppress_fixture_effect("job") {
             return Ok(());
@@ -658,6 +672,9 @@ impl NextfoApp {
         })
     }
     fn send(&mut self, cmd: Command) {
+        if !self.backend_started {
+            return;
+        }
         if self
             .vm
             .start_with_first_run(cmd, self.first_run.as_mut())
@@ -668,6 +685,9 @@ impl NextfoApp {
     }
 
     fn refresh(&self) {
+        if !self.backend_started {
+            return;
+        }
         let _ = self.queue(Job::Refresh);
     }
 
@@ -1160,7 +1180,8 @@ impl NextfoApp {
         self.panel_header(ui, Key::AccelPanelTitle);
         let m = self.vm.meta.clone();
         let dash = t(Key::RowEmpty).to_string();
-        let idle = self.vm.panel_busy().is_none() && self.vm.pending().is_none();
+        let idle =
+            self.backend_started && self.vm.panel_busy().is_none() && self.vm.pending().is_none();
         #[cfg(all(test, feature = "subscription-input-harness"))]
         subscription_input_harness::prefill(ui.ctx(), idle, &mut self.sub_input);
         card(ui, |ui| {
@@ -1328,7 +1349,7 @@ impl NextfoApp {
             });
         if cancel || modal.should_close() {
             self.vm.cancel_unlock();
-        } else if confirm {
+        } else if confirm && self.backend_started {
             if let Some(cmd) = self.vm.confirm_unlock() {
                 self.send(cmd);
             }
@@ -1383,7 +1404,10 @@ impl NextfoApp {
             });
         if cancel || modal.should_close() {
             self.vm.cancel_cleanup();
-        } else if confirm && self.vm.confirm_cleanup(self.first_run.as_mut()).is_some() {
+        } else if confirm
+            && self.backend_started
+            && self.vm.confirm_cleanup(self.first_run.as_mut()).is_some()
+        {
             let _ = self.queue(Job::Cleanup);
         }
     }
@@ -2005,7 +2029,7 @@ impl eframe::App for NextfoApp {
         // automatically, once, when nothing else is in flight. First
         // run owns the connect flow until it finishes; the check is
         // still owed and fires once the main window takes over.
-        if self.first_run.is_none() && self.vm.take_auto_check() {
+        if self.backend_started && self.first_run.is_none() && self.vm.take_auto_check() {
             self.send(Command::Check);
         }
         // A command that waits past the budget offers "stop waiting".

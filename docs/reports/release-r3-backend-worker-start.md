@@ -29,9 +29,14 @@ input is cleared as before. No result is reported as a service response or succe
 This rejection does not enter metadata/marker persistence or Connect completion.
 The failed starter is not retried. A later action still fails locally; no restart is performed
 by this change. Successfully started workers retain existing dispatch/order/tickets.
-Install/picker actions and their independent owner settlement are unchanged.
+Install/picker actions remain independent. A panel picker may still finish, but its local
+result is settled without starting an import when the backend never started. Exit UI remains
+available. Ordinary main/secondary/tray command sends, refresh/list reads and the subscription,
+unlock/cleanup confirmation and automatic-check submissions also reject this recorded failure
+before creating backend pending state; queue itself rejects as a final defensive boundary.
+These guards do not handle a worker that started successfully and later disconnected.
 
-[Four injected/windowless tests](../../crates/nextfo-ui/src/backend_worker_start_tests.rs)
+[Six injected/windowless tests](../../crates/nextfo-ui/src/backend_worker_start_tests.rs)
 cover rejected starter/no work, initial Guard/error, synchronous successful fake starter,
 all four real perform dispatch branches with no jobs/side messages or metadata changes,
 and preservation of independent Install/Pick Busy owners. Bare existing fixtures explicitly
@@ -40,8 +45,8 @@ service, picker or network call is used by the new tests.
 
 ## Validation and limits
 
-- `cargo test --locked --offline -p nextfo-ui --lib backend_worker_start_tests`: exit 0, 4 passed.
-- `cargo test --locked --offline -p nextfo-ui --lib`: exit 0, 159 passed, 0 failed, 3 ignored
+- `cargo test --locked --offline -p nextfo-ui --lib backend_worker_start_tests`: exit 0, 6 passed.
+- `cargo test --locked --offline -p nextfo-ui --lib`: exit 0, 161 passed, 0 failed, 3 ignored
   native/live tests. Existing Skip None fake-backend, StartedUnknown, layout, copy and font tests passed.
 - `cargo fmt --all` and `cargo fmt --all -- --check`: exit 0.
 - `cargo clippy --locked --offline -p nextfo-ui --all-targets -- -D warnings`: exit 0.
@@ -51,6 +56,10 @@ the synchronous fake starter needed an explicit trait-object conversion. Both we
 before the successful runs above; no failed run is presented as passing evidence.
 Root review then corrected the initial action-retry wording to an explicit Nextfo restart;
 exact bilingual key/text assertions and the full checks above were rerun afterward.
+Root then identified the same constructor-failure hole in normal-panel send/refresh; the
+additional guards and two fake tests were added. The initial synthetic picker-owner test
+lacked the resident precondition for panel_pick and failed; its explicitly synthetic setup
+was corrected. Final totals above include the added normal-action/Exit and picker-settlement tests.
 
 Persistence assertions are memory-only with absent test persistence paths. No UI/UAC/install,
 real configuration, service, network or release candidate was exercised. Actual first-run,
