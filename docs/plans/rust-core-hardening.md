@@ -65,6 +65,8 @@ M3 / M4 / M5 的本轮核心实机项目、首次运行已有服务路径、服�
 
 ### 执行状态
 
+状态阅读说明（2026-12-06）：本文后续追加检查点中的“D pending / 未验收”“E–F 等待”等标签，保留的是各检查点当时的历史状态，不撤销 pidan 于 2026-12-03 接受 D 的决定，也不覆盖本节已接受的 E/F 状态。以本节与 [D 验收索引](../reports/rust-hardening-d-acceptance-index.md)读取当前结论；历史失败、有限覆盖及未验证项目仍原样有效，不能据 accepted 推定每项实机测试通过。P0-1、P0-2 仍是 N1–N4 之前的独立验证门，N1–N4 仍须另获授权。
+
 | 阶段 | 状态 | 下一步 |
 | --- | --- | --- |
 | P：计划入库 | accepted | [#28](https://github.com/oops11111/nextfo/pull/28) 已合并为 `4acf0be`；[CI 46144036057](https://github.com/oops11111/nextfo/actions/runs/46144036057) 双绿 |
