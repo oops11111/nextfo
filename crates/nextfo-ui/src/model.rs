@@ -1270,6 +1270,20 @@ impl ViewModel {
         Some(url)
     }
 
+    /// Caller must have just acquired Subscribe via `panel_subscribe`.
+    /// A local enqueue rejection is not a subscription reply or metadata update.
+    #[cfg(any(windows, test))]
+    pub(crate) fn panel_subscription_not_queued(&mut self, ticket: u64) {
+        if self.accepts_ticket(ticket)
+            && self.view == View::AccelPanel
+            && self.panel_busy == Some(PanelBusy::Subscribe)
+            && self.pending.is_none()
+        {
+            self.panel_busy = None;
+            self.panel_problem = Some(PanelProblem::Service(Failure::Unconfirmed));
+        }
+    }
+
     /// Records a subscription update result (first run, panel or tray
     /// reply). On success the app reads the front list again.
     pub fn record_subscription(&mut self, result: &Result<(usize, usize), Failure>, now: u64) {
@@ -2743,6 +2757,54 @@ pub(crate) mod tests {
         assert!(vm.apply_outcome(Outcome::Done(Command::UpdateSubscription), 6));
         assert!(!vm.meta.sub_failed);
         assert_eq!(vm.meta.sub_updated_at, Some(6));
+    }
+
+    #[test]
+    fn panel_subscribe_queue_local_finisher_changes_only_busy_and_problem() {
+        for failed in [false, true] {
+            let mut vm = vm_in(UiState::Protected);
+            vm.show(View::AccelPanel);
+            vm.meta.sub_failed = failed;
+            vm.meta.sub_updated_at = Some(17);
+            vm.meta.sub_usable = Some(2);
+            vm.meta.front_ref = Some("synthetic-front".into());
+            vm.panel_subscribe("https://example.com/synthetic").unwrap();
+            let ticket = vm.ticket();
+            let mut expected = vm.clone();
+            expected.panel_busy = None;
+            expected.panel_problem = Some(PanelProblem::Service(Failure::Unconfirmed));
+            vm.panel_subscription_not_queued(ticket);
+            assert_eq!(
+                vm, expected,
+                "all metadata and service/owner state preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_subscribe_queue_local_finisher_rejects_stale_or_mismatched_owner() {
+        for case in 0..8 {
+            let mut vm = vm_in(UiState::Protected);
+            vm.show(View::AccelPanel);
+            vm.panel_subscribe("https://example.com/synthetic").unwrap();
+            let ticket = vm.ticket();
+            // Defensive model-state fixtures, not claimed reachable UI histories.
+            match case {
+                0 => {
+                    vm.start_ticketed(Command::Check).unwrap();
+                }
+                1 => vm.ticket_exhausted = true,
+                2 => vm.view = View::Main,
+                3 => vm.pending = Some(Command::Check),
+                4 => vm.panel_busy = None,
+                5 => vm.panel_busy = Some(PanelBusy::Pick),
+                6 => vm.panel_busy = Some(PanelBusy::Import),
+                _ => vm.panel_busy = Some(PanelBusy::List),
+            }
+            let before = vm.clone();
+            vm.panel_subscription_not_queued(ticket);
+            assert_eq!(vm, before);
+        }
     }
 
     #[test]

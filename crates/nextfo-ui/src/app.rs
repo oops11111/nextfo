@@ -479,6 +479,27 @@ impl NextfoApp {
         }
     }
 
+    fn submit_panel_subscription(&mut self, _ctx: &egui::Context) {
+        if !self.backend_started
+            || self.first_run.is_some()
+            || self.vm.view() != View::AccelPanel
+            || self.vm.panel_busy().is_some()
+            || self.vm.pending().is_some()
+        {
+            return;
+        }
+        let ticket = self.vm.ticket();
+        let input = std::mem::take(&mut self.sub_input);
+        // Some proves this submission just acquired Subscribe busy.
+        if let Some(url) = self.vm.panel_subscribe(&input) {
+            #[cfg(all(test, feature = "subscription-input-harness"))]
+            subscription_input_harness::submitted(_ctx, &input);
+            if self.queue(Job::Data(DataCall::Subscribe(url))).is_err() {
+                self.vm.panel_subscription_not_queued(ticket);
+            }
+        }
+    }
+
     fn pick_file(&mut self, ctx: &egui::Context) {
         self.pick_file_with(ctx, Self::spawn_picker);
     }
@@ -1273,12 +1294,7 @@ impl NextfoApp {
         #[cfg(all(test, feature = "subscription-input-harness"))]
         subscription_input_harness::update_rect(ui.ctx(), update.rect);
         if update.clicked() {
-            let input = std::mem::take(&mut self.sub_input);
-            if let Some(url) = self.vm.panel_subscribe(&input) {
-                #[cfg(all(test, feature = "subscription-input-harness"))]
-                subscription_input_harness::submitted(ui.ctx(), &input);
-                let _ = self.queue(Job::Data(DataCall::Subscribe(url)));
-            }
+            self.submit_panel_subscription(ui.ctx());
         }
         self.panel_status(ui);
         ui.add_space(6.0);
@@ -3294,5 +3310,255 @@ mod panel_import_queue_tests {
         assert_eq!(app.vm.panel_busy(), None);
         assert_eq!(app.vm.last_failure(), Some(Failure::WorkerNotStarted));
         assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod panel_subscribe_queue_tests {
+    use super::*;
+    use crate::model::{Failure, PanelBusy, PanelProblem};
+    use nextfo_service::protocol::FrontEntry;
+
+    const URL: &str = "https://example.com/synthetic?token=fixture-only-marker";
+
+    fn app(jobs: Sender<Ticketed<Job>>, stored: bool, failed: bool) -> NextfoApp {
+        let (_updates, updates) = mpsc::channel();
+        let mut app = ui_submit_integration_tests::own_app(jobs, updates);
+        app.vm.apply_status(Some(first_run::blocking_status()));
+        app.vm.meta.landing_file = Some("synthetic.yaml".into());
+        if stored {
+            app.vm.meta.front_ref = Some("synthetic-front".into());
+            let _ = app.vm.apply_fronts(Ok(FrontsView {
+                fronts: vec![FrontEntry {
+                    id: "synthetic-front".into(),
+                    name: "synthetic".into(),
+                    protocol: "trojan".into(),
+                }],
+                skipped: 0,
+                unlisted: 1,
+            }));
+            app.vm.meta.sub_updated_at = Some(17);
+        }
+        app.vm.meta.sub_failed = failed;
+        app.saved_meta = app.vm.meta.clone();
+        app.vm.show(View::AccelPanel);
+        assert_eq!(app.vm.meta.has_subscription(), stored);
+        assert!(app.backend_started && app.first_run.is_none());
+        assert!(app.meta_path.is_none() && app.marker.is_none() && app.tray.is_none());
+        app
+    }
+
+    fn assert_masked(text: &str) {
+        for private_part in ["example.com", "synthetic?", "fixture-only-marker"] {
+            assert!(!text.contains(private_part));
+        }
+    }
+
+    #[test]
+    fn panel_subscribe_queue_rejection_preserves_all_metadata_for_both_failed_values() {
+        for stored in [false, true] {
+            for failed in [false, true] {
+                for new_url in [false, true] {
+                    if !stored && !new_url {
+                        continue;
+                    }
+                    let (jobs, receiver) = mpsc::channel();
+                    drop(receiver); // Real SendError; no worker or network operation.
+                    let mut app = app(jobs, stored, failed);
+                    app.sub_input = if new_url { URL } else { "  " }.into();
+                    let before = app.vm.clone();
+                    let saved = app.saved_meta.clone();
+                    let ticket = app.vm.ticket();
+                    let mut expected = before.clone();
+                    expected.panel_subscribe(&app.sub_input).unwrap();
+                    expected.panel_subscription_not_queued(ticket);
+                    app.submit_panel_subscription(&egui::Context::default());
+                    assert_eq!(app.vm, expected);
+                    assert_eq!(app.vm.panel_busy(), None);
+                    assert_eq!(
+                        app.vm.panel_problem(),
+                        Some(PanelProblem::Service(Failure::Unconfirmed))
+                    );
+                    assert_eq!(app.vm.meta, before.meta);
+                    assert_eq!(app.vm.meta.sub_failed, failed);
+                    assert_eq!(app.vm.meta.sub_updated_at, before.meta.sub_updated_at);
+                    assert_eq!(app.vm.fronts(), before.fronts());
+                    assert_eq!(app.saved_meta, saved);
+                    assert_eq!(app.vm.pending(), before.pending());
+                    assert_eq!(app.vm.ticket(), ticket);
+                    assert!(app.sub_input.is_empty());
+                    let problem = app.vm.panel_problem().unwrap();
+                    assert_eq!(problem.key(), Key::ErrUnconfirmed);
+                    assert_eq!(problem.code(), None);
+                    for lang in [Lang::Zh, Lang::En] {
+                        assert_masked(problem.key().text(lang));
+                    }
+                    assert_masked(&format!("{:?}", app.vm));
+                    assert!(app.side_rx.try_recv().is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn panel_subscribe_queue_open_receiver_keeps_busy_and_masks_new_or_stored_argument() {
+        for new_url in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs, true, false);
+            app.sub_input = if new_url {
+                format!("  {URL}  ")
+            } else {
+                " ".into()
+            };
+            let mut expected = app.vm.clone();
+            expected.panel_subscribe(&app.sub_input).unwrap();
+            let saved = app.saved_meta.clone();
+            app.submit_panel_subscription(&egui::Context::default());
+            assert_eq!(app.vm, expected);
+            assert_eq!(app.vm.panel_busy(), Some(PanelBusy::Subscribe));
+            assert_eq!(app.saved_meta, saved);
+            assert!(app.sub_input.is_empty());
+            let job = receiver.try_recv().unwrap();
+            assert_eq!(job.ticket, app.vm.ticket());
+            assert_masked(&format!("{:?}", job));
+            match job.value {
+                Job::Data(DataCall::Subscribe(url)) => {
+                    if new_url {
+                        let url = url.unwrap();
+                        assert_eq!(url.expose(), URL);
+                        assert_eq!(format!("{:?}", url), "https://***");
+                    } else {
+                        assert_eq!(url, None);
+                    }
+                }
+                _ => panic!("only a Subscribe job is allowed"),
+            }
+            assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn panel_subscribe_queue_missing_or_bad_url_keeps_existing_validation_and_input_clear() {
+        for stored in [false, true] {
+            for input in [
+                "",
+                " ",
+                "http://example.com/synthetic",
+                "https://",
+                "https://example.com/has space",
+            ] {
+                if stored && input.trim().is_empty() {
+                    continue;
+                }
+                let (jobs, receiver) = mpsc::channel();
+                let mut app = app(jobs, stored, false);
+                app.sub_input = input.into();
+                let mut expected = app.vm.clone();
+                assert!(expected.panel_subscribe(input).is_none());
+                let saved = app.saved_meta.clone();
+                app.submit_panel_subscription(&egui::Context::default());
+                assert_eq!(app.vm, expected);
+                assert_eq!(app.vm.panel_busy(), None);
+                assert_eq!(app.vm.panel_problem(), Some(PanelProblem::BadUrl));
+                assert_eq!(app.saved_meta, saved);
+                assert!(app.sub_input.is_empty());
+                assert!(receiver.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn panel_subscribe_queue_disabled_or_existing_owner_never_submits_or_settles() {
+        for case in 0..8 {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs, true, true);
+            app.sub_input = URL.into();
+            match case {
+                0 => {
+                    app.vm.panel_subscribe(URL).unwrap();
+                }
+                1 => app.vm.start_list(),
+                2 | 3 => {
+                    app.vm.show(View::ExitPanel);
+                    assert!(app.vm.panel_pick());
+                    if case == 3 {
+                        app.vm
+                            .panel_picked(Some(PathBuf::from(r"Z:\synthetic.yaml")))
+                            .unwrap();
+                    }
+                }
+                4 => {
+                    app.vm.start_ticketed(Command::Check).unwrap();
+                }
+                5 => app.vm.show(View::Main),
+                6 => app.first_run = Some(FirstRun::new()),
+                _ => {
+                    app.backend_started = false;
+                    apply_backend_start(false, &mut app.vm, &mut app.first_run);
+                }
+            }
+            let before = app.vm.clone();
+            let fr = app.first_run.clone();
+            let saved = app.saved_meta.clone();
+            app.submit_panel_subscription(&egui::Context::default());
+            assert_eq!(app.vm, before);
+            assert_eq!(app.first_run, fr);
+            assert_eq!(app.saved_meta, saved);
+            assert_eq!(app.sub_input, URL, "disabled button does not consume input");
+            assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn panel_subscribe_queue_submitted_success_and_error_keep_existing_reply_semantics() {
+        for failed in [false, true] {
+            for success in [false, true] {
+                let (jobs, receiver) = mpsc::channel();
+                let mut app = app(jobs, true, failed);
+                app.sub_input = URL.into();
+                let before = app.vm.meta.clone();
+                let ctx = egui::Context::default();
+                app.submit_panel_subscription(&ctx);
+                assert!(matches!(
+                    receiver.try_recv().unwrap().value,
+                    Job::Data(DataCall::Subscribe(Some(_)))
+                ));
+                assert_eq!(app.vm.meta, before, "enqueue is not a backend reply");
+                app.handle_data_reply(
+                    &ctx,
+                    DataReply::Subscribed(if success {
+                        Ok((4, 1))
+                    } else {
+                        Err(Failure::Unreachable)
+                    }),
+                );
+                if success {
+                    assert_eq!(app.vm.panel_busy(), Some(PanelBusy::List));
+                    assert_eq!(app.vm.meta.sub_usable, Some(4));
+                    assert!(app.vm.meta.sub_updated_at.is_some());
+                    assert!(!app.vm.meta.sub_failed);
+                    assert_eq!(
+                        receiver.try_recv().unwrap().value,
+                        Job::Data(DataCall::ListFronts)
+                    );
+                } else {
+                    assert_eq!(app.vm.panel_busy(), None);
+                    assert_eq!(
+                        app.vm.panel_problem(),
+                        Some(PanelProblem::Service(Failure::Unreachable))
+                    );
+                    assert!(
+                        app.vm.meta.sub_failed,
+                        "only an actual submitted reply takes this path"
+                    );
+                    assert_eq!(app.vm.meta.sub_updated_at, before.sub_updated_at);
+                    assert_eq!(app.vm.meta.sub_usable, before.sub_usable);
+                }
+                assert_eq!(app.vm.meta.front_ref, before.front_ref);
+                assert_eq!(app.saved_meta, app.vm.meta); // Memory only; no persistence path.
+                assert!(app.sub_input.is_empty() && receiver.try_recv().is_err());
+                assert!(app.meta_path.is_none() && app.marker.is_none());
+            }
+        }
     }
 }
