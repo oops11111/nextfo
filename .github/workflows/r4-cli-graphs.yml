@@ -1,0 +1,94 @@
+name: R4 fixed CLI graph audit
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/r4-cli-graphs.yml'
+      - 'docs/reports/release-r4-cli-actions-graph.md'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/r4-cli-graphs.yml'
+      - 'docs/reports/release-r4-cli-actions-graph.md'
+
+permissions:
+  contents: read
+
+jobs:
+  graphs:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_DIST_SERVER: https://static.rust-lang.org
+      RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+      CARGO_NET_RETRY: '0'
+      CARGO_TERM_COLOR: never
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fixed source, exact host toolchain, six graph queries only
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'r4-graph-evidence'
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          $env:RUSTUP_HOME = Join-Path $env:RUNNER_TEMP 'r4-rustup'
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'r4-cargo'
+          $env:RUSTUP_MAX_RETRIES = '0'
+          $source = Join-Path $env:RUNNER_TEMP 'r4-fixed-embala'
+          $rev = 'a9da33563504e8b9848b8159d95e817aa5cb18d5'
+          $ledger = [ordered]@{ revision=$rev; target='x86_64-pc-windows-msvc'; toolchain='1.100.0-x86_64-pc-windows-msvc'; complete=$false; commands=@(); outputs=@() }
+          function Invoke-Recorded([string]$label, [scriptblock]$command) {
+            $log = Join-Path $evidence "$label.log"
+            & $command *> $log
+            $code = $LASTEXITCODE
+            $ledger.commands += @{label=$label; exit=$code}
+            Get-Content -LiteralPath $log | Write-Output
+            if ($code -ne 0) { throw "$label failed: exit $code" }
+          }
+          try {
+            Invoke-Recorded 'git-init' { git -c core.autocrlf=false init $source }
+            Invoke-Recorded 'git-fetch' { git -C $source -c credential.helper= fetch --depth=1 https://github.com/hurricanehrndz/embala.git $rev }
+            Invoke-Recorded 'git-checkout' { git -C $source -c core.autocrlf=false checkout --detach FETCH_HEAD }
+            if ((git -C $source rev-parse HEAD).Trim() -ne $rev) { throw 'source identity mismatch' }
+            if ((git -C $source rev-parse HEAD:Cargo.lock).Trim() -ne '780efeaf80d3c867dffbe785b32a49aec16d40f6') { throw 'lock blob mismatch' }
+            $lock = Join-Path $source 'Cargo.lock'
+            $before = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+            $ledger.lock_before_sha256 = $before
+            if ($before -ne 'bbe084eeea018f82c9006f48248bdeee344a35c94bab47807c23ed49066e2ed1') { throw 'lock byte mismatch' }
+            Invoke-Recorded 'rustup-install' { rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --profile minimal --no-self-update }
+            Invoke-Recorded 'cargo-version' { cargo +1.100.0-x86_64-pc-windows-msvc --version }
+            Invoke-Recorded 'rustc-version' { rustc +1.100.0-x86_64-pc-windows-msvc --version }
+            Push-Location $source
+            try {
+              foreach ($package in @('embala','embala-setup','embala-setup-runtime')) {
+                foreach ($edges in @('normal,build','normal,build,dev')) {
+                  $label = "$package-$($edges.Replace(',','-'))"
+                  Invoke-Recorded $label { cargo +1.100.0-x86_64-pc-windows-msvc tree --locked --target x86_64-pc-windows-msvc -p $package -e $edges --no-dedupe --prefix depth --format '{p}|{f}' }
+                  $after = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+                  if ($after -ne $before) { throw 'lock changed' }
+                  # Local workspace identities become stable placeholders; preserve private raw log separately.
+                  $raw = [IO.File]::ReadAllText((Join-Path $evidence "$label.log"))
+                  $canonical = $raw.Replace($source,'<fixed-embala-workspace>').Replace($source.Replace('\','/'),'<fixed-embala-workspace>').Replace("`r`n","`n")
+                  $output = Join-Path $evidence "$label.txt"
+                  [IO.File]::WriteAllText($output,$canonical,[Text.UTF8Encoding]::new($false))
+                  $ledger.outputs += @{file="$label.txt"; sha256=(Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant(); bytes=(Get-Item -LiteralPath $output).Length}
+                }
+              }
+            } finally { Pop-Location }
+            $ledger.lock_after_sha256 = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+            $ledger.complete = $true
+          } finally {
+            $ledger | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'ledger.json') -Encoding utf8NoBOM
+          }
+      - name: Preserve graph outputs and exact failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r4-fixed-cli-graph-evidence
+          path: ${{ runner.temp }}/r4-graph-evidence/
+          if-no-files-found: error
+          retention-days: 14
