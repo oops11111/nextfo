@@ -9,7 +9,10 @@ function Run-Case([string]$name, [scriptblock]$mutate, [bool]$reject = $true) {
     $d = ConvertFrom-Json -InputObject ($baseline | ConvertTo-Json -Depth 40) -AsHashtable
     & $mutate $d
     $failed = $false
-    try { Test-R4MaterialIntegrity $d.inventory $d.zstd $d.lzma $d.zstdHash $d.lzmaHash }
+    try {
+        Test-R4MaterialIntegrity $d.inventory $d.zstd $d.lzma $d.zstdHash $d.lzmaHash
+        Test-R4Lua54Integrity $d.inventory $d.inventoryHash $d.lua $d.luaHash
+    }
     catch { $failed = $true }
     if ($failed -ne $reject) { throw "fixture result mismatch: $name" }
     $script:passed++
@@ -63,4 +66,26 @@ Run-Case 'zstd wrong kind' { param($d) $d.zstd.c_inputs[0].kind = 'header-contex
 Run-Case 'zstd raw text label' { param($d) $d.zstd.c_inputs[0].license_observation = 'synthetic long license text' }
 Run-Case 'zstd material digest cross-reference' { param($d) ($d.zstd.control_and_materials | Where-Object path -CEQ 'LICENSE').sha256 = '0' * 64 }
 Run-Case 'zstd manifest digest cross-reference' { param($d) ($d.zstd.control_and_materials | Where-Object path -CEQ 'Cargo.toml').sha256 = '0' * 64 }
+Run-Case 'Lua digest drift' { param($d) $d.luaHash = '0' * 64 }
+Run-Case 'Lua inventory chain drift' { param($d) $d.lua.inventory_sha256 = '0' * 64 }
+Run-Case 'Lua wrong package' { param($d) $d.lua.packages[0].name = 'lua-other' }
+Run-Case 'Lua duplicate package' { param($d) $d.lua.packages[1] = $d.lua.packages[0] }
+Run-Case 'Lua wrong version' { param($d) $d.lua.packages[1].version = '551.0.1' }
+Run-Case 'Lua wrong commit' { param($d) $d.lua.packages[1].vcs_commit = 'a' * 40 }
+Run-Case 'Lua wrong source' { param($d) $d.lua.packages[1].source = 'git+https://example.invalid/source' }
+Run-Case 'Lua archive mismatch' { param($d) $d.lua.packages[1].observed_archive_sha256 = '0' * 64 }
+Run-Case 'Lua wrong VCS path' { param($d) $d.lua.packages[1].path_in_vcs = 'subdir' }
+Run-Case 'Lua build false changed' { param($d) $d.lua.packages[1].manifest_build = 'build.rs' }
+Run-Case 'LuaJIT native branch incorrectly selected' { param($d) $d.lua.selection.luajit_native_builder_selected = $true }
+Run-Case 'Lua feature branch drift' { param($d) $d.lua.selection.mlua_sys_features = @('lua-src','luajit','luajit-src','vendored') }
+Run-Case 'Lua traversal' { param($d) $d.lua.c_inputs[0].path = '../fake.c' }
+Run-Case 'Lua absolute path' { param($d) $d.lua.c_inputs[0].path = 'C:/fake.c' }
+Run-Case 'Lua duplicate input' { param($d) $d.lua.c_inputs[1] = $d.lua.c_inputs[0] }
+Run-Case 'Lua C count drift' { param($d) $d.lua.c_inputs = @($d.lua.c_inputs[1..31]) }
+Run-Case 'Lua header mislabeled actual include' { param($d) $d.lua.header_context[0].kind = 'preprocessor-proof' }
+Run-Case 'Lua text fragment field' { param($d) $d.lua.c_inputs[0].first_lines = 'synthetic forbidden text' }
+Run-Case 'Lua wrong observation' { param($d) $d.lua.c_inputs[0].observation = 'license cleared' }
+Run-Case 'Lua bad hash format' { param($d) $d.lua.c_inputs[0].sha256 = 'not-a-hash' }
+Run-Case 'Lua root material drift' { param($d) $d.lua.materials[0].sha256 = '0' * 64 }
+Run-Case 'Lua header notice mismatch' { param($d) $d.lua.materials[1].sha256 = '0' * 64 }
 Write-Output "R4 pure fixtures: $passed passed; no license clearance."

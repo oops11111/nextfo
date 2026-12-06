@@ -1,0 +1,592 @@
+{
+  "schema": "r4-lua54-static-inputs-v1",
+  "target": "x86_64-pc-windows-msvc",
+  "inventory_sha256": "d51d35115cc62bd906b4478ab4c2b0335d9c6fedb228535beec9467502bfaa9b",
+  "selection": {
+    "consumer": "embala-setup-runtime",
+    "mlua_sys_features": [
+      "lua-src",
+      "lua54",
+      "luajit-src",
+      "vendored"
+    ],
+    "native_version": "Lua54",
+    "native_directory": "lua-5.4.9",
+    "luajit_native_builder_selected": false,
+    "scope": "static source membership only; no compiler/preprocessor/link or license clearance"
+  },
+  "packages": [
+    {
+      "name": "mlua-sys",
+      "version": "0.13.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "lock_checksum": "1631cda17bd6486410ab751d91f5fd4484f441589278cdad879eb3afc721a285",
+      "observed_archive_sha256": "1631cda17bd6486410ab751d91f5fd4484f441589278cdad879eb3afc721a285",
+      "manifest_sha256": "f829854175b4ec486eed35b902a6925ecfc770141952b940a419767a5496114c",
+      "vcs_commit": "a186d461c7772aed4cb0a9fa1d1899121c6450e7",
+      "path_in_vcs": "mlua-sys",
+      "vcs_metadata_sha256": "8fe122f7a44efa844c507311b17efce9c5a9b2ee511a5d1c646e225a8be036ab",
+      "manifest_build": "build/main.rs"
+    },
+    {
+      "name": "lua-src",
+      "version": "551.0.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "lock_checksum": "d400ffef0e3d4d29287092bdc5a276d0bf468b2c69709d5bab0d469312d9f947",
+      "observed_archive_sha256": "d400ffef0e3d4d29287092bdc5a276d0bf468b2c69709d5bab0d469312d9f947",
+      "manifest_sha256": "39ae3649654b248f4a6e473f9d7151ad6cc97cd629140ad5e57628a6765c656b",
+      "vcs_commit": "3c65a4674fd25a89fb924538ce7fe1c89c64a71b",
+      "path_in_vcs": "",
+      "vcs_metadata_sha256": "3718945fb5498eec30f058adad6ad96629f2c36a6f60da4f7e8962847ba574df",
+      "manifest_build": false
+    },
+    {
+      "name": "luajit-src",
+      "version": "210.7.5+63c8f1a",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "lock_checksum": "a98fb6f037124098f4c2283286a0431a4bb0b1d243b90ca1a4d34dd268ea5b96",
+      "observed_archive_sha256": "a98fb6f037124098f4c2283286a0431a4bb0b1d243b90ca1a4d34dd268ea5b96",
+      "manifest_sha256": "64c7b7d90702a2762943a078c0d0c273bc6218921c149d91390ad6796e17eba7",
+      "vcs_commit": "15ffcaec5a840723d9ad6afbce35d771575189f3",
+      "path_in_vcs": "",
+      "vcs_metadata_sha256": "32dccb44bbc8d870b39d8671a97132e1ba20e0d3b2a0536a3adf4828d45ba488",
+      "manifest_build": false
+    }
+  ],
+  "c_inputs": [
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lapi.c",
+      "bytes": 36201,
+      "sha256": "cd369dc6900a7696ca55ccbd4f50eadfa799b975f34b7afe450e1b859517a56e",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lauxlib.c",
+      "bytes": 33930,
+      "sha256": "0d36eae152cf02d9e1f4677ddfd7c1c98be847e2004717cf1477175dfb3847e2",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lbaselib.c",
+      "bytes": 15478,
+      "sha256": "5dc9a64468c1ac31e59066c7d3597eeb8ea4ac8fc19a257a74c431624300b487",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lcode.c",
+      "bytes": 53215,
+      "sha256": "2cf13c7f8205e9f07c2ccf1fedc3f0f0a05d238c194b176c72cc22b2cc96210e",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lcorolib.c",
+      "bytes": 4856,
+      "sha256": "5408ccec737678d045d421f84a56e1ce03192a42c55440ffef07bec356aaec89",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lctype.c",
+      "bytes": 2461,
+      "sha256": "3e21ae6a8faab3ed470ae0de19360da6b4e21a0a0f8572f502f7e13d590186f8",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ldblib.c",
+      "bytes": 13356,
+      "sha256": "349afd63c8be2cb8a522e4a04e9f444b65ed1fc7f4dabba5b4b61fd8c11d0c42",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ldebug.c",
+      "bytes": 29785,
+      "sha256": "06d065d1f26c29546cc74b61a50267cb70567ae538691f190bf15ca5cd29d308",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ldo.c",
+      "bytes": 35857,
+      "sha256": "af1522801876fe267bf2f892caa24209c395459331ac9a1fdf7ad3ed82402a6c",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ldump.c",
+      "bytes": 4879,
+      "sha256": "3c05402c5e282e06c2218f2469b1f38e1b84c783b9387aec7740c60b287d82c9",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lfunc.c",
+      "bytes": 8423,
+      "sha256": "38809428b76fafa79db9f65b7248cc0c02c9b696e7410fc4ab1699940768f1b2",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lgc.c",
+      "bytes": 57057,
+      "sha256": "caa4df2eccfae0899686d1aed3f2bad91184de3bd12176fdfead91147f704e0b",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/linit.c",
+      "bytes": 1621,
+      "sha256": "3578568e27b9c1e2f4a7f9a53fdb4bc8ac095db75cc86e966bb1deec2792158e",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/liolib.c",
+      "bytes": 22419,
+      "sha256": "e367e48529ca9fc2988d2792badeeee18ae5eb827bff634451c1cef89cb43d17",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/llex.c",
+      "bytes": 17100,
+      "sha256": "5cfbaabf3dc0d75835aaafc37fcd87a92f3dba451e002732747b602fda122958",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lmathlib.c",
+      "bytes": 19616,
+      "sha256": "da5c7d74cffce22f0a9eb468e6e7e80b543ea6bec5c21aefb8cf285a3556722a",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lmem.c",
+      "bytes": 6174,
+      "sha256": "6154c2865bec97e61a92d8284be7e8ba21818f6edc95f5d72adb5dcf3e9532ca",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/loadlib.c",
+      "bytes": 22892,
+      "sha256": "f21cafa3258669d6f8c4f09195c654a4a588ab402f5e976c731918658b747a5b",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lobject.c",
+      "bytes": 19504,
+      "sha256": "7a9748e38c52e45bc468cae74ccea08b98f8c53a523c1b0f9a117e5cf162c921",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lopcodes.c",
+      "bytes": 4126,
+      "sha256": "bdc9d39fd8bf1a350c0249f726c5f61bef64b122b93a0fbc172b0328dc01f594",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/loslib.c",
+      "bytes": 12053,
+      "sha256": "58d427547557317b1cdf350a1b7c2aff21a03653d994af5ff24a1727048450a5",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lparser.c",
+      "bytes": 56439,
+      "sha256": "e24f9e869afd690749404b3075fd82efaf3af882a13a131b612c6ff28e052a8c",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lstate.c",
+      "bytes": 11776,
+      "sha256": "e5f3b17104f6764bad609d18ce8f3008a87731491a41cb78b79aed78777c21d8",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lstring.c",
+      "bytes": 7580,
+      "sha256": "b6162f3a65735a902911ffafcafe1db0994c3b0df441581dcbb04dca6bc0b71d",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lstrlib.c",
+      "bytes": 56498,
+      "sha256": "d386f8bbb75d5ef7b04c8ca9e747ff256525a9546bb6ff01c788b912b6995aa6",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ltable.c",
+      "bytes": 32757,
+      "sha256": "27a711276b1e22aaea3b9182e2d17693f598cfe9bc7fd203c05d400df6673853",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ltablib.c",
+      "bytes": 13335,
+      "sha256": "515aaf2d1531a9ff04cde39c4f0a06e334d317f610666913e8f7f2f3826482b0",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ltm.c",
+      "bytes": 8268,
+      "sha256": "7cbe645ed7e1161d31eb32ea467d8220b592c0acfa6107f0194487f0ddbf954b",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lundump.c",
+      "bytes": 7976,
+      "sha256": "7f7b078026e162161d402feba73a69cbe66a98558ec0745a445a595f42eac688",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lutf8lib.c",
+      "bytes": 8248,
+      "sha256": "441251bdf176e066e60a36735594f0cb92c067143fed32e373949bdb65a52866",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lvm.c",
+      "bytes": 59380,
+      "sha256": "7df5095ee2f6c88162d3536afb1fa04527b98fa3265cb579fc9aa6dcf05606de",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lzio.c",
+      "bytes": 1322,
+      "sha256": "fba61ceeeb257a3fe5f63310f21e14fc26c4be647583dcf8e74cbc7fb7e43e8a",
+      "kind": "c-input",
+      "observation": "header points to lua.h notice; no GPL/LGPL marker observed"
+    }
+  ],
+  "header_context": [
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lapi.h",
+      "bytes": 1427,
+      "sha256": "9522209670086adfbb11379416078a7f4dafe154043e320cd435fa1811aaabfb",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lauxlib.h",
+      "bytes": 9314,
+      "sha256": "2d9e18e577a6062646268e7f7228264c28bd9b972c186e1af81b8357179c0ab4",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lcode.h",
+      "bytes": 3636,
+      "sha256": "c5ad73fb12fd3e9f6b6a5f37fea5b60e4c09f8a262e9ac3ca85e8e047f745cea",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lctype.h",
+      "bytes": 2115,
+      "sha256": "c800311872ecba642f6d013b290eda83ba6cd8df8061e25cdca1dd4adcbed8b5",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ldebug.h",
+      "bytes": 2215,
+      "sha256": "b0fd38f6461251ec481cf5633d622569cef939067e37cac23331d9f96b601702",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ldo.h",
+      "bytes": 3298,
+      "sha256": "a577744f7c773bd91263540a1effefe75d3dfbfc8a9874349844f9a1ddae8d52",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lfunc.h",
+      "bytes": 1708,
+      "sha256": "81dc02d55ae8000461ab90bb9689d2600ba51f2ea9ac9fb019386995c07e3e4a",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lgc.h",
+      "bytes": 6431,
+      "sha256": "c83d3b8e31345c0aacd37442954a7f2434312ee48f98a8b9ae4fc8aad26d0c99",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ljumptab.h",
+      "bytes": 1663,
+      "sha256": "6c3e9858b9dad03ccd61445ab0bff0eb6ddfa5e731e044f93350fe6c6b2ad8d5",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/llex.h",
+      "bytes": 2402,
+      "sha256": "5ce0302528260ed6a40ec3ebf5e27d3bc108242d9dca57e8cdbe80fe34e13410",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/llimits.h",
+      "bytes": 9294,
+      "sha256": "d588bdac3c8e1adc88df3dc92c950a1bfa29663d15f9221f58e2aa553b05a422",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lmem.h",
+      "bytes": 3368,
+      "sha256": "8318a170a1d4bf21c3cb4deb1f8661f1dc7cf4eb688e4ec9a1e7ea16bfc3b5cf",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lobject.h",
+      "bytes": 22773,
+      "sha256": "8539beae7dd9a08efc09b04d64c09663e9afc0f2ad342abc612bb000c0c9be70",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lopcodes.h",
+      "bytes": 13367,
+      "sha256": "b3f511933be3039a4b92ba79601b2e5daf75b34f268bfc757adf3e24ea4f1ec9",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lopnames.h",
+      "bytes": 1143,
+      "sha256": "fbdbebc96b136efc6165cba1ac2b311b0c52413aaef59ae9ec750748f13c9e9a",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lparser.h",
+      "bytes": 5927,
+      "sha256": "68c34ef2d6e5a227f7cff18436a42c6739b1470ce12f059f168d9bb69fc8d49c",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lprefix.h",
+      "bytes": 828,
+      "sha256": "626785d4eda75e9435f0ac21a780ae3b11f8b27dc36934e637a5c2305f906531",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lstate.h",
+      "bytes": 15311,
+      "sha256": "8816454aa1df7c6cb1bc6366ca163b575e259e36497b75db354c572a81836cee",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lstring.h",
+      "bytes": 1603,
+      "sha256": "a8cb0d737276f6a41071a0776ee1d8aa13cf02fa7c79ea096d202b14ea792e31",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ltable.h",
+      "bytes": 2052,
+      "sha256": "1c8736b87aa408ef2afebfe693f46ae5424d658d798fb2a8a88b6868cf5569b5",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/ltm.h",
+      "bytes": 2907,
+      "sha256": "5b2f6e59951edeef6e71bebe5ac4351f4b3602ee0461729308b80dcee8cea910",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lua.h",
+      "bytes": 15949,
+      "sha256": "06138352a12f0710bc214eb3a2e134889979cadc9a7a761a4e43dafa926419af",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/luaconf.h",
+      "bytes": 21743,
+      "sha256": "af243c94bee6d2601383e8b65ed66a0d1b4ab3b7418ff903fcd0679912160e3a",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lualib.h",
+      "bytes": 1116,
+      "sha256": "4ea0f67d3e467f5d6a327616e22a3c2da8e03d47a3c3660916275f2842f521ea",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lundump.h",
+      "bytes": 805,
+      "sha256": "1137c0c9d8654ce223374d21c52a599fd1cc1ccb869801f87a27238a7bf55e8e",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lvm.h",
+      "bytes": 4552,
+      "sha256": "aba601b887236d5e135392e0c49370df3b5a9ac5c66ab2d44156b3244f2dcef3",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lzio.h",
+      "bytes": 1438,
+      "sha256": "9673f62eac2d0fe3010f9d23148be7b8113319fdf4c4490015cd9feae2ecaad4",
+      "kind": "header-context",
+      "observation": "directory context only; not preprocessor closure"
+    }
+  ],
+  "control_inputs": [
+    {
+      "archive_package": "mlua-sys",
+      "path": "build/main.rs",
+      "bytes": 1965,
+      "sha256": "7e2e281e0ffe858cd3d41be30674d33e41cba864f454a7db7f18eda640ac427b",
+      "kind": "control",
+      "observation": "static source selection only"
+    },
+    {
+      "archive_package": "mlua-sys",
+      "path": "build/main_inner.rs",
+      "bytes": 1354,
+      "sha256": "301d872c06663759e494e0d0be8e6e772bac929ce3cb71b66a268299746260c1",
+      "kind": "control",
+      "observation": "static source selection only"
+    },
+    {
+      "archive_package": "mlua-sys",
+      "path": "build/find_vendored.rs",
+      "bytes": 970,
+      "sha256": "210084c5e81f68d855afba1af8af567727eb88ced74bcfbd7bc8751478d9b3bf",
+      "kind": "control",
+      "observation": "static source selection only"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "src/lib.rs",
+      "bytes": 10844,
+      "sha256": "811e1ccf8e3d3eb82300d27643d149ae532edf2737dccd3d7db8a91b29e193c5",
+      "kind": "control",
+      "observation": "static source selection only"
+    }
+  ],
+  "materials": [
+    {
+      "archive_package": "lua-src",
+      "path": "LICENSE",
+      "bytes": 2163,
+      "sha256": "bb53bb4136a0ac250ba54c3baf6fb0ee22f33879a696848dc0d0aa64dfa9412d",
+      "kind": "material",
+      "observation": "package-root MIT material; distinct from Lua source notice"
+    },
+    {
+      "archive_package": "lua-src",
+      "path": "lua-5.4.9/lua.h",
+      "bytes": 15949,
+      "sha256": "06138352a12f0710bc214eb3a2e134889979cadc9a7a761a4e43dafa926419af",
+      "kind": "material",
+      "observation": "Lua.org/PUC-Rio MIT notice in header"
+    },
+    {
+      "archive_package": "luajit-src",
+      "path": "LICENSE",
+      "bytes": 1079,
+      "sha256": "dd595dee72a08369f1967ea7274989facb24ae126d4e6f4c834714ef10a22b11",
+      "kind": "material",
+      "observation": "build-dependency package material; native builder not selected"
+    }
+  ]
+}
