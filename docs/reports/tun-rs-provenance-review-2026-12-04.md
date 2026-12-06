@@ -175,3 +175,106 @@ Win7 predicate concern remain unresolved; similar functions/APIs alone are not
 copying proof. **R2 and external Windows TUN distribution remain HOLD** pending
 the residual provenance/right-to-submit evidence and other release gates.
 No upstream contact, source/dependency change, vendoring, build or execution.
+
+## Fixed Git consumer candidate (2026-12-06)
+
+This supplement is a new consumer-source checkpoint; the preceding review's
+no-change/no-build statement describes that earlier checkpoint only.
+Nextfo base `2a4f0707464eb50f168db9d060d00eb056c05f82`.
+The separate clash-rs workspace remains fixed to
+`2f62452678211746348b97e72fee0e78b8dc1b40`/v0.10.12 and its existing
+no-process-rules patch. A second [consumer patch](../../patches/clash-rs/tun-rs-git-manifest.json)
+adds a real crates.io override for
+[fork PR #1](https://github.com/oops11111/tun-rs/pull/1), exact head
+`796bc563fb94b683763189f91d03d4db76749a6c`, still version 2.8.16.
+No Nextfo product manifest/lock is changed and no source is vendored.
+
+The fork contains the local conflict-resolved revert `f998a785...` followed by
+bounded CreateAdapter retries/fmt `796bc563...`, as recorded in the
+[reviewed decision record](../../patches/tun-rs/decision-record.md).
+Both adapter helper files and their module/export/caller branch are absent;
+the class GUID returns to TAP iface.rs while modern TAP/SetupAPI, windows-sys
+0.61, I/O and logging signatures remain. Existing-name open failure does not
+fall back to create. Only CreateAdapter NULL with immediately captured raw183
+allows two waits (250/500ms), at most three calls. This does not prove a conflict
+is transient or authorize ownership takeover. Original source-provenance
+uncertainty is not reclassified as proven GPL derivation or independence.
+
+### Complete bounded history and upgrade stop
+
+Read-only local Git traversal covers all 352 commits in
+`319409c70675d889505d067b840036d3bc852166..a34a1c256cc05a6427bce1c8085df858fe37b898`.
+For Cargo.toml, Windows device.rs, tap/iface.rs, both helper files and tun/mod.rs,
+`git log --full-history` finds 144 entries (ordinary path history gives 132).
+First-parent diffs classify 94 manifest-only entries, 43 source entries and
+7 merges without a net change in those paths; merge-parent/history coverage
+is not silently replaced by the simplified log. Symbol searches and the fixed
+endpoint confirm the helpers remain called upstream. Their two blobs are
+unchanged from 97eeaed to a34a; there is no newly established provenance grant.
+
+After 97eeaed, ten relevant entries require retaining the four version bumps
+(`b2eea471`, `5bf46b3e`, `106cc2af`, `2214eb2b`), nix update `0173258b`,
+Windows lock-poison recovery `ddd67857` (#233), prefix validation `16bd5dc0`
+(#234), and the following distinct upgrade gates:
+
+- [#243 / 2c5e2321](https://github.com/tun-rs/tun-rs/commit/2c5e23212b9d65671b2090e9babd6d9c2e0d9347):
+  open/create DLL input becomes Option<&str>, WintunApi/logger owners replace
+  the old loader owner, TAP net_luid moves to ffi, and optional memory-module
+  0.5.1/module-registration plus embedded official DLL assets appear.
+- [#244 / 9ea2f40b](https://github.com/tun-rs/tun-rs/commit/9ea2f40bd1350d19c723bf2b64739a3749e7e3fe):
+  target-specific dependency scopes change; the Windows graph needs a new review.
+- [#247 / a34a1c25](https://github.com/tun-rs/tun-rs/commit/a34a1c256cc05a6427bce1c8085df858fe37b898):
+  windows-sys 0.61 becomes 0.101 and UseAutomaticMetric changes bool to u8.
+
+These changes do not prove orphan helpers are necessary, but prevent treating
+the 2.8.16 patch/build as a verified transplant to current upstream. This
+candidate deliberately remains on 2.8.16; upgrading, DLL embedding or changing
+the source graph is outside it and requires separate review. No build or
+runtime test of a34a was performed.
+
+### Resolver and evidence boundary
+
+Source validation used a fresh isolated source root, CARGO_HOME and target.
+Every original patch after-hash was verified before the consumer patch was
+formed. One rejected nested-directory attempt had exit-0 Git path filtering;
+its unchanged original-lock hash exposed the failure and none of its graph or
+build output was accepted. The corrected source has its own Git root.
+
+For cache preparation an empty resolver root used only the exact public fork
+patch; crates.io was replaced with an empty local directory and credential
+helpers/providers disabled. It fetched only the fixed public Git source.
+Actual consumer metadata/tree/build/test operations then used locked/offline
+resolution. There was no registry refresh/version update, installed-file or
+service/WFP action, third-party proxy inspection or sidecar runtime.
+
+The 1,065-entry lock changes only tun-rs's registry source/checksum to the exact
+Git source. The [new selected graph](../../patches/clash-rs/audit/windows-x64-tun-git-selected.json)
+has 505 packages and 1,615 edges; every version is unchanged and every edge
+matches after replacing the tun-rs identity. Tree-observed host/target feature
+occurrences are unioned per uniquely bound package; metadata supplies source,
+checksum and edge-kind mapping, not its broader node-feature union. The sole
+other feature difference is removal of Win32_Devices_Properties from windows-sys
+0.61.2; SystemInformation remains selected elsewhere. No sock2proc is selected.
+
+The [material delta](../../patches/clash-rs/audit/windows-x64-tun-git-material-delta.json)
+binds all 82 fork tracked files to exact Git blobs and separately hashes its
+root LICENSE. The old archive material inventory remains historical. Other
+504 package identities/checksums stay unchanged; prior evidence is referenced,
+not rerun or promoted to full source/license/NOTICE clearance. Material presence
+and successful compilation are not a legal conclusion or final payload mapping.
+
+Required release gates remain R2/R4 HOLD, actual DLL/third-party notices,
+candidate/signature/payload binding and separately authorized live acceptance.
+
+Recorded Windows x64 validation: Rust/Cargo 1.99.1 with upstream configuration;
+locked/offline detailed-release build exit 0 (5m57s); actual no-process parsing
+integration tests 4/0/0; exact Git-source retry-helper fake tests 4/0/0; changed
+Windows sources rustfmt check and helper-only strict clippy exit 0. The latter
+is a std-only fixture including the exact helper, not all tun-rs/clash-rs lint
+coverage. The new binary is 29,774,848 bytes, SHA-256
+`29cfe63560366ed872fd12b3c17c05463bd9a17a068997e8afe1e40a70c386d5`.
+Build identity/commands and source-lock/graph hashes are in the consumer manifest;
+private raw outputs, caches and binaries are excluded from the repository.
+No sidecar executable, network data path, adapter creation or installed service
+was run. CI and Root review remain required; local success is not acceptance
+of runtime cleanup, source/DLL license compatibility or external distribution.

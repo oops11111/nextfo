@@ -1,5 +1,126 @@
 # Nextfo-only clash-rs build without process rules
 
+## Fixed tun-rs Git consumer candidate (2026-12-06)
+
+The current candidate additionally applies `2f624526-tun-rs-git.patch` after
+the original no-process patch below. It adds a workspace-root crates.io override
+for tun-rs 2.8.16 at
+`https://github.com/oops11111/tun-rs.git`, exact revision
+`796bc563fb94b683763189f91d03d4db76749a6c` (fork PR #1 head).
+It does not upgrade to upstream 2.8.20/a34a, add DLL embedding, or change Nextfo's
+product dependency graph. The fork removes the two orphan helpers via a real
+conflict-resolved revert and adds only bounded CreateAdapter raw-183 retries.
+
+`manifest.json` retains the original patch/file hashes and points to
+`tun-rs-git-manifest.json`, which binds the second patch, its before/after
+Cargo.toml/lock and the new selected graph. Verify every original after hash
+before applying the second patch; verify every second-stage after hash afterward.
+When working below another Git repository, first initialize a separate Git root
+in the disposable source directory: otherwise Git may filter patch paths relative
+to the ancestor repository despite an exit-0 apply. Hash verification is mandatory.
+
+Set `$tunPatch` to the second patch's path and, after the original application:
+
+```powershell
+git apply --check $tunPatch
+if ($LASTEXITCODE -ne 0) { throw "tun patch check failed" }
+git apply $tunPatch
+if ($LASTEXITCODE -ne 0) { throw "tun patch failed" }
+cargo tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --no-dedupe --prefix depth --format "{p} | {l} | {f}"
+cargo test --locked --offline -p clash-rs --test nextfo_no_process_rules --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun
+cargo build --locked --offline -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun
+```
+
+Run from the upstream source directory so its pinned Rust 1.99.1 toolchain and
+`.cargo/config.toml` (including upstream RUSTC_BOOTSTRAP) apply. Use a private
+CARGO_HOME and target for validation, without copying credentials. Populate only
+the fixed public fork source if absent; do not refresh registries or update
+dependency versions. Thereafter every graph/test/build query is locked/offline.
+
+### Restricted one-time Git cache seed
+
+The validated bootstrap is a resolver-only seed, not `cargo fetch` against the
+consumer workspace. Run it in a dedicated PowerShell 7 child shell with installed
+Rust/Cargo 1.99.1. Set `$seedRoot` to a fresh private absolute directory and
+`$cachedHome` to the existing, read-only audited cache source. Neither value is
+committed. Only index/archive/Git cache directories are copied; do not copy
+Cargo config, credentials or tokens. The later locked graph/checksum verification
+still applies to every selected source; cached presence is not identity proof.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+if (Test-Path -LiteralPath $seedRoot) { throw "seed root must be fresh" }
+New-Item -ItemType Directory -Path $seedRoot | Out-Null
+$env:CARGO_HOME = Join-Path $seedRoot 'cargo-home'
+$env:CARGO_TARGET_DIR = Join-Path $seedRoot 'target'
+New-Item -ItemType Directory -Path $env:CARGO_HOME | Out-Null
+foreach ($rel in @('registry/index', 'registry/cache', 'git/db', 'git/checkouts')) {
+    $dest = Join-Path $env:CARGO_HOME $rel
+    New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $cachedHome $rel) -Destination $dest -Recurse
+}
+$seed = Join-Path $seedRoot 'git-seed'
+$empty = Join-Path $seedRoot 'empty-registry'
+New-Item -ItemType Directory -Path $seed, $empty | Out-Null
+@'
+[package]
+name = "nextfo-fixed-git-cache-seed"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[lib]
+path = "lib.rs"
+[patch.crates-io]
+tun-rs = { git = "https://github.com/oops11111/tun-rs.git", rev = "796bc563fb94b683763189f91d03d4db76749a6c" }
+'@ | Set-Content -LiteralPath (Join-Path $seed 'Cargo.toml') -Encoding utf8NoBOM
+'// Empty resolver root; never compiled or executed.' |
+    Set-Content -LiteralPath (Join-Path $seed 'lib.rs') -Encoding utf8NoBOM
+$env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
+$env:GIT_TERMINAL_PROMPT = '0'
+$env:GCM_INTERACTIVE = 'Never'
+$env:GIT_CONFIG_COUNT = '1'
+$env:GIT_CONFIG_KEY_0 = 'credential.helper'
+$env:GIT_CONFIG_VALUE_0 = ''
+$emptySource = 'source.local-empty.directory="' + $empty.Replace('\', '/') + '"'
+Push-Location -LiteralPath $seed
+try {
+    $env:CARGO_NET_OFFLINE = 'false'
+    cargo +1.99.1 --config 'source.crates-io.replace-with="local-empty"' --config $emptySource --config 'registry.global-credential-providers=[]' tree --manifest-path (Join-Path $seed 'Cargo.toml')
+    if ($LASTEXITCODE -ne 0) { throw "fixed Git seed failed; do not fall back" }
+} finally {
+    $env:CARGO_NET_OFFLINE = 'true'
+    Pop-Location
+}
+```
+
+Only this one operation permits network access, to read the fixed public fork
+Git source through Git CLI. The seed has no dependencies; crates.io is replaced
+with an empty local directory, credential helper/provider use is disabled, and
+there is no product build/test. The expected unused-patch warning is acceptable
+for this empty seed, not for the actual consumer. `metadata --no-deps` alone
+does not resolve/fetch the patch and is not a substitute. Inherited offline mode
+caused the retained initial exit101; the explicit seed override above produced
+exit0. If any registry refresh, authentication or other source fetch is requested,
+stop without removing these restrictions. Git may retrieve repository history
+needed for the fixed revision; this is not proof of a minimal-byte fetch.
+
+Close that child shell afterward. Reuse only its isolated CARGO_HOME/target in
+the actual, hash-verified consumer source. All actual metadata/tree/build/tests
+must use `--locked --offline`; never propagate the seed's temporary online mode
+or local registry replacement to consumer resolution. No user/global cache is
+written, and no private seed files or raw resolver output enter the repository.
+
+The new `audit/windows-x64-tun-git-selected.json` records 505 packages/1615 edges.
+Only tun-rs source identity changes; windows-sys 0.61.2 loses
+Win32_Devices_Properties from its active feature union. SystemInformation remains
+selected through other dependencies. The old graph/inventory remain historical;
+`audit/windows-x64-tun-git-material-delta.json` binds the new Git LICENSE material
+and references unchanged package identities without calling them legally cleared.
+No sock2proc appears in the selected graph. No sidecar runtime or distribution
+is authorized; R2/R4, actual DLL/payload/NOTICE/signature and live gates remain.
+
+## Original no-process patch and historical evidence
+
 This local build recipe is bound to upstream v0.10.12, commit
 `2f62452678211746348b97e72fee0e78b8dc1b40`. Apply
 `2f624526-no-process-rules.patch` only to a fresh checkout of that commit;
