@@ -775,6 +775,20 @@ impl NextfoApp {
         }
     }
 
+    fn submit_cleanup(&mut self) {
+        if !self.backend_started {
+            return;
+        }
+        if let Some(ticket) = self.vm.confirm_cleanup(self.first_run.as_mut()) {
+            if self.queue(Job::Cleanup).is_err()
+                && self.vm.accepts_ticket(ticket)
+                && self.vm.pending() == Some(Command::Disconnect)
+            {
+                self.vm.command_not_queued(ticket, Command::Disconnect);
+            }
+        }
+    }
+
     fn refresh(&self) {
         if !self.backend_started {
             return;
@@ -1490,11 +1504,8 @@ impl NextfoApp {
             });
         if cancel || modal.should_close() {
             self.vm.cancel_cleanup();
-        } else if confirm
-            && self.backend_started
-            && self.vm.confirm_cleanup(self.first_run.as_mut()).is_some()
-        {
-            let _ = self.queue(Job::Cleanup);
+        } else if confirm {
+            self.submit_cleanup();
         }
     }
 }
@@ -3793,6 +3804,255 @@ mod first_run_connect_queue_tests {
             assert_eq!(app.first_run, expected_fr);
             assert_eq!(app.vm.pending(), Some(cmd));
             assert!(app.updates.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_queue_tests {
+    use super::*;
+    use crate::model::Failure;
+    use eframe::App as _;
+    use nextfo_service::diagnostic_client::{Compatibility, DiagnosticRead, ReadFailure};
+    use nextfo_service::diagnostics::{DiagnosticSession, Freshness};
+    use nextfo_service::protocol::{BlockReason, ErrorCode, LandingSummary, UiState};
+
+    fn app(jobs: Sender<Ticketed<Job>>, identity: bool) -> NextfoApp {
+        let (_updates, updates) = mpsc::channel();
+        let mut app = ui_submit_integration_tests::own_app(jobs, updates);
+        let mut status = first_run::blocking_status();
+        status.ui = UiState::Unprotected;
+        let guard = status.guard.as_mut().unwrap();
+        guard.provider_present = false;
+        guard.sublayer_present = false;
+        guard.permit_filters = 0;
+        guard.block_filters = 0;
+        app.vm.apply_status(Some(status));
+        app.vm.meta.landing_file = Some("synthetic.yaml".into());
+        app.vm.meta.sub_updated_at = Some(17);
+        app.vm.meta.sub_failed = true;
+        app.vm.meta.front_ref = Some("synthetic-front".into());
+        app.saved_meta = app.vm.meta.clone();
+        app.vm.show(View::Diagnostics);
+        app.vm.apply_diagnostic(
+            app.vm.ticket(),
+            crate::model::tests::pending_diagnostic(identity),
+        );
+        assert!(app.vm.cleanup_may_be_pending() && app.vm.cleanup_ready());
+        app.vm.open_cleanup_confirmation();
+        *app.vm
+            .cleanup_confirmation_mut()
+            .unwrap()
+            .acknowledged_mut() = true;
+        assert!(app.meta_path.is_none() && app.marker.is_none() && app.tray.is_none());
+        app
+    }
+
+    #[test]
+    fn cleanup_queue_closed_receiver_preserves_pending_truth_and_consumed_evidence() {
+        for identity in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            drop(receiver); // Real SendError; no cleanup worker/native action.
+            let mut app = app(jobs, identity);
+            let before = app.vm.clone();
+            let saved = app.saved_meta.clone();
+            let mut expected = before.clone();
+            // Exact existing post-confirmation / pre-queue baseline.
+            let ticket = expected.confirm_cleanup(None).unwrap();
+            assert_eq!(expected.pending(), Some(Command::Disconnect));
+            expected.command_not_queued(ticket, Command::Disconnect);
+            app.submit_cleanup();
+            assert_eq!(app.vm, expected);
+            assert_eq!(app.vm.ticket(), ticket);
+            assert_eq!(app.vm.pending(), None);
+            assert!(!app.vm.pending_stale());
+            assert_eq!(app.vm.last_failure(), Some(Failure::Unconfirmed));
+            assert_eq!(app.vm.last_failure().unwrap().key(), Key::ErrUnconfirmed);
+            assert_eq!(app.vm.last_failure().unwrap().code(), None);
+            assert!(app.vm.cleanup_may_be_pending());
+            assert!(!app.vm.cleanup_ready() && !app.vm.diagnostic_current());
+            assert!(app.vm.diagnostic().is_none() && app.vm.cleanup_confirmation().is_none());
+            assert!(!app.vm.first_run_connect_enabled());
+            assert_eq!(app.vm.main_button().action, MainAction::Refresh);
+            assert_eq!(app.vm.resident(), before.resident());
+            assert_eq!(app.vm.meta, before.meta);
+            assert_eq!(app.saved_meta, saved);
+            assert!(app.updates.try_recv().is_err() && app.side_rx.try_recv().is_err());
+            // Consumed consent/evidence cannot be reused as an automatic retry.
+            let settled = app.vm.clone();
+            app.submit_cleanup();
+            assert_eq!(app.vm, settled);
+        }
+    }
+
+    #[test]
+    fn cleanup_queue_open_receiver_and_no_reply_keep_the_new_owner_pending() {
+        for identity in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs, identity);
+            let mut expected = app.vm.clone();
+            let ticket = expected.confirm_cleanup(None).unwrap();
+            app.submit_cleanup();
+            assert_eq!(app.vm, expected);
+            let job = receiver.try_recv().unwrap();
+            assert_eq!(job.ticket, ticket);
+            assert_eq!(job.value, Job::Cleanup, "never substitute Run(Disconnect)");
+            assert!(receiver.try_recv().is_err());
+            drop(receiver); // After successful enqueue, loss/no reply is not SendError.
+            app.logic(
+                &egui::Context::default(),
+                &mut eframe::Frame::_new_kittest(),
+            );
+            assert_eq!(app.vm, expected);
+            assert_eq!(app.vm.pending(), Some(Command::Disconnect));
+            assert!(app.vm.cleanup_may_be_pending());
+            assert_eq!(app.vm.last_failure(), None);
+        }
+    }
+
+    #[test]
+    fn cleanup_queue_denied_confirmation_never_submits_or_changes_an_existing_owner() {
+        for case in 0..10 {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs, true);
+            match case {
+                0 => app.vm.cancel_cleanup(),
+                1 => {
+                    *app.vm
+                        .cleanup_confirmation_mut()
+                        .unwrap()
+                        .acknowledged_mut() = false
+                }
+                2..=4 => {
+                    let mut read = crate::model::tests::pending_diagnostic(true);
+                    if let DiagnosticRead::Detailed(r) = &mut read {
+                        match case {
+                            2 => r.freshness = Freshness::Stale,
+                            3 => r.stamp = None,
+                            _ => r.session = DiagnosticSession::Active,
+                        }
+                    }
+                    app.vm.apply_diagnostic(app.vm.ticket(), read);
+                }
+                5 => app.vm.apply_diagnostic(
+                    app.vm.ticket(),
+                    DiagnosticRead::Fallback {
+                        compatibility: Compatibility::Unconfirmed,
+                        diagnostic_failure: ReadFailure::Rejected(ErrorCode::BadRequest),
+                        status: Err(ReadFailure::Rejected(ErrorCode::BadRequest)),
+                    },
+                ),
+                6 | 7 => {
+                    app.vm
+                        .start_ticketed(if case == 6 {
+                            Command::Check
+                        } else {
+                            Command::Disconnect
+                        })
+                        .unwrap();
+                }
+                8 => app.backend_started = false,
+                _ => {
+                    app.vm.cancel_cleanup();
+                    let mut status = first_run::blocking_status();
+                    status.ui = UiState::Blocked {
+                        reason: BlockReason::ConnectFailed,
+                    };
+                    status.revision += 1;
+                    app.vm.apply_status(Some(status));
+                    app.vm.open_unlock();
+                    assert!(app.vm.overlay().is_some());
+                }
+            }
+            let before = app.vm.clone();
+            let saved = app.saved_meta.clone();
+            let fr = app.first_run.clone();
+            app.submit_cleanup();
+            assert_eq!(app.vm, before);
+            assert_eq!(app.saved_meta, saved);
+            assert_eq!(app.first_run, fr);
+            assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn cleanup_queue_old_token_cannot_settle_new_pending_owner() {
+        let (jobs, _receiver) = mpsc::channel();
+        let mut app = app(jobs, true);
+        let old = app.vm.confirm_cleanup(None).unwrap();
+        app.vm.start_ticketed(Command::Check).unwrap();
+        let before = app.vm.clone();
+        // Finisher guard unit check, not a claimed race within synchronous send.
+        app.vm.command_not_queued(old, Command::Disconnect);
+        assert_eq!(app.vm, before);
+        assert_eq!(app.vm.pending(), Some(Command::Check));
+        assert!(app.vm.cleanup_may_be_pending());
+    }
+
+    fn at_exit() -> FirstRun {
+        let mut fr = FirstRun::new();
+        fr.on_service(Some(&first_run::blocking_status()));
+        fr.understood();
+        fr
+    }
+
+    #[test]
+    fn cleanup_queue_rejection_keeps_existing_first_run_and_panel_abandonment_baseline() {
+        for case in 0..5 {
+            let (jobs, receiver) = mpsc::channel();
+            drop(receiver);
+            let mut app = app(jobs, true);
+            let mut fr = at_exit();
+            match case {
+                0 | 1 => {
+                    fr.pick_exit_file().unwrap();
+                    fr.file_picked(Some(PathBuf::from(r"Z:\synthetic.yaml")))
+                        .unwrap();
+                    if case == 1 {
+                        fr.import_finished(Ok(LandingSummary {
+                            protocol: "vless-reality".into(),
+                            connect_ready: true,
+                        }));
+                        fr.exit_continue();
+                        fr.subscribe("https://example.com/synthetic").unwrap();
+                    }
+                }
+                2 => {
+                    fr.pick_exit_file().unwrap();
+                }
+                3 => {
+                    fr = FirstRun::new();
+                    fr.install().unwrap(); // Model action only, no installer.
+                }
+                _ => {
+                    // Defensive model fixture; no picker/import process exists.
+                    app.vm.show(View::ExitPanel);
+                    assert!(app.vm.panel_pick());
+                    app.vm
+                        .panel_picked(Some(PathBuf::from(r"Z:\synthetic.yaml")))
+                        .unwrap();
+                }
+            }
+            if case < 4 {
+                app.first_run = Some(fr);
+            }
+            let mut expected_vm = app.vm.clone();
+            let mut expected_fr = app.first_run.clone();
+            let saved = app.saved_meta.clone();
+            let ticket = expected_vm.confirm_cleanup(expected_fr.as_mut()).unwrap();
+            expected_vm.command_not_queued(ticket, Command::Disconnect);
+            app.submit_cleanup();
+            assert_eq!(app.vm, expected_vm);
+            assert_eq!(
+                app.first_run, expected_fr,
+                "do not restore or additionally finish old owners"
+            );
+            assert_eq!(app.saved_meta, saved);
+            assert!(app.vm.cleanup_may_be_pending());
+            assert!(app.vm.cleanup_confirmation().is_none() && !app.vm.cleanup_ready());
+            if case == 3 {
+                assert_eq!(app.first_run.as_ref().unwrap().busy(), Some(Busy::Install));
+            }
         }
     }
 }
