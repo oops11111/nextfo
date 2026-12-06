@@ -687,12 +687,10 @@ impl NextfoApp {
         if !self.backend_started {
             return;
         }
-        if self
-            .vm
-            .start_with_first_run(cmd, self.first_run.as_mut())
-            .is_some()
-        {
-            let _ = self.queue(Job::Run(cmd));
+        if let Some(ticket) = self.vm.start_with_first_run(cmd, self.first_run.as_mut()) {
+            if self.queue(Job::Run(cmd)).is_err() && self.first_run.is_none() {
+                self.vm.command_not_queued(ticket, cmd);
+            }
         }
     }
 
@@ -2436,5 +2434,96 @@ mod panel_picker_start_tests {
         assert_eq!(app.vm.panel_problem(), problem);
         assert_eq!(app.vm.meta, before_meta);
         assert!(jobs.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod command_queue_tests {
+    use super::*;
+    use crate::model::Failure;
+
+    const COMMANDS: [Command; 7] = [
+        Command::Connect,
+        Command::Retry,
+        Command::Disconnect,
+        Command::Unlock,
+        Command::Check,
+        Command::UpdateSubscription,
+        Command::OpenLogDir,
+    ];
+
+    fn app(jobs: Sender<Ticketed<Job>>) -> NextfoApp {
+        let (_updates, updates) = mpsc::channel();
+        let mut app = ui_submit_integration_tests::own_app(jobs, updates);
+        app.vm.apply_status(Some(first_run::blocking_status()));
+        app.vm.meta.landing_file = Some("synthetic.yaml".into());
+        app.vm.meta.sub_updated_at = Some(17);
+        app.saved_meta = app.vm.meta.clone();
+        assert!(app.backend_started && app.first_run.is_none());
+        assert!(app.marker.is_none() && app.meta_path.is_none() && app.tray.is_none());
+        app
+    }
+
+    #[test]
+    fn command_queue_closed_receiver_settles_without_service_or_metadata_outcome() {
+        for cmd in COMMANDS {
+            let (jobs, receiver) = mpsc::channel();
+            drop(receiver); // A real SendError, with no worker/thread/process.
+            let mut app = app(jobs);
+            let meta = app.vm.meta.clone();
+            let saved = app.saved_meta.clone();
+            let resident = app.vm.resident();
+            let cleanup = app.vm.cleanup_may_be_pending();
+            let before = app.vm.ticket();
+            app.send(cmd);
+            assert_eq!(app.vm.ticket(), before + 1);
+            assert_eq!(app.vm.pending(), None);
+            assert!(!app.vm.pending_stale());
+            assert_eq!(app.vm.last_failure(), Some(Failure::Unconfirmed));
+            assert_eq!(Failure::Unconfirmed.key(), Key::ErrUnconfirmed);
+            assert_eq!(Failure::Unconfirmed.code(), None);
+            for lang in [Lang::Zh, Lang::En] {
+                assert!(!app.vm.last_failure().unwrap().key().text(lang).is_empty());
+            }
+            assert_eq!(app.vm.meta, meta);
+            assert_eq!(app.saved_meta, saved);
+            assert_eq!(app.vm.resident(), resident);
+            assert_eq!(app.vm.cleanup_may_be_pending(), cleanup);
+            assert!(app.side_rx.try_recv().is_err());
+            assert!(app.first_run.is_none() && app.marker.is_none() && !app.exiting);
+        }
+    }
+
+    #[test]
+    fn command_queue_open_receiver_keeps_pending_until_existing_outcome_path() {
+        for cmd in COMMANDS {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs);
+            let mut expected = app.vm.clone();
+            let ticket = expected.start_with_first_run(cmd, None).unwrap();
+            app.send(cmd);
+            assert_eq!(app.vm, expected);
+            assert_eq!(app.vm.pending(), Some(cmd));
+            let queued = receiver.try_recv().unwrap();
+            assert_eq!(queued.ticket, ticket);
+            assert!(matches!(queued.value, Job::Run(actual) if actual == cmd));
+            assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn command_queue_rejection_leaves_first_run_behavior_unchanged() {
+        let (jobs, receiver) = mpsc::channel();
+        drop(receiver);
+        let mut app = app(jobs);
+        app.first_run = Some(FirstRun::new());
+        let mut expected = app.vm.clone();
+        let mut first_run = app.first_run.clone();
+        expected.start_with_first_run(Command::Connect, first_run.as_mut());
+        app.send(Command::Connect);
+        assert_eq!(app.vm, expected);
+        assert_eq!(app.first_run, first_run);
+        assert_eq!(app.vm.pending(), Some(Command::Connect));
+        assert_eq!(app.vm.last_failure(), None);
     }
 }

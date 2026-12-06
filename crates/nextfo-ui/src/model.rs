@@ -1473,6 +1473,17 @@ impl ViewModel {
         Some(ticket)
     }
 
+    /// Only the matching command rejected by the local job channel is settled.
+    /// This is not a service outcome or proof about any earlier request.
+    #[cfg(any(windows, test))]
+    pub(crate) fn command_not_queued(&mut self, ticket: u64, cmd: Command) {
+        if self.accepts_ticket(ticket) && self.pending == Some(cmd) {
+            self.pending = None;
+            self.pending_stale = false;
+            self.last_failure = Some(Failure::Unconfirmed);
+        }
+    }
+
     /// Command in flight.
     /// True when the in-flight command has waited past the budget and
     /// the main button may offer to stop waiting for it.
@@ -2378,6 +2389,62 @@ pub(crate) mod tests {
             "a manual check supersedes the owed one"
         );
         assert!(!vm.take_auto_check());
+    }
+
+    #[test]
+    fn command_queue_rejection_changes_only_matching_pending_and_failure() {
+        for cmd in [
+            Command::Connect,
+            Command::Retry,
+            Command::Disconnect,
+            Command::Unlock,
+            Command::Check,
+            Command::UpdateSubscription,
+            Command::OpenLogDir,
+        ] {
+            let mut vm = vm_in(UiState::Protected);
+            vm.meta.sub_updated_at = Some(17);
+            vm.cleanup_may_be_pending = true;
+            vm.may_need_unlock = true;
+            vm.open_unlock();
+            let ticket = vm.start_ticketed(cmd).unwrap();
+            vm.mark_pending_stale();
+            let mut expected = vm.clone();
+            expected.pending = None;
+            expected.pending_stale = false;
+            expected.last_failure = Some(Failure::Unconfirmed);
+            vm.command_not_queued(ticket, cmd);
+            assert_eq!(
+                vm, expected,
+                "no service/guard/overlay/meta/evidence changes"
+            );
+        }
+    }
+
+    #[test]
+    fn command_queue_old_or_mismatched_rejection_cannot_settle_current_owner() {
+        let mut vm = vm_in(UiState::Protected);
+        let old = vm.start_ticketed(Command::Check).unwrap();
+        let current = vm.start_ticketed(Command::Connect).unwrap();
+        let before = vm.clone();
+        vm.command_not_queued(old, Command::Check);
+        assert_eq!(vm, before);
+        vm.command_not_queued(current, Command::Check);
+        assert_eq!(vm, before);
+        vm.command_not_queued(current, Command::Connect);
+        assert_eq!(vm.pending(), None);
+        assert!(!vm.accepts_ticket(old));
+        let before = vm.clone();
+        vm.command_not_queued(current, Command::Connect);
+        assert_eq!(
+            vm, before,
+            "an already-settled command is not changed again"
+        );
+        vm.ticket_exhausted = true;
+        vm.pending = Some(Command::Connect);
+        let before = vm.clone();
+        vm.command_not_queued(current, Command::Connect);
+        assert_eq!(vm, before);
     }
 
     #[test]
