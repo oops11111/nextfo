@@ -3,6 +3,7 @@
 //! The binary is never committed. See `docs/m3-wintun.md`.
 
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -123,7 +124,42 @@ impl VerifiedWintunDll {
 
 /// Reads `path` and checks it against `expected_hex` (default: official amd64).
 pub fn verify_wintun_dll(path: &Path, expected_hex: Option<&str>) -> Result<(), WintunError> {
-    read_verified_wintun_dll(path, expected_hex).map(|_| ())
+    if !path.is_file() {
+        return Err(WintunError::NotAFile(path.display().to_string()));
+    }
+    let expected = normalize_digest(expected_hex.unwrap_or(WINTUN_OFFICIAL_AMD64_SHA256))?;
+    let mut file = fs::File::open(path).map_err(|e| WintunError::Io(e.to_string()))?;
+    let actual = sha256_reader(&mut file).map_err(|e| WintunError::Io(e.to_string()))?;
+    if actual != expected {
+        return Err(WintunError::ChecksumMismatch {
+            path: path.display().to_string(),
+            actual,
+            expected,
+        });
+    }
+    Ok(())
+}
+
+const HASH_BUFFER_BYTES: usize = 8192;
+
+// Verification-only callers need a digest, not a retained staging snapshot.
+// This bounds the temporary buffer, not the total input length or I/O time.
+fn sha256_reader(reader: &mut impl Read) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; HASH_BUFFER_BYTES];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for b in hasher.finalize() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
 }
 
 /// Retains exactly the bytes whose digest matched, for later session staging.
@@ -161,6 +197,107 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    struct ObservedReader<R> {
+        inner: R,
+        chunk: usize,
+        interrupt_once: bool,
+        fail_after: Option<usize>,
+        consumed: usize,
+        max_request: usize,
+        calls: usize,
+    }
+
+    impl<R: Read> ObservedReader<R> {
+        fn new(inner: R, chunk: usize) -> Self {
+            Self {
+                inner,
+                chunk,
+                interrupt_once: false,
+                fail_after: None,
+                consumed: 0,
+                max_request: 0,
+                calls: 0,
+            }
+        }
+    }
+
+    impl<R: Read> Read for ObservedReader<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.max_request = self.max_request.max(buffer.len());
+            assert!(buffer.len() <= HASH_BUFFER_BYTES);
+            if std::mem::take(&mut self.interrupt_once) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.fail_after == Some(self.consumed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "synthetic read failure",
+                ));
+            }
+            let remaining = self
+                .fail_after
+                .map_or(usize::MAX, |end| end - self.consumed);
+            let len = buffer.len().min(self.chunk).min(remaining);
+            let n = self.inner.read(&mut buffer[..len])?;
+            self.consumed += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn reader_hash_matches_bytes_and_empty_stream() {
+        for bytes in [b"".as_slice(), b"synthetic verification input".as_slice()] {
+            let mut reader = bytes;
+            assert_eq!(sha256_reader(&mut reader).unwrap(), sha256_hex(bytes));
+        }
+    }
+
+    #[test]
+    fn reader_hash_consumes_short_reads_until_eof() {
+        let bytes = b"short reads must not truncate the digest";
+        let mut reader = ObservedReader::new(bytes.as_slice(), 3);
+        assert_eq!(sha256_reader(&mut reader).unwrap(), sha256_hex(bytes));
+        assert_eq!(reader.consumed, bytes.len());
+        assert!(reader.calls > 2);
+        assert_eq!(reader.max_request, HASH_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn reader_hash_retries_interrupted_read() {
+        let bytes = b"interrupted read is not eof";
+        let mut reader = ObservedReader::new(bytes.as_slice(), 4);
+        reader.interrupt_once = true;
+        assert_eq!(sha256_reader(&mut reader).unwrap(), sha256_hex(bytes));
+        assert_eq!(reader.consumed, bytes.len());
+        assert!(!reader.interrupt_once);
+    }
+
+    #[test]
+    fn reader_hash_returns_partial_read_error_without_digest() {
+        let mut reader = ObservedReader::new(b"partial synthetic input".as_slice(), 3);
+        reader.fail_after = Some(5);
+        let error = sha256_reader(&mut reader).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "synthetic read failure");
+        assert_eq!(reader.consumed, 5);
+        assert_eq!(reader.calls, 3);
+    }
+
+    #[test]
+    fn reader_hash_large_generated_input_uses_fixed_buffer() {
+        let len = 2 * 1024 * 1024;
+        let mut reader = ObservedReader::new(io::repeat(b'a').take(len as u64), usize::MAX);
+        // SHA-256 of 2 MiB of ASCII 'a'; the reader generates bytes without a Vec.
+        assert_eq!(
+            sha256_reader(&mut reader).unwrap(),
+            "5256ec18f11624025905d057d6befb03d77b243511ac5f77ed5e0221ce6d84b5"
+        );
+        assert_eq!(reader.consumed, len);
+        assert_eq!(reader.max_request, HASH_BUFFER_BYTES);
+        assert_eq!(reader.calls, len / HASH_BUFFER_BYTES + 1);
+    }
+
     #[test]
     fn official_digests_are_hex() {
         assert_eq!(WINTUN_OFFICIAL_AMD64_SHA256.len(), 64);
@@ -188,8 +325,20 @@ mod tests {
         fs::write(&path, payload).unwrap();
         let digest = sha256_hex(payload);
         verify_wintun_dll(&path, Some(&digest)).unwrap();
+        verify_wintun_dll(&path, Some(&format!(" {} ", digest.to_uppercase()))).unwrap();
+        assert_eq!(
+            verify_wintun_dll(&path, Some("invalid")),
+            Err(WintunError::BadExpectedDigest)
+        );
         let err = verify_wintun_dll(&path, Some(WINTUN_OFFICIAL_AMD64_SHA256)).unwrap_err();
-        assert!(matches!(err, WintunError::ChecksumMismatch { .. }));
+        assert_eq!(
+            err,
+            WintunError::ChecksumMismatch {
+                path: path.display().to_string(),
+                actual: digest.clone(),
+                expected: WINTUN_OFFICIAL_AMD64_SHA256.to_owned(),
+            }
+        );
         // The official digest is not accidentally the fixture.
         assert_ne!(digest, WINTUN_OFFICIAL_AMD64_SHA256);
         let _ = fs::remove_dir_all(&dir);
@@ -255,5 +404,10 @@ mod tests {
     fn missing_file_is_an_error() {
         let err = verify_wintun_dll(Path::new("no-such-wintun-file.dll"), None).unwrap_err();
         assert!(matches!(err, WintunError::NotAFile(_)));
+        let path = Path::new("no-such-wintun-file.dll");
+        assert_eq!(
+            verify_wintun_dll(path, Some("invalid")),
+            Err(WintunError::NotAFile(path.display().to_string()))
+        );
     }
 }
