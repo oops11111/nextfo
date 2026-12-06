@@ -109,8 +109,28 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Bytes captured by one successful verification, never a path to reread.
+/// Private fields prevent staging arbitrary unchecked bytes through this type.
+pub(crate) struct VerifiedWintunDll {
+    bytes: Vec<u8>,
+}
+
+impl VerifiedWintunDll {
+    pub(crate) fn write_to(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+        writer.write_all(&self.bytes)
+    }
+}
+
 /// Reads `path` and checks it against `expected_hex` (default: official amd64).
 pub fn verify_wintun_dll(path: &Path, expected_hex: Option<&str>) -> Result<(), WintunError> {
+    read_verified_wintun_dll(path, expected_hex).map(|_| ())
+}
+
+/// Retains exactly the bytes whose digest matched, for later session staging.
+pub(crate) fn read_verified_wintun_dll(
+    path: &Path,
+    expected_hex: Option<&str>,
+) -> Result<VerifiedWintunDll, WintunError> {
     if !path.is_file() {
         return Err(WintunError::NotAFile(path.display().to_string()));
     }
@@ -124,7 +144,7 @@ pub fn verify_wintun_dll(path: &Path, expected_hex: Option<&str>) -> Result<(), 
             expected,
         });
     }
-    Ok(())
+    Ok(VerifiedWintunDll { bytes })
 }
 
 fn normalize_digest(raw: &str) -> Result<String, WintunError> {
@@ -173,6 +193,62 @@ mod tests {
         // The official digest is not accidentally the fixture.
         assert_ne!(digest, WINTUN_OFFICIAL_AMD64_SHA256);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_wintun_snapshot_retains_bytes_after_source_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "nextfo-wintun-snapshot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("synthetic-input");
+        let original = b"synthetic verified bytes, not a DLL";
+        fs::write(&path, original).unwrap();
+        let verified = read_verified_wintun_dll(&path, Some(&sha256_hex(original))).unwrap();
+        fs::write(&path, b"changed synthetic bytes").unwrap();
+        let mut output = Vec::new();
+        verified.write_to(&mut output).unwrap();
+        assert_eq!(output, original);
+        assert!(matches!(
+            read_verified_wintun_dll(&path, Some(&sha256_hex(original))),
+            Err(WintunError::ChecksumMismatch { .. })
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verified_wintun_snapshot_propagates_partial_writer_failure() {
+        struct FailingWriter {
+            calls: usize,
+        }
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Ok(bytes.len().min(1))
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::WriteZero))
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("no implicit flush")
+            }
+        }
+        // Module-private constructor only to isolate the writer failure policy.
+        let verified = VerifiedWintunDll {
+            bytes: b"synthetic".to_vec(),
+        };
+        let mut writer = FailingWriter { calls: 0 };
+        assert_eq!(
+            verified.write_to(&mut writer).unwrap_err().kind(),
+            std::io::ErrorKind::WriteZero
+        );
+        assert_eq!(writer.calls, 2);
     }
 
     #[test]
