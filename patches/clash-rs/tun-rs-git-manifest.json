@@ -1,0 +1,49 @@
+{
+  "files": {
+    "Cargo.lock": {
+      "after_sha256": "1238fcfa429d3a1e1d283fb1fdc147d498549f40955280ac19ff65a7fe49ac1d",
+      "before_sha256": "2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc"
+    },
+    "Cargo.toml": {
+      "after_sha256": "052c3aadbda9c1c7e7d003ab212c9be2ea5aef967e4fffa32e1a74c61423c538",
+      "before_sha256": "11d3ee5a6b3b40cf0ee44c78225cddf23e8ff645ea3075cc2705a9cfd3459c64"
+    }
+  },
+  "graph": "audit/windows-x64-tun-git-selected.json",
+  "graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
+  "patch": "2f624526-tun-rs-git.patch",
+  "patch_sha256": "34a09abe8ac149e06853a3604beed10a58a5aee0cc809e48d4af4e00783a12ef",
+  "requires_prior_manifest": "manifest.json",
+  "requires_prior_patch": "2f624526-no-process-rules.patch",
+  "schema": "nextfo-clash-tun-git-consumer-v1",
+  "status": "candidate-not-integrated-not-release-cleared",
+  "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=796bc563fb94b683763189f91d03d4db76749a6c#796bc563fb94b683763189f91d03d4db76749a6c",
+  "tun_rs_version": "2.8.16",
+  "upstream_commit": "2f62452678211746348b97e72fee0e78b8dc1b40",
+  "validation": {
+    "build_profile": "detailed-release",
+    "cargo": "1.99.1",
+    "changed_windows_sources_rustfmt_check_exit": 0,
+    "helper_only_strict_clippy_exit": 0,
+    "host": "Windows x64",
+    "isolated_cargo_home_and_target": true,
+    "locked_offline_build_exit": 0,
+    "locked_offline_metadata_tree_exit": 0,
+    "no_process_tests": {
+      "failed": 0,
+      "ignored": 0,
+      "passed": 4
+    },
+    "registry_refresh": false,
+    "retry_helper_fake_tests": {
+      "failed": 0,
+      "ignored": 0,
+      "passed": 4
+    },
+    "rustc": "1.99.1",
+    "sidecar_executable_bytes": 29774848,
+    "sidecar_executable_sha256": "29cfe63560366ed872fd12b3c17c05463bd9a17a068997e8afe1e40a70c386d5",
+    "sidecar_executed": false,
+    "whole_crate_strict_clippy": "not_claimed"
+  }
+}

@@ -153,6 +153,19 @@ memcmp-difference 在时间不同时才为 true；两方调用者均跳过非 st
 
 ### 2.8 Windows TUN 辅助实现来源：发行 HOLD（2026-12-03）
 
+**2026-12-06 消费端候选补充：** [独立 Git source 补丁](../patches/clash-rs/tun-rs-git-manifest.json)
+将固定 clash-rs v0.10.12 的 tun-rs 2.8.16 绑定到公开 fork
+`796bc563fb94b683763189f91d03d4db76749a6c`，不是升级至 2.8.20。
+两份孤儿 helper 在该 revision 已移除；后续仅对 CreateAdapter 的即时 raw183
+作 250/500ms、最多三次调用的有限重试，不重试 open、不 fallback 接管。
+新[活动图](../patches/clash-rs/audit/windows-x64-tun-git-selected.json)仍为505包/1615边，
+版本及边不变，仅 tun-rs source/checksum 身份改变，windows-sys 0.61.2 的
+Win32_Devices_Properties feature 消失。旧 registry 图/材料保留历史范围；
+[Git材料差额](../patches/clash-rs/audit/windows-x64-tun-git-material-delta.json)不作法律放行。
+352提交完整历史审计及 a34 升级停点见[来源补记](reports/tun-rs-provenance-review-2026-12-04.md#fixed-git-consumer-candidate-2026-12-06)。
+候选源码移除不倒改原实现的来源结论，构建通过不等于最终payload、DLL条款、
+NOTICE、签名或实际路径/清理验收；R2/R4及外部分发继续 HOLD。
+
 固定图中的 crates.io `tun-rs` 为 **2.8.16**，包 checksum 为
 `280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aae86e8b9d0b45dcd43`，
 VCS 提交为 `97eeaedbb76a9149d7445ec82de96ddbeffc9f9a`。包声明 Apache-2.0，
