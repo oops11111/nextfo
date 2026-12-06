@@ -1,0 +1,42 @@
+# R2: selected tun-rs fork and Wintun API boundary
+
+Date: 2026-12-06 (Perth). Nextfo source baseline: `dc28e986021a40b00a57b6ab24e7f4534925a85a`.
+**R2/R4 HOLD. This source map is not a legal or distribution clearance.**
+
+## Stage contract and selection
+
+Dependencies are [M2](../m2-clash-rs-license.md), [M3](../m3-wintun.md), [binary terms](release-r2-wintun-binary-terms.md), and [PR #218](https://github.com/oops11111/nextfo/pull/218) (reviewed head `fbdebe96b430e25c853d0d19623fe31d9cb5f55f`, merged as `feccf8484f1ee73812cb1c69feeca42322ca34c6`). Deliverable/scope: map the fixed recipe's selected x64 source calls, removed helpers and remaining attribution limits. Validation is fixed public text/tree reading, manifest/graph consistency, links/privacy/whitespace; no archive/binary download, Cargo/build/tests/runtime/system action or maintainer contact. Acceptance is a reproducible source boundary with unknowns preserved, followed by Root review and required CI. Stop on identity ambiguity or incompatible-source evidence; never substitute source inspection for actual DLL/notice verification.
+
+The current [recipe manifest](../../patches/clash-rs/manifest.json) records #218's review/merge/CI. Its [consumer manifest](../../patches/clash-rs/tun-rs-git-manifest.json) and [patch](../../patches/clash-rs/2f624526-tun-rs-git.patch) select `tun-rs` 2.8.16 at fork revision **`796bc563fb94b683763189f91d03d4db76749a6c`**, against clash-rs `2f62452678211746348b97e72fee0e78b8dc1b40`. The [recorded selected graph](../../patches/clash-rs/audit/windows-x64-tun-git-selected.json) has 505 packages/1615 edges; its incoming tun-rs normal edge is from clash-lib. Selected tun-rs features are `address-management`, `async`, `async_framed`, `async_tokio`, `blocking`, `default`, `futures`, `futures-core`, `tokio`; not `bindgen`.
+
+This proves the recorded candidate recipe/graph selection, not current product Cargo/lock integration, an arbitrary executable's contents, or a newly resolved graph. Both manifests explicitly retain the non-integrated/non-release-cleared boundary.
+
+## Consumer and fixed source map
+
+All fork links below use that full revision. The [clash-lib manifest](https://github.com/Watfaq-legacy/clash-rs/blob/2f62452678211746348b97e72fee0e78b8dc1b40/clash-lib/Cargo.toml#L154) enables tun-rs async/framed under TUN. The [runner](https://github.com/Watfaq-legacy/clash-rs/blob/2f62452678211746348b97e72fee0e78b8dc1b40/clash-lib/src/proxy/tun/runner.rs#L155-L205) sets name/MTU, optional addresses and Windows GUID, then `build_async`; [framing](https://github.com/Watfaq-legacy/clash-rs/blob/2f62452678211746348b97e72fee0e78b8dc1b40/clash-lib/src/proxy/tun/runner.rs#L349-L352) wraps the resulting device. These runner paths are not modified by either recipe patch. Fork [builder](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/builder.rs#L1380-L1395) constructs/configures DeviceImpl before the async wrapper; [DeviceImpl](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/device.rs#L30-L115) defaults to L3 and separates Tun from L2 Tap.
+
+The [x64 binding](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tun/bindings_x86_64.rs#L320-L394) resolves exactly the following 14 DLL exports. All have corresponding public function typedefs in the [fixed public API header](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tun/wintun.h), blob `6b7e0da1341cd3f8d17a465db5ffb5174ae58660` (GPL-2.0 OR MIT, already reviewed in M3). Resolution is distinct from conditional execution.
+
+| DLL exports | Actual fork call sites / conditions |
+| --- | --- |
+| WintunOpenAdapter; WintunCreateAdapter; WintunGetAdapterLUID | [TunDevice::open/create](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tun/mod.rs#L386-L529). Explicit existing name opens; open failure propagates. Create retries only NULL/raw 183, at most three attempts with 250/500 ms waits. |
+| WintunCloseAdapter; WintunDeleteDriver | [adapter Drop](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tun/mod.rs#L50-L62); DeleteDriver is conditional on delete_driver. |
+| WintunStartSession; WintunGetReadWaitEvent; WintunEndSession; WintunGetRunningDriverVersion | [session enable/version](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tun/mod.rs#L106-L145) and [session Drop](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tun/mod.rs#L190-L200). |
+| WintunAllocateSendPacket; WintunSendPacket; WintunReceivePacket; WintunReleaseReceivePacket | [packet send/receive](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tun/mod.rs#L263-L315). |
+| WintunSetLogger | [logger wrapper](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tun/wintun_log.rs#L7-L10); open/create only install it when wintun_log is true. |
+
+## Windows OS calls are a separate boundary
+
+| Source surface | Classification and limit |
+| --- | --- |
+| L3 TunDevice event/wait, LUID/index/alias and DeviceImpl address/MTU/name operations | Windows synchronization/IP Helper/network configuration, not DLL exports. See [TunDevice](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tun/mod.rs), [device methods](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/device.rs#L238-L517) and [ffi](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/ffi.rs). Their presence is not itself proof of forbidden DLL use or independent source authorship. |
+| Retained tap/iface.rs and ffi SetupDi wrappers | L2 TAP device creation/driver selection/registry/device state/removal: [fixed TAP source](https://github.com/oops11111/tun-rs/blob/796bc563fb94b683763189f91d03d4db76749a6c/src/platform/windows/tap/iface.rs). SetupDiCreateDeviceInfoList/GetClassDevs/EnumDeviceInfo, driver-info/property/installer calls and DeviceIoControl are Windows APIs, not Wintun exports. DeviceImpl dispatch selects the separate L2 branch; compiled source presence does not prove runtime use by this L3 consumer. |
+| Former adapter.rs / adapter_win7.rs | Absent from the [complete fixed recursive tree](https://api.github.com/repos/oops11111/tun-rs/git/trees/796bc563fb94b683763189f91d03d4db76749a6c?recursive=1) (`truncated=false`). Their orphan check, CM/private-property and owning-process branches are removed, not replaced by a new enumerator. DeviceImpl no longer calls them. Historical source concerns remain historical evidence, not current-file claims. |
+
+Fixed blobs: DeviceImpl `1823b414f66cedc06da75cbe3466f2460610e70f`; tun/mod `5cdc020651c3ba58287cd5e372a604cbf8ecbf17`; x64 bindings `27c87d692fff7440d17501bd979fe7e413c5bac0`; ffi `306b1c911958971a173d140cad8eacf2131496ac`; tap/iface `e4e04231a8ce27e1e3840d4fdca30342416ed150`.
+
+## Remaining gate
+
+The map supports the narrow observation that the inspected x64 loader's Wintun symbol set is public-header-only and the two orphan helpers are removed in the selected recipe. It does not interpret whether every auxiliary OS operation satisfies the agreement's API-only integration condition, prove every retained fragment's authorship, or establish compliance of a final package. Retained TAP/OS source attribution and applicable header/tun-rs notices still need final material-to-payload mapping. Unknown lineage is neither proven GPL derivation nor proven independence.
+
+Actual official DLL bytes/architecture/signature, unchanged notices/agreement payload and complete final integration remain the [separate binary distribution gate](release-r2-wintun-binary-terms.md). The [sock2proc source/removal gap](../m2-clash-rs-license.md#23-待处理sock2proc) is independent. R2/R4 and runtime/release acceptance remain HOLD; no candidate was launched or re-built here.
