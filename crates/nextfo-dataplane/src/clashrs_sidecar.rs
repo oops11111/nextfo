@@ -172,15 +172,19 @@ impl Dataplane for ClashRsSidecar {
                 "TUN inbound is only supported on Windows".into(),
             ));
         }
-        if tun_mode {
+        let verified_dll = if tun_mode {
             let Some(dll) = self.wintun_dll.as_deref() else {
                 return Err(DataplaneError::StartFailed(
                     "wintun.dll path is required for TUN; pass --wintun-dll".into(),
                 ));
             };
-            crate::wintun::verify_wintun_dll(dll, None)
-                .map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
-        }
+            Some(
+                crate::wintun::read_verified_wintun_dll(dll, None)
+                    .map_err(|e| DataplaneError::StartFailed(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         if !chain.landing.enabled_for_connect() {
             return Err(DataplaneError::StartFailed(
                 "landing is parsed only and not enabled for connect".into(),
@@ -233,7 +237,6 @@ impl Dataplane for ClashRsSidecar {
         let protected = self.protected_base.is_some();
         let base = self.protected_base.clone();
         let binary = self.bin.clone();
-        let dll = self.wintun_dll.clone();
         let (exe, config_path) = self.initialize_workdir(
             || create_session_directory(base.as_deref()),
             |workdir| {
@@ -245,7 +248,7 @@ impl Dataplane for ClashRsSidecar {
                 let exe = if tun_mode {
                     arrange_tun_binaries(
                         &binary,
-                        dll.as_deref().expect("verified DLL"),
+                        verified_dll.as_ref().expect("verified DLL"),
                         workdir,
                         protected,
                     )?
@@ -568,7 +571,7 @@ fn run_version_probe(bin: &Path, args: &[&str], deadline: Instant) -> VersionPro
 
 fn arrange_tun_binaries(
     clash_bin: &Path,
-    wintun_dll: &Path,
+    wintun_dll: &crate::wintun::VerifiedWintunDll,
     workdir: &Path,
     protected: bool,
 ) -> Result<PathBuf, DataplaneError> {
@@ -584,11 +587,19 @@ fn arrange_tun_binaries(
         ))
     })?;
     let dest_dll = workdir.join("wintun.dll");
-    fs::copy(wintun_dll, &dest_dll).map_err(|e| {
-        DataplaneError::StartFailed(format!(
-            "failed to copy wintun.dll into the session directory: {e}"
-        ))
+    // Never reopen the caller's path after verification. The new destination
+    // inherits the session directory's security; refuse an existing entry.
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest_dll)
+        .map_err(|e| {
+            DataplaneError::StartFailed(format!("failed to stage verified wintun.dll: {e}"))
+        })?;
+    wintun_dll.write_to(&mut output).map_err(|e| {
+        DataplaneError::StartFailed(format!("failed to stage verified wintun.dll: {e}"))
     })?;
+    drop(output);
     if !protected {
         tighten_acl(&dest_dll)?;
     }
@@ -1103,6 +1114,85 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn tun_verified_snapshot_stages_original_bytes_not_replaced_source() {
+        let root = startup_fixture_path("dll-snapshot");
+        fs::create_dir(&root).unwrap();
+        let source = root.join("synthetic-source");
+        let binary = root.join("synthetic-sidecar");
+        let workdir = root.join("owned-session");
+        fs::create_dir(&workdir).unwrap();
+        let original = b"synthetic verified bytes, not a real DLL";
+        fs::write(&source, original).unwrap();
+        fs::write(&binary, b"synthetic sidecar, never executed").unwrap();
+        let digest = crate::wintun::sha256_hex(original);
+        let verified = crate::wintun::read_verified_wintun_dll(&source, Some(&digest)).unwrap();
+        fs::write(&source, b"replacement after verification").unwrap();
+        // Protected=true bypasses ACL/native helper execution in this isolated file test.
+        let exe = arrange_tun_binaries(&binary, &verified, &workdir, true).unwrap();
+        assert!(exe.is_file());
+        assert_eq!(fs::read(workdir.join("wintun.dll")).unwrap(), original);
+        assert_eq!(
+            crate::wintun::sha256_hex(&fs::read(workdir.join("wintun.dll")).unwrap()),
+            digest
+        );
+        assert_ne!(fs::read(&source).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tun_verified_snapshot_never_overwrites_an_existing_destination() {
+        let root = startup_fixture_path("dll-collision");
+        fs::create_dir(&root).unwrap();
+        let source = root.join("synthetic-source");
+        let binary = root.join("synthetic-sidecar");
+        let workdir = root.join("owned-session");
+        fs::create_dir(&workdir).unwrap();
+        fs::write(&source, b"synthetic").unwrap();
+        fs::write(&binary, b"synthetic, never executed").unwrap();
+        let verified = crate::wintun::read_verified_wintun_dll(
+            &source,
+            Some(&crate::wintun::sha256_hex(b"synthetic")),
+        )
+        .unwrap();
+        let destination = workdir.join("wintun.dll");
+        fs::write(&destination, b"existing sentinel").unwrap();
+        assert!(arrange_tun_binaries(&binary, &verified, &workdir, true).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"existing sentinel");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tun_verified_snapshot_write_failure_uses_existing_owner_rollback() {
+        let root = startup_fixture_path("dll-rollback");
+        fs::create_dir(&root).unwrap();
+        let source = root.join("synthetic-source");
+        let binary = root.join("synthetic-sidecar");
+        let workdir = root.join("owned-session");
+        fs::write(&source, b"synthetic").unwrap();
+        fs::write(&binary, b"synthetic, never executed").unwrap();
+        let verified = crate::wintun::read_verified_wintun_dll(
+            &source,
+            Some(&crate::wintun::sha256_hex(b"synthetic")),
+        )
+        .unwrap();
+        let mut sidecar = ClashRsSidecar::new("unused");
+        let result = sidecar.initialize_workdir(
+            || {
+                fs::create_dir(&workdir).unwrap();
+                Ok(workdir.clone())
+            },
+            |owned| {
+                fs::create_dir(owned.join("wintun.dll")).unwrap();
+                arrange_tun_binaries(&binary, &verified, owned, true)
+            },
+        );
+        assert!(result.is_err());
+        assert!(!workdir.exists());
+        assert!(sidecar.child.is_none() && !sidecar.has_cleanup_resources());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn finish_file_recovery(sidecar: &mut ClashRsSidecar, path: &Path) {
         fs::remove_file(path).unwrap();
         fs::create_dir(path).unwrap();
@@ -1312,6 +1402,33 @@ mod tests {
             front: None,
             inbound,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tun_verified_snapshot_mismatch_rejects_start_before_resources() {
+        let root = startup_fixture_path("checksum-rejection");
+        fs::create_dir(&root).unwrap();
+        let dll = root.join("synthetic-input.dll");
+        fs::write(&dll, b"synthetic non-DLL checksum mismatch").unwrap();
+        let binary = root.join("never-created-sidecar.exe");
+        let protected = root.join("never-created-session-root");
+        let mut dp = ClashRsSidecar::new(&binary);
+        dp.set_wintun_dll(dll);
+        dp.protected_base = Some(protected.clone());
+
+        let error = dp.start(&ss_chain(Inbound::tun_default())).unwrap_err();
+
+        assert!(error.to_string().contains("wintun.dll checksum mismatch"));
+        assert_eq!(dp.status(), DataplaneStatus::Stopped);
+        assert_eq!(dp.passive_child(), super::ChildObservation::NotStarted);
+        assert!(dp.child.is_none());
+        assert!(dp.workdir().is_none());
+        assert!(!dp.has_cleanup_resources());
+        assert!(!protected.exists());
+        assert!(!binary.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
