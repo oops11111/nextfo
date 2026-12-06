@@ -624,16 +624,27 @@ impl NextfoApp {
         }
         let Some(fr) = &mut self.first_run else {
             // The exit panel's 「重新导入文件」.
-            if let SideMsg::Picked { path, .. } = msg {
+            if let SideMsg::Picked { ticket, path } = msg {
                 // Settle only the independent picker; no import is submitted.
                 if !self.backend_started {
                     self.vm.panel_picked(None);
                     return;
                 }
+                let pending = self.vm.pending();
+                // Some proves this result just acquired Import from Pick.
                 if let Some(path) = self.vm.panel_picked(path) {
-                    let _ = self.queue(Job::Data(DataCall::Import(
-                        path.to_string_lossy().into_owned(),
-                    )));
+                    if self
+                        .queue(Job::Data(DataCall::Import(
+                            path.to_string_lossy().into_owned(),
+                        )))
+                        .is_err()
+                        && self.vm.accepts_ticket(ticket)
+                        && self.vm.panel_busy() == Some(crate::model::PanelBusy::Import)
+                        && self.vm.pending() == pending
+                    {
+                        self.vm
+                            .panel_imported(Err(crate::model::Failure::Unconfirmed), now());
+                    }
                 }
             }
             return;
@@ -3028,5 +3039,260 @@ mod ordinary_list_queue_tests {
         assert!(!app.vm.meta.sub_failed);
         assert_eq!(app.vm.meta.front_ref, meta.front_ref);
         assert_eq!(app.saved_meta, app.vm.meta);
+    }
+}
+
+#[cfg(test)]
+mod panel_import_queue_tests {
+    use super::*;
+    use crate::model::{Failure, PanelBusy, PanelProblem};
+    use nextfo_service::protocol::LandingSummary;
+
+    fn app(jobs: Sender<Ticketed<Job>>) -> NextfoApp {
+        let (_updates, updates) = mpsc::channel();
+        let mut app = ui_submit_integration_tests::own_app(jobs, updates);
+        app.vm.apply_status(Some(first_run::blocking_status()));
+        app.vm.meta.landing_file = Some("previous.yaml".into());
+        app.vm.meta.landing_protocol = Some("previous".into());
+        app.vm.meta.landing_imported_at = Some(17);
+        app.vm.meta.check_url_present = Some(true);
+        app.vm.meta.front_ref = Some("synthetic-front".into());
+        app.saved_meta = app.vm.meta.clone();
+        app.vm.show(View::ExitPanel);
+        assert!(app.backend_started && app.first_run.is_none());
+        assert!(app.meta_path.is_none() && app.marker.is_none() && app.tray.is_none());
+        app
+    }
+
+    fn picked(ticket: u64, path: Option<PathBuf>) -> SideMsg {
+        SideMsg::Picked { ticket, path }
+    }
+
+    fn path() -> PathBuf {
+        PathBuf::from(r"Z:\synthetic.yaml")
+    }
+
+    #[test]
+    fn panel_import_queue_rejection_settles_only_new_import_without_metadata_change() {
+        let (jobs, receiver) = mpsc::channel();
+        drop(receiver); // Real SendError, no worker/thread/dialog/service.
+        let mut app = app(jobs);
+        assert!(app.vm.panel_pick());
+        let before = app.vm.clone();
+        let saved = app.saved_meta.clone();
+        let ticket = app.vm.ticket();
+        let mut expected = before.clone();
+        expected.panel_picked(Some(path())).unwrap();
+        expected.panel_imported(Err(Failure::Unconfirmed), 0); // Err never records time.
+        app.handle_side(&egui::Context::default(), picked(ticket, Some(path())));
+        assert_eq!(app.vm, expected);
+        assert_eq!(app.vm.panel_busy(), None);
+        assert_eq!(
+            app.vm.panel_problem(),
+            Some(PanelProblem::Service(Failure::Unconfirmed))
+        );
+        let problem = app.vm.panel_problem().unwrap();
+        assert_eq!(problem.key(), Key::ErrUnconfirmed);
+        assert_eq!(problem.code(), None);
+        assert_eq!(app.vm.meta, before.meta);
+        assert_eq!(app.vm.resident(), before.resident());
+        assert_eq!(app.vm.pending(), before.pending());
+        assert_eq!(app.vm.ticket(), ticket);
+        assert_eq!(app.saved_meta, saved);
+        assert!(app.side_rx.try_recv().is_err());
+        // An extra picker completion cannot settle/import without a new Pick.
+        app.handle_side(&egui::Context::default(), picked(ticket, Some(path())));
+        assert_eq!(app.vm, expected);
+        assert!(
+            app.vm.panel_pick(),
+            "only a later explicit click acquires another Pick"
+        );
+    }
+
+    #[test]
+    fn panel_import_queue_success_waits_for_existing_success_or_error_reply() {
+        for success in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs);
+            let meta = app.vm.meta.clone();
+            let saved = app.saved_meta.clone();
+            assert!(app.vm.panel_pick());
+            let ticket = app.vm.ticket();
+            let ctx = egui::Context::default();
+            app.handle_side(&ctx, picked(ticket, Some(path())));
+            assert_eq!(app.vm.panel_busy(), Some(PanelBusy::Import));
+            assert_eq!(app.vm.panel_problem(), None);
+            assert_eq!(app.vm.meta, meta);
+            assert_eq!(app.saved_meta, saved);
+            let job = receiver.try_recv().unwrap();
+            assert_eq!(job.ticket, ticket);
+            assert_eq!(
+                job.value,
+                Job::Data(DataCall::Import(path().to_string_lossy().into_owned()))
+            );
+            assert!(receiver.try_recv().is_err());
+            app.handle_data_reply(
+                &ctx,
+                DataReply::Imported(if success {
+                    Ok(LandingSummary {
+                        protocol: "vless-reality".into(),
+                        connect_ready: true,
+                    })
+                } else {
+                    Err(Failure::Unreachable)
+                }),
+            );
+            assert_eq!(app.vm.panel_busy(), None);
+            if success {
+                assert_eq!(app.vm.panel_problem(), None);
+                assert_eq!(app.vm.meta.landing_file.as_deref(), Some("synthetic.yaml"));
+                assert_eq!(
+                    app.vm.meta.landing_protocol.as_deref(),
+                    Some("vless-reality")
+                );
+                assert!(app.vm.meta.landing_imported_at.is_some());
+                assert_eq!(app.vm.meta.check_url_present, None);
+            } else {
+                assert_eq!(
+                    app.vm.panel_problem(),
+                    Some(PanelProblem::Service(Failure::Unreachable))
+                );
+                assert_eq!(app.vm.meta, meta);
+            }
+            assert_eq!(app.saved_meta, app.vm.meta); // Memory only: no persistence path.
+            assert!(receiver.try_recv().is_err());
+            assert!(app.marker.is_none() && app.meta_path.is_none() && !app.exiting);
+        }
+    }
+
+    #[test]
+    fn panel_import_queue_cancel_and_bad_paths_do_not_submit_or_invent_queue_failure() {
+        for selected in [
+            None,
+            Some(PathBuf::from(r"Z:\synthetic.txt")),
+            Some(PathBuf::from("relative.yaml")),
+        ] {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs);
+            assert!(app.vm.panel_pick());
+            let mut expected = app.vm.clone();
+            assert!(expected.panel_picked(selected.clone()).is_none());
+            let ticket = app.vm.ticket();
+            app.handle_side(&egui::Context::default(), picked(ticket, selected));
+            assert_eq!(app.vm, expected);
+            assert_eq!(app.vm.panel_busy(), None);
+            assert_ne!(
+                app.vm.panel_problem(),
+                Some(PanelProblem::Service(Failure::Unconfirmed))
+            );
+            assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn panel_import_queue_old_ticket_cannot_submit_or_settle_new_owner() {
+        let (jobs, receiver) = mpsc::channel();
+        let mut app = app(jobs);
+        assert!(app.vm.panel_pick());
+        let old = app.vm.ticket();
+        let current = app.vm.start_ticketed(Command::Check).unwrap();
+        let before = app.vm.clone();
+        let saved = app.saved_meta.clone();
+        app.handle_side(&egui::Context::default(), picked(old, Some(path())));
+        assert_eq!(app.vm, before);
+        assert_eq!(app.vm.pending(), Some(Command::Check));
+        assert_eq!(app.vm.ticket(), current);
+        assert_eq!(app.saved_meta, saved);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn panel_import_queue_extra_picker_result_does_not_settle_other_owners() {
+        for busy in [
+            None,
+            Some(PanelBusy::Import),
+            Some(PanelBusy::Subscribe),
+            Some(PanelBusy::List),
+        ] {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs);
+            match busy {
+                Some(PanelBusy::Import) => {
+                    assert!(app.vm.panel_pick());
+                    app.vm.panel_picked(Some(path())).unwrap();
+                }
+                Some(PanelBusy::Subscribe) => {
+                    app.vm.show(View::AccelPanel);
+                    app.vm
+                        .panel_subscribe("https://example.com/synthetic")
+                        .unwrap();
+                }
+                Some(PanelBusy::List) => app.vm.start_list(),
+                None => {}
+                _ => unreachable!(),
+            }
+            let before = app.vm.clone();
+            let saved = app.saved_meta.clone();
+            let ticket = app.vm.ticket();
+            app.handle_side(&egui::Context::default(), picked(ticket, Some(path())));
+            assert_eq!(app.vm, before);
+            assert_eq!(app.saved_meta, saved);
+            assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn panel_import_queue_first_run_retains_its_existing_independent_path() {
+        for open in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            let receiver = open.then_some(receiver);
+            let mut app = app(jobs);
+            let mut fr = FirstRun::new();
+            fr.on_service(Some(&first_run::blocking_status()));
+            fr.understood();
+            fr.pick_exit_file().unwrap();
+            app.first_run = Some(fr);
+            let vm = app.vm.clone();
+            let saved = app.saved_meta.clone();
+            let ticket = app.vm.ticket();
+            app.handle_side(&egui::Context::default(), picked(ticket, Some(path())));
+            assert_eq!(app.vm, vm);
+            assert_eq!(app.saved_meta, saved);
+            let after = app.first_run.as_ref().unwrap();
+            assert_eq!(after.step(), Step::Exit);
+            if let Some(receiver) = receiver {
+                assert_eq!(after.busy(), Some(Busy::Import));
+                assert!(matches!(
+                    receiver.try_recv().unwrap().value,
+                    Job::Data(DataCall::Import(_))
+                ));
+                assert!(receiver.try_recv().is_err());
+            } else {
+                // Existing #253 behavior, not the ordinary panel finisher.
+                assert_eq!(after.busy(), None);
+                assert_eq!(
+                    after.problem(),
+                    Some(first_run::Problem::Service(Failure::Unconfirmed))
+                );
+            }
+            assert_eq!(app.vm.panel_problem(), None);
+        }
+    }
+
+    #[test]
+    fn panel_import_queue_constructor_start_failure_keeps_picker_only_settlement() {
+        let (jobs, receiver) = mpsc::channel();
+        let mut app = app(jobs);
+        assert!(app.vm.panel_pick());
+        app.backend_started = false;
+        apply_backend_start(false, &mut app.vm, &mut app.first_run);
+        let mut expected = app.vm.clone();
+        expected.panel_picked(None);
+        let ticket = app.vm.ticket();
+        app.handle_side(&egui::Context::default(), picked(ticket, Some(path())));
+        assert_eq!(app.vm, expected);
+        assert_eq!(app.vm.panel_busy(), None);
+        assert_eq!(app.vm.last_failure(), Some(Failure::WorkerNotStarted));
+        assert!(receiver.try_recv().is_err());
     }
 }
