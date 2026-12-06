@@ -230,9 +230,11 @@ impl Dataplane for ClashRsSidecar {
                 self.bin.display()
             )));
         }
-        // Banner check before any secret-bearing profile is written:
-        // a stale or wrong binary must not be spawned with the chain.
-        verify_clash_rs_version(&self.bin)?;
+        // TUN probes its final session copy below, before writing secrets.
+        // Other inbounds retain their existing source-path probe.
+        if !tun_mode {
+            verify_clash_rs_version(&self.bin)?;
+        }
 
         let protected = self.protected_base.is_some();
         let base = self.protected_base.clone();
@@ -243,19 +245,20 @@ impl Dataplane for ClashRsSidecar {
                 if !protected {
                     tighten_acl(workdir)?;
                 }
-                let config_path = workdir.join(CONFIG_FILE);
-                write_secret_file(&config_path, yaml.as_bytes(), protected)?;
-                let exe = if tun_mode {
-                    arrange_tun_binaries(
+                if tun_mode {
+                    prepare_tun_session(
                         &binary,
                         verified_dll.as_ref().expect("verified DLL"),
                         workdir,
                         protected,
-                    )?
+                        yaml.as_bytes(),
+                        verify_clash_rs_version,
+                    )
                 } else {
-                    binary
-                };
-                Ok((exe, config_path))
+                    let config_path = workdir.join(CONFIG_FILE);
+                    write_secret_file(&config_path, yaml.as_bytes(), protected)?;
+                    Ok((binary, config_path))
+                }
             },
         )?;
         let workdir = self.workdir.as_ref().expect("owned workdir");
@@ -569,12 +572,14 @@ fn run_version_probe(bin: &Path, args: &[&str], deadline: Instant) -> VersionPro
     }
 }
 
-fn arrange_tun_binaries(
+fn prepare_tun_session(
     clash_bin: &Path,
     wintun_dll: &crate::wintun::VerifiedWintunDll,
     workdir: &Path,
     protected: bool,
-) -> Result<PathBuf, DataplaneError> {
+    yaml: &[u8],
+    probe: impl FnOnce(&Path) -> Result<(), DataplaneError>,
+) -> Result<(PathBuf, PathBuf), DataplaneError> {
     let exe_name = if cfg!(windows) {
         "clash-rs.exe"
     } else {
@@ -586,6 +591,11 @@ fn arrange_tun_binaries(
             "failed to copy clash-rs into the session directory: {e}"
         ))
     })?;
+    // Probe the copy returned for startup before staging any secrets or DLL.
+    // The enclosing workdir owner rolls back if preparation fails.
+    probe(&dest_exe)?;
+    let config_path = workdir.join(CONFIG_FILE);
+    write_secret_file(&config_path, yaml, protected)?;
     let dest_dll = workdir.join("wintun.dll");
     // Never reopen the caller's path after verification. The new destination
     // inherits the session directory's security; refuse an existing entry.
@@ -603,7 +613,7 @@ fn arrange_tun_binaries(
     if !protected {
         tighten_acl(&dest_dll)?;
     }
-    Ok(dest_exe)
+    Ok((dest_exe, config_path))
 }
 
 /// Only creates a genuinely new directory. The sidecar records the path
@@ -1115,6 +1125,97 @@ mod tests {
     }
 
     #[test]
+    fn tun_session_probe_checks_final_exe_before_config_and_dll() {
+        let root = startup_fixture_path("staged-probe-success");
+        fs::create_dir(&root).unwrap();
+        let binary = root.join("synthetic-sidecar");
+        let original = b"synthetic executable bytes, never executed";
+        fs::write(&binary, original).unwrap();
+        let dll = root.join("synthetic-dll");
+        fs::write(&dll, b"synthetic DLL bytes, never loaded").unwrap();
+        let digest = crate::wintun::sha256_hex(&fs::read(&dll).unwrap());
+        let verified = crate::wintun::read_verified_wintun_dll(&dll, Some(&digest)).unwrap();
+        let workdir = root.join("owned-session");
+        fs::create_dir(&workdir).unwrap();
+        let mut probed = None;
+        let (exe, config) = prepare_tun_session(
+            &binary,
+            &verified,
+            &workdir,
+            true,
+            b"synthetic profile",
+            |candidate| {
+                assert_eq!(candidate.parent(), Some(workdir.as_path()));
+                assert_ne!(candidate, binary);
+                assert_eq!(fs::read(candidate).unwrap(), original);
+                assert!(!workdir.join(CONFIG_FILE).exists());
+                assert!(!workdir.join("wintun.dll").exists());
+                probed = Some(candidate.to_path_buf());
+                fs::write(&binary, b"source changed after final-copy probe").unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(probed.as_deref(), Some(exe.as_path()));
+        assert_eq!(fs::read(exe).unwrap(), original);
+        assert_eq!(fs::read(config).unwrap(), b"synthetic profile");
+        assert_eq!(
+            fs::read(workdir.join("wintun.dll")).unwrap(),
+            fs::read(dll).unwrap()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tun_session_probe_failure_rolls_back_without_config_or_dll() {
+        let root = startup_fixture_path("staged-probe-failure");
+        fs::create_dir(&root).unwrap();
+        let binary = root.join("synthetic-sidecar");
+        fs::write(&binary, b"synthetic executable, never executed").unwrap();
+        let dll = root.join("synthetic-dll");
+        fs::write(&dll, b"synthetic DLL, never loaded").unwrap();
+        let digest = crate::wintun::sha256_hex(&fs::read(&dll).unwrap());
+        let verified = crate::wintun::read_verified_wintun_dll(&dll, Some(&digest)).unwrap();
+        let workdir = root.join("owned-session");
+        let mut sidecar = ClashRsSidecar::new(&binary);
+        let mut calls = 0;
+        let result = sidecar.initialize_workdir(
+            || {
+                fs::create_dir(&workdir).unwrap();
+                Ok(workdir.clone())
+            },
+            |owned| {
+                prepare_tun_session(
+                    &binary,
+                    &verified,
+                    owned,
+                    true,
+                    b"must not be written",
+                    |candidate| {
+                        calls += 1;
+                        assert!(candidate.is_file());
+                        assert!(!owned.join(CONFIG_FILE).exists());
+                        assert!(!owned.join("wintun.dll").exists());
+                        Err(DataplaneError::StartFailed("synthetic wrong banner".into()))
+                    },
+                )
+            },
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("synthetic wrong banner"));
+        assert_eq!(calls, 1);
+        assert!(!workdir.exists());
+        assert!(sidecar.child.is_none());
+        assert!(sidecar.workdir().is_none());
+        assert!(!sidecar.has_cleanup_resources());
+        assert_eq!(sidecar.status(), DataplaneStatus::Stopped);
+        assert!(binary.is_file() && dll.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn tun_verified_snapshot_stages_original_bytes_not_replaced_source() {
         let root = startup_fixture_path("dll-snapshot");
         fs::create_dir(&root).unwrap();
@@ -1129,7 +1230,15 @@ mod tests {
         let verified = crate::wintun::read_verified_wintun_dll(&source, Some(&digest)).unwrap();
         fs::write(&source, b"replacement after verification").unwrap();
         // Protected=true bypasses ACL/native helper execution in this isolated file test.
-        let exe = arrange_tun_binaries(&binary, &verified, &workdir, true).unwrap();
+        let (exe, _) = prepare_tun_session(
+            &binary,
+            &verified,
+            &workdir,
+            true,
+            b"synthetic config",
+            |_| Ok(()),
+        )
+        .unwrap();
         assert!(exe.is_file());
         assert_eq!(fs::read(workdir.join("wintun.dll")).unwrap(), original);
         assert_eq!(
@@ -1157,7 +1266,15 @@ mod tests {
         .unwrap();
         let destination = workdir.join("wintun.dll");
         fs::write(&destination, b"existing sentinel").unwrap();
-        assert!(arrange_tun_binaries(&binary, &verified, &workdir, true).is_err());
+        assert!(prepare_tun_session(
+            &binary,
+            &verified,
+            &workdir,
+            true,
+            b"synthetic config",
+            |_| Ok(())
+        )
+        .is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"existing sentinel");
         fs::remove_dir_all(root).unwrap();
     }
@@ -1184,7 +1301,9 @@ mod tests {
             },
             |owned| {
                 fs::create_dir(owned.join("wintun.dll")).unwrap();
-                arrange_tun_binaries(&binary, &verified, owned, true)
+                prepare_tun_session(&binary, &verified, owned, true, b"synthetic config", |_| {
+                    Ok(())
+                })
             },
         );
         assert!(result.is_err());
