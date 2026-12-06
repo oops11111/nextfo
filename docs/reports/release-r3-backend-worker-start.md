@@ -46,7 +46,7 @@ service, picker or network call is used by the new tests.
 ## Validation and limits
 
 - `cargo test --locked --offline -p nextfo-ui --lib backend_worker_start_tests`: exit 0, 6 passed.
-- `cargo test --locked --offline -p nextfo-ui --lib`: exit 0, 161 passed, 0 failed, 3 ignored
+- `cargo test --locked --offline -p nextfo-ui --lib`: exit 0, 162 passed, 0 failed, 3 ignored
   native/live tests. Existing Skip None fake-backend, StartedUnknown, layout, copy and font tests passed.
 - `cargo fmt --all` and `cargo fmt --all -- --check`: exit 0.
 - `cargo clippy --locked --offline -p nextfo-ui --all-targets -- -D warnings`: exit 0.
@@ -66,3 +66,14 @@ real configuration, service, network or release candidate was exercised. Actual 
 helper/process terminal, config/ACL preservation and clean-VM evidence remain required under
 the [R3 contract](../plans/release-r3-clean-vm-first-run-contract.md). Running-worker failure
 and recovery are deliberately unchanged, not claimed repaired by the startup flag.
+
+## Platform cfg correction
+
+Required CI run `47622563037` failed Ubuntu strict clippy: the app-only
+backend_not_started method was unused in the non-Windows production library. It is now
+compiled for Windows production or tests only. A first_run test, outside the Windows app
+module, exercises initial failure, all four backend Busy settlements and independent
+Install/Pick preservation on both platforms. Its exact local test passed (1/0/0); the full
+Windows lib count above is 162/0/3 ignored. Local fmt/check and strict all-target clippy
+were rerun successfully. Ubuntu results remain a required current-head CI gate, not a
+claim based on Windows checks. No production behavior changed in this cfg correction.
