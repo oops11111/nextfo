@@ -1,0 +1,70 @@
+# R4b: CLI/setup locked-source material facts
+
+Date: 2026-12-06 (Perth). Base main `fd6a52bb5bb141624bcc86cbefac245fca7b8793`; embala `a9da33563504e8b9848b8159d95e817aa5cb18d5`. R2/R4 HOLD; no legal clearance, final NOTICE, stub or release acceptance.
+
+## Stage contract
+
+Dependencies: merged [R4 graph workflow](release-r4-cli-actions-graph.md), run `47608312794`, artifact `15970725706` (published digest `38cb2f9994671e8b8289d073092429f59288ed6daa121e3ebc4d70e977506f7d`) and upstream lock SHA-256 `bbe084eeea018f82c9006f48248bdeee344a35c94bab47807c23ed49066e2ed1`. Scope is Windows x64 CLI/setup/runtime normal/build production union and separately identified dev-only packages. Deliverables are a bounded [source/material table](release-r4-cli-source-material-facts.json) and this explanation, not redistribution material. Validation requires exact source/archive identity, manifest declarations and actual material scope. Confirmed incompatible source or unavailable actual licensing evidence stops submission; MPL metadata alone is not an incompatibility decision. Root reviews candidate evidence before any commit/PR, then required CI governs merge.
+
+No package code, Cargo/build/test/build.rs/generator, stub/MSI/installer, system or runtime action was executed. Source archives were read as gzip tar in memory, never extracted or run; downloaded originals remain private audit inputs.
+
+## Coverage and identity
+
+Connector job-text logs independently reproduce root unique counts: CLI 206/206, setup 89/92, runtime 59/59 (normal/build versus dev-inclusive). Production union is 219 including seven workspace packages: 212 registry packages. Dev-only adds `fastrand 2.5.0`, `once_cell 1.21.4`, `tempfile 3.27.0` in setup, giving 215 registry packages total. Per-root dev labels are not inferred from the all-workspace lock inventory.
+
+All 215 archive SHA-256 values match the original lock; existing cached originals were accepted only after checksum verification, and missing originals came from exact official static.crates.io URLs. The accompanying JSON separately records `lock_checksum` and independently recomputed `observed_archive_sha256`, plus package/source/version, manifest digest, declared license/license-file and actual material path/bytes/digest. It records 399 named archive materials. This is actual-file availability/content observation, not an exhaustive every-source-header or generated-output applicability review. A declaration does not override different vendored/file-level licenses.
+
+The seven workspace packages inherit fixed version 0.17.1 and MIT from the same-commit root manifest. Root LICENSE and the four local LICENSE files in embala/msi/nupkg/pkg are each 1,073 bytes, SHA-256 `bba869cf3870fe6f01b16fd6a491501ca89e677281ff724001431ce6ba385a0d`. Setup/overlay/runtime have no local LICENSE; their root-scope context is recorded separately rather than invented as package-local materials. Existing Deno attribution/source-revision limits remain.
+
+### Manifest license-expression counts
+
+Counts below preserve exact observed strings across 215 registry packages (including three dev-only packages); they do not classify actual file-level coverage or permission. Slash forms and `bzip2-1.0.6` are retained as observed rather than silently normalized into an alternative expression. MPL has three entries; Unicode-3.0 alone has 18, with one additional compound Unicode expression. Vendored zstd includes GPL text despite its BSD manifest declaration; actual final-output license selection/applicability remains unaccepted.
+
+| Observed license field | Count |
+| --- | ---: |
+| MIT OR Apache-2.0 | 109 |
+| MIT | 26 |
+| Apache-2.0 OR MIT | 20 |
+| Unicode-3.0 | 18 |
+| MIT/Apache-2.0 | 7 |
+| BSD-3-Clause | 4 |
+| Unlicense OR MIT | 4 |
+| MPL-2.0 | 3 |
+| Apache-2.0 | 2 |
+| BSD-2-Clause OR Apache-2.0 OR MIT | 2 |
+| BSD-3-Clause OR Apache-2.0 | 2 |
+| MIT OR Zlib OR Apache-2.0 | 2 |
+| Unlicense/MIT | 2 |
+| Zlib | 2 |
+| (Apache-2.0 OR MIT) AND BSD-3-Clause | 1 |
+| (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
+| 0BSD OR MIT OR Apache-2.0 | 1 |
+| Apache-2.0 / MIT | 1 |
+| Apache-2.0 AND ISC | 1 |
+| BSD-2-Clause | 1 |
+| BSD-3-Clause AND BSD-2-Clause | 1 |
+| CC0-1.0 OR MIT-0 | 1 |
+| CC0-1.0 OR MIT-0 OR Apache-2.0 | 1 |
+| ISC | 1 |
+| Zlib OR Apache-2.0 OR MIT | 1 |
+| bzip2-1.0.6 | 1 |
+
+## Specific scope decisions
+
+Fixed primary references: [Mozilla MPL FAQ](https://www.mozilla.org/en-US/MPL/2.0/FAQ/), [mlua exact root LICENSE](https://github.com/mlua-rs/mlua/blob/a186d461c7772aed4cb0a9fa1d1899121c6450e7/LICENSE), [mlua-sys exact manifest](https://github.com/mlua-rs/mlua/blob/a186d461c7772aed4cb0a9fa1d1899121c6450e7/mlua-sys/Cargo.toml), [lzma build source](https://github.com/alexcrichton/xz2-rs/blob/f68a0980b0a478a54b3f069c643867853dac4ed9/lzma-sys/build.rs). The archive checksum remains the primary byte binding for vendored files; no version-tag guess is used.
+
+| Case | Exact source evidence and boundary |
+| --- | --- |
+| MPL declarations | apple-bundles 0.21.0, apple-xar 0.20.0, x509-certificate 0.24.0 have actual MPL 2.0 material. Mozilla's official FAQ permits combining MPL and Apache code but is not legal advice. Preserve MPL/file-level/source-distribution obligations for review against actual integration; this is neither an automatic incompatibility nor clearance. |
+| mlua-sys 0.13.0 | Archive checksum `1631cda17bd6486410ab751d91f5fd4484f441589278cdad879eb3afc721a285`, 39,487 bytes. MIT declaration, no package license-file or named material. Its VCS metadata binds `a186d461c7772aed4cb0a9fa1d1899121c6450e7`/mlua-sys; original manifest blob `9324784115f0ea98e02a09d42127e8530a5134e7` matches that upstream path. Same-commit root LICENSE is MIT, 1,182 bytes, blob `66f2fa32dff88afeceb8d5f9e3093f6b9b604f98`, SHA-256 `63b61a30d3e3abcfcb1bda4b99f4eea9fdb7d6ab05fbc513461fef6cf89baf29`. Root material is not present in the archive; keep this packaging/notice distinction. |
+| lzma-sys 0.1.20 static | Archive checksum `5fda04ab3764e6cde78b9974eec4f779acaba7c4e84b36eca3cf77c581b85d27`; build.rs SHA `052d600babd2f95d9549f2b846e6dcf1e39b1c15d4fa6a293797ce1c85199e24`. Its static/MSVC branch selects direct .c files in liblzma common/lzma/lz/check/delta/rangecoder/simple, excluding crc32_small/crc64_small and *tablegen; adds only common/tuklib_cpucores.c and tuklib_physmem.c. The resulting 73-item canonical LF JSON list SHA is `2fa34480fa876528c019d6e9ecdd68bbbc9f8d83b7c8c22ce9f9b62d02e0d948`. GPL scanlzma.c and LGPL getopt files are outside that explicit C-source set. COPYING describes liblzma as public domain and other archive areas differently. This is static source-list mapping, not preprocessing/link-output proof; archive GPL texts are not proof those GPL files enter the binary. |
+| zstd-sys 2.2.0+zstd.1.6.0 | Actual archive has GPL COPYING plus BSD materials; lib/zstd.h explicitly offers BSD-style or GPLv2 selection. A GPL text's presence is not a GPL-only conclusion. BSD path and nested BSD-2/BSD-3 notices still need actual-output applicability review. |
+| Vendored/native and existing lineages | Lua/LuaJIT packages have MIT materials; bzip2-sys has its nested bzip2 license; ring has ISC/Apache and nested attribution materials. These do not eliminate source-specific notice mapping. cfb/ICU, flate2/Rust, simdutf8 and Deno limits remain as previously recorded. |
+
+## Validation and remaining acceptance
+
+The separate [C-input manifest](release-r4-lzma-static-c-inputs.json) is the canonical UTF-8/LF 73-item relative-path list (3,432 bytes; SHA-256 `2fa34480fa876528c019d6e9ecdd68bbbc9f8d83b7c8c22ce9f9b62d02e0d948`), supplied for independent source-selection review. It contains no local path or source text and does not claim preprocessor/link equivalence. Public material entries contain only relative path, byte count and SHA-256; no license-text excerpts or first-lines fields are included.
+
+The private registry scan exited 0 after exact-VCS mlua follow-up; standalone lzma mapping exited 0. A temporary assertion comparing LF-generated list bytes with a prior Windows newline export failed; parsing confirmed the same 73 filenames. The original Windows list (3,507 bytes, SHA `063fed40fed1fcebab006ccb01363a45e164753b8bf4a5cd6a19bcd3ff6fda34`) is preserved separately; the canonical LF digest above is the reproducible content digest. An initial private Git-blob hash calculation used an incorrect separator and was corrected to Git's NUL separator, then independently matched the upstream tree blobs stated above. No failed calculation is treated as successful evidence.
+
+No final installable output exists in this stage. The table supports identity/declaration/material facts and limited static native-source mapping; it does not certify all code fragments, vendored headers/preprocessing, tool-generated assets, original authorship, final notice obligations or distribution permission. No confirmed GPL-only selected-source inclusion was established by this review. Unknown or partial applicability remains HOLD. Public submission remains pending Root review of the complete candidate and source evidence.
