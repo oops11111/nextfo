@@ -287,7 +287,29 @@ fn write_marker(marker: &Path) {
 /// waiting for it (the command itself keeps running).
 const STALE_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
+// Err means the starter did not invoke work. No restart or recovery is attempted.
+fn start_backend_worker<W, E>(start: impl FnOnce(W) -> Result<(), E>, work: W) -> bool
+where
+    W: FnOnce() + Send + 'static,
+{
+    start(work).is_ok()
+}
+
+fn apply_backend_start(
+    backend_started: bool,
+    vm: &mut ViewModel,
+    first_run: &mut Option<FirstRun>,
+) {
+    if !backend_started {
+        vm.apply_poll(Err(crate::model::Failure::WorkerNotStarted));
+        if let Some(fr) = first_run {
+            fr.backend_not_started();
+        }
+    }
+}
+
 struct NextfoApp {
+    backend_started: bool,
     vm: ViewModel,
     jobs: Sender<Ticketed<Job>>,
     updates: Receiver<Ticketed<Update>>,
@@ -324,9 +346,14 @@ impl NextfoApp {
         let (job_tx, job_rx) = mpsc::channel();
         let (up_tx, up_rx) = mpsc::channel();
         let wake_ctx = ctx.clone();
-        let _ = std::thread::Builder::new()
-            .name("nextfo-ui-worker".into())
-            .spawn(move || {
+        let backend_started = start_backend_worker(
+            |work| {
+                std::thread::Builder::new()
+                    .name("nextfo-ui-worker".into())
+                    .spawn(work)
+                    .map(|_| ())
+            },
+            move || {
                 let mut pipe = PipeBackend;
                 let mut none = NoService;
                 let backend: &mut dyn Backend = match backend {
@@ -340,7 +367,8 @@ impl NextfoApp {
                     &|| wake_ctx.request_repaint(),
                     POLL_INTERVAL,
                 );
-            });
+            },
+        );
 
         // Tray callbacks run on the UI thread's message loop; forward them
         // and wake `logic`, which also runs while the window is hidden.
@@ -361,7 +389,7 @@ impl NextfoApp {
 
         let meta_path = meta::meta_path(std::env::var_os("LOCALAPPDATA").as_deref());
         let saved_meta = load_meta(meta_path.as_deref());
-        let vm = ViewModel::with_meta(saved_meta.clone());
+        let mut vm = ViewModel::with_meta(saved_meta.clone());
         // No SetFront here: the saved id may be stale (the stored
         // subscription may have changed while the UI was closed), and
         // the worker must not connect through an id that was never
@@ -369,10 +397,12 @@ impl NextfoApp {
         // with no front (straight to the VPS); only a front validated
         // by a Fronts reply is ever sent, via set_front. The list read
         // below is what validates the saved choice.
-        let _ = job_tx.send(Ticketed {
-            ticket: 0,
-            value: Job::Data(DataCall::ListFronts),
-        });
+        if backend_started {
+            let _ = job_tx.send(Ticketed {
+                ticket: 0,
+                value: Job::Data(DataCall::ListFronts),
+            });
+        }
         let entries = vm.tray_entries();
         let shape = vm.tray_shape();
         let tray = TrayIconBuilder::new()
@@ -391,12 +421,14 @@ impl NextfoApp {
             });
 
         let marker = first_run::marker_path(std::env::var_os("LOCALAPPDATA").as_deref());
-        let first_run =
+        let mut first_run =
             first_run::needs_first_run(marker.as_deref(), force_first_run, &|p| p.exists())
                 .then(FirstRun::new);
+        apply_backend_start(backend_started, &mut vm, &mut first_run);
         let (side_tx, side_rx) = mpsc::channel();
 
         Self {
+            backend_started,
             vm,
             jobs: job_tx,
             updates: up_rx,
@@ -472,6 +504,15 @@ impl NextfoApp {
     fn perform(&mut self, ctx: &egui::Context, action: Action) {
         #[cfg(test)]
         if self.suppress_fixture_effect("first_run_action") {
+            return;
+        }
+        if !self.backend_started && !matches!(action, Action::Install | Action::PickExitFile) {
+            if matches!(action, Action::Subscribe(_)) {
+                self.sub_input.clear();
+            }
+            if let Some(fr) = &mut self.first_run {
+                fr.backend_not_started();
+            }
             return;
         }
         match action {
@@ -2218,3 +2259,7 @@ mod first_run_skip_dispatch_tests;
 #[cfg(all(test, feature = "subscription-input-harness"))]
 #[path = "subscription_input_harness.rs"]
 mod subscription_input_harness;
+
+#[cfg(test)]
+#[path = "backend_worker_start_tests.rs"]
+mod backend_worker_start_tests;

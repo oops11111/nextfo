@@ -329,6 +329,17 @@ impl FirstRun {
         }
     }
 
+    /// The main backend worker was never started; no request was submitted.
+    /// Independent installer/picker owners are not settled by this fact.
+    pub(crate) fn backend_not_started(&mut self) {
+        if matches!(self.busy, Some(Busy::Install | Busy::Pick)) {
+            return;
+        }
+        self.busy = None;
+        self.pending_file = None;
+        self.problem = Some(Problem::Service(Failure::WorkerNotStarted));
+    }
+
     /// Every status poll: step 1 completes only when the service
     /// reports the guard actually blocking (provider and sublayer
     /// present, at least one block filter, no guard read error). A
