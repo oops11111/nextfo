@@ -104,11 +104,7 @@ fn install_fonts(ctx: &egui::Context) {
     }
     let dir = fonts::windows_font_dir();
     let read = |p: &std::path::Path| -> std::io::Result<Vec<u8>> {
-        let meta = std::fs::metadata(p)?;
-        if meta.len() > fonts::MAX_FONT_BYTES {
-            return Err(std::io::Error::other("font too large"));
-        }
-        std::fs::read(p)
+        fonts::read_bounded(std::fs::File::open(p)?)
     };
     if let Some(font) = fonts::load_first(&dir, &read) {
         let data = FontData::from_blob(Arc::new(font.bytes), font.candidate.index);

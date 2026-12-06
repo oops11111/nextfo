@@ -73,6 +73,20 @@ pub const LATIN_FALLBACK: &[Candidate] = &[
 /// Upper bound on a font file the UI will load.
 pub const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Retain at most the existing limit plus one sentinel byte from one opened
+/// input. Errors propagate to the existing candidate fallback; no font is
+/// returned from a partial read. This is not an atomic content snapshot.
+#[cfg(any(windows, test))]
+pub(crate) fn read_bounded(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(MAX_FONT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FONT_BYTES {
+        return Err(std::io::Error::other("font too large"));
+    }
+    Ok(bytes)
+}
+
 /// A loaded font.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedFont {
@@ -135,6 +149,122 @@ mod tests {
                 .map(|(_, b)| b.to_vec())
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
         }
+    }
+
+    struct FakeFontReader {
+        total: u64,
+        consumed: u64,
+        chunk: usize,
+        fail_after: Option<u64>,
+    }
+    impl FakeFontReader {
+        fn new(total: u64) -> Self {
+            Self {
+                total,
+                consumed: 0,
+                chunk: usize::MAX,
+                fail_after: None,
+            }
+        }
+    }
+    impl std::io::Read for FakeFontReader {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if self.fail_after.is_some_and(|at| self.consumed >= at) {
+                return Err(std::io::Error::other("synthetic read failure"));
+            }
+            let count = (output.len().min(self.chunk) as u64)
+                .min(self.total - self.consumed)
+                .min(self.fail_after.map_or(u64::MAX, |at| at - self.consumed))
+                as usize;
+            output[..count].fill(0);
+            for (i, byte) in output[..count].iter_mut().enumerate().take(4) {
+                if let Some(header) = b"ttcf".get(self.consumed as usize + i) {
+                    *byte = *header;
+                }
+            }
+            self.consumed += count as u64;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn bounded_reader_preserves_legal_font_bytes() {
+        let mut reader = FakeFontReader::new(8);
+        let bytes = read_bounded(&mut reader).unwrap();
+        assert_eq!(bytes, b"ttcf\0\0\0\0");
+        assert_eq!(reader.consumed, 8);
+    }
+
+    #[test]
+    fn bounded_reader_empty_remains_unusable() {
+        let mut reader = FakeFontReader::new(0);
+        let bytes = read_bounded(&mut reader).unwrap();
+        assert!(bytes.is_empty());
+        assert!(!looks_like_font(&bytes));
+        assert_eq!(reader.consumed, 0);
+    }
+
+    #[test]
+    fn bounded_reader_accepts_exact_font_limit() {
+        let mut reader = FakeFontReader::new(MAX_FONT_BYTES);
+        let bytes = read_bounded(&mut reader).unwrap();
+        assert_eq!(bytes.len() as u64, MAX_FONT_BYTES);
+        assert_eq!(reader.consumed, MAX_FONT_BYTES);
+        assert!(looks_like_font(&bytes));
+    }
+
+    #[test]
+    fn bounded_reader_rejects_oversize_at_limit_plus_one() {
+        for total in [MAX_FONT_BYTES + 1, MAX_FONT_BYTES + 8192] {
+            let mut reader = FakeFontReader::new(total);
+            let error = read_bounded(&mut reader).unwrap_err();
+            assert_eq!(error.to_string(), "font too large");
+            assert_eq!(reader.consumed, MAX_FONT_BYTES + 1);
+        }
+    }
+
+    #[test]
+    fn bounded_reader_handles_short_font_reads() {
+        for chunk in [1, 2, 3] {
+            let mut reader = FakeFontReader::new(8);
+            reader.chunk = chunk;
+            assert_eq!(read_bounded(&mut reader).unwrap(), b"ttcf\0\0\0\0");
+            assert_eq!(reader.consumed, 8);
+        }
+    }
+
+    #[test]
+    fn bounded_reader_propagates_error_after_partial_font() {
+        let mut reader = FakeFontReader::new(16);
+        reader.fail_after = Some(8);
+        let error = read_bounded(&mut reader).unwrap_err();
+        assert_eq!(error.to_string(), "synthetic read failure");
+        assert_eq!(reader.consumed, 8);
+    }
+
+    #[test]
+    fn bounded_reader_oversize_keeps_existing_candidate_fallback() {
+        use std::cell::{Cell, RefCell};
+        let names = RefCell::new(Vec::new());
+        let consumed = Cell::new(0);
+        let loaded = load_first(Path::new("synthetic-fonts"), &|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            names.borrow_mut().push(name.to_owned());
+            if name == "msyh.ttc" {
+                let mut reader = FakeFontReader::new(MAX_FONT_BYTES + 8192);
+                let result = read_bounded(&mut reader);
+                consumed.set(reader.consumed);
+                result
+            } else {
+                assert_eq!(name, "Deng.ttf");
+                read_bounded(FakeFontReader::new(8))
+            }
+        })
+        .unwrap();
+        assert_eq!(names.into_inner(), ["msyh.ttc", "Deng.ttf"]);
+        assert_eq!(consumed.get(), MAX_FONT_BYTES + 1);
+        assert_eq!(loaded.candidate, CANDIDATES[1]);
+        assert_eq!(loaded.bytes, b"ttcf\0\0\0\0");
     }
 
     #[test]
