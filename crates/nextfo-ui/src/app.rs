@@ -458,11 +458,25 @@ impl NextfoApp {
     }
 
     fn list_fronts(&mut self) {
-        if !self.backend_started {
+        if !self.backend_started || self.first_run.is_some() {
             return;
         }
+        // Only a newly acquired List busy belongs to this submission.
+        // A rejected extra read cannot settle an existing owner.
+        let owns_list = self.vm.panel_busy().is_none();
+        let ticket = self.vm.ticket();
+        let pending = self.vm.pending();
         self.vm.start_list();
-        let _ = self.queue(Job::Data(DataCall::ListFronts));
+        if self.queue(Job::Data(DataCall::ListFronts)).is_err()
+            && owns_list
+            && self.vm.accepts_ticket(ticket)
+            && self.vm.panel_busy() == Some(crate::model::PanelBusy::List)
+            && self.vm.pending() == pending
+        {
+            let _ = self
+                .vm
+                .apply_fronts(Err(crate::model::Failure::Unconfirmed));
+        }
     }
 
     fn pick_file(&mut self, ctx: &egui::Context) {
@@ -2786,5 +2800,233 @@ mod first_run_data_queue_tests {
                 assert!(app.meta_path.is_none() && app.marker.is_none() && !app.exiting);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ordinary_list_queue_tests {
+    use super::*;
+    use crate::model::{Failure, PanelBusy, PanelProblem};
+    use nextfo_service::protocol::FrontEntry;
+
+    fn fronts() -> FrontsView {
+        FrontsView {
+            fronts: vec![FrontEntry {
+                id: "synthetic-front".into(),
+                name: "synthetic".into(),
+                protocol: "trojan".into(),
+            }],
+            skipped: 0,
+            unlisted: 0,
+        }
+    }
+
+    fn app(jobs: Sender<Ticketed<Job>>, view: View) -> NextfoApp {
+        let (_updates, updates) = mpsc::channel();
+        let mut app = ui_submit_integration_tests::own_app(jobs, updates);
+        app.vm.apply_status(Some(first_run::blocking_status()));
+        app.vm.meta.front_ref = Some("synthetic-front".into());
+        let _ = app.vm.apply_fronts(Ok(fronts()));
+        app.vm.meta.sub_updated_at = Some(17);
+        app.saved_meta = app.vm.meta.clone();
+        app.vm.show(view);
+        assert!(app.first_run.is_none() && app.backend_started);
+        assert!(app.meta_path.is_none() && app.marker.is_none() && app.tray.is_none());
+        app
+    }
+
+    #[test]
+    fn ordinary_list_queue_rejection_settles_only_new_list_and_preserves_state() {
+        for view in [View::Main, View::AccelPanel] {
+            let (jobs, receiver) = mpsc::channel();
+            drop(receiver); // Real SendError, no worker/thread/native call.
+            let mut app = app(jobs, view);
+            let before = app.vm.clone();
+            let saved = app.saved_meta.clone();
+            let mut expected = before.clone();
+            expected.start_list();
+            assert_eq!(expected.apply_fronts(Err(Failure::Unconfirmed)), None);
+            app.list_fronts();
+            assert_eq!(app.vm, expected);
+            assert_eq!(app.vm.panel_busy(), None);
+            assert_eq!(app.vm.list_failure(), Some(Failure::Unconfirmed));
+            assert_eq!(app.vm.meta, before.meta);
+            assert_eq!(app.vm.fronts(), before.fronts());
+            assert_eq!(app.vm.resident(), before.resident());
+            assert_eq!(app.vm.pending(), before.pending());
+            assert_eq!(app.vm.ticket(), before.ticket());
+            assert_eq!(app.saved_meta, saved);
+            if view == View::AccelPanel {
+                assert_eq!(
+                    app.vm.panel_problem(),
+                    Some(PanelProblem::Service(Failure::Unconfirmed))
+                );
+            } else {
+                assert_eq!(app.vm.panel_problem(), None);
+            }
+            // Existing failure_line reads list_failure outside the panel too.
+            let failure = app.vm.last_failure().or(app.vm.list_failure()).unwrap();
+            assert_eq!(failure.key(), Key::ErrUnconfirmed);
+            assert_eq!(failure.code(), None);
+            assert!(app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_list_queue_rejected_extra_read_does_not_settle_existing_owner() {
+        for busy in [
+            PanelBusy::Pick,
+            PanelBusy::Import,
+            PanelBusy::Subscribe,
+            PanelBusy::List,
+        ] {
+            let (jobs, receiver) = mpsc::channel();
+            drop(receiver);
+            let mut app = app(jobs, View::Main);
+            match busy {
+                PanelBusy::Pick | PanelBusy::Import => {
+                    app.vm.show(View::ExitPanel);
+                    assert!(app.vm.panel_pick());
+                    if busy == PanelBusy::Import {
+                        app.vm
+                            .panel_picked(Some(PathBuf::from(r"Z:\synthetic.yaml")))
+                            .unwrap();
+                    }
+                }
+                PanelBusy::Subscribe => {
+                    app.vm.show(View::AccelPanel);
+                    app.vm
+                        .panel_subscribe("https://example.com/synthetic")
+                        .unwrap();
+                }
+                PanelBusy::List => {
+                    // Retain both an old List and an independent pending command.
+                    app.vm.start_ticketed(Command::Check).unwrap();
+                    app.vm.start_list();
+                }
+            }
+            assert_eq!(app.vm.panel_busy(), Some(busy));
+            let pending = app.vm.pending();
+            let saved = app.saved_meta.clone();
+            // start_list already clears list_failure even with another owner;
+            // this stage preserves that historical baseline, not its policy.
+            let mut expected = app.vm.clone();
+            expected.start_list();
+            app.list_fronts();
+            assert_eq!(app.vm, expected);
+            assert_eq!(app.vm.panel_busy(), Some(busy));
+            assert_eq!(app.vm.pending(), pending);
+            assert_eq!(app.saved_meta, saved);
+            assert_ne!(app.vm.list_failure(), Some(Failure::Unconfirmed));
+        }
+    }
+
+    #[test]
+    fn ordinary_list_queue_new_list_rejection_preserves_pending_command() {
+        let (jobs, receiver) = mpsc::channel();
+        drop(receiver);
+        let mut app = app(jobs, View::Main);
+        let ticket = app.vm.start_ticketed(Command::Check).unwrap();
+        app.vm.mark_pending_stale();
+        app.list_fronts();
+        assert_eq!(app.vm.panel_busy(), None);
+        assert_eq!(app.vm.pending(), Some(Command::Check));
+        assert!(app.vm.pending_stale());
+        assert_eq!(app.vm.ticket(), ticket);
+        assert_eq!(app.vm.last_failure(), None);
+        assert_eq!(app.vm.list_failure(), Some(Failure::Unconfirmed));
+    }
+
+    #[test]
+    fn ordinary_list_queue_first_run_and_constructor_failure_return_without_effects() {
+        for first_run in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs, View::AccelPanel);
+            if first_run {
+                app.first_run = Some(FirstRun::new());
+            } else {
+                app.backend_started = false;
+            }
+            let vm = app.vm.clone();
+            let fr = app.first_run.clone();
+            let saved = app.saved_meta.clone();
+            app.list_fronts();
+            assert_eq!(app.vm, vm);
+            assert_eq!(app.first_run, fr);
+            assert_eq!(app.saved_meta, saved);
+            assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_list_queue_open_receiver_retains_busy_until_existing_reply() {
+        for success in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            let mut app = app(jobs, View::AccelPanel);
+            let mut expected = app.vm.clone();
+            expected.start_list();
+            app.list_fronts();
+            assert_eq!(app.vm, expected);
+            let job = receiver.try_recv().unwrap();
+            assert_eq!(job.ticket, app.vm.ticket());
+            assert_eq!(job.value, Job::Data(DataCall::ListFronts));
+            assert!(receiver.try_recv().is_err());
+            app.handle_data_reply(
+                &egui::Context::default(),
+                DataReply::Fronts(if success {
+                    Ok(fronts())
+                } else {
+                    Err(Failure::Unreachable)
+                }),
+            );
+            assert_eq!(app.vm.panel_busy(), None);
+            if success {
+                assert_eq!(app.vm.list_failure(), None);
+                assert_eq!(
+                    receiver.try_recv().unwrap().value,
+                    Job::SetFront(Some("synthetic-front".into()))
+                );
+            } else {
+                assert_eq!(app.vm.list_failure(), Some(Failure::Unreachable));
+            }
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_list_queue_failure_after_subscription_reply_keeps_confirmed_success() {
+        let (jobs, receiver) = mpsc::channel();
+        drop(receiver);
+        let mut app = app(jobs, View::AccelPanel);
+        app.vm
+            .panel_subscribe("https://example.com/synthetic")
+            .unwrap();
+        app.handle_data_reply(&egui::Context::default(), DataReply::Subscribed(Ok((4, 1))));
+        assert_eq!(app.vm.panel_busy(), None);
+        assert_eq!(app.vm.list_failure(), Some(Failure::Unconfirmed));
+        assert_eq!(app.vm.meta.sub_usable, Some(4));
+        assert!(app.vm.meta.sub_updated_at.is_some());
+        assert!(!app.vm.meta.sub_failed);
+        assert_eq!(app.saved_meta, app.vm.meta);
+        assert_eq!(app.vm.meta.front_ref.as_deref(), Some("synthetic-front"));
+    }
+
+    #[test]
+    fn ordinary_list_queue_failure_after_tray_update_keeps_confirmed_success() {
+        let (jobs, receiver) = mpsc::channel();
+        drop(receiver);
+        let mut app = app(jobs, View::Main);
+        let meta = app.vm.meta.clone();
+        app.vm.start_ticketed(Command::UpdateSubscription).unwrap();
+        app.handle_outcome(Outcome::Done(Command::UpdateSubscription));
+        assert_eq!(app.vm.pending(), None);
+        assert_eq!(app.vm.last_failure(), None);
+        assert_eq!(app.vm.panel_busy(), None);
+        assert_eq!(app.vm.list_failure(), Some(Failure::Unconfirmed));
+        assert_eq!(app.vm.meta.sub_usable, meta.sub_usable);
+        assert!(app.vm.meta.sub_updated_at.is_some());
+        assert!(!app.vm.meta.sub_failed);
+        assert_eq!(app.vm.meta.front_ref, meta.front_ref);
+        assert_eq!(app.saved_meta, app.vm.meta);
     }
 }
