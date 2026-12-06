@@ -775,6 +775,39 @@ impl NextfoApp {
         }
     }
 
+    fn submit_unlock(&mut self) {
+        if !self.backend_started {
+            return;
+        }
+        let Some(cmd) = self.vm.confirm_unlock() else {
+            return;
+        };
+        if self.first_run.is_none() {
+            self.send(cmd);
+            return;
+        }
+        if let Some(ticket) = self.vm.start_with_first_run(cmd, self.first_run.as_mut()) {
+            if self.queue(Job::Run(cmd)).is_err() {
+                self.unlock_not_queued(ticket);
+            }
+        }
+    }
+
+    /// Only the newly owned, confirmed FirstRun unlock rejected locally is settled.
+    /// This is not an unlock outcome or evidence about an earlier service request.
+    fn unlock_not_queued(&mut self, ticket: u64) {
+        if self.first_run.is_some()
+            && self.vm.accepts_ticket(ticket)
+            && self.vm.pending() == Some(Command::Unlock)
+            && self
+                .vm
+                .overlay()
+                .is_some_and(|overlay| overlay.confirm_enabled())
+        {
+            self.vm.command_not_queued(ticket, Command::Unlock);
+        }
+    }
+
     fn submit_cleanup(&mut self) {
         if !self.backend_started {
             return;
@@ -1450,9 +1483,7 @@ impl NextfoApp {
         if cancel || modal.should_close() {
             self.vm.cancel_unlock();
         } else if confirm && self.backend_started {
-            if let Some(cmd) = self.vm.confirm_unlock() {
-                self.send(cmd);
-            }
+            self.submit_unlock();
         }
     }
     fn cleanup_overlay(&mut self, ctx: &egui::Context) {
@@ -4052,6 +4083,209 @@ mod cleanup_queue_tests {
             assert!(app.vm.cleanup_confirmation().is_none() && !app.vm.cleanup_ready());
             if case == 3 {
                 assert_eq!(app.first_run.as_ref().unwrap().busy(), Some(Busy::Install));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_run_unlock_queue_tests {
+    use super::*;
+    use crate::model::Failure;
+    use eframe::App as _;
+    use nextfo_service::protocol::{BlockReason, UiState};
+
+    fn app(jobs: Sender<Ticketed<Job>>, updates: Receiver<Ticketed<Update>>) -> NextfoApp {
+        let mut app = ui_submit_integration_tests::own_app(jobs, updates);
+        let mut status = first_run::blocking_status();
+        status.ui = UiState::Blocked {
+            reason: BlockReason::ConnectFailed,
+        };
+        app.vm.apply_status(Some(status));
+        app.vm.meta.landing_file = Some("synthetic.yaml".into());
+        app.vm.meta.sub_updated_at = Some(17);
+        app.saved_meta = app.vm.meta.clone();
+        app.first_run = Some(FirstRun::new());
+        app.vm.open_unlock();
+        *app.vm.overlay_mut().unwrap().acknowledged_mut() = true;
+        assert_eq!(app.vm.confirm_unlock(), Some(Command::Unlock));
+        assert!(app.marker.is_none() && app.meta_path.is_none() && app.tray.is_none());
+        app
+    }
+
+    #[test]
+    fn first_run_unlock_queue_closed_receiver_preserves_confirmed_overlay_and_state() {
+        for sub_failed in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            drop(receiver); // Real SendError; no worker/thread/process.
+            let (_updates, up) = mpsc::channel();
+            let mut app = app(jobs, up);
+            app.vm.meta.sub_failed = sub_failed;
+            app.saved_meta = app.vm.meta.clone();
+            let meta = app.vm.meta.clone();
+            let saved = app.saved_meta.clone();
+            let mut expected = app.vm.clone();
+            let mut expected_fr = app.first_run.clone();
+            let ticket = expected
+                .start_with_first_run(Command::Unlock, expected_fr.as_mut())
+                .unwrap();
+            expected.command_not_queued(ticket, Command::Unlock);
+            app.submit_unlock(); // The actual overlay confirmation submission helper.
+            assert_eq!(app.vm, expected, "only local post-start settlement");
+            assert_eq!(app.first_run, expected_fr);
+            assert_eq!(app.vm.meta, meta);
+            assert_eq!(app.saved_meta, saved);
+            assert_eq!(app.vm.pending(), None);
+            assert!(!app.vm.pending_stale() && !app.vm.unlock_waiting());
+            assert!(app.vm.overlay().unwrap().confirm_enabled());
+            assert_eq!(app.vm.last_failure(), Some(Failure::Unconfirmed));
+            assert_eq!(app.vm.last_failure().unwrap().key(), Key::ErrUnconfirmed);
+            assert_eq!(app.vm.unlock_cancel_key(), Key::UnlockClose);
+            assert!(app.updates.try_recv().is_err() && app.side_rx.try_recv().is_err());
+            assert!(app.marker.is_none() && app.meta_path.is_none() && !app.exiting);
+        }
+    }
+
+    #[test]
+    fn first_run_unlock_queue_open_receiver_and_matching_outcomes_keep_existing_contract() {
+        for outcome in [
+            Outcome::Done(Command::Unlock),
+            Outcome::Failed(Command::Unlock, Failure::ElevationCancelled),
+        ] {
+            let success = matches!(outcome, Outcome::Done(_));
+            let (jobs, receiver) = mpsc::channel();
+            let (updates, up) = mpsc::channel();
+            let mut app = app(jobs, up);
+            let mut expected = app.vm.clone();
+            let mut expected_fr = app.first_run.clone();
+            let old = app.vm.ticket();
+            let ticket = expected
+                .start_with_first_run(Command::Unlock, expected_fr.as_mut())
+                .unwrap();
+            app.submit_unlock();
+            assert_eq!(app.vm, expected);
+            assert_eq!(app.first_run, expected_fr);
+            let queued = receiver.try_recv().unwrap();
+            assert_eq!(queued.ticket, ticket);
+            assert_eq!(queued.value, Job::Run(Command::Unlock));
+            assert!(receiver.try_recv().is_err());
+            assert!(app.vm.unlock_waiting() && app.vm.overlay().is_some());
+            let ctx = egui::Context::default();
+            let mut frame = eframe::Frame::_new_kittest();
+            app.logic(&ctx, &mut frame); // No reply is not a local rejection.
+            assert_eq!(app.vm, expected);
+            updates
+                .send(Ticketed {
+                    ticket: old,
+                    value: Update::Outcome(Outcome::Done(Command::Unlock)),
+                })
+                .unwrap();
+            app.logic(&ctx, &mut frame);
+            assert_eq!(app.vm, expected, "old outcome cannot settle current owner");
+            updates
+                .send(Ticketed {
+                    ticket,
+                    value: Update::Outcome(outcome),
+                })
+                .unwrap();
+            app.logic(&ctx, &mut frame);
+            assert_eq!(app.vm.pending(), None);
+            assert_eq!(app.vm.overlay().is_none(), success);
+            assert_eq!(
+                app.first_run, expected_fr,
+                "Unlock does not complete FirstRun"
+            );
+            assert_eq!(
+                app.vm.resident(),
+                expected.resident(),
+                "CLI result is not fresh status"
+            );
+            assert_eq!(app.vm.meta, expected.meta);
+            assert!(receiver.try_recv().is_err());
+            assert!(app.marker.is_none() && app.meta_path.is_none());
+        }
+    }
+
+    #[test]
+    fn first_run_unlock_queue_denied_confirmation_preserves_existing_owner() {
+        for case in 0..5 {
+            let (jobs, receiver) = mpsc::channel();
+            let (_updates, up) = mpsc::channel();
+            let mut app = app(jobs, up);
+            match case {
+                0 => app.vm.cancel_unlock(),
+                1 => *app.vm.overlay_mut().unwrap().acknowledged_mut() = false,
+                2 => app.vm.start(Command::Unlock),
+                3 => app.vm.start(Command::Check),
+                _ => app.backend_started = false,
+            }
+            let before = app.vm.clone();
+            let fr = app.first_run.clone();
+            app.submit_unlock();
+            assert_eq!(app.vm, before, "denied case {case}");
+            assert_eq!(app.first_run, fr);
+            assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn first_run_unlock_queue_rejection_guard_rejects_stale_or_missing_owner() {
+        for case in 0..6 {
+            let (jobs, receiver) = mpsc::channel();
+            let (_updates, up) = mpsc::channel();
+            let mut app = app(jobs, up);
+            let old = app
+                .vm
+                .start_with_first_run(Command::Unlock, app.first_run.as_mut())
+                .unwrap();
+            match case {
+                0 => app.vm.start(Command::Unlock), // New owner, same command.
+                1 => app.vm.start(Command::Check),
+                2 => app.first_run = None,
+                3 => *app.vm.overlay_mut().unwrap().acknowledged_mut() = false,
+                4 => {
+                    app.vm.abandon_wait();
+                    app.vm.cancel_unlock();
+                }
+                _ => app.vm.abandon_wait(),
+            }
+            let before = app.vm.clone();
+            let fr = app.first_run.clone();
+            app.unlock_not_queued(old);
+            assert_eq!(app.vm, before, "stale/missing owner {case}");
+            assert_eq!(app.first_run, fr);
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn first_run_unlock_queue_non_first_run_keeps_existing_send_baseline() {
+        for closed in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            let receiver = if closed {
+                drop(receiver);
+                None
+            } else {
+                Some(receiver)
+            };
+            let (_updates, up) = mpsc::channel();
+            let mut app = app(jobs, up);
+            app.first_run = None;
+            let mut expected = app.vm.clone();
+            let ticket = expected
+                .start_with_first_run(Command::Unlock, None)
+                .unwrap();
+            if closed {
+                expected.command_not_queued(ticket, Command::Unlock);
+            }
+            app.submit_unlock();
+            assert_eq!(app.vm, expected);
+            assert!(app.first_run.is_none());
+            if let Some(receiver) = receiver {
+                let queued = receiver.try_recv().unwrap();
+                assert_eq!(queued.ticket, ticket);
+                assert_eq!(queued.value, Job::Run(Command::Unlock));
+                assert!(receiver.try_recv().is_err());
             }
         }
     }
