@@ -11,7 +11,7 @@
   中的历史失败、有限证据及环境未覆盖项不因此变为实测通过。
 - [生产订阅有限组](../reports/rust-hardening-d-subscription-native-live.md)不等于
   全新安装后的完整首次运行，也不证明当前 main 的安装产物已经部署验收。
-- 完整 Windows TUN 包发行 **HOLD**：[tun-rs 来源边界](../m2-clash-rs-license.md#27-windows-tun-辅助实现来源发行-hold2026-12-03)
+- 完整 Windows TUN 包发行 **HOLD**：[tun-rs 来源边界](../m2-clash-rs-license.md#28-windows-tun-辅助实现来源发行-hold2026-12-03)
   尚未澄清。[PR #121 配方](../../patches/clash-rs/README.md)只移除固定补丁构建的
   sock2proc，未修复既有二进制，也未解除其余依赖或 DLL 的分发条件。
 - 质量功能独立于 A–F；L1–L3 及 stale 字段跟进已合并，属于离线协议、纯逻辑及规格交付，不能替代 P0 或原生验收。
