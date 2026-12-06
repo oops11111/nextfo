@@ -30,7 +30,7 @@ jobs:
       GIT_TERMINAL_PROMPT: '0'
     steps:
       - uses: actions/checkout@v4
-      - name: Fixed source, exact host toolchain, graph queries only
+      - name: Fixed source, exact host toolchain, eight graph queries only
         run: |
           $ErrorActionPreference = 'Stop'
           $evidence = Join-Path $env:RUNNER_TEMP 'r4-graph-evidence'

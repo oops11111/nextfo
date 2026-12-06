@@ -82,15 +82,48 @@ branch and 32 C / 27 header-context facts. LuaJIT remains a build dependency, no
 native builder. Matching graph features do not attest compiler flags, preprocessing or linked bytes
 for either architecture. No bzip2/lzma/zstd package occurs in these runtime closures.
 
+
+### Separate MSI-library audit baseline: 10 identities overlap, 47 do not
+
+The 57 runtime registry identities were also compared field-wise against
+[`tools/msi-source-audit/expected-packages.json`](../../tools/msi-source-audit/expected-packages.json).
+That 42-row file is the preserved **legacy MSI-tool metadata projection**, not the stub graph
+or a license/material clearance list. Only 10 match name/version/source/checksum:
+`cfg-if@1.0.5`, `flate2@1.1.11`, `proc-macro2@1.0.107`, `quote@1.0.47`, `rustversion@1.0.23`, `scopeguard@1.2.0`, `serde_core@1.0.229`, `syn@3.0.10`, `typenum@1.20.1`, `unicode-ident@1.0.27`.
+Matching identity does not mean matching selected features or complete attribution.
+
+The other **47 identities** are outside that legacy inventory:
+- `autocfg@1.5.1`, `block-buffer@0.12.1`, `bstr@1.14.0`, `cc@1.11.3`, `const-oid@0.10.3`, `constant_time_eq@0.6.2`, `cpufeatures@0.3.1`.
+- `crc32fast@1.5.5`, `crypto-common@0.2.2`, `digest@0.11.3`, `either@1.19.0`, `equivalent@1.0.3`, `find-msvc-tools@0.1.15`, `getrandom@0.4.3`.
+- `hashbrown@0.17.1`, `hybrid-array@0.4.15`, `indexmap@2.14.2`, `itoa@1.0.19`, `libc@0.2.191`, `lock_api@0.4.14`, `lua-src@551.0.2`.
+- `luajit-src@210.7.5+63c8f1a`, `memchr@2.8.3`, `mlua-sys@0.13.0`, `mlua@0.12.2`, `num-traits@0.2.19`, `parking_lot@0.12.5`, `parking_lot_core@0.9.12`.
+- `pkg-config@0.3.34`, `rustc-hash@2.1.3`, `serde@1.0.229`, `serde_derive@1.0.229`, `serde_json@1.0.154`, `sha2@0.11.1`, `shlex@2.0.1`.
+- `smallvec@1.16.6`, `syn@2.0.119`, `typed-path@0.13.0`, `which@8.0.6`, `windows-link@0.2.1`, `windows-sys@0.61.2`, `winsafe@0.0.28`.
+- `zeroize@1.9.2`, `zeroize_derive@1.5.0`, `zip@9.9.0`, `zlib-rs@0.6.8`, `zmij@1.0.23`.
+
+| Population | Existing evidence mapping | Still not proved |
+| --- | --- | --- |
+| All 57 registry identities, including the 47 above | #228 [CLI source/material report](release-r4-cli-source-material-facts.md) and its linked JSON: lock/observed archive digest, manifest declaration, material paths/byte counts/SHA. Every selected checksum matched that table; no archive was reread in this stage. | Whole-source attribution, actual object inclusion, final notice obligations and distribution permission. Presence of material is not legal clearance. |
+| `mlua`, `mlua-sys`, `lua-src`, `luajit-src` (4 of the 47) | Same report's exact-VCS root-MIT follow-up and [Lua54 input mapping](release-r4-lua54-static-inputs.json), including source/notice scope distinctions. | GNU/gnullvm compiler/preprocessor/link outputs; LuaJIT remains a host dependency rather than selected native builder. |
+| Remaining 43 outside-legacy identities | Existing per-package records in the CLI material JSON; same package/features as #227 MSVC runtime. | No new whole-source or build-tool notice audit was performed here. |
+| 10 overlapping identities | Their CLI records plus applicable earlier MSI source evidence; existing flate2/Rust and Unicode/material limits remain. | The 42-row legacy inventory is neither the protected 41-row active MSI graph nor a stub-payload/material approval. |
+
+Consequently the 59-package equality closes only this exact-target graph comparison.
+It does not close the 47-item difference against the MSI-library inventory or promote the
+broader CLI material observations into a complete stub license/NOTICE audit.
+
 ### Acceptance boundary and next gate
 
 The exact target graph-resolution evidence is complete at the cited audit head. No Cargo build,
 build.rs/proc-macro execution, generator, `just stubs`, stub output or installer ran.
-This job retains its already-authorized locked official source retrieval; it is not evidence
-that a cold local cache resolves offline. Local toolchain/download failures remain historical facts.
+This job retains its already-authorized locked official source retrieval. The commands use
+`cargo tree --locked`, **not `--offline`**, and actually downloaded locked public crates from
+the official registry while resolving. Exact source/lock identity was checked; this is not
+evidence that a cold local cache resolves offline. Local toolchain/download failures remain historical facts.
 
 Actual cross-toolchain/CRT/unwind inputs and material applicability, generated stub hashes/signatures,
 the independent icon permission gap, final payload/NOTICE and R2/R4 release acceptance remain **HOLD**.
-No incompatible new selected package was identified; no legal clearance follows.
+There was no package/feature delta against the earlier MSVC runtime surface; this stage did
+not perform a new whole-source incompatibility review. No legal clearance follows.
 Next is a separately bounded tool-input/material or actual-output gate, not permission to build,
 distribute or install. Root reviews the exact final diff and current-head required CI before merge.
