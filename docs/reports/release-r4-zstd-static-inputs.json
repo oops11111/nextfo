@@ -1,0 +1,525 @@
+{
+  "schema": "r4-zstd-static-inputs-v1",
+  "package": "zstd-sys-2.2.0+zstd.1.6.0",
+  "archive_sha256": "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160",
+  "target": "x86_64-pc-windows-msvc",
+  "selected_features": [
+    "std"
+  ],
+  "assumptions": [
+    "ZSTD_SYS_USE_PKG_CONFIG absent; external compiler/link inputs not audited"
+  ],
+  "selection": "non-cmake cc branch; direct .c children of common/compress/decompress except filename containing xxhash; no Windows ASM; no legacy/zdict_builder/seekable",
+  "c_inputs": [
+    {
+      "path": "zstd/lib/common/debug.c",
+      "bytes": 1091,
+      "sha256": "7ab1ea104acf3243fc1cd4e6d2514046f1dfc1101c7c676145c8da080e8c24ca",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/entropy_common.c",
+      "bytes": 13440,
+      "sha256": "602ae4bcfc9c7504cd65c33ae97856a9b47a59c60360a2e60fcf68cc67d9e69c",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/error_private.c",
+      "bytes": 3905,
+      "sha256": "3f5873b2626ca1cdf554b7ec7b04ea0ef296fd0f6882d7fad42448b7e2dbb41c",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/fse_decompress.c",
+      "bytes": 12564,
+      "sha256": "3adf254e218a70440e154cc175e27916baa360e3f034f47cbc59f04a905ed2d6",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/pool.c",
+      "bytes": 11611,
+      "sha256": "2dae8ea945604cb641cb5e8215c9590d184e59c273a5d8ccf373f2b6ed368bd1",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/threading.c",
+      "bytes": 5158,
+      "sha256": "43aa0866672a557b6edc457398d4611d9dd1773d71b88eca6a04495c72d9ac31",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/zstd_common.c",
+      "bytes": 1797,
+      "sha256": "e85829d25434d841c96491bc9d8bb2d73c0ee80319e3d59e9ca6e2951d9592cf",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/fse_compress.c",
+      "bytes": 24103,
+      "sha256": "5070807a489757b87c1e1f50332b099e8ffe22971228218111eef64d3321ae82",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/hist.c",
+      "bytes": 21534,
+      "sha256": "19eea5e5c6a472ccf18631c7c71515e6a5f826a0c1a3bf3e491bd2e9f6fcb25b",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/huf_compress.c",
+      "bytes": 58669,
+      "sha256": "ef6f50af115f85be81921a83c27694f572cfcf2db83dc0ac4c698990f02a67b9",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_compress.c",
+      "bytes": 370532,
+      "sha256": "2631112b3d7ae2112af9342f649a25b8ece326967ac26c1290bb74fb6474a413",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_compress_literals.c",
+      "bytes": 9155,
+      "sha256": "a8f25f1bd4c0d2d9dda3355d2103c9dfbd0b7056bfd373e29e923662bfea5596",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_compress_sequences.c",
+      "bytes": 20168,
+      "sha256": "b8b998b03358ad0d9eafe62f5e738d7726ccef463c539e201f77f6a8ac2264bd",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_compress_superblock.c",
+      "bytes": 34550,
+      "sha256": "03e652b60ab660fd01e1dddd6efed6a735abd71ca51d5538fa54fae3a8cc3fd8",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_double_fast.c",
+      "bytes": 35355,
+      "sha256": "3b9388d751904bacbe20e542c3141e6c527ec832dbb94c866ff7f42711a526f4",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_fast.c",
+      "bytes": 38156,
+      "sha256": "82a03aaf5c97346493cafc19bababa0e20005d48cb61a4e19ae21b796f3c2c7d",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_lazy.c",
+      "bytes": 104438,
+      "sha256": "4ba1d6e84eeee14324e48c25517e4ff442176e0e95fe553cc3aa0012472f2e9a",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_ldm.c",
+      "bytes": 29359,
+      "sha256": "f82d6377ad6199b54b3baae39938023a5a9d979f0c60ef1d9ff491c4a17a69c6",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_opt.c",
+      "bytes": 71827,
+      "sha256": "9ec48a7a04d478db10fad2f7abd2ce9c5af299e92f82f5d9e27db2810ba0309a",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_preSplit.c",
+      "bytes": 8744,
+      "sha256": "56de9d2d2d58621438ecfbe4463288ea5167235996baf38992e61844e77de235",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstdmt_compress.c",
+      "bytes": 85657,
+      "sha256": "bd391e96a7f58085d52441a60c1e6f6e45ddf870013ddaf8cb05148d8e09054f",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/decompress/huf_decompress.c",
+      "bytes": 77831,
+      "sha256": "eca96e0d94af5e74a9df09b97b5ed8e3d7120d746ff90d0d5c46693073754d04",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/decompress/zstd_ddict.c",
+      "bytes": 10740,
+      "sha256": "c83ffd9fbfcd6f3d130f5e009893cb56f41526343cf3a4f6cac01002ba3f9276",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/decompress/zstd_decompress.c",
+      "bytes": 108862,
+      "sha256": "8d3072cf468d418526dec2c4f7628100f6b92cf1ad01d3cb0971de588dc28889",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/decompress/zstd_decompress_block.c",
+      "bytes": 109172,
+      "sha256": "c6e34030f071f774a9a5a319603e1ad5b6090bc42c2bdec21dc376cb8d99c647",
+      "kind": "c-input",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    }
+  ],
+  "header_context": [
+    {
+      "path": "zstd/lib/common/allocations.h",
+      "bytes": 1623,
+      "sha256": "9db82e1df59c57301c3671b27cea881190822827064cd82ac81ef04bcbdd3149",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/bits.h",
+      "bytes": 5953,
+      "sha256": "a7c538410d152df8a7ec6ecca194804f6d9fb998a92765513b38aa6f00226448",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/bitstream.h",
+      "bytes": 18759,
+      "sha256": "4cea5346c901cbcd6107b54af281d3b347a9abac1ba8bf4944eb7cc7b172cfd7",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/bmi2.h",
+      "bytes": 1382,
+      "sha256": "ff6ba7c8ce34edf8babbd258fccb8bf1924030b06e958fa75a5aa94cec0b886c",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/compiler.h",
+      "bytes": 17829,
+      "sha256": "6b20c4078f999648cb3b7361ebf9606884934f23472aae75ca3c61e8d829c971",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/cpu.h",
+      "bytes": 5438,
+      "sha256": "23d520b536a6f23114e66549d03a967b1f24b15560c5b1ebd47ee392ccee4a1c",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/debug.h",
+      "bytes": 3925,
+      "sha256": "8260cd5087b8309679c61b772b535688993c61a675a30481b8ae55b45740ba15",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/error_private.h",
+      "bytes": 6438,
+      "sha256": "ae077bb433eb150ee247410a0357f910b9c07be839c6a9abe0b2e6b18ceb716d",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/fse.h",
+      "bytes": 30033,
+      "sha256": "5235ce1e512bf80204d013b1f4cecd776fdaa9effddb48308bce08f6d0b84499",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/huf.h",
+      "bytes": 14119,
+      "sha256": "9a83d899c8c9bf03389d482562090ec2443bc0f87f27864a2b891b180333f2d4",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/mem.h",
+      "bytes": 12939,
+      "sha256": "4dd5fe76fa30a020cd4b3af3134ae143920300a1fe54baac1a5da73297e66783",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/pool.h",
+      "bytes": 2569,
+      "sha256": "bca19a2408e85f31bad3a13f205de92ac26ecda0c5af96fdd7f213ce03d9fc78",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/portability_macros.h",
+      "bytes": 6016,
+      "sha256": "6b6d7bb5b0b37339245511ea6e5b4d7bd0c7011902b766913b522d7b12ce1911",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/threading.h",
+      "bytes": 5112,
+      "sha256": "9ca63027ea64046acacccbe056a414d37ea7ea428ce299fe08abe53c204c5c65",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/xxhash.h",
+      "bytes": 262488,
+      "sha256": "8cb837b21a8fe9a6b9dbcd0961ab16e733bfcbfa9e003f3a496ce07ae80aa8ee",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/zstd_deps.h",
+      "bytes": 3010,
+      "sha256": "9c77ea7d0afa8d5c868a7839e178a446a82d88eb75fd56f2fd7d9d96c5ab7c11",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/zstd_internal.h",
+      "bytes": 11058,
+      "sha256": "ddf2dfe9067ebf16e155a976afdb41d7ed2c2c6e2f2d52993792db9e71bd8f06",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/common/zstd_trace.h",
+      "bytes": 4562,
+      "sha256": "17f6daa4c7e97055cd1ed7bcf4d9241a4e79b465f083c5d732fda1df2f0be11e",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/clevels.h",
+      "bytes": 6860,
+      "sha256": "d764daa89b7a636d26fe96ff3536c5075e9867fb5dddbf8c9d57023a8ff4a155",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/hist.h",
+      "bytes": 3828,
+      "sha256": "1c1a7a020df310d4ac8ee0729acb21bfa6d6a107e07d4036bb193a70570e5d48",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_compress_internal.h",
+      "bytes": 69815,
+      "sha256": "4295346c3651a1e3c0cf31e027e644406c67eabb8a58aa9bbb82a6003149732c",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_compress_literals.h",
+      "bytes": 1613,
+      "sha256": "02270cd6bc060279217861776a53adb67f8d7e54f47f59d2a4ddcef2e705fe2d",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_compress_sequences.h",
+      "bytes": 2224,
+      "sha256": "361d108d7d452ed26f0ae4b39964f8e62166ed91d03347a5229e5d228734efc8",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_compress_superblock.h",
+      "bytes": 1168,
+      "sha256": "6b097999ea1d91776ca5a12e5ee02c1ed15edfcd31ba07b9ada94b0955195677",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_cwksp.h",
+      "bytes": 28892,
+      "sha256": "ed77c2739b18b9800b97785262526a1dd4f385311ca5c2caa20b6f2a35f3735d",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_double_fast.h",
+      "bytes": 1767,
+      "sha256": "d9c29c9c004f572532265e12af78d5949c0908f4ef0bb0158977bcf80e1cf92b",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_fast.h",
+      "bytes": 1178,
+      "sha256": "dffdf43fae7ee10a2acc04e6a5eaaf03f7d3572898117a06c330d647eed5591d",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_lazy.h",
+      "bytes": 9684,
+      "sha256": "6f13007fbd6824058a73b097960446defe265e33b22c7c6dc2304dcf53998bbf",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_ldm.h",
+      "bytes": 4740,
+      "sha256": "40730143cd6dba14481e291f959cc7ba70f833a04ffb9541c7bf8a3416de0d5d",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_ldm_geartab.h",
+      "bytes": 6077,
+      "sha256": "7285ac8ba1f0fa57a8cd8158bd427ded4e70e32a58e73b57c420b83a76e5e6e3",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_opt.h",
+      "bytes": 3046,
+      "sha256": "9b677efbae28909034d3c24f37dc5c4295d267cf477bf04e14653579f90d8b6e",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstd_preSplit.h",
+      "bytes": 1175,
+      "sha256": "910facb2e3442e42a6952c514223c4502d95ed957bf7dc73982b3b03785b361b",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/compress/zstdmt_compress.h",
+      "bytes": 5783,
+      "sha256": "b843dd14248f91e51f13c2e433f9b6f5c1ea0c0acc628b1be7f1a36e529ab064",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/decompress/zstd_ddict.h",
+      "bytes": 1997,
+      "sha256": "1b11207b61ec75f51b4fed5d527ecb0a465c60ff0e54920e20e212d37cd9992a",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/decompress/zstd_decompress_block.h",
+      "bytes": 2682,
+      "sha256": "62ee0c6ae3f7353020538397f436b59743da8acb922068841b346f480f7078ac",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/decompress/zstd_decompress_internal.h",
+      "bytes": 10669,
+      "sha256": "2f04069139f96d8f0b0684b4efc346ac1156c618b628920c1d7134b1ebae2f39",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/zstd.h",
+      "bytes": 188212,
+      "sha256": "cad5fadfeea9087daa99d72e9533810dc2dd7b96c6cf5efc4b4be0b49a307af2",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    },
+    {
+      "path": "zstd/lib/zstd_errors.h",
+      "bytes": 4278,
+      "sha256": "66a8c3f71d12ea6e797e4f622f31f3f8f81c41b36f48cad4f5de7d8bfb6aac0a",
+      "kind": "header-context",
+      "license_observation": "file header offers BSD-style OR GPLv2"
+    }
+  ],
+  "rust_inputs": [
+    {
+      "path": "src/lib.rs",
+      "bytes": 1510,
+      "sha256": "6d7525b5f6349e87ac2f708d3158b795d8ef718e0f00b1a40db1311f789c1ffa",
+      "kind": "rust-input",
+      "license_observation": "scope described in report"
+    },
+    {
+      "path": "src/bindings_zstd.rs",
+      "bytes": 52600,
+      "sha256": "abc239e4a58316f8c44dc65b1e881ad1e108f26fec6701685b78e6b85ea08688",
+      "kind": "rust-input",
+      "license_observation": "scope described in report"
+    }
+  ],
+  "control_and_materials": [
+    {
+      "path": "build.rs",
+      "bytes": 19323,
+      "sha256": "1a5d78f7bc6cfe266bb0c1e09442e36ffcbfeec710f574e6cdadf3638be7429b",
+      "kind": "control/material",
+      "license_observation": "scope described in report"
+    },
+    {
+      "path": "Cargo.toml",
+      "bytes": 2487,
+      "sha256": "232a54579c9be3cd89af53cefe049c48f916de496eb0fdbb8566a67bc0100d5f",
+      "kind": "control/material",
+      "license_observation": "scope described in report"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 1501,
+      "sha256": "ce4868c8e4ebe47a7d4b3c93dbf6b802033e5ae2fa7638098173f80836daac60",
+      "kind": "control/material",
+      "license_observation": "scope described in report"
+    },
+    {
+      "path": "LICENSE.BSD-2-Clause",
+      "bytes": 1401,
+      "sha256": "982cd76c8a6b5c597aa999be672c4f16b953eb6d074fe29c0a931d7aae2c8fc2",
+      "kind": "control/material",
+      "license_observation": "scope described in report"
+    },
+    {
+      "path": "LICENSE.BSD-3-Clause",
+      "bytes": 1614,
+      "sha256": "bf7017a73a95ea63bf3716b13ec2bcd79c92942356e3408c6fb66332bad6d977",
+      "kind": "control/material",
+      "license_observation": "scope described in report"
+    },
+    {
+      "path": "zstd/LICENSE",
+      "bytes": 1549,
+      "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
+      "kind": "control/material",
+      "license_observation": "scope described in report"
+    },
+    {
+      "path": "zstd/COPYING",
+      "bytes": 18091,
+      "sha256": "f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505",
+      "kind": "control/material",
+      "license_observation": "scope described in report"
+    }
+  ]
+}

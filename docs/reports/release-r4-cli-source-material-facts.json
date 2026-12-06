@@ -2621,7 +2621,19 @@
       "status": "identity-and-material-observed-not-cleared",
       "official_archive_url": "https://static.crates.io/crates/zstd-sys/zstd-sys-2.2.0+zstd.1.6.0.crate",
       "lock_checksum": "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160",
-      "observed_archive_sha256": "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+      "observed_archive_sha256": "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160",
+      "static_selection_followup": {
+        "source_input_manifest": "release-r4-zstd-static-inputs.json",
+        "source_input_manifest_sha256": "87c1f20e8aed358366dc96521599adbfb869fbc44856c717b9f2f0a17e93a2a4",
+        "selected_features": [
+          "std"
+        ],
+        "target": "x86_64-pc-windows-msvc",
+        "selected_c_inputs": 25,
+        "header_context_files": 38,
+        "conclusion": "inspected C/header files offer BSD-style OR GPLv2; no GPL-only selected C identified; not final binary/legal clearance",
+        "environment_limit": "ZSTD_SYS_USE_PKG_CONFIG override absent assumption; no build/preprocessor/link executed"
+      }
     },
     {
       "name": "cc",
