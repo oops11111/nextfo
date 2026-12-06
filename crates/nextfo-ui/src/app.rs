@@ -256,12 +256,9 @@ fn local_time(unix: u64) -> String {
 }
 
 fn load_meta(path: Option<&Path>) -> Meta {
-    path.and_then(|p| {
-        let len = std::fs::metadata(p).ok()?.len();
-        (len <= 16 * 1024).then(|| std::fs::read_to_string(p).ok())?
-    })
-    .map(|t| Meta::from_text(&t))
-    .unwrap_or_default()
+    path.and_then(|p| std::fs::File::open(p).ok())
+        .map(Meta::read_bounded)
+        .unwrap_or_default()
 }
 
 /// Best effort; the meta rows only lose detail when this fails.
