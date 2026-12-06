@@ -681,6 +681,8 @@ pub enum PanelBusy {
 /// A panel problem (fixed texts only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelProblem {
+    /// The local file-dialog worker was not created.
+    PickerNotStarted,
     /// Not a `.yaml` / `.yml` / `.json` file.
     BadFile,
     /// Not an https link.
@@ -693,6 +695,7 @@ impl PanelProblem {
     /// Fixed text.
     pub fn key(self) -> Key {
         match self {
+            PanelProblem::PickerNotStarted => Key::FrPickerNotStarted,
             PanelProblem::BadFile => Key::FrBadFile,
             PanelProblem::BadUrl => Key::FrSubBadUrl,
             PanelProblem::Service(f) => f.key(),
@@ -1191,6 +1194,14 @@ impl ViewModel {
         self.panel_busy = Some(PanelBusy::Pick);
         self.panel_problem = None;
         true
+    }
+
+    /// No dialog or result exists after a local worker-start rejection.
+    pub fn panel_picker_start_failed(&mut self) {
+        if self.view == View::ExitPanel && self.panel_busy == Some(PanelBusy::Pick) {
+            self.panel_busy = None;
+            self.panel_problem = Some(PanelProblem::PickerNotStarted);
+        }
     }
 
     /// The picker closed; returns the path to import.
@@ -2551,6 +2562,40 @@ pub(crate) mod tests {
         assert_eq!(vm.view(), View::ExitPanel);
         vm.show(View::Main);
         assert_eq!(vm.view(), View::Main);
+    }
+
+    #[test]
+    fn panel_picker_start_failure_only_settles_pick_and_preserves_metadata() {
+        let mut vm = vm_in(UiState::Protected);
+        vm.show(View::ExitPanel);
+        vm.meta.landing_file = Some("synthetic.yaml".into());
+        vm.meta.front_ref = Some("synthetic-front".into());
+        let meta = vm.meta.clone();
+        assert!(vm.panel_pick());
+        vm.panel_picker_start_failed();
+        assert_eq!(vm.panel_busy(), None);
+        assert_eq!(vm.panel_problem(), Some(PanelProblem::PickerNotStarted));
+        assert_eq!(vm.panel_problem().unwrap().key(), Key::FrPickerNotStarted);
+        assert_eq!(vm.panel_problem().unwrap().code(), None);
+        assert_eq!(vm.meta, meta);
+        assert!(vm.panel_pick(), "only an explicit later click retries");
+        assert_eq!(vm.panel_problem(), None);
+        vm.panel_picked(None);
+        for busy in [
+            None,
+            Some(PanelBusy::Import),
+            Some(PanelBusy::Subscribe),
+            Some(PanelBusy::List),
+        ] {
+            vm.panel_busy = busy;
+            vm.panel_problem = Some(PanelProblem::BadFile);
+            vm.pending_file = Some("synthetic-pending.yaml".into());
+            vm.panel_picker_start_failed();
+            assert_eq!(vm.panel_busy, busy);
+            assert_eq!(vm.panel_problem, Some(PanelProblem::BadFile));
+            assert_eq!(vm.pending_file.as_deref(), Some("synthetic-pending.yaml"));
+            assert_eq!(vm.meta, meta);
+        }
     }
 
     #[test]
