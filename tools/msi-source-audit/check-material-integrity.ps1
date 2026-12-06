@@ -3,4 +3,5 @@ $ErrorActionPreference = 'Stop'
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $documents = Read-R4MaterialDocuments $repository
 Test-R4MaterialIntegrity $documents.inventory $documents.zstd $documents.lzma $documents.zstdHash $documents.lzmaHash
+Test-R4Lua54Integrity $documents.inventory $documents.inventoryHash $documents.lua $documents.luaHash
 Write-Output 'R4 evidence integrity passed (215 registry, 7 workspace, 399 materials). No license clearance.'

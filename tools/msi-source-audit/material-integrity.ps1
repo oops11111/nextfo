@@ -128,11 +128,77 @@ function Test-R4MaterialIntegrity($inventory, $zstd, $lzma, [string]$zstdHash, [
     $manifest = @($zstd.control_and_materials | Where-Object path -CEQ 'Cargo.toml')
     Assert-R4 ($manifest.Count -eq 1 -and $manifest[0].sha256 -ceq $zrow.manifest_sha256) 'manifest cross-reference'
 }
+function Test-R4Lua54Integrity($inventory, [string]$inventoryHash, $lua, [string]$luaHash) {
+    Assert-R4 ($luaHash -ceq '5edda19f4c184adba3f911ecc6ad813622cefc84248ecdbbc5d5a7916bd4d48d') 'reviewed Lua54 manifest digest'
+    Assert-R4Keys $lua @('schema','target','inventory_sha256','selection','packages','c_inputs','header_context','control_inputs','materials') @('schema','target','inventory_sha256','selection','packages','c_inputs','header_context','control_inputs','materials')
+    Assert-R4 ($lua.schema -ceq 'r4-lua54-static-inputs-v1' -and $lua.target -ceq 'x86_64-pc-windows-msvc') 'Lua54 schema/target'
+    Assert-R4Hash $inventoryHash
+    Assert-R4 ($lua.inventory_sha256 -ceq $inventoryHash) 'Lua54 inventory digest chain'
+    $s = $lua.selection
+    Assert-R4Keys $s @('consumer','mlua_sys_features','native_version','native_directory','luajit_native_builder_selected','scope') @('consumer','mlua_sys_features','native_version','native_directory','luajit_native_builder_selected','scope')
+    Assert-R4 ($s.consumer -ceq 'embala-setup-runtime' -and $s.native_version -ceq 'Lua54' -and $s.native_directory -ceq 'lua-5.4.9') 'Lua54 branch identity'
+    Assert-R4 ($s.mlua_sys_features.Count -eq 4 -and (($s.mlua_sys_features | Sort-Object) -join ',') -ceq 'lua-src,lua54,luajit-src,vendored') 'Lua54 feature selection'
+    Assert-R4 ($s.luajit_native_builder_selected -is [bool] -and -not $s.luajit_native_builder_selected) 'LuaJIT builder not selected'
+    $bindings = @{
+        'mlua-sys' = @('0.13.0','a186d461c7772aed4cb0a9fa1d1899121c6450e7','mlua-sys')
+        'lua-src' = @('551.0.2','3c65a4674fd25a89fb924538ce7fe1c89c64a71b','')
+        'luajit-src' = @('210.7.5+63c8f1a','15ffcaec5a840723d9ad6afbce35d771575189f3','')
+    }
+    Assert-R4 ($lua.packages.Count -eq 3) 'Lua package count'
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($p in $lua.packages) {
+        Assert-R4Keys $p @('name','version','source','lock_checksum','observed_archive_sha256','manifest_sha256','vcs_commit','path_in_vcs','vcs_metadata_sha256','manifest_build') @('name','version','source','lock_checksum','observed_archive_sha256','manifest_sha256','vcs_commit','path_in_vcs','vcs_metadata_sha256','manifest_build')
+        Assert-R4 ($bindings.ContainsKey($p.name) -and $seen.Add($p.name)) 'Lua package identity'
+        $expected = $bindings[$p.name]
+        Assert-R4 ($p.version -ceq $expected[0] -and $p.vcs_commit -ceq $expected[1] -and $p.path_in_vcs -ceq $expected[2]) 'Lua archive VCS binding'
+        $r = @($inventory.registry_packages | Where-Object { $_.name -ceq $p.name -and $_.version -ceq $p.version })
+        Assert-R4 ($r.Count -eq 1) 'Lua package inventory identity'
+        foreach ($k in @('source','lock_checksum','observed_archive_sha256','manifest_sha256')) { Assert-R4 ($p[$k] -ceq $r[0][$k]) 'Lua package inventory mismatch' }
+        foreach ($k in @('lock_checksum','observed_archive_sha256','manifest_sha256','vcs_metadata_sha256')) { Assert-R4Hash $p[$k] }
+        if ($p.name -ceq 'mlua-sys') { Assert-R4 ($p.manifest_build -ceq 'build/main.rs') 'mlua build entry' }
+        else { Assert-R4 ($p.manifest_build -is [bool] -and -not $p.manifest_build) 'source crate has no automatic build script' }
+    }
+    $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($g in @(@('c_inputs',32,'c-input','header points to lua.h notice; no GPL/LGPL marker observed'),@('header_context',27,'header-context','directory context only; not preprocessor closure'),@('control_inputs',4,'control','static source selection only'),@('materials',3,'material',$null))) {
+        Assert-R4 ($lua[$g[0]].Count -eq $g[1]) 'Lua group cardinality'
+        foreach ($f in $lua[$g[0]]) {
+            Assert-R4Keys $f @('archive_package','path','bytes','sha256','kind','observation') @('archive_package','path','bytes','sha256','kind','observation')
+            Assert-R4Path $f.path; Assert-R4Hash $f.sha256
+            Assert-R4 ($f.bytes -is [int] -or $f.bytes -is [long]) 'Lua file byte count type'
+            Assert-R4 ($f.bytes -gt 0 -and $bindings.ContainsKey($f.archive_package) -and $f.kind -ceq $g[2]) 'Lua file identity/kind'
+            Assert-R4 ($paths.Add("$($g[0])/$($f.archive_package)/$($f.path)")) 'Lua duplicate file'
+            if ($g[0] -in @('c_inputs','header_context')) {
+                $extension = if ($g[0] -eq 'c_inputs') { 'c' } else { 'h' }
+                Assert-R4 ($f.archive_package -ceq 'lua-src' -and $f.path -cmatch "^lua-5\.4\.9/[a-z0-9]+\.$extension$") 'Lua source-directory membership'
+                Assert-R4 ($f.observation -ceq $g[3]) 'Lua bounded observation'
+            } elseif ($g[0] -eq 'control_inputs') {
+                Assert-R4 ($f.observation -ceq $g[3]) 'Lua control observation'
+            } else {
+                $allowed = @('package-root MIT material; distinct from Lua source notice','Lua.org/PUC-Rio MIT notice in header','build-dependency package material; native builder not selected')
+                Assert-R4 ($f.observation -cin $allowed) 'Lua material observation'
+            }
+        }
+    }
+    $controls = @($lua.control_inputs | ForEach-Object { "$($_.archive_package)/$($_.path)" })
+    foreach ($path in @('lua-src/src/lib.rs','mlua-sys/build/find_vendored.rs','mlua-sys/build/main.rs','mlua-sys/build/main_inner.rs')) { Assert-R4 ($controls -ccontains $path) 'Lua control paths' }
+    $materials = @($lua.materials | ForEach-Object { "$($_.archive_package)/$($_.path)" })
+    foreach ($path in @('lua-src/LICENSE','lua-src/lua-5.4.9/lua.h','luajit-src/LICENSE')) { Assert-R4 ($materials -ccontains $path) 'Lua material scopes' }
+    foreach ($m in $lua.materials) {
+        if ($m.path -ceq 'lua-5.4.9/lua.h') {
+            $header = @($lua.header_context | Where-Object path -CEQ $m.path)
+            Assert-R4 ($header.Count -eq 1 -and $header[0].sha256 -ceq $m.sha256 -and $header[0].bytes -eq $m.bytes) 'Lua notice/header consistency'
+        } else {
+            $r = @($inventory.registry_packages | Where-Object name -CEQ $m.archive_package)[0]
+            $material = @($r.materials | Where-Object path -CEQ $m.path)
+            Assert-R4 ($material.Count -eq 1 -and $material[0].sha256 -ceq $m.sha256 -and $material[0].bytes -eq $m.bytes) 'Lua root material inventory consistency'
+        }
+    }
+}
 function Read-R4MaterialDocuments([string]$repositoryRoot) {
     $root = [IO.Path]::GetFullPath($repositoryRoot)
     $report = Join-Path $root 'docs/reports'
     $docs = @{}
-    foreach ($pair in @(@('inventory','release-r4-cli-source-material-facts.json'),@('zstd','release-r4-zstd-static-inputs.json'),@('lzma','release-r4-lzma-static-c-inputs.json'))) {
+    foreach ($pair in @(@('inventory','release-r4-cli-source-material-facts.json'),@('zstd','release-r4-zstd-static-inputs.json'),@('lzma','release-r4-lzma-static-c-inputs.json'),@('lua','release-r4-lua54-static-inputs.json'))) {
         # Fixed names only: no data-provided path is opened or followed.
         $file = Join-Path $report $pair[1]
         foreach ($path in @($root,(Join-Path $root 'docs'),$report,$file)) {

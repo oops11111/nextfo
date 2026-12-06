@@ -16,7 +16,7 @@ Run with existing PowerShell 7/.NET only:
 ./tools/msi-source-audit/test-material-integrity.ps1
 ~~~
 
-The reader opens only three fixed files in `docs/reports`, requires strict
+The reader opens only four fixed files in `docs/reports`, requires strict
 UTF-8/LF without BOM, and rejects reparse points along those repository paths.
 No path supplied by JSON is opened. Package/archive URLs and exact VCS context
 are checked as strings only: no network, Cargo, external package/source cache,
@@ -44,6 +44,15 @@ that a final NOTICE is complete, or that an installer is safe/distributable.
 R2/R4 material, artifact, license and release HOLDs remain. Deliberate reviewed
 baseline/schema changes require corresponding checker/fixture review; do not
 silently normalize missing fields or mark unknown evidence as cleared.
+
+The fourth file, `release-r4-lua54-static-inputs.json`, binds the inventory
+digest one-way and carries three fixed archive/VCS identities, runtime feature
+selection, 32 Lua54 C inputs and 27 directory-context headers. The checker pins
+its reviewed file digest and cross-checks package/manifests/root materials with
+the existing inventory; header-context is not promoted to preprocessing proof.
+Additional in-memory fixtures cover the Lua54/LuaJIT branch distinction,
+source/package/VCS drift, path/duplicate errors, hash chains and text-field
+rejection. No Lua code or build method is run by these scripts.
 
 ## Library-only Cargo audit root
 
