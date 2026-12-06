@@ -1,8 +1,12 @@
-# tun-rs 2.8.16 helper-removal candidate (local review only)
+# tun-rs 2.8.16 helper-removal candidate (not release-cleared)
 
 Base: tun-rs commit `97eeaedbb76a9149d7445ec82de96ddbeffc9f9a`.
-Current status: a local conflict-resolved git revert snapshot (`f998a78`) plus
-the separate bounded-retry/fmt follow-up (`796bc56`); no public fork yet.
+Current status (2026-12-06): the conflict-resolved revert (`f998a78`) and
+bounded-retry/fmt follow-up (`796bc56`) are published in
+[oops11111/tun-rs PR #1](https://github.com/oops11111/tun-rs/pull/1), OPEN and
+not merged, head `796bc563fb94b683763189f91d03d4db76749a6c` on branch
+`nextfo/tun-rs-2.8.16-revert-helper`. No GitHub checks, commit statuses or PR
+reviews were present at this review; this is not a fork CI pass.
 No Nextfo product manifest, lock or installed file is changed. A new private
 sidecar was built for validation, not installed or run.
 The base patch/manifest below retain their historical v2 meaning. The current v3
@@ -48,29 +52,24 @@ The DLL queues its own cleanup asynchronously; this does not guarantee cleanup
 before create/open returns, successful reopen, or permission to use another
 actor's live adapter. No clean-room replacement helper is supplied.
 
-## Proposed Cargo integration (not applied)
+## Consumer recipe status (not product integration)
 
 The consumer is the separate clash-rs workspace, not Nextfo's root Cargo graph.
-A reviewed fork must preserve the pinned source and publish a new exact commit
-containing this candidate. Its clash-rs workspace root could then add:
+The reviewed [Git-source recipe](../clash-rs/README.md) and
+[consumer manifest](../clash-rs/tun-rs-git-manifest.json) already bind the public
+fork URL and exact revision above; unresolved placeholder URLs are not needed.
+That recipe/evidence was merged in Nextfo PR #218, not merged upstream in tun-rs
+and not integrated into Nextfo product Cargo/lock. The old path-source checks,
+lock failures and v2/v3 artifacts below remain historical evidence, not a
+replacement for the recorded Git-source graph.
 
-```toml
-[patch.crates-io]
-tun-rs = { git = "<reviewed-fork-url>", rev = "<full-reviewed-commit>" }
-```
-
-These are deliberately unresolved placeholders, not executable recipe values.
-Do not add them to product manifests. A local path patch may be used only in a
-fresh private clash-rs source copy for validation. Both substitutions change
-Cargo source identity and require a newly reviewed lock/active graph; the old
-505-package/checksum evidence does not automatically apply. No extra package
-or Windows feature is intended. Existing sock2proc-removal patch stays separate.
-
-Fork creation/push and public Git-source integration remain gates. The archive's
-standalone offline check cannot resolve cached `async-ctrlc`; the exact consumer
-lock avoids that dev-only dependency and permits a private path-patched build.
-See the decision record for actual outcomes and retained failures. No network
-fallback was used. Build success is not runtime or ownership acceptance.
+Root's 2026-12-06 independent local reproduction passed four create_retry pure
+unit tests and the clash-rs v0.10.12 locked/offline detailed-release build.
+The new temporary artifact is 29,587,456 bytes, SHA-256
+`0136B7BD72A2DE190BA3FBE7444C5D0F08BA271865C58767B2000E2E1EDDC0CA`.
+It was not executed, installed or distributed. These are Root-reported local
+results, not a new test run by this documentation change, public fork CI, or
+runtime/ownership acceptance; details are in the decision record.
 
 R2/R4, DLL material, final NOTICE/payload, signing and live acceptance remain
 HOLD. This candidate neither proves GPL derivation nor clears source licensing.
@@ -80,7 +79,8 @@ HOLD. This candidate neither proves GPL derivation nor clears source licensing.
 Original [319409c](https://github.com/tun-rs/tun-rs/commit/319409c70675d889505d067b840036d3bc852166)
 changed six paths. Every original hunk is accounted for below. A real local
 git revert completed with conflict resolution; the separate follow-up adds v3
-retry/fmt. Neither commit has been published in a fork.
+retry/fmt. Both commits are now published on the fixed fork branch above;
+the fork PR is still unmerged.
 
 | Original path/hunk | Later dependency or overlap | Candidate resolution |
 | --- | --- | --- |
@@ -111,12 +111,12 @@ retry, not restoration of the old generic loop.
 
 ## External workflow status
 
-No fork URL or commit is fabricated. The available GitHub connector has no fork
-creation/general authenticated POST operation. Local gh is installed but its
-active keyring token was reported invalid by `gh auth status`. Connector read
-access and Nextfo PR permissions do not establish upstream-fork permission.
-Root opened the upstream repository in Chrome and observed Sign in / Sign up,
-so that browser was logged out. No login or external write occurred. The CUA
-takeover/kernel-assets attempt failed because its kernel assets path did not
-exist. Browser authentication and a functioning takeover remain unavailable;
-this observation does not establish fork write permission.
+The public fork now exists at <https://github.com/oops11111/tun-rs>;
+PR #1 is OPEN at the exact head above, with no checks/statuses/reviews observed.
+This supersedes the earlier fork-creation/authentication blocker, not the
+source/license, DLL terms, product-integration or R2/R4 release gates.
+
+Historical evidence remains: local gh authentication was invalid; Chrome
+showed Sign in / Sign up, and the CUA kernel-assets/takeover attempt failed.
+Those observations described the earlier attempt and do not establish the
+current fork's CI, merge, write permissions or runtime acceptance.

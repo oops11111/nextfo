@@ -5,8 +5,13 @@ Date: 2026-12-05 (Perth). Nextfo base:
 Nextfo candidate/evidence PR [#216](https://github.com/oops11111/nextfo/pull/216)
 merged on 2026-12-05 (Perth) as
 `481772cfbe1cc84d7af5ae9608afc98f214c755b`.
-The candidate patches and evidence are public in Nextfo; the tun-rs fork,
-dependency integration, release and runtime acceptance remain incomplete.
+The candidate patches and evidence are public in Nextfo. As of 2026-12-06,
+[oops11111/tun-rs PR #1](https://github.com/oops11111/tun-rs/pull/1) is OPEN,
+not merged, head `796bc563fb94b683763189f91d03d4db76749a6c`; no GitHub checks,
+commit statuses or PR reviews were observed. The public Git-source consumer
+recipe was merged in Nextfo PR #218, but product Cargo/lock integration,
+source/license clearance, official DLL permission and release/runtime acceptance
+remain incomplete. R2/R4 HOLD.
 
 ## Historical review and communication boundary
 
@@ -37,8 +42,9 @@ Resolving those paths to the reviewed v2 candidate and deleting both helpers,
 then `git revert --continue`, succeeded locally as
 `f998a785a6ba6457a7439bda7fabf852a37aa9ce`.
 This is a conflict-resolved semantic reversal with the explicitly noted retry
-choice, not a clean automatic historical revert. No fork or remote ref exists
-for this local commit. No disputed helper source is included in this report.
+choice, not a clean automatic historical revert. At that checkpoint it was
+local only; it is now published in the fork as the parent of 796bc56.
+No disputed helper source is included in this report.
 
 ## Offline consumer resolution
 
@@ -116,11 +122,14 @@ The executable was not launched or copied outside its private build directory.
 The separate local Git-source check used exact resolved revert commit f998a78
 through a file URL in a fresh consumer copy. It failed offline because Cargo
 could not checkout that uncached Git source. No network/cache bypass or claim
-of Git-source integration success follows. Public fork/CI still remains open.
+of Git-source integration success followed from that failed attempt. The later
+public Git-source recipe and current fork state are recorded above; public fork
+checks/reviews and merge remain absent.
 
 `cargo +1.99.1 fmt --all -- --check` on the v2 dependency exited 1: extra blank
 lines in device.rs/tun/mod.rs and GUID import order in tap/iface.rs. This is a
-real pending format gate. Built v2 source and historical revert evidence remain
+format failure at that historical checkpoint, subsequently corrected in v3.
+Built v2 source and historical revert evidence remain
 unchanged; formatting would require a new candidate/hash and corresponding
 validation, not retroactive reuse of this exact executable hash.
 
@@ -170,3 +179,29 @@ clippy success for all tun-rs native files or the entire clash-rs workspace.
 The complete dependency's Windows API/type integration is supported by the
 consumer build, not by this limited lint harness. Local source/hash/diff checks
 remain separate from public fork/CI, licensing or runtime gates.
+
+## Independent local reproduction and current public state (2026-12-06)
+
+Root independently reported four create_retry unit tests passed, and a local
+clash-rs v0.10.12 locked/offline detailed-release build passed against this
+fixed 2.8.16 candidate. The prescribed consumer build is:
+
+```text
+cargo build --locked --offline -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun
+```
+
+The source/override and build output remained in temporary copies, not the
+Nextfo product workspace. The resulting executable is 29,587,456 bytes,
+SHA-256 `0136B7BD72A2DE190BA3FBE7444C5D0F08BA271865C58767B2000E2E1EDDC0CA`.
+It was not launched, installed or distributed. This is a separate reproduction;
+the earlier artifact hashes and failures above are not relabeled or overwritten.
+This documentation update ran no compiler, unit tests, sidecar or native API.
+
+The [fixed branch](https://github.com/oops11111/tun-rs/tree/796bc563fb94b683763189f91d03d4db76749a6c)
+and OPEN PR #1 contain the two reviewed commits. No GitHub check runs, commit
+statuses or PR reviews were present when read; local tests/build success does
+not substitute for those gates or prove unchanged orphan behavior. The already
+merged [Nextfo consumer recipe](../clash-rs/tun-rs-git-manifest.json) is candidate
+evidence, not product Cargo/lock integration or release approval. Source and
+license uncertainty, official DLL distribution terms/bytes/notices, final
+payload/signature and runtime/ownership acceptance remain separate. **R2/R4 HOLD.**
