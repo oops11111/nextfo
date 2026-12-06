@@ -752,8 +752,25 @@ impl NextfoApp {
             return;
         }
         if let Some(ticket) = self.vm.start_with_first_run(cmd, self.first_run.as_mut()) {
-            if self.queue(Job::Run(cmd)).is_err() && self.first_run.is_none() {
-                self.vm.command_not_queued(ticket, cmd);
+            if self.queue(Job::Run(cmd)).is_err() {
+                if self.first_run.is_none() {
+                    self.vm.command_not_queued(ticket, cmd);
+                } else if cmd == Command::Connect
+                    && self.vm.accepts_ticket(ticket)
+                    && self.vm.pending() == Some(Command::Connect)
+                {
+                    if let Some(fr) = self
+                        .first_run
+                        .as_mut()
+                        .filter(|fr| fr.step() == Step::Ready && fr.busy() == Some(Busy::Connect))
+                    {
+                        self.vm.command_not_queued(ticket, cmd);
+                        let _ = fr.connect_finished(&Outcome::Failed(
+                            Command::Connect,
+                            crate::model::Failure::Unconfirmed,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -3559,6 +3576,223 @@ mod panel_subscribe_queue_tests {
                 assert!(app.sub_input.is_empty() && receiver.try_recv().is_err());
                 assert!(app.meta_path.is_none() && app.marker.is_none());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_run_connect_queue_tests {
+    use super::*;
+    use crate::model::Failure;
+    use eframe::App as _;
+    use nextfo_service::protocol::{ErrorCode, FrontEntry, LandingSummary};
+
+    fn ready(chosen: bool) -> FirstRun {
+        let mut fr = FirstRun::new();
+        fr.on_service(Some(&first_run::blocking_status()));
+        fr.understood();
+        fr.pick_exit_file().unwrap();
+        fr.file_picked(Some(PathBuf::from(r"Z:\synthetic.yaml")))
+            .unwrap();
+        fr.import_finished(Ok(LandingSummary {
+            protocol: "vless-reality".into(),
+            connect_ready: true,
+        }));
+        fr.exit_continue();
+        if chosen {
+            fr.subscribe("https://example.com/synthetic").unwrap();
+            fr.subscribe_finished(Ok((1, 0))).unwrap();
+            fr.fronts_finished(Ok(FrontsView {
+                fronts: vec![FrontEntry {
+                    id: "synthetic-front".into(),
+                    name: "synthetic".into(),
+                    protocol: "trojan".into(),
+                }],
+                skipped: 0,
+                unlisted: 0,
+            }));
+            fr.choose_front(Some("synthetic-front".into()));
+            fr.accel_continue();
+        } else {
+            fr.skip_accel();
+        }
+        assert_eq!(fr.step(), Step::Ready);
+        fr
+    }
+
+    fn app(
+        jobs: Sender<Ticketed<Job>>,
+        updates: Receiver<Ticketed<Update>>,
+        chosen: bool,
+    ) -> NextfoApp {
+        let mut app = ui_submit_integration_tests::own_app(jobs, updates);
+        app.vm.apply_status(Some(first_run::blocking_status()));
+        app.vm.meta.landing_file = Some("synthetic.yaml".into());
+        app.vm.meta.sub_updated_at = Some(17);
+        app.vm.meta.sub_usable = Some(1);
+        app.vm.meta.front_ref = Some("stale-synthetic-front".into());
+        app.saved_meta = app.vm.meta.clone();
+        app.first_run = Some(ready(chosen));
+        assert!(app.meta_path.is_none() && app.marker.is_none() && app.tray.is_none());
+        app
+    }
+
+    fn perform_connect(app: &mut NextfoApp, ctx: &egui::Context) {
+        let action = app.first_run.as_mut().unwrap().connect().unwrap();
+        assert!(matches!(action, Action::Connect(_)));
+        app.perform(ctx, action); // Actual production SetFront -> send wiring.
+    }
+
+    #[test]
+    fn first_run_connect_queue_closed_receiver_settles_without_result_or_intent_rollback() {
+        for chosen in [false, true] {
+            let ctx = egui::Context::default();
+            let (open_jobs, open_receiver) = mpsc::channel();
+            let (_open_updates, open_up) = mpsc::channel();
+            let mut open = app(open_jobs, open_up, chosen);
+            perform_connect(&mut open, &ctx);
+            assert_eq!(open_receiver.try_iter().count(), 2);
+            let (closed_jobs, closed_receiver) = mpsc::channel();
+            drop(closed_receiver); // Both sends may be rejected; no intermediate-close claim.
+            let (_closed_updates, closed_up) = mpsc::channel();
+            let mut closed = app(closed_jobs, closed_up, chosen);
+            perform_connect(&mut closed, &ctx);
+            let ticket = open.vm.ticket();
+            let mut expected_vm = open.vm.clone();
+            expected_vm.command_not_queued(ticket, Command::Connect);
+            let mut expected_fr = open.first_run.clone().unwrap();
+            assert!(!expected_fr
+                .connect_finished(&Outcome::Failed(Command::Connect, Failure::Unconfirmed)));
+            assert_eq!(
+                closed.vm, expected_vm,
+                "only existing local pending settlement"
+            );
+            assert_eq!(closed.first_run.as_ref(), Some(&expected_fr));
+            assert_eq!(closed.vm.pending(), None);
+            assert_eq!(closed.vm.last_failure(), Some(Failure::Unconfirmed));
+            let fr = closed.first_run.as_ref().unwrap();
+            assert_eq!(fr.step(), Step::Ready);
+            assert_eq!(fr.busy(), None);
+            assert_eq!(
+                fr.problem(),
+                Some(first_run::Problem::Service(Failure::Unconfirmed))
+            );
+            assert_eq!(fr.problem().unwrap().key(), Key::ErrUnconfirmed);
+            assert_eq!(fr.problem().unwrap().code(), None);
+            assert_eq!(closed.vm.meta, open.vm.meta);
+            assert_eq!(closed.saved_meta, open.saved_meta);
+            assert_eq!(
+                closed.vm.meta.front_ref.as_deref(),
+                chosen.then_some("synthetic-front")
+            );
+            assert_eq!(closed.vm.meta.sub_updated_at, Some(17));
+            assert_eq!(closed.vm.meta.sub_usable, Some(1));
+            assert!(closed.updates.try_recv().is_err() && closed.side_rx.try_recv().is_err());
+            assert!(closed.marker.is_none() && closed.meta_path.is_none() && !closed.exiting);
+            // Only a later explicit action could try again; completion was not set.
+            assert!(expected_fr.connect().is_some());
+        }
+    }
+
+    #[test]
+    fn first_run_connect_queue_open_receiver_keeps_order_tickets_and_matching_outcome_contract() {
+        for chosen in [false, true] {
+            for outcome in [
+                Outcome::Done(Command::Connect),
+                Outcome::Failed(
+                    Command::Connect,
+                    Failure::Rejected(ErrorCode::AlreadyConnected),
+                ),
+                Outcome::Failed(Command::Connect, Failure::Unreachable),
+            ] {
+                let success = !matches!(outcome, Outcome::Failed(_, Failure::Unreachable));
+                let (jobs, receiver) = mpsc::channel();
+                let (updates, up) = mpsc::channel();
+                let mut app = app(jobs, up, chosen);
+                let before = app.vm.ticket();
+                let ctx = egui::Context::default();
+                perform_connect(&mut app, &ctx);
+                let set_front = receiver.try_recv().unwrap();
+                let run = receiver.try_recv().unwrap();
+                assert_eq!(set_front.ticket, before);
+                assert_eq!(
+                    set_front.value,
+                    Job::SetFront(chosen.then(|| "synthetic-front".into()))
+                );
+                assert_eq!(run.ticket, before + 1);
+                assert_eq!(run.value, Job::Run(Command::Connect));
+                assert_eq!(app.vm.pending(), Some(Command::Connect));
+                assert_eq!(app.first_run.as_ref().unwrap().busy(), Some(Busy::Connect));
+                assert!(receiver.try_recv().is_err());
+                let mut frame = eframe::Frame::_new_kittest();
+                updates
+                    .send(Ticketed {
+                        ticket: before,
+                        value: Update::Outcome(Outcome::Done(Command::Connect)),
+                    })
+                    .unwrap();
+                app.logic(&ctx, &mut frame);
+                assert_eq!(app.vm.pending(), Some(Command::Connect));
+                assert_eq!(app.first_run.as_ref().unwrap().busy(), Some(Busy::Connect));
+                updates
+                    .send(Ticketed {
+                        ticket: run.ticket,
+                        value: Update::Outcome(outcome),
+                    })
+                    .unwrap();
+                app.logic(&ctx, &mut frame);
+                assert_eq!(app.vm.pending(), None);
+                if success {
+                    assert!(app.first_run.is_none());
+                } else {
+                    let fr = app.first_run.as_ref().unwrap();
+                    assert_eq!(fr.step(), Step::Ready);
+                    assert_eq!(fr.busy(), None);
+                    assert_eq!(
+                        fr.problem(),
+                        Some(first_run::Problem::Service(Failure::Unreachable))
+                    );
+                }
+                assert!(receiver.try_recv().is_err());
+                assert!(app.marker.is_none() && app.meta_path.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn first_run_connect_queue_nonmatching_step_busy_or_command_keeps_legacy_path() {
+        for case in 0..4 {
+            let (jobs, receiver) = mpsc::channel();
+            drop(receiver);
+            let (_updates, up) = mpsc::channel();
+            let mut app = app(jobs, up, false);
+            let cmd = if case == 2 {
+                Command::Unlock
+            } else {
+                Command::Connect
+            };
+            match case {
+                0 => app.first_run = Some(FirstRun::new()), // Guard, not Ready.
+                1 => {}                                     // Ready, no Connect busy acquired.
+                2 => {
+                    app.first_run.as_mut().unwrap().connect().unwrap();
+                }
+                _ => {
+                    let mut fr = FirstRun::new();
+                    fr.install().unwrap(); // Model action only, no installer.
+                    app.first_run = Some(fr);
+                }
+            }
+            let mut expected_vm = app.vm.clone();
+            let mut expected_fr = app.first_run.clone();
+            expected_vm
+                .start_with_first_run(cmd, expected_fr.as_mut())
+                .unwrap();
+            app.send(cmd);
+            assert_eq!(app.vm, expected_vm);
+            assert_eq!(app.first_run, expected_fr);
+            assert_eq!(app.vm.pending(), Some(cmd));
+            assert!(app.updates.try_recv().is_err() && app.side_rx.try_recv().is_err());
         }
     }
 }
