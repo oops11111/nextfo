@@ -301,6 +301,20 @@ fn apply_backend_start(
     }
 }
 
+// The initial read has no panel owner; it only validates the saved front.
+fn queue_initial_fronts(backend_started: bool, jobs: &Sender<Ticketed<Job>>, vm: &mut ViewModel) {
+    if backend_started
+        && jobs
+            .send(Ticketed {
+                ticket: 0,
+                value: Job::Data(DataCall::ListFronts),
+            })
+            .is_err()
+    {
+        let _ = vm.apply_fronts(Err(crate::model::Failure::Unconfirmed));
+    }
+}
+
 struct NextfoApp {
     backend_started: bool,
     vm: ViewModel,
@@ -390,12 +404,7 @@ impl NextfoApp {
         // with no front (straight to the VPS); only a front validated
         // by a Fronts reply is ever sent, via set_front. The list read
         // below is what validates the saved choice.
-        if backend_started {
-            let _ = job_tx.send(Ticketed {
-                ticket: 0,
-                value: Job::Data(DataCall::ListFronts),
-            });
-        }
+        queue_initial_fronts(backend_started, &job_tx, &mut vm);
         let entries = vm.tray_entries();
         let shape = vm.tray_shape();
         let tray = TrayIconBuilder::new()
@@ -4287,6 +4296,91 @@ mod first_run_unlock_queue_tests {
                 assert_eq!(queued.value, Job::Run(Command::Unlock));
                 assert!(receiver.try_recv().is_err());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_list_queue_tests {
+    use super::*;
+    use crate::model::Failure;
+
+    fn saved_meta(chosen: bool, failed: bool) -> Meta {
+        Meta {
+            landing_file: Some("synthetic.yaml".into()),
+            front_ref: chosen.then(|| "saved-synthetic-front".into()),
+            sub_updated_at: Some(17),
+            sub_usable: Some(3),
+            sub_failed: failed,
+            ..Meta::default()
+        }
+    }
+
+    #[test]
+    fn startup_list_queue_closed_receiver_reports_unconfirmed_without_invalidating_saved_choice() {
+        for chosen in [false, true] {
+            for failed in [false, true] {
+                let (jobs, receiver) = mpsc::channel();
+                drop(receiver); // A real SendError, no worker or service.
+                let meta = saved_meta(chosen, failed);
+                let mut vm = ViewModel::with_meta(meta.clone());
+                let mut expected = vm.clone();
+                assert_eq!(expected.apply_fronts(Err(Failure::Unconfirmed)), None);
+                queue_initial_fronts(true, &jobs, &mut vm); // Actual constructor helper.
+                assert_eq!(vm.list_failure(), Some(Failure::Unconfirmed));
+                assert_eq!(vm.list_failure().unwrap().key(), Key::ErrUnconfirmed);
+                assert_eq!(vm, expected, "only existing initial-list failure state");
+                assert_eq!(vm.meta, meta, "not evidence that saved choice is absent");
+                assert_eq!(vm.ticket(), 0);
+                assert!(vm.fronts().is_none(), "no fabricated successful list");
+                assert!(vm.panel_problem().is_none() && vm.last_failure().is_none());
+                assert!(vm.pending().is_none() && vm.panel_busy().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn startup_list_queue_open_receiver_sends_only_ticket_zero_list_and_preserves_model() {
+        let (jobs, receiver) = mpsc::channel();
+        let mut vm = ViewModel::with_meta(saved_meta(true, true));
+        let before = vm.clone();
+        queue_initial_fronts(true, &jobs, &mut vm);
+        assert_eq!(vm, before, "no start_list/busy/ticket or fabricated reply");
+        let queued = receiver.try_recv().unwrap();
+        assert_eq!(queued.ticket, 0);
+        assert_eq!(queued.value, Job::Data(DataCall::ListFronts));
+        assert!(
+            receiver.try_recv().is_err(),
+            "no SetFront(None) or other job"
+        );
+        assert!(vm.list_failure().is_none());
+    }
+
+    #[test]
+    fn startup_list_queue_backend_not_started_keeps_existing_worker_failure_path() {
+        for first_run in [false, true] {
+            let (jobs, receiver) = mpsc::channel();
+            let mut vm = ViewModel::with_meta(saved_meta(true, true));
+            let before = vm.clone();
+            queue_initial_fronts(false, &jobs, &mut vm);
+            assert_eq!(vm, before);
+            assert!(receiver.try_recv().is_err());
+            let mut fr = first_run.then(FirstRun::new);
+            let mut expected_fr = fr.clone();
+            let mut expected = before;
+            apply_backend_start(false, &mut expected, &mut expected_fr);
+            apply_backend_start(false, &mut vm, &mut fr); // Existing constructor order.
+            assert_eq!(vm, expected);
+            assert_eq!(fr, expected_fr);
+            assert_eq!(vm.last_failure(), Some(Failure::WorkerNotStarted));
+            assert_eq!(vm.list_failure(), None, "not a list request rejection");
+            if let Some(fr) = fr {
+                assert_eq!(
+                    fr.problem(),
+                    Some(first_run::Problem::Service(Failure::WorkerNotStarted))
+                );
+            }
+            assert_eq!(vm.meta, saved_meta(true, true));
         }
     }
 }
