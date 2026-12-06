@@ -116,3 +116,25 @@ two-hop traversal remain unaccepted, and **P0-1 remains NOT ACCEPTED**.
 Any next runtime requires a separate plan, fresh source/artifact/input/owner
 binding, Root review and a specific one-shot release. This offline acceptance
 does not authorize that run or advance P0-2 or N1–N4.
+
+## R3-snapshot offline diagnostic regression checkpoint (2026-12-06)
+
+Dependency: the [R3 offline diagnostics plan](../plans/front-quality-p0-1-r3-offline-diagnostics.md), frozen R3 assembly evidence and previously accepted B/C source preparation above. This checkpoint reused the exact accepted diagnostic modules only after checking their bound source packet, compatible types and byte-identical Cargo manifest/lock. It adds focused regression evidence, not a second diagnostic policy or a runtime result.
+
+A fresh private source-only copy retained monotonic last-confirmed stages beginning before preparation, sticky first failure across cleanup, and separate actual terminal/exit-query observations. Missing worker, unconfirmed terminal, unknown exit query and observed exit remain distinct. Authenticated owned-role facts remain separate from existing rebind observations; the inbound reservation is not evidence that a sidecar listener bound. Missing, malformed, duplicate or partial facts and skipped attempts do not become successful observations. Diagnostics do not feed acceptance or alter TLS, requests, allowlists, ownership, cleanup, budgets or retries.
+
+Eight focused pure/fake regressions were added to the accepted 47-test source, giving **55 passed, 0 failed, 0 ignored**. They cover early preparation prefixes, missing publication/failed authentication, actual-exit observation classes, sticky failure during later cleanup, invalid opt-in without claim/verification, partial/duplicate role facts and skipped probes. Receipt codecs use synthetic keys in memory; there is no post-exit authentication claim or native/process test.
+
+The following commands all exited 0, using the unchanged private manifest/lock and installed toolchain:
+
+- `cargo fmt --all`
+- `cargo fmt --all -- --check`
+- `cargo test --locked --offline --lib`
+- `cargo clippy --locked --offline --all-targets -- -D warnings`
+- `cargo build --locked --offline --bins --target x86_64-pc-windows-msvc`
+
+The last command was compile-only. Neither resulting executable nor the sidecar was launched. No harness, child, socket, WinHTTP, network or system operation was executed by this validation; Cargo, compiler and the pure library-test runner are separate from candidate execution. No new dynamic input, runtime case, claim or configuration was created. The compiled outputs are not a runtime-bound or released assembly.
+
+The 19 original assembly-listed inputs/artifacts, original claim and raw receipts, accepted 47-test log and bound source packet remained unchanged. The new private offline validation receipt is identified only by SHA-256 `fe26c2c8dda6e5d39e32afb4548305ba7fe1a28f37dd7616ef2a2961bb09fff0`; its body, private source, logs and artifact identities are not published.
+
+Acceptance here is limited to offline source/regression evidence, subject to Root review and required CI. **P0-1 remains NOT ACCEPTED**; cleanup, CONNECT/TLS and two-hop execution remain unaccepted. No root cause of the earlier runtime failure is inferred. Any next runtime still requires a new plan, fresh complete binding, Root review and a specific one-shot release. P0-2/N1–N4 remain gated; R2/R4 HOLD remains unchanged.
