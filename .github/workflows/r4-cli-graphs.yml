@@ -70,7 +70,7 @@ jobs:
                   Invoke-Recorded $label { cargo +1.100.0-x86_64-pc-windows-msvc tree --locked --target x86_64-pc-windows-msvc -p $package -e $edges --no-dedupe --prefix depth --format '{p}|{f}' }
                   $after = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
                   if ($after -ne $before) { throw 'lock changed' }
-                  # Local workspace identities become stable placeholders; preserve private raw log separately.
+                  # Local workspace identities become stable placeholders; preserve raw log separately.
                   $raw = [IO.File]::ReadAllText((Join-Path $evidence "$label.log"))
                   $canonical = $raw.Replace($source,'<fixed-embala-workspace>').Replace($source.Replace('\','/'),'<fixed-embala-workspace>').Replace("`r`n","`n")
                   $output = Join-Path $evidence "$label.txt"
