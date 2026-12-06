@@ -518,6 +518,32 @@ fn verify_clash_rs_version_with_timeout(
     )))
 }
 
+#[cfg(windows)]
+fn run_version_probe(bin: &Path, args: &[&str], deadline: Instant) -> VersionProbe {
+    match crate::windows_helper::run_version_probe(bin, args, deadline) {
+        Ok(output) => classify_windows_version_output(output),
+        Err(error) => {
+            VersionProbe::Failed(format!("failed to run the clash-rs version probe: {error}"))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn classify_windows_version_output(output: std::process::Output) -> VersionProbe {
+    if !output.status.success() {
+        return VersionProbe::FlagRejected;
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let version = CLASH_RS_TAG.strip_prefix('v').unwrap_or(CLASH_RS_TAG);
+    if text.contains("clash-rs") && text.contains(version) {
+        VersionProbe::Verified
+    } else {
+        VersionProbe::WrongBanner
+    }
+}
+
+#[cfg(not(windows))]
 fn run_version_probe(bin: &Path, args: &[&str], deadline: Instant) -> VersionProbe {
     let mut child = match Command::new(bin)
         .args(args)
@@ -1563,6 +1589,39 @@ mod tests {
         );
         assert_eq!(dp.status(), DataplaneStatus::Stopped);
         assert!(!PathBuf::from("clash-rs-not-a-real-binary").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_version_probe_classifies_fake_output_without_execution() {
+        use std::os::windows::process::ExitStatusExt;
+        let output = |code, stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        let good = format!("clash-rs {}", CLASH_RS_TAG.trim_start_matches('v'));
+        for (stdout, stderr) in [(good.as_bytes(), &b""[..]), (&b""[..], good.as_bytes())] {
+            assert!(matches!(
+                super::classify_windows_version_output(output(0, stdout, stderr)),
+                super::VersionProbe::Verified
+            ));
+        }
+        assert!(matches!(
+            super::classify_windows_version_output(output(1, good.as_bytes(), b"")),
+            super::VersionProbe::FlagRejected
+        ));
+        for text in [
+            &b""[..],
+            &b"clash-rs 0.0.0"[..],
+            &b"unrelated output"[..],
+            &b"\xff\xfe"[..],
+        ] {
+            assert!(matches!(
+                super::classify_windows_version_output(output(0, text, b"")),
+                super::VersionProbe::WrongBanner
+            ));
+        }
     }
 
     #[cfg(unix)]

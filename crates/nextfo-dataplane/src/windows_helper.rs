@@ -323,6 +323,30 @@ pub fn run(program: &str, args: &[&str]) -> io::Result<Output> {
     run_path(&system_helper(program)?, args, &current())
 }
 
+/// Only sidecar version flags may use this owned, bounded-output path.
+/// The caller supplies one shared deadline for both flag spellings.
+pub(crate) fn run_version_probe(
+    path: &std::path::Path,
+    args: &[&str],
+    deadline: Instant,
+) -> io::Result<Output> {
+    run_version_probe_with(path, args, deadline, run_path)
+}
+
+fn run_version_probe_with(
+    path: &std::path::Path,
+    args: &[&str],
+    deadline: Instant,
+    run: impl FnOnce(&std::path::Path, &[&str], &OperationContext) -> io::Result<Output>,
+) -> io::Result<Output> {
+    if !matches!(args, ["-v"] | ["--version"]) {
+        return Err(failure("unsupported sidecar version argument"));
+    }
+    let context = current().capped(deadline);
+    context.remaining().map_err(context_error)?;
+    run(path, args, &context)
+}
+
 /// All process/Job handles remain on this stack until confirmed quiescent.
 /// Exceptional OS failure can keep this waiting (SCM StopPending), never detach.
 fn run_path(
@@ -520,6 +544,74 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+
+    #[test]
+    fn version_probe_rejects_arguments_without_starting_work() {
+        for args in [
+            vec![],
+            vec!["--config"],
+            vec!["-v", "--version"],
+            vec!["-v\0"],
+        ] {
+            let mut called = false;
+            let result = run_version_probe_with(
+                std::path::Path::new("synthetic-not-executed"),
+                &args,
+                Instant::now() + Duration::from_secs(5),
+                |_, _, _| {
+                    called = true;
+                    unreachable!()
+                },
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "unsupported sidecar version argument"
+            );
+            assert!(!called);
+        }
+    }
+
+    #[test]
+    fn version_probe_preserves_scope_and_shared_deadline_without_execution() {
+        let path = std::path::Path::new("synthetic-not-executed");
+        let scope = OperationContext::with_budget(Duration::from_secs(30), Arc::new(|| false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        with_context(scope.clone(), || {
+            for args in [["-v"], ["--version"]] {
+                let result =
+                    run_version_probe_with(path, &args, deadline, |candidate, flags, context| {
+                        assert_eq!(candidate, path);
+                        assert_eq!(flags, args);
+                        assert_eq!(context.deadline(), deadline);
+                        assert!(!context.is_cleanup());
+                        Err(failure("synthetic runner failure"))
+                    });
+                assert_eq!(result.unwrap_err().to_string(), "synthetic runner failure");
+                assert_eq!(current().deadline(), scope.deadline());
+            }
+        });
+        let earlier = Instant::now() + Duration::from_secs(1);
+        with_context(scope.capped(earlier), || {
+            let _ = run_version_probe_with(path, &["-v"], deadline, |_, _, context| {
+                assert_eq!(context.deadline(), earlier);
+                Err(failure("synthetic runner failure"))
+            });
+        });
+        for context in [
+            OperationContext::with_budget(Duration::ZERO, Arc::new(|| false)),
+            OperationContext::with_budget(Duration::from_secs(30), Arc::new(|| true)),
+        ] {
+            with_context(context, || {
+                let mut called = false;
+                assert!(run_version_probe_with(path, &["-v"], deadline, |_, _, _| {
+                    called = true;
+                    unreachable!()
+                })
+                .is_err());
+                assert!(!called);
+            });
+        }
+    }
 
     #[test]
     fn known_operation_failures_preserve_fixed_messages_and_io_kinds() {
