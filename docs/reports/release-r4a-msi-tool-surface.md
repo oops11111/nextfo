@@ -156,6 +156,10 @@ MSI生成、下载或系统操作。原BFE缺口尚未实现，输出正确性�
 
 ## 后续活动覆盖状态索引
 
+[Deno port固定文件状态补核](release-r4-deno-port-state-evidence.md)绑定3bf6830、
+port前最近desktop.rs状态1d0ea858及六模块blob延续，并记录101ef287的MSI shortcut变化；
+最近状态不证明实际复制revision，来源/通知及R2/R4 HOLD不变。
+
 [R4d后41项覆盖对账](release-r4-active-source-coverage.md)区分当前活动图与本报告历史
 42项metadata范围：serde_core inactive、syn feature收窄，其余身份不变。原exit101/
 36归档等本轮历史结果不改写；后续缓存/解析证据见R4b–R4d，材料与最终通知/发行门仍HOLD。
