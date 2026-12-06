@@ -213,3 +213,63 @@ tool archive/package contents, optimized binary, transitive tool-material closur
 CRT/unwind inclusion or final notice set was verified. No maintainer contact, archive download,
 Nix evaluation, Cargo/build/test, generator or stub/installer action was performed by this
 source audit; ordinary repository CI is separate. **Global R2/R4 and release HOLD remain.**
+
+## Follow-up: Rust 1.100.0 target link declarations
+
+2026-12-06; dependency/base main `b104433a167e039e22bb9a441ab04cec3ce6356e`, fixed embala
+`a9da33563504e8b9848b8159d95e817aa5cb18d5` and its two stub targets above.
+Scope: at most eight planned files (two target specs, two bases, std unwind selector/build
+path and two root license materials). Deliverable: this GNU/gnullvm link-condition distinction,
+not a toolchain/payload bill of materials. Validation: fixed tag/commit/blob and source
+conditions, relative links/privacy/whitespace, Root exact-head review and required CI.
+Acceptance is only reproducible static facts; unknown library identity/bytes/full closure
+stays HOLD. Missing source is recorded without substituting another path or expanding scope.
+
+The official [1.100.0 annotated tag](https://api.github.com/repos/rust-lang/rust/git/tags/6b503e798d0cc01ca1052eeefaccee43893b0ff6)
+`6b503e798d0cc01ca1052eeefaccee43893b0ff6` resolves to Rust commit
+`0ef1bc386059596dada8fb65b50425aab2ea637a`, root tree `5fee22616e7678555f875adf96f8534d29917e6b`.
+This agrees with the commit prefix reported by the earlier graph job's rustc version,
+not an independent hash/identity check of its executable or installed target std.
+
+| Fixed Rust source/material | Git blob | Bytes |
+| --- | --- | ---: |
+| [`compiler/rustc_target/src/spec/targets/x86_64_pc_windows_gnu.rs`](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/compiler/rustc_target/src/spec/targets/x86_64_pc_windows_gnu.rs) | `995bfd07071e4c30c9effcaacd596ee30ba2cc05` | 1144 |
+| [`compiler/rustc_target/src/spec/targets/aarch64_pc_windows_gnullvm.rs`](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/compiler/rustc_target/src/spec/targets/aarch64_pc_windows_gnullvm.rs) | `ce17280b153d602c3b3fa8c9c0cc07834f665f14` | 1342 |
+| [`compiler/rustc_target/src/spec/base/windows_gnu.rs`](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/compiler/rustc_target/src/spec/base/windows_gnu.rs) | `1a343c737ad45749ab9f108899d4efd6f1f394f5` | 4621 |
+| [`compiler/rustc_target/src/spec/base/windows_gnullvm.rs`](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/compiler/rustc_target/src/spec/base/windows_gnullvm.rs) | `751927fcac0a742b571e8c5e1a40a45f4bb07142` | 2408 |
+| [`library/unwind/src/lib.rs`](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/unwind/src/lib.rs) | `fb0acdab835a904a177b20059f82fa2a6c65a53c` | 7296 |
+| [`LICENSE-MIT`](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/LICENSE-MIT) | `a2070c4be7acd5316f8d0357ca3c12419a2f3c62` | 1068 |
+| [`LICENSE-APACHE`](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/LICENSE-APACHE) | `1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d` | 9723 |
+
+| Selected target / source condition | Static declaration | What remains unknown |
+| --- | --- | --- |
+| `x86_64-pc-windows-gnu` target | Inherits windows_gnu; default named linker is `x86_64-w64-mingw32-gcc`. | The actual cargo-zigbuild wrapper/driver and arguments used in a future build are not attested by this default. |
+| windows_gnu base | Ordered MinGW/MSVCRT/libgcc and Windows-library late arguments; dynamic-Rust-link branch names `gcc_s`, static-Rust-link branch names `gcc_eh` and `libpthread.a`. | No actual static/dynamic link choice, archive member, CRT, runtime DLL, library source or license scope was measured. Names alone do not prove included code or incompatibility. |
+| `aarch64-pc-windows-gnullvm` target | Inherits windows_gnullvm, sets LLVM ABI and default `aarch64-w64-mingw32-clang`; LLVM target spelling remains `aarch64-pc-windows-gnu`. | Rust target name/ABI and LLVM target spelling must not be treated as interchangeable artifact identity. |
+| windows_gnullvm base, C-driver flavor | Declares `-nolibc`, `--unwindlib=libunwind`, `-static-libgcc` and MinGW/MSVCRT/Windows-library arguments. | Driver interpretation and wrapper rewriting remain separate; a flag is not a verified library. |
+| windows_gnullvm base, non-C-driver flavor | Adds explicit `-l:libunwind.a` alongside the MinGW library arguments. | This is another declared linker-flavor branch, not proof that it is the branch used by the stub recipe. |
+| std `library/unwind/src/lib.rs` | Non-MSVC Windows enters its libunwind Rust-module branch; MSVC is separately handled. | The Rust module name does not identify a native LLVM/libgcc implementation, selected panic strategy or linked bytes. |
+
+Both bases refer to self-contained MinGW CRT-object selection outside this bounded source
+set. That object mapping and other inherited/compiler/linker behavior were not followed.
+The planned `library/unwind/build.rs` returned 404; the fixed directory metadata lists only
+Cargo.toml and src. No substitute build script/Cargo file or native implementation was read.
+Seven existing files plus that explicit missing-path observation exhaust this stage.
+
+### Relationship to embala and material boundary
+
+Embala's ARM64 `-lunwind` configuration and its explanatory comment are already bound above.
+The Rust sources show **explicit unwinder link declarations**, so the comment must not be
+generalized into a claim that Rust 1.100.0 has no unwind link requirements. Conversely these
+declarations do not establish why a particular Zig invocation needs that extra flag, whether
+it repairs a link, or which libunwind/CRT implementation it selects. No build or linker trace
+was run, and no claim is made that the upstream comment is false for its observed tool setup.
+
+Rust's two root license files were observed as separate MIT/Apache materials, not copied.
+They do not establish permission/notice completeness for external MinGW, libgcc, LLVM,
+libunwind, libc or a built target std/toolchain payload. Source versions and flags alone do
+not bind their source revisions, exceptions, actual object inclusion or final notices.
+Those material/byte/closure gaps, the earlier tool/asset gaps and **R2/R4/release HOLD remain**.
+No product support-policy change, archive/tool download, Cargo/build/test, Nix evaluation,
+generator, stub/installer or live action was performed by this static audit; ordinary
+repository CI is separate. No additional provenance conclusion is inferred from the 404.
