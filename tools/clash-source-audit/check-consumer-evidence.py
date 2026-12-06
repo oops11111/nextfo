@@ -1,0 +1,369 @@
+"""Read-only integrity checks for committed candidate evidence, never clearance."""
+import argparse
+import copy
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import unittest
+import sys
+from urllib.parse import unquote, urlsplit
+
+BASE = "patches/clash-rs/"
+AUDIT = BASE + "audit/"
+FILES = (
+    BASE + "manifest.json", BASE + "tun-rs-git-manifest.json",
+    BASE + "2f624526-no-process-rules.patch", BASE + "2f624526-tun-rs-git.patch",
+    AUDIT + "windows-x64-selected.json", AUDIT + "windows-x64-tun-git-selected.json",
+    AUDIT + "windows-x64-tun-git-material-delta.json",
+    AUDIT + "windows-x64-material-availability.json",
+)
+REV = "796bc563fb94b683763189f91d03d4db76749a6c"
+UPSTREAM = "2f62452678211746348b97e72fee0e78b8dc1b40"
+SOURCE = f"git+https://github.com/oops11111/tun-rs.git?rev={REV}#{REV}"
+SHA = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def require(condition, code):
+    if not condition:
+        raise ValueError(code)
+
+
+def relative(value):
+    require(isinstance(value, str) and value and "\\" not in value and ":" not in value,
+            "relative_path")
+    require(not value.startswith("/") and all(p not in ("", ".", "..") for p in value.split("/")),
+            "relative_path")
+    return value
+
+
+def digest(raw):
+    # All referenced records declare canonical UTF-8/LF hashing.
+    text = raw.decode("utf-8", errors="strict")
+    require(not text.startswith("\ufeff"), "bom")
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate_json_key")
+        result[key] = value
+    return result
+
+
+def decode(raw):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+
+
+def load(root):
+    result = {}
+    for name in FILES:
+        path = root
+        for part in PurePosixPath(relative(name)).parts:
+            path = path / part
+            require(not path.is_symlink() and not (getattr(path.lstat(), "st_file_attributes", 0) & 0x400), "linked_input")
+        require(path.is_file(), "missing_input")
+        result[name] = path.read_bytes()
+    return result
+
+
+def exact_set(values, code):
+    require(isinstance(values, list) and all(isinstance(x, str) and x for x in values), code)
+    require(len(values) == len(set(values)), code)
+    return set(values)
+
+
+def graph(record):
+    require(record["package_count"] == 505 and len(record["packages"]) == 505, "package_count")
+    require(record["edge_count"] == 1615 and len(record["edges"]) == 1615, "edge_count")
+    require(record["upstream_commit"] == UPSTREAM and record["target"] == "x86_64-pc-windows-msvc",
+            "graph_selection")
+    require(record["default_features"] is False and
+            exact_set(record["root_features"], "root_features") == {"shadowsocks", "aws-lc-rs", "tun"}
+            and exact_set(record["edge_selection"], "edge_selection") == {"normal", "build"},
+            "graph_selection")
+    packages = {}
+    for p in record["packages"]:
+        require(set(p) == {"checksum", "features", "license", "license_file", "name",
+                           "package_id", "source", "version"}, "package_fields")
+        require(all(isinstance(p[k], str) and p[k] for k in ("name", "version", "package_id", "source")),
+                "package_identity")
+        require(p["package_id"] not in packages, "duplicate_package")
+        require(p["name"] != "sock2proc", "process_dependency")
+        exact_set(p["features"], "package_features")
+        if p["license_file"] is not None:
+            relative(p["license_file"])
+        require(p["license"] is None or isinstance(p["license"], str), "license_field")
+        if p["source"] == "registry+https://github.com/rust-lang/crates.io-index":
+            require(isinstance(p["checksum"], str) and SHA.fullmatch(p["checksum"]), "registry_checksum")
+            expected = p["source"] + "#" + p["name"] + "@" + p["version"]
+        elif p["source"] == "fixed-upstream-workspace":
+            require(p["checksum"] is None, "workspace_checksum")
+            expected = "workspace:" + p["name"] + "@" + p["version"]
+        else:
+            require(re.fullmatch(r"git\+https://github\.com/[^\s?#]+(?:\?[^\s#]+)?#[0-9a-f]{40}", p["source"]),
+                    "git_source")
+            require(p["checksum"] is None, "git_checksum")
+            prefix, suffix = p["package_id"].rsplit("#", 1)
+            require(unquote(prefix) == unquote(p["source"].rsplit("#", 1)[0]), "package_identity")
+            repository_name = urlsplit(prefix[4:]).path.rsplit("/", 1)[-1].removesuffix(".git")
+            require(suffix == p["name"] + "@" + p["version"] or
+                    (repository_name == p["name"] and suffix == p["version"]), "package_identity")
+            expected = p["package_id"]
+        require(p["package_id"] == expected, "package_identity")
+        packages[p["package_id"]] = p
+    edges = set()
+    for e in record["edges"]:
+        require(set(e) == {"from", "kinds", "to"}, "edge_fields")
+        require(e["from"] in packages and e["to"] in packages, "open_endpoint")
+        kinds = exact_set(e["kinds"], "edge_kinds")
+        require(kinds and kinds <= {"normal", "build"}, "edge_kinds")
+        key = (e["from"], e["to"], tuple(sorted(kinds)))
+        require(key not in edges, "duplicate_edge")
+        edges.add(key)
+    return packages, edges
+
+
+def validate(raw):
+    require(set(raw) == set(FILES), "input_roster")
+    hashes = {name: digest(value) for name, value in raw.items()}
+    main = decode(raw[FILES[0]])
+    consumer = decode(raw[FILES[1]])
+    prior = decode(raw[FILES[4]])
+    selected = decode(raw[FILES[5]])
+    delta = decode(raw[FILES[6]])
+    # Parse inventory too; a matching opaque hash is not enough for malformed JSON.
+    decode(raw[FILES[7]])
+    candidate = main["tun_rs_git_consumer_candidate"]
+    require(relative(candidate["manifest"]) == "tun-rs-git-manifest.json" and
+            candidate["manifest_sha256"] == hashes[FILES[1]], "consumer_hash")
+    require(main["upstream_commit"] == consumer["upstream_commit"] == UPSTREAM, "upstream")
+    require(main["default_features"] is False and
+            exact_set(main["features"], "root_features") == {"shadowsocks", "aws-lc-rs", "tun"}, "recipe_features")
+    require(relative(main["patch"]) == "2f624526-no-process-rules.patch" and
+            main["patch_sha256"] == hashes[FILES[2]], "prior_patch_hash")
+    require(consumer["schema"] == "nextfo-clash-tun-git-consumer-v1" and
+            consumer["status"] == "candidate-not-integrated-not-release-cleared", "candidate_boundary")
+    require(relative(consumer["patch"]) == "2f624526-tun-rs-git.patch" and
+            consumer["patch_sha256"] == hashes[FILES[3]], "consumer_patch_hash")
+    require(relative(consumer["requires_prior_manifest"]) == "manifest.json" and
+            relative(consumer["requires_prior_patch"]) == main["patch"], "prior_reference")
+    require(relative(consumer["graph"]) == "audit/windows-x64-tun-git-selected.json" and
+            consumer["graph_sha256"] == hashes[FILES[5]], "graph_hash")
+    require(consumer["tun_rs_git_source"] == SOURCE and consumer["tun_rs_version"] == "2.8.16",
+            "fixed_source")
+    require(set(consumer["files"]) == {"Cargo.lock", "Cargo.toml"}, "consumer_files")
+    for name, entry in consumer["files"].items():
+        relative(name)
+        require(set(entry) == {"before_sha256", "after_sha256"} and
+                all(isinstance(v, str) and SHA.fullmatch(v) for v in entry.values()), "file_hash")
+    require(consumer["files"]["Cargo.lock"]["before_sha256"] == main["files"]["Cargo.lock"]["after_sha256"]
+            == prior["patched_lock_sha256"] and
+            consumer["files"]["Cargo.lock"]["after_sha256"] == selected["patched_lock_sha256"], "lock_chain")
+    require(prior["schema"] == "nextfo-patched-sidecar-selected-graph-v1" and
+            prior["patch_sha256"] == hashes[FILES[2]] and
+            selected["schema"] == "nextfo-patched-sidecar-selected-v2-tun-git" and
+            selected["consumer_patch_sha256"] == hashes[FILES[3]], "graph_patch_chain")
+    require(selected["comparison_to_prior"]["prior_graph_sha256"] == hashes[FILES[4]], "prior_graph_hash")
+    before, before_edges = graph(prior)
+    after, after_edges = graph(selected)
+    old = [p for p in before.values() if p["name"] == "tun-rs"]
+    new = [p for p in after.values() if p["name"] == "tun-rs"]
+    require(len(old) == len(new) == 1 and old[0]["version"] == new[0]["version"] == "2.8.16",
+            "tun_identity")
+    old, new = old[0], new[0]
+    require(old["source"] == "registry+https://github.com/rust-lang/crates.io-index" and
+            new["source"] == SOURCE and new["checksum"] is None, "tun_identity")
+    remap = {old["package_id"]: new["package_id"]}
+    require({remap.get(k, k) for k in before} == set(after), "package_remap")
+    changes = []
+    for key, p in before.items():
+        q = after[remap.get(key, key)]
+        fields = {}
+        for field in p:
+            a, b = p[field], q[field]
+            same = set(a) == set(b) if field == "features" else a == b
+            if not same:
+                fields[field] = {"before": a, "after": b}
+        if fields:
+            changes.append({"name": p["name"], "version": p["version"], "changes": fields})
+        if p is old:
+            require(set(fields) == {"checksum", "package_id", "source"}, "tun_changes")
+        elif p["name"] == "windows-sys" and p["version"] == "0.61.2":
+            require(set(fields) == {"features"} and
+                    set(p["features"]) - set(q["features"]) == {"Win32_Devices_Properties"} and
+                    not set(q["features"]) - set(p["features"]), "feature_delta")
+        else:
+            require(not fields, "unexpected_package_delta")
+    reported = selected["comparison_to_prior"]
+    def normalized_changes(entries):
+        entries = copy.deepcopy(entries)
+        for entry in entries:
+            features = entry["changes"].get("features")
+            if features is not None:
+                features["before"] = sorted(exact_set(features["before"], "reported_features"))
+                features["after"] = sorted(exact_set(features["after"], "reported_features"))
+        return sorted(entries, key=lambda x: (x["name"], x["version"]))
+    require(reported["package_versions_unchanged"] is True and
+            normalized_changes(changes) == normalized_changes(reported["changes"]), "reported_delta")
+    require({(remap.get(a, a), remap.get(b, b), k) for a, b, k in before_edges} == after_edges, "edge_delta")
+    require(delta["schema"] == "nextfo-tun-git-material-delta-v1" and
+            relative(delta["selected_graph"]) == "windows-x64-tun-git-selected.json" and
+            delta["selected_graph_sha256"] == hashes[FILES[5]] and
+            relative(delta["prior_inventory"]) == "windows-x64-material-availability.json" and
+            delta["prior_inventory_sha256"] == hashes[FILES[7]], "material_chain")
+    require(delta["package_count"] == 505 and delta["unchanged_other_package_identities"] == 504,
+            "material_count")
+    material = delta["changed_package"]
+    require(material["name"] == new["name"] and material["version"] == new["version"] and
+            material["source"] == new["source"] and material["checksum"] is None and
+            material["identity"]["git_commit"] == REV and material["manifest_license"] == new["license"],
+            "material_identity")
+    require(material["status"] == "fixed_git_materials_present_not_release_cleared", "material_boundary")
+    require(material["identity"]["git_tree"] == "ab267422c01402f26a55d211cfe10f644bc49cf0" and
+            material["identity"]["tracked_files_verified_against_git_blobs"] == 82, "material_tree")
+    require(relative(material["added_source"]) == "src/platform/windows/tun/create_retry.rs" and
+            exact_set(material["removed_sources"], "removed_sources") == {
+                "src/platform/windows/tun/adapter.rs", "src/platform/windows/tun/adapter_win7.rs"},
+            "material_sources")
+    for path in material["removed_sources"]:
+        relative(path)
+    require(len(material["materials"]) == 1, "material_roster")
+    seen = set()
+    for m in material["materials"]:
+        require(set(m) == {"git_blob", "git_blob_content_sha256", "path", "raw_checkout_bytes",
+                           "raw_checkout_sha256", "scope"}, "material_fields")
+        key = (m["scope"], relative(m["path"]))
+        require(key not in seen, "duplicate_material")
+        seen.add(key)
+        require(m["scope"] == "repository-root" and isinstance(m["raw_checkout_bytes"], int) and
+                m["raw_checkout_bytes"] > 0 and re.fullmatch(r"[0-9a-f]{40}", m["git_blob"]) and
+                all(SHA.fullmatch(m[k]) for k in ("git_blob_content_sha256", "raw_checkout_sha256")),
+                "material_fields")
+    m = material["materials"][0]
+    require(m["path"] == "LICENSE" and m["git_blob"] == "81825a2dd0f94f54f181f8372fdef9e8c8a27e1e" and
+            m["raw_checkout_bytes"] == 11337 and
+            m["git_blob_content_sha256"] == m["raw_checkout_sha256"] ==
+            "71c1eb4a9b4476c4ce38f5d723fbdd3572a743fcc9338fa23a3c5b9d40a6547a", "fixed_material")
+    return {"packages": len(after), "edges": len(after_edges), "unchanged_identities": 504}
+
+
+
+def run_tests(original):
+    # Variants are exclusively in memory; no Cargo sources or temporary files.
+    def mutated(index, edit):
+        raw = copy.deepcopy(original)
+        records = {i: decode(raw[FILES[i]]) for i in (0, 1, 4, 5, 6)}
+        edit(records[index])
+        def put(i):
+            raw[FILES[i]] = (json.dumps(records[i], sort_keys=True) + "\n").encode()
+        put(4)
+        records[5]["comparison_to_prior"]["prior_graph_sha256"] = digest(raw[FILES[4]])
+        put(5)
+        records[1]["graph_sha256"] = digest(raw[FILES[5]])
+        put(1)
+        records[0]["tun_rs_git_consumer_candidate"]["manifest_sha256"] = digest(raw[FILES[1]])
+        put(0)
+        records[6]["selected_graph_sha256"] = digest(raw[FILES[5]])
+        put(6)
+        return raw
+
+    class Fixtures(unittest.TestCase):
+        def test_actual_committed_evidence(self):
+            self.assertEqual(validate(original), {"packages": 505, "edges": 1615, "unchanged_identities": 504})
+
+        def test_reordered_fields_and_feature_sets(self):
+            raw = mutated(5, lambda r: [p["features"].reverse() for p in r["packages"]])
+            self.assertEqual(validate(raw)["packages"], 505)
+
+        def test_duplicate_json_member(self):
+            with self.assertRaisesRegex(ValueError, "duplicate_json_key"):
+                decode(b'{"schema": 1, "schema": 2}')
+
+        def test_missing_input(self):
+            raw = dict(original)
+            raw.pop(FILES[3])
+            with self.assertRaisesRegex(ValueError, "input_roster"):
+                validate(raw)
+
+        def test_patch_bytes_mutated(self):
+            raw = dict(original)
+            raw[FILES[3]] += b"changed"
+            with self.assertRaisesRegex(ValueError, "consumer_patch_hash"):
+                validate(raw)
+
+        def test_missing_field(self):
+            with self.assertRaises(KeyError):
+                validate(mutated(1, lambda r: r.pop("tun_rs_git_source")))
+
+        def test_lf_and_crlf_hashes_equal(self):
+            for raw in original.values():
+                self.assertEqual(digest(raw), digest(raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")))
+
+    def set_key(key, value):
+        return lambda r: r.__setitem__(key, value)
+
+    def package_edit(name, key, value):
+        return lambda r: next(p for p in r["packages"] if p["name"] == name).__setitem__(key, value)
+
+    cases = [
+        ("absolute_reference", 1, set_key("graph", "/outside.json"), "relative_path"),
+        ("parent_reference", 1, set_key("graph", "audit/../outside.json"), "relative_path"),
+        ("windows_reference", 1, set_key("graph", "C:\\outside.json"), "relative_path"),
+        ("wrong_reference", 1, set_key("graph", "audit/other.json"), "graph_hash"),
+        ("wrong_source", 1, set_key("tun_rs_git_source", SOURCE.replace(REV, "0" * 40)), "fixed_source"),
+        ("recipe_default_features", 0, set_key("default_features", True), "recipe_features"),
+        ("material_text", 6, lambda r: r["changed_package"]["materials"][0].__setitem__("first_lines", "synthetic text"), "material_fields"),
+        ("boundary_claim", 1, set_key("status", "release-cleared"), "candidate_boundary"),
+        ("lock_drift", 5, set_key("patched_lock_sha256", "0" * 64), "lock_chain"),
+        ("wrong_target", 5, set_key("target", "other-target"), "graph_selection"),
+        ("wrong_package_count", 5, set_key("package_count", 504), "package_count"),
+        ("wrong_edge_count", 5, set_key("edge_count", 1614), "edge_count"),
+        ("duplicate_package", 5, lambda r: r["packages"].__setitem__(-1, copy.deepcopy(r["packages"][0])), "duplicate_package"),
+        ("duplicate_edge", 5, lambda r: r["edges"].__setitem__(-1, copy.deepcopy(r["edges"][0])), "duplicate_edge"),
+        ("open_edge", 5, lambda r: r["edges"][0].__setitem__("to", "missing"), "open_endpoint"),
+        ("dev_edge", 5, lambda r: r["edges"][0].__setitem__("kinds", ["dev"]), "edge_kinds"),
+        ("missing_checksum", 5, package_edit("aead", "checksum", None), "registry_checksum"),
+        ("bad_git_revision", 5, package_edit("tun-rs", "source", SOURCE[:-1]), "git_source"),
+        ("ambiguous_short_git_id", 5, package_edit("rustls", "package_id", "git+https://github.com/Watfaq/rustls.git?branch=watfaq%2F0.23.45#0.0.0"), "package_identity"),
+        ("unexpected_feature", 5, package_edit("aead", "features", ["invented"]), "unexpected_package_delta"),
+        ("duplicate_feature", 5, package_edit("aead", "features", ["alloc", "alloc"]), "package_features"),
+        ("missing_comparison", 5, lambda r: r["comparison_to_prior"].__setitem__("changes", []), "reported_delta"),
+        ("material_source", 6, lambda r: r["changed_package"].__setitem__("source", "other"), "material_identity"),
+        ("material_scope", 6, lambda r: r["changed_package"]["materials"][0].__setitem__("scope", "package"), "material_fields"),
+        ("material_path", 6, lambda r: r["changed_package"]["materials"][0].__setitem__("path", "../LICENSE"), "relative_path"),
+        ("material_digest", 6, lambda r: r["changed_package"]["materials"][0].__setitem__("git_blob_content_sha256", "0" * 64), "fixed_material"),
+        ("material_omitted", 6, lambda r: r["changed_package"].__setitem__("materials", []), "material_roster"),
+        ("inventory_hash", 6, set_key("prior_inventory_sha256", "0" * 64), "material_chain"),
+    ]
+    for name, index, edit, code in cases:
+        def test(self, index=index, edit=edit, code=code):
+            with self.assertRaisesRegex(ValueError, code):
+                validate(mutated(index, edit))
+        setattr(Fixtures, "test_" + name, test)
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Fixtures)
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    require(result.wasSuccessful(), "fixture_failure")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[2]
+    raw = load(root)
+    if args.self_test:
+        run_tests(raw)
+    else:
+        print(json.dumps(validate(raw), sort_keys=True))
+        print("Candidate evidence integrity only; no build/license/release clearance. R2/R4 HOLD.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError, UnicodeError) as error:
+        code = str(error) if isinstance(error, ValueError) and re.fullmatch(r"[a-z_]+", str(error)) else "invalid_or_unreadable_evidence"
+        print("consumer_evidence_rejected: " + code, file=sys.stderr)
+        sys.exit(1)
