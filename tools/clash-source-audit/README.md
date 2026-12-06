@@ -45,6 +45,7 @@ stage runs only standard-library integrity/fixture checks and static patch
 application in private scratch directories, with no Cargo or dependency network.
 
 Current static validation passed: 505 unique packages / 1615 closed edges / 504
-other unchanged identities; 44 in-memory fixtures (35 retained plus nine new
-static-provenance/non-validation guards), no failures. No new Cargo/toolchain or
+other unchanged identities; 46 in-memory fixtures (35 retained plus eleven new
+static-provenance/non-validation guards, including rejection of transient review
+status and a parent release-clearance claim), no failures. No new Cargo/toolchain or
 executable result was produced. Historical success counts above remain historical.

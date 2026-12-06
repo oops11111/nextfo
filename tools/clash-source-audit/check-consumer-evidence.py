@@ -144,6 +144,9 @@ def validate(raw):
     # Parse inventory too; a matching opaque hash is not enough for malformed JSON.
     decode(raw[FILES[7]])
     candidate = main["tun_rs_git_consumer_candidate"]
+    require(candidate["status"] ==
+            "static-rebind-candidate-not-product-integrated-not-consumer-validated-not-release-cleared",
+            "parent_candidate_boundary")
     require(relative(candidate["manifest"]) == "tun-rs-git-manifest.json" and
             candidate["manifest_sha256"] == hashes[FILES[1]], "consumer_hash")
     require(main["upstream_commit"] == consumer["upstream_commit"] == UPSTREAM, "upstream")
@@ -330,6 +333,8 @@ def run_tests(original):
         return lambda r: next(p for p in r["packages"] if p["name"] == name).__setitem__(key, value)
 
     cases = [
+        ("parent_transient_review_status", 0, lambda r: r["tun_rs_git_consumer_candidate"].__setitem__("status", "candidate-awaiting-root-review-not-product-integrated-not-release-cleared"), "parent_candidate_boundary"),
+        ("parent_cleared_status", 0, lambda r: r["tun_rs_git_consumer_candidate"].__setitem__("status", "release-cleared"), "parent_candidate_boundary"),
         ("static_binding_tamper", 1, lambda r: r["source_rebinding"].__setitem__("unchanged_blob_entries", 82), "static_rebinding"),
         ("cargo_success_falsely_claimed", 1, lambda r: r["validation"].__setitem__("cargo_locked_offline", "PASS"), "static_validation"),
         ("tests_falsely_claimed", 1, lambda r: r["validation"].__setitem__("tests", "PASS"), "static_validation"),

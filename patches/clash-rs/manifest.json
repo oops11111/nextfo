@@ -46,7 +46,7 @@
   "tun_rs_git_consumer_candidate": {
     "manifest": "tun-rs-git-manifest.json",
     "manifest_sha256": "008131c6d7c57396193801ef000bdc5b0b184fadd12988c369871a2c7e38f81b",
-    "status": "candidate-awaiting-root-review-not-product-integrated-not-release-cleared",
+    "status": "static-rebind-candidate-not-product-integrated-not-consumer-validated-not-release-cleared",
     "prior_files_and_patch_hashes_retained": true,
     "historical_acceptance_record": {
       "ci_jobs": [
