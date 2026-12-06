@@ -163,3 +163,43 @@ port前最近desktop.rs状态1d0ea858及六模块blob延续，并记录101ef287�
 [R4d后41项覆盖对账](release-r4-active-source-coverage.md)区分当前活动图与本报告历史
 42项metadata范围：serde_core inactive、syn feature收窄，其余身份不变。原exit101/
 36归档等本轮历史结果不改写；后续缓存/解析证据见R4b–R4d，材料与最终通知/发行门仍HOLD。
+
+## R1 布局与入口：固定 authoring API 补核（2026-12-07）
+
+**阶段合同：** 依赖 main `e0bb2f39e24d881745324db31096270d027052ee`、
+[R1 第6/9/10项](../plans/release-r1-adopted-planning-baseline.md)、
+[合成原型边界](../plans/offline-msi-feasibility-prototype.md)及
+[最终 payload 库存](release-r4-final-payload-inventory.md)。
+范围仅固定 embala-msi 0.17.1 的布局/入口表达；交付下表，不选择产品路径、
+服务镜像切换方案或安装动作。既有服务/生命周期矩阵、BFE 后处理和合成验证不重做。
+验证只读固定对象、完整源码/API 搜索与文档链接/隐私/空白；验收仅可复核静态事实。
+对象/搜索覆盖不足即标 `NOT_ESTABLISHED`，若需运行或产品裁定则停止该子项；
+不生成、下载或执行 MSI/EXE，不运行 Cargo/Nix/生成器或系统操作。
+
+**覆盖证据：** 固定 commit `a9da33563504e8b9848b8159d95e817aa5cb18d5` 的
+[root tree](https://github.com/hurricanehrndz/embala/tree/a9da33563504e8b9848b8159d95e817aa5cb18d5)
+为 `00f05a24b538844faf9b173f56c13450effdc0d5`，recursive 响应 `truncated=false`。
+读取 crate 的完整 `Cargo.toml`、README 和全部七个正常源模块：
+`lib.rs`、`tables.rs`、`cabinet.rs`、`guids.rs`、`version.rs`、
+`summary.rs`、`resort.rs`；manifest 未声明额外 lib 路径/feature/build target。
+上述九个文本对象的 UTF-8 字节数和 Git blob SHA-1 均独立复算，与固定 tree 一致。
+未把 `tests/build.rs` 当作 build script；本轮不重跑或外推测试。
+完整正常源搜索 `pub`/模块声明及
+`journal|rollback|LockPermissions|MsiLockPermissionsEx|SecureObjects|security_descriptor|ACL`，
+后组未匹配；同时核对实际 `build → stage/write/finalize` 调用和所有 MsiSpec 字段。
+这只界定本固定 crate 的公开输入/实现观察，不排除调用方后处理、标准 MSI 机制或
+传递依赖的能力；本追加不据此作 crate 整体 `API_ABSENT` 断言。
+
+| R1 合同 / 状态 | 固定源码证据 | 仍需的合同或证据 |
+| --- | --- | --- |
+| per-machine 根：`SOURCE_CONFIRMED`；保护 ACL：`NOT_ESTABLISHED` | [Directory L194–230](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L194-L230)写 ProgramFiles64Folder→INSTALLDIR/display_name；[Property L432–435](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L432-L435)写 ALLUSERS=1 | 表值不证明实际目录解析、继承/最终 ACL、链接或 SYSTEM 可信文件边界；未观察安装 |
+| 版本子目录与相邻 UI/CLI 表达：`SOURCE_CONFIRMED`；版本切换协议：`NOT_ESTABLISHED` | [FileSpec/MsiSpec L111–150](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/lib.rs#L111-L150)接受各 dest；[stage L98–155](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L98-L155)按 dest 祖先建目录、分配文件父目录。目录路径推导使用 dest/display_name，并不自动把 spec.version 加入路径 | 调用方须明确每个版本目录及相邻文件；不证明真实文件存在、受保护、服务已停止或切换可恢复 |
+| 固定服务入口与 UI 文件分离：`SOURCE_CONFIRMED`；安全升级：`NOT_ESTABLISHED` | [ServiceSpec L67–78](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/lib.rs#L67-L78)可指定与 main_executable 不同的 payload dest；[write_service L627–654](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L627-L654)把服务绑定到该文件 component | 不自动提供固定 launcher/版本指针、镜像校验、真实旧 owner Wait 或 journal。既有服务/guard/回滚矩阵的缺口保持 |
+| ARP 元数据：`SOURCE_CONFIRMED`；系统注册结果：`NOT_ESTABLISHED` | [Property L407–455](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L407-L455)写产品/发布者/版本/描述及可选 homepage | 不证明 ARP 实际显示、卸载权限或产品身份/签名接受 |
+| Start Menu 指向 UI 的 authoring：`SOURCE_CONFIRMED`；跨用户行为：`NOT_ESTABLISHED` | [stage L160–169](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L160-L169)把 main_executable 映射为文件 key；[Shortcut L347–374](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L347-L374)目标为该 key、WkDir=INSTALLDIR，并无条件写 HKCU shortcut marker | [Component L232–258](https://github.com/hurricanehrndz/embala/blob/a9da33563504e8b9848b8159d95e817aa5cb18d5/crates/embala-msi/src/tables.rs#L232-L258)以该 registry 行为 KeyPath。不能从 ALLUSERS 或快捷方式表推定所有用户的创建、修复、启动/卸载行为；原型删除关联四元组不证明发行入口 |
+| journal/rollback、默认卸载保留配置：`NOT_ESTABLISHED` | 本次完整输入/实现核对未新增 Nextfo 专用合同证据；沿用上文生命周期矩阵及 R1 第9/10项 | 未将配置放入 payload 不等于已证明保留其存在性/字节/AOG；标准 RemoveFiles/ServiceControl 不证明 guard-safe 真删除、跨版本恢复或独立 owner 终态 |
+
+本轮只补齐布局/入口的精确源码映射。没有更改产品、依赖、锁或实际包，
+没有把表能力、源码搜索或旧合成原型提升为 Windows 安装行为。
+实际 payload/ACL/服务/用户数据/journal/回滚/签名、源与 NOTICE 适用性仍须独立绑定和验收；
+**R2/R4 HOLD 不变，不释放 installer 实施或发行，也不作法律结论。**
