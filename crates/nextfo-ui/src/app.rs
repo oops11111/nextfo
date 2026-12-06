@@ -465,12 +465,36 @@ impl NextfoApp {
         let _ = self.queue(Job::Data(DataCall::ListFronts));
     }
 
-    // Preserve the existing main-panel/fixture call contract.
-    fn pick_file(&self, ctx: &egui::Context) {
-        let _ = self.try_pick_file(ctx);
+    fn pick_file(&mut self, ctx: &egui::Context) {
+        self.pick_file_with(ctx, Self::spawn_picker);
+    }
+
+    fn pick_file_with<E>(
+        &mut self,
+        ctx: &egui::Context,
+        start: impl FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), E>,
+    ) {
+        if self.try_pick_file_with(ctx, start).is_err() {
+            self.vm.panel_picker_start_failed();
+        }
+    }
+
+    fn spawn_picker(work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name("nextfo-ui-pick".into())
+            .spawn(work)
+            .map(|_| ())
     }
 
     fn try_pick_file(&self, ctx: &egui::Context) -> Result<(), ()> {
+        self.try_pick_file_with(ctx, Self::spawn_picker)
+    }
+
+    fn try_pick_file_with<E>(
+        &self,
+        ctx: &egui::Context,
+        start: impl FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), E>,
+    ) -> Result<(), ()> {
         #[cfg(test)]
         if self.suppress_fixture_effect("file_dialog") {
             return Ok(());
@@ -480,19 +504,14 @@ impl NextfoApp {
         let lang = self.vm.lang;
         let ticket = self.vm.ticket();
         first_run::start_picker_worker(
-            |work| {
-                std::thread::Builder::new()
-                    .name("nextfo-ui-pick".into())
-                    .spawn(work)
-                    .map(|_| ())
-            },
-            move || {
+            start,
+            Box::new(move || {
                 let _ = tx.send(SideMsg::Picked {
                     ticket,
                     path: pick_exit_file(lang),
                 });
                 wake.request_repaint();
-            },
+            }) as Box<dyn FnOnce() + Send>,
         )
     }
 
@@ -2280,3 +2299,142 @@ mod subscription_input_harness;
 #[cfg(test)]
 #[path = "backend_worker_start_tests.rs"]
 mod backend_worker_start_tests;
+#[cfg(test)]
+mod panel_picker_start_tests {
+    use super::*;
+    use crate::model::{PanelBusy, PanelProblem, View};
+    use std::cell::Cell;
+
+    fn panel_app() -> (NextfoApp, mpsc::Receiver<Ticketed<Job>>) {
+        let (jobs, rx) = mpsc::channel();
+        let (_updates, updates) = mpsc::channel();
+        let mut app = ui_submit_integration_tests::own_app(jobs, updates);
+        app.vm.apply_status(Some(first_run::blocking_status()));
+        app.vm.meta.landing_file = Some("synthetic.yaml".into());
+        app.vm.meta.front_ref = Some("synthetic-front".into());
+        app.saved_meta = app.vm.meta.clone();
+        app.vm.show(View::ExitPanel);
+        assert!(
+            app.first_run.is_none()
+                && app.marker.is_none()
+                && app.meta_path.is_none()
+                && app.tray.is_none()
+        );
+        (app, rx)
+    }
+
+    #[test]
+    fn panel_picker_start_rejection_settles_and_only_explicit_click_retries() {
+        let (mut app, jobs) = panel_app();
+        let ctx = egui::Context::default();
+        let before_meta = app.vm.meta.clone();
+        let before_saved = app.saved_meta.clone();
+        let ticket = app.vm.ticket();
+        let calls = Cell::new(0);
+        assert!(app.vm.panel_pick());
+        // The fake starter drops the work without calling it: no thread/dialog.
+        app.pick_file_with(&ctx, |_work| {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(())
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(app.vm.panel_busy(), None);
+        assert_eq!(app.vm.panel_problem(), Some(PanelProblem::PickerNotStarted));
+        let key = app.vm.panel_problem().unwrap().key();
+        assert_eq!(key, Key::FrPickerNotStarted);
+        assert_eq!(key.text(Lang::Zh), "文件选择未启动，请重试");
+        assert_eq!(
+            key.text(Lang::En),
+            "File selection did not start. Please try again"
+        );
+        assert_eq!(app.vm.meta, before_meta);
+        assert_eq!(app.saved_meta, before_saved);
+        assert_eq!(app.vm.ticket(), ticket);
+        assert!(app.vm.pending().is_none());
+        assert!(jobs.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        // An unsolicited completion after a rejected start cannot import.
+        app.handle_side(
+            &ctx,
+            SideMsg::Picked {
+                ticket,
+                path: Some(PathBuf::from(r"Z:\synthetic.yaml")),
+            },
+        );
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(app.vm.panel_problem(), Some(PanelProblem::PickerNotStarted));
+        assert_eq!(calls.get(), 1, "no automatic retry");
+        assert!(app.vm.panel_pick());
+        app.pick_file_with(&ctx, |_work| {
+            calls.set(calls.get() + 1);
+            Ok::<(), ()>(())
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(app.vm.panel_busy(), Some(PanelBusy::Pick));
+        assert_eq!(app.vm.panel_problem(), None);
+        assert!(jobs.try_recv().is_err());
+        app.handle_side(&ctx, SideMsg::Picked { ticket, path: None });
+        assert_eq!(app.vm.panel_busy(), None);
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(app.vm.meta, before_meta);
+        assert_eq!(app.saved_meta, before_saved);
+    }
+
+    #[test]
+    fn panel_picker_start_success_preserves_cancel_and_import_dispatch() {
+        for selected in [false, true] {
+            let (mut app, jobs) = panel_app();
+            let ctx = egui::Context::default();
+            let before_meta = app.vm.meta.clone();
+            assert!(app.vm.panel_pick());
+            app.pick_file_with(&ctx, |_work| Ok::<(), ()>(()));
+            assert_eq!(app.vm.panel_busy(), Some(PanelBusy::Pick));
+            assert!(app.vm.panel_problem().is_none());
+            assert!(jobs.try_recv().is_err() && app.side_rx.try_recv().is_err());
+            let path = PathBuf::from(r"Z:\synthetic.yaml");
+            app.handle_side(
+                &ctx,
+                SideMsg::Picked {
+                    ticket: app.vm.ticket(),
+                    path: selected.then(|| path.clone()),
+                },
+            );
+            if selected {
+                assert_eq!(app.vm.panel_busy(), Some(PanelBusy::Import));
+                let job = jobs.try_recv().unwrap();
+                assert!(
+                    matches!(job.value, Job::Data(DataCall::Import(ref p)) if p == &path.to_string_lossy())
+                );
+                assert_eq!(job.ticket, app.vm.ticket());
+            } else {
+                assert_eq!(app.vm.panel_busy(), None);
+            }
+            assert!(jobs.try_recv().is_err());
+            assert_eq!(app.vm.meta, before_meta);
+        }
+    }
+
+    #[test]
+    fn panel_picker_start_old_ticket_cannot_import_or_settle_new_owner() {
+        let (mut app, jobs) = panel_app();
+        let ctx = egui::Context::default();
+        let before_meta = app.vm.meta.clone();
+        assert!(app.vm.panel_pick());
+        app.pick_file_with(&ctx, |_work| Ok::<(), ()>(()));
+        let old = app.vm.ticket();
+        let current = app.vm.start_ticketed(Command::Check).unwrap();
+        assert!(current > old);
+        let problem = app.vm.panel_problem();
+        app.handle_side(
+            &ctx,
+            SideMsg::Picked {
+                ticket: old,
+                path: Some(PathBuf::from(r"Z:\synthetic.yaml")),
+            },
+        );
+        assert_eq!(app.vm.ticket(), current);
+        assert_eq!(app.vm.pending(), Some(Command::Check));
+        assert_eq!(app.vm.panel_problem(), problem);
+        assert_eq!(app.vm.meta, before_meta);
+        assert!(jobs.try_recv().is_err());
+    }
+}
