@@ -386,6 +386,8 @@ pub enum Failure {
     ElevationCancelled,
     /// The adjacent privileged CLI could not be started.
     ElevationFailed,
+    /// The local main backend worker did not start; no request was sent.
+    WorkerNotStarted,
     /// Pipe not reachable.
     Unreachable,
     /// Pipe remained busy before the request was sent.
@@ -410,6 +412,7 @@ impl Failure {
         match self {
             Failure::ElevationCancelled => Key::ErrUnlockCancelled,
             Failure::ElevationFailed => Key::ErrUnlockStart,
+            Failure::WorkerNotStarted => Key::ErrWorkerNotStarted,
             Failure::Unreachable => Key::ErrUnreachable,
             Failure::Busy => Key::ErrBusy,
             Failure::Timeout => Key::ErrTimeout,

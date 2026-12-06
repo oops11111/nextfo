@@ -547,6 +547,7 @@ pub(super) fn own_app(
     let (side_tx, side_rx) = mpsc::channel();
     let (_, tray_rx) = mpsc::channel();
     NextfoApp {
+        backend_started: true,
         vm: ViewModel::new(),
         jobs,
         updates,

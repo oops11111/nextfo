@@ -329,6 +329,18 @@ impl FirstRun {
         }
     }
 
+    /// The main backend worker was never started; no request was submitted.
+    /// Independent installer/picker owners are not settled by this fact.
+    #[cfg(any(windows, test))]
+    pub(crate) fn backend_not_started(&mut self) {
+        if matches!(self.busy, Some(Busy::Install | Busy::Pick)) {
+            return;
+        }
+        self.busy = None;
+        self.pending_file = None;
+        self.problem = Some(Problem::Service(Failure::WorkerNotStarted));
+    }
+
     /// Every status poll: step 1 completes only when the service
     /// reports the guard actually blocking (provider and sublayer
     /// present, at least one block filter, no guard read error). A
@@ -644,6 +656,50 @@ mod tests {
     use nextfo_service::protocol::ErrorCode;
 
     use super::*;
+
+    #[test]
+    fn backend_start_failure_settles_only_unsent_backend_work_on_every_platform() {
+        let mut initial = FirstRun::new();
+        initial.backend_not_started();
+        assert_eq!(initial.step(), Step::Guard);
+        assert_eq!(initial.busy(), None);
+        assert_eq!(
+            initial.problem(),
+            Some(Problem::Service(Failure::WorkerNotStarted))
+        );
+
+        let mut import = at(Step::Exit);
+        import.pick_exit_file().unwrap();
+        import.file_picked(Some(abs("synthetic.yaml"))).unwrap();
+        let mut subscribe = at(Step::Accel);
+        subscribe
+            .subscribe("https://example.com/synthetic")
+            .unwrap();
+        let mut list = subscribe.clone();
+        list.subscribe_finished(Ok((1, 0))).unwrap();
+        let mut connect = at(Step::Ready);
+        connect.connect().unwrap();
+        for mut fr in [import, subscribe, list, connect] {
+            let step = fr.step();
+            fr.backend_not_started();
+            assert_eq!(fr.step(), step);
+            assert_eq!(fr.busy(), None);
+            assert_eq!(
+                fr.problem(),
+                Some(Problem::Service(Failure::WorkerNotStarted))
+            );
+            assert!(!fr.done);
+        }
+        let mut install = FirstRun::new();
+        install.install().unwrap();
+        let mut picker = at(Step::Exit);
+        picker.pick_exit_file().unwrap();
+        for mut fr in [install, picker] {
+            let before = fr.clone();
+            fr.backend_not_started();
+            assert_eq!(fr, before);
+        }
+    }
 
     fn abs(name: &str) -> PathBuf {
         if cfg!(windows) {

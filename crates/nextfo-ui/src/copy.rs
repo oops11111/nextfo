@@ -184,6 +184,7 @@ copy_table! {
     CheckUnconfirmed => "检查证据不完整，出口未确认", "Check evidence is incomplete; the exit is unconfirmed";
 
     // Errors from a command (fixed texts; service messages are not shown).
+    ErrWorkerNotStarted => "操作未启动，请重新启动 Nextfo", "Background worker did not start. Restart Nextfo.";
     ErrUnreachable => "无法连接守卫服务", "Cannot reach the guard service";
     ErrBusy => "守卫服务正忙，请稍后重新读取状态", "The guard service is busy; refresh status shortly";
     ErrTimeout => "读取守卫状态超时，当前保护状态未确认", "Guard status timed out; current protection is unconfirmed";
