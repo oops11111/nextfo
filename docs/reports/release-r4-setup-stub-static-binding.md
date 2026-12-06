@@ -136,3 +136,80 @@ remain separate tool inputs, not covered by Zig's MIT metadata.
 This adds a fixed default-version/source/modification binding without identifying an actual
 built compiler or stub byte, signature, final payload or complete attribution/NOTICE set.
 The icon and mlua-sys material gaps are unchanged. **R2/R4 and release HOLD remain**.
+
+## Follow-up: cargo-zigbuild 0.24.1 source/material boundaries
+
+2026-12-06; dependency/base main `1f39a9241e5aa2e8e06c1e266f3150b4bbf15c87`, the fixed embala producer/tool
+declarations above and [exact target graphs](release-r4-cli-actions-graph.md).
+Scope/deliverable: only this static tool-source/material and target-call mapping; no full
+tool-dependency audit. Validation: fixed tag/commit/tree/blob, four bounded file histories,
+source call conditions, links/privacy/whitespace and Root/current-head CI review.
+Accept only reproducible facts, not compatible redistribution: unknown origin/material
+applicability stays HOLD; a confirmed incompatible selected component stops that route.
+
+Embala declares cargo-zigbuild **0.24.1**, source SRI
+`sha256-8kwrI0pPCfFoA9tEsle5X/BBtrHFcfw8cMvStHTYaz4=` and vendor SRI
+`sha256-pq09R4V0o99HvcnddaAkY4/0PUtMXL+BRg/nWvO+/GU=`.
+At review, [annotated tag](https://api.github.com/repos/rust-cross/cargo-zigbuild/git/tags/8a83b5fbf4dc1025ba4209f6ac40d9b819db8be1)
+`8a83b5fbf4dc1025ba4209f6ac40d9b819db8be1` resolves to commit
+`f6fbb8d78a2f770e1625c0723280c01902b983c2`, whose manifest says version 0.24.1.
+Its commit object binds tree `6464131815c5270c783906d985f89c3b8b31fc71`; recursive tree has 105 entries,
+`truncated=false`. These Git objects bind the inspected text. Neither Nix SRI/vendor hash
+was recomputed against downloaded content; current tag resolution does not independently
+prove that the Nix fetch result or any built tool has those exact bytes.
+
+| Fixed tool source/material | Git blob | Bytes |
+| --- | --- | ---: |
+| [`Cargo.toml`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/Cargo.toml) | `bb83892a8f02436207d237520020039c9152c68f` | 1545 |
+| [`LICENSE`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/LICENSE) | `13914f55e3751ee596617e0997c48308682f296b` | 1065 |
+| [`src/lib.rs`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/src/lib.rs) | `3b2f59ac0b7043cf10bc566136da8adcc9d10559` | 327 |
+| [`src/linux/mod.rs`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/src/linux/mod.rs) | `df95c39cc709faaeacc1e32d81e6bb9180823379` | 2716 |
+| [`src/linux/arm-features.h`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/src/linux/arm-features.h) | `80a1e2272b5b4ee0976a410317341b5ee601b794` | 2542 |
+| [`src/linux/LICENSES`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/src/linux/LICENSES) | `530893b1dc9ea00755603c68fb36bd4fc38a7be8` | 18943 |
+| [`src/macos/mod.rs`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/src/macos/mod.rs) | `ab483404ba2574aec2d6009e6894eaced15bcf2f` | 245 |
+| [`src/macos/libcharset.1.tbd`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/src/macos/libcharset.1.tbd) | `a1d1f3547163822c06d554d5ea19474909cc6dd5` | 1076 |
+| [`src/macos/libiconv.tbd`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/src/macos/libiconv.tbd) | `da13ea3808ff87b4f8c896e8ee7473f51377cc0b` | 1403 |
+| [`src/zig/cargo_env.rs`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/src/zig/cargo_env.rs) | `889c1d3d39594bc58eb37d19ed605de6db239368` | 33355 |
+| [`src/zig/wrapper.rs`](https://github.com/rust-cross/cargo-zigbuild/blob/f6fbb8d78a2f770e1625c0723280c01902b983c2/src/zig/wrapper.rs) | `2c4531d3868a5ec5318fd6d6424e072f5d9a8829` | 37267 |
+
+The manifest declares MIT and root LICENSE identifies messense (2022) under MIT.
+**That root material must not be extended over the third-party files below.**
+No source or license body is reproduced in this report.
+
+| Fixed asset history | Bounded observation / remaining provenance limit |
+| --- | --- |
+| `arm-features.h` and Linux `LICENSES` | Both added by [ddbbd4c41cca1d1096016ce667021b32d9a01237](https://github.com/rust-cross/cargo-zigbuild/commit/ddbbd4c41cca1d1096016ce667021b32d9a01237), for 32-bit ARM support; introduction blobs equal the reviewed release blobs. Header identifies GNU C Library / FSF 2012–2022 and **LGPL-2.1-or-later**, not root MIT. Actual glibc import revision is not identified by this commit/message/header. |
+| Linux `LICENSES` content | An aggregate GNU C Library third-party permission-notice document, not a blanket license for every header or proof that all referenced code is bundled. Its presence does not replace checking the header's own LGPL notice or complete applicable license/notice delivery. |
+| `libiconv.tbd` | Added by [5d02b340bffea0d41718baac4feeeb32cea35066](https://github.com/rust-cross/cargo-zigbuild/commit/5d02b340bffea0d41718baac4feeeb32cea35066), to support macOS cross-compilation; same blob at release. |
+| `libcharset.1.tbd` | Added by [02d58bcc472def0af07a6641e6817f1ff4cdf42b](https://github.com/rust-cross/cargo-zigbuild/commit/02d58bcc472def0af07a6641e6817f1ff4cdf42b), for Apple targets; same blob at release. |
+| Both tbd files | Text-based library/linker descriptions, not dylib binaries. The inspected files and introduction messages do not identify an exact SDK/extraction revision or asset-specific copyright/license grant. Their origin/notice applicability remains Unknown/HOLD; root MIT alone is insufficient evidence. |
+
+For each of those four fixed file paths, commit history at the reviewed release returned one
+entry on page 1 (`per_page=100`) and zero on page 2. Introduction status was added; no later
+change was returned for those paths. This is bounded repository-path history, not proof of
+original authorship or a complete history of the external glibc/SDK source.
+
+### Target emission versus the tool's own source/material surface
+
+- `src/lib.rs` declares the linux and macos modules without a target cfg; their static
+  constants use `include_str!` for the ARM header and two tbd files. These texts are Rust
+  tool compilation inputs even when a requested target does not emit them. Actual optimized
+  tool executable bytes were not built or inspected. Linux LICENSES is a repository material;
+  this review does not claim that it is embedded or automatically delivered with a binary.
+- In `cargo_env.rs`, the audited `setup_os_deps` branch writes tbd files for a requested
+  target containing `apple`; `write_tbd_files` writes libiconv and two libcharset filenames.
+  The other branch needs target substrings `arm` and `linux`, successful Zig lib-directory
+  discovery, and an absent destination header before writing ARM_FEATURES_H.
+- The fixed `x86_64-pc-windows-gnu` and `aarch64-pc-windows-gnullvm` targets satisfy neither
+  branch. That is a static call-condition result, independent of whether the build host is
+  macOS; it does not prove the tool package/executable excludes these included texts.
+  Windows-specific wrapper/linker/dlltool handling is a separate path, not an authorization
+  to use an unreviewed host tool or a proof of actual generated output.
+
+The LGPL header therefore remains a **tool-source/packaging/notice review boundary**,
+not a declaration of Apache-compatible distribution and not evidence that GPL-only code
+entered either Windows stub. tbd source permission is separately unknown. No actual
+tool archive/package contents, optimized binary, transitive tool-material closure, compiler/
+CRT/unwind inclusion or final notice set was verified. No maintainer contact, archive download,
+Nix evaluation, Cargo/build/test, generator or stub/installer action was performed by this
+source audit; ordinary repository CI is separate. **Global R2/R4 and release HOLD remain.**
