@@ -17,6 +17,8 @@ Keep a verified copy **outside** the repository, for example
 
 ## License
 
+Evidence updates: [official prebuilt terms and artifact gaps](reports/release-r2-wintun-binary-terms.md) and [selected fork/consumer API map](reports/release-r2-wintun-selected-api-map.md). The map binds a candidate recipe only, not product integration or license clearance; actual DLL/signature/notices and whole-integration verification remain open. R2/R4 remain HOLD.
+
 The Wintun **driver source** is GPL-2.0. Nextfo does not vendor, compile,
 or ship that driver implementation. The official **prebuilt signed DLLs**
 have a separate [Prebuilt Binaries License at tag 0.14.1](https://github.com/WireGuard/wintun/blob/0.14.1/prebuilt-binaries-license.txt).

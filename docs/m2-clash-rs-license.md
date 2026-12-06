@@ -153,6 +153,8 @@ memcmp-difference 在时间不同时才为 true；两方调用者均跳过非 st
 
 ### 2.8 Windows TUN 辅助实现来源：发行 HOLD（2026-12-03）
 
+补充入口：[官方预编译 DLL 条款与验件缺口](reports/release-r2-wintun-binary-terms.md)、[固定 fork / 消费端 API 调用映射](reports/release-r2-wintun-selected-api-map.md)。后者仅绑定候选配方，不代表产品已集成或许可已清除；实际 DLL、签名、通知及整体集成仍待验，R2/R4 HOLD 不变。
+
 **2026-12-06 消费端候选补充：** [独立 Git source 补丁](../patches/clash-rs/tun-rs-git-manifest.json)
 将固定 clash-rs v0.10.12 的 tun-rs 2.8.16 绑定到公开 fork
 `796bc563fb94b683763189f91d03d4db76749a6c`，不是升级至 2.8.20。
