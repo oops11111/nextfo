@@ -40,6 +40,15 @@ fn rejected_starter_never_runs_work_and_initial_state_is_truthful() {
     let mut fr = Some(FirstRun::new());
     apply_backend_start(started, &mut vm, &mut fr);
     assert_eq!(vm.last_failure(), Some(Failure::WorkerNotStarted));
+    assert_eq!(Failure::WorkerNotStarted.key(), Key::ErrWorkerNotStarted);
+    assert_eq!(
+        Key::ErrWorkerNotStarted.text(Lang::Zh),
+        "操作未启动，请重新启动 Nextfo"
+    );
+    assert_eq!(
+        Key::ErrWorkerNotStarted.text(Lang::En),
+        "Background worker did not start. Restart Nextfo."
+    );
     assert_eq!(fr.as_ref().unwrap().step(), Step::Guard);
     assert_eq!(fr.as_ref().unwrap().busy(), None);
     assert_eq!(

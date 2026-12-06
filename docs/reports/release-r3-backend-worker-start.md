@@ -19,7 +19,7 @@ Previously the production constructor ignored spawn failure. Its closure owned t
 so no worker could produce replies; later first-run actions could remain Busy indefinitely.
 The [production constructor and dispatch](../../crates/nextfo-ui/src/app.rs) now retain the
 start result. A rejected starter does not invoke work. Initial state records
-WorkerNotStarted and shows fixed bilingual text (Chinese uses existing covered glyphs).
+WorkerNotStarted and shows fixed bilingual text directing a Nextfo restart (Chinese uses existing covered glyphs).
 The initial list request is not sent when startup failed.
 
 For that recorded failure only, the four backend actions are rejected before queueing;
@@ -27,8 +27,8 @@ For that recorded failure only, the four backend actions are rejected before que
 preserves the current step and existing choices, and records the fixed failure. Subscription
 input is cleared as before. No result is reported as a service response or successful request.
 This rejection does not enter metadata/marker persistence or Connect completion.
-The failed starter is not retried. A later action still fails locally; restarting the UI is
-outside this change. Successfully started workers retain existing dispatch/order/tickets.
+The failed starter is not retried. A later action still fails locally; no restart is performed
+by this change. Successfully started workers retain existing dispatch/order/tickets.
 Install/picker actions and their independent owner settlement are unchanged.
 
 [Four injected/windowless tests](../../crates/nextfo-ui/src/backend_worker_start_tests.rs)
@@ -49,6 +49,8 @@ service, picker or network call is used by the new tests.
 The first targeted compile failed because one bare layout fixture lacked the new field and
 the synchronous fake starter needed an explicit trait-object conversion. Both were corrected
 before the successful runs above; no failed run is presented as passing evidence.
+Root review then corrected the initial action-retry wording to an explicit Nextfo restart;
+exact bilingual key/text assertions and the full checks above were rerun afterward.
 
 Persistence assertions are memory-only with absent test persistence paths. No UI/UAC/install,
 real configuration, service, network or release candidate was exercised. Actual first-run,
