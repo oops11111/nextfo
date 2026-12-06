@@ -29,4 +29,22 @@ Local real-evidence validation: exit 0, 505 packages / 1615 edges / 504 unchange
 
 The first local run rejected three existing Cargo ID representations (encoded branches/version-only fragment); the next rejected two query-less full-revision sources. Those parser assumptions were corrected against the unchanged records before the successful validation and fixtures. Evidence was not changed to accommodate the tool.
 
-Acceptance is the actual records and pure fixtures passing, followed by Root review and required CI. Missing/ambiguous identities or reference/hash drift fail closed. The checker neither regenerates the Cargo graph nor applies patches, rebuilds an executable, checks a DLL signature or verifies license permission. A coordinated future change still needs human review. The fork PR's missing required checks remain a separate unmet gate; this CI is not a replacement or authority to merge it. Candidate-only/product-integration limits, final NOTICE/payload review and **R2/R4 HOLD** remain unchanged.
+Acceptance is the actual records and pure fixtures passing, followed by Root review and required CI. Missing/ambiguous identities or reference/hash drift fail closed. The checker neither regenerates the Cargo graph nor applies patches, rebuilds an executable, checks a DLL signature or verifies license permission. A coordinated future change still needs human review. The fork PR merge/CI and consumer resolution are separate gates; this checker is neither a consumer build nor release approval. Candidate-only/product-integration limits, final NOTICE/payload review and **R2/R4 HOLD** remain unchanged.
+
+## Merged-pin static rebinding (2026-12-07)
+
+The fixed candidate revision is now `670271e3302e735089ac867912d8747be8ca3c67`.
+Only exact evidence bindings and these audit constants/fixtures change. The
+checker additionally pins the static tree-comparison record, the current
+BLOCKED/NOT_RUN/no-new-executable record, and the quarantined historical 796
+validation record. It rejects relabelling old results as merged-pin success.
+Graph resolution for the new revision has not run; the 505/1615 closure check
+validates a static remap of the earlier graph, not Cargo's acceptance of it.
+The missing checksum-bound bitrs archive remains the resolver blocker. This
+stage runs only standard-library integrity/fixture checks and static patch
+application in private scratch directories, with no Cargo or dependency network.
+
+Current static validation passed: 505 unique packages / 1615 closed edges / 504
+other unchanged identities; 44 in-memory fixtures (35 retained plus nine new
+static-provenance/non-validation guards), no failures. No new Cargo/toolchain or
+executable result was produced. Historical success counts above remain historical.

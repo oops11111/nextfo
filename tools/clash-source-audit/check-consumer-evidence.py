@@ -18,7 +18,11 @@ FILES = (
     AUDIT + "windows-x64-tun-git-material-delta.json",
     AUDIT + "windows-x64-material-availability.json",
 )
-REV = "796bc563fb94b683763189f91d03d4db76749a6c"
+REV = "670271e3302e735089ac867912d8747be8ca3c67"
+# Fixed static evidence records, not a Cargo resolution/build attestation.
+REBINDING_SHA256 = "3ddcb27647e847e4780e176bbd3c9afe9bb6174ad98707f73d26e3a5144bf771"
+VALIDATION_SHA256 = "8222ae2293bf9de3169f6c0d088a519a025ad9d89e0eca9c71a3c4095e5dd306"
+HISTORICAL_VALIDATION_SHA256 = "3281f0a75d59299a9f2ddd642e21863849d445e5687ce01061b1dd9946341ad3"
 UPSTREAM = "2f62452678211746348b97e72fee0e78b8dc1b40"
 SOURCE = f"git+https://github.com/oops11111/tun-rs.git?rev={REV}#{REV}"
 SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -125,6 +129,10 @@ def graph(record):
     return packages, edges
 
 
+def record_digest(record):
+    return hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def validate(raw):
     require(set(raw) == set(FILES), "input_roster")
     hashes = {name: digest(value) for name, value in raw.items()}
@@ -166,6 +174,16 @@ def validate(raw):
             selected["schema"] == "nextfo-patched-sidecar-selected-v2-tun-git" and
             selected["consumer_patch_sha256"] == hashes[FILES[3]], "graph_patch_chain")
     require(selected["comparison_to_prior"]["prior_graph_sha256"] == hashes[FILES[4]], "prior_graph_hash")
+    require(record_digest(consumer["source_rebinding"]) == REBINDING_SHA256 and
+            consumer["source_rebinding"] == selected["revision_rebinding"], "static_rebinding")
+    require(record_digest(consumer["validation"]) == VALIDATION_SHA256, "static_validation")
+    require(record_digest(consumer["historical_validation"]) == HISTORICAL_VALIDATION_SHA256,
+            "historical_validation")
+    require(selected["resolution_status"] == "NOT_RUN" and
+            selected["historical_cargo_version"] == "1.99.1" and
+            "static" in selected["selection"].lower() and
+            selected["historical_selection"].startswith("cargo tree --locked --offline"),
+            "static_graph_status")
     before, before_edges = graph(prior)
     after, after_edges = graph(selected)
     old = [p for p in before.values() if p["name"] == "tun-rs"]
@@ -221,8 +239,12 @@ def validate(raw):
             material["identity"]["git_commit"] == REV and material["manifest_license"] == new["license"],
             "material_identity")
     require(material["status"] == "fixed_git_materials_present_not_release_cleared", "material_boundary")
-    require(material["identity"]["git_tree"] == "ab267422c01402f26a55d211cfe10f644bc49cf0" and
-            material["identity"]["tracked_files_verified_against_git_blobs"] == 82, "material_tree")
+    require(material["identity"]["git_tree"] == "5d8fe9a419bdf6f3e417937677cf34c97876f97b" and
+            material["identity"]["revision_rebinding"] == consumer["source_rebinding"] and
+            material["identity"]["historical_checkout_verification"] == {
+                "git_commit": "796bc563fb94b683763189f91d03d4db76749a6c",
+                "tracked_files_verified_against_git_blobs": 82,
+            }, "material_tree")
     require(relative(material["added_source"]) == "src/platform/windows/tun/create_retry.rs" and
             exact_set(material["removed_sources"], "removed_sources") == {
                 "src/platform/windows/tun/adapter.rs", "src/platform/windows/tun/adapter_win7.rs"},
@@ -308,6 +330,15 @@ def run_tests(original):
         return lambda r: next(p for p in r["packages"] if p["name"] == name).__setitem__(key, value)
 
     cases = [
+        ("static_binding_tamper", 1, lambda r: r["source_rebinding"].__setitem__("unchanged_blob_entries", 82), "static_rebinding"),
+        ("cargo_success_falsely_claimed", 1, lambda r: r["validation"].__setitem__("cargo_locked_offline", "PASS"), "static_validation"),
+        ("tests_falsely_claimed", 1, lambda r: r["validation"].__setitem__("tests", "PASS"), "static_validation"),
+        ("build_falsely_claimed", 1, lambda r: r["validation"].__setitem__("build", "PASS"), "static_validation"),
+        ("new_executable_falsely_claimed", 1, lambda r: r["validation"].__setitem__("new_executable", "0" * 64), "static_validation"),
+        ("blocker_checksum_tamper", 1, lambda r: r["validation"]["blocker"].__setitem__("checksum", "0" * 64), "static_validation"),
+        ("historical_build_relabelled", 1, lambda r: r["historical_validation"].__setitem__("tun_rs_git_source", SOURCE), "historical_validation"),
+        ("graph_resolution_falsely_claimed", 5, set_key("resolution_status", "PASS"), "static_graph_status"),
+        ("material_tree_relabelled", 6, lambda r: r["changed_package"]["identity"].__setitem__("git_tree", "0" * 40), "material_tree"),
         ("absolute_reference", 1, set_key("graph", "/outside.json"), "relative_path"),
         ("parent_reference", 1, set_key("graph", "audit/../outside.json"), "relative_path"),
         ("windows_reference", 1, set_key("graph", "C:\\outside.json"), "relative_path"),

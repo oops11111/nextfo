@@ -1,12 +1,27 @@
 # Nextfo-only clash-rs build without process rules
 
-## Fixed tun-rs Git consumer candidate (2026-12-06)
+## Fixed tun-rs Git consumer candidate (static rebind 2026-12-07)
 
 The current candidate additionally applies `2f624526-tun-rs-git.patch` after
 the original no-process patch below. It adds a workspace-root crates.io override
 for tun-rs 2.8.16 at
 `https://github.com/oops11111/tun-rs.git`, exact revision
-`796bc563fb94b683763189f91d03d4db76749a6c` (fork PR #1 head).
+`670271e3302e735089ac867912d8747be8ca3c67` (merged fork PR #1).
+This update is **static source/lock/hash rebinding only**. Both complete Git trees
+have 82 blobs; 81 are identical, including Cargo.toml, LICENSE and create_retry.rs.
+Only device.rs differs, by the reviewed Clippy simplification. The two helper
+files remain absent; no package version or feature declaration changes.
+
+**Cargo resolution is BLOCKED; tests/build are NOT_RUN for this revision.**
+The previous merged-pin attempt exited 101 because the exact bitrs 0.11.0 archive
+was absent from authorized caches (checksum
+`ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309`).
+This stage runs no Cargo, archive/cache retrieval, dependency network or binary.
+No new executable exists. The manifest quarantines the successful 796 evidence
+under historical_validation, bound to that old source and graph; those results
+and artifact hashes are not current validation. The selected JSON is explicitly
+a static source-ID/edge remap, not a newly resolved active graph. A successful
+merged-source locked/offline resolver/test/build remains a separate unmet gate.
 It does not upgrade to upstream 2.8.20/a34a, add DLL embedding, or change Nextfo's
 product dependency graph. The fork removes the two orphan helpers via a real
 conflict-resolved revert and adds only bounded CreateAdapter raw-183 retries.
@@ -37,7 +52,11 @@ CARGO_HOME and target for validation, without copying credentials. Populate only
 the fixed public fork source if absent; do not refresh registries or update
 dependency versions. Thereafter every graph/test/build query is locked/offline.
 
-### Restricted one-time Git cache seed
+### Historical restricted one-time Git cache seed (796 only)
+
+The commands and observed outcomes in this subsection describe the pre-merge
+796 validation only. They were not rerun for 670 and do not authorize a new
+network seed or downloading the missing archive in this static stage.
 
 The validated bootstrap is a resolver-only seed, not `cargo fetch` against the
 consumer workspace. Run it in a dedicated PowerShell 7 child shell with installed
@@ -110,12 +129,20 @@ must use `--locked --offline`; never propagate the seed's temporary online mode
 or local registry replacement to consumer resolution. No user/global cache is
 written, and no private seed files or raw resolver output enter the repository.
 
-The new `audit/windows-x64-tun-git-selected.json` records 505 packages/1615 edges.
-Only tun-rs source identity changes; windows-sys 0.61.2 loses
+The current `audit/windows-x64-tun-git-selected.json` retains 505 packages/1615 edges
+from the historical resolved 796 graph, with only its tun-rs source identity and
+incident edge IDs statically rebound to 670. Its provenance/NOT_RUN status is
+explicit. This is not proof that Cargo accepts the merged-source lock.
+Compared with the original registry-source graph, only tun-rs source identity
+changes; windows-sys 0.61.2 loses
 Win32_Devices_Properties from its active feature union. SystemInformation remains
 selected through other dependencies. The old graph/inventory remain historical;
 `audit/windows-x64-tun-git-material-delta.json` binds the new Git LICENSE material
 and references unchanged package identities without calling them legally cleared.
+Current material identity uses complete Git-tree object equality for the 81
+unchanged blobs and the one declared device.rs change. It is not a new checkout
+scan; the old 82-file checkout observation and identical LICENSE raw-byte hashes
+retain their historical origin.
 No sock2proc appears in the selected graph. No sidecar runtime or distribution
 is authorized; R2/R4, actual DLL/payload/NOTICE/signature and live gates remain.
 

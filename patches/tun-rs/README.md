@@ -1,6 +1,16 @@
 # tun-rs 2.8.16 helper-removal candidate (not release-cleared)
 
-## Current status: fork merged, consumer pin unchanged (2026-12-06)
+## Current status: merged pin statically staged (2026-12-07)
+
+The [consumer candidate](../clash-rs/tun-rs-git-manifest.json) now stages merged
+revision `670271e3302e735089ac867912d8747be8ca3c67` by static source/lock/hash
+rebinding only. Cargo remains BLOCKED by the previously confirmed missing
+bitrs 0.11.0 archive; tests/build are NOT_RUN and no new executable was produced.
+The old resolved graph and successful 796 build are explicitly historical,
+not merged-pin validation. No product integration, license or release clearance;
+R2/R4 HOLD remains. No archive fetch, Cargo or runtime occurred in this update.
+
+## Historical checkpoint: fork merged, consumer pin unchanged (2026-12-06)
 
 [oops11111/tun-rs PR #1](https://github.com/oops11111/tun-rs/pull/1) is merged as squash commit [`670271e3302e735089ac867912d8747be8ca3c67`](https://github.com/oops11111/tun-rs/commit/670271e3302e735089ac867912d8747be8ca3c67). Its [final PR workflow run](https://github.com/oops11111/tun-rs/actions/runs/47646313177) completed successfully, **18/18 jobs**, on the final PR head; that head and the squash commit have the same tree. The merged tree removes `src/platform/windows/tun/adapter.rs` and `adapter_win7.rs` and retains `create_retry.rs`. These are source-tree/CI facts, not a provenance or legal clearance.
 

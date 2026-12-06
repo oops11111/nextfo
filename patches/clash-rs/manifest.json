@@ -45,29 +45,30 @@
   "source_hash_normalization": "UTF-8 text with CRLF normalized to LF (Git blob text)",
   "tun_rs_git_consumer_candidate": {
     "manifest": "tun-rs-git-manifest.json",
-    "manifest_sha256": "acc31b4df656aa6c1207ddcb4c3d3139b477e7f818f5d57a180836d71f4672ca",
-    "status": "reviewed-candidate-merged-not-product-integrated-not-release-cleared",
+    "manifest_sha256": "008131c6d7c57396193801ef000bdc5b0b184fadd12988c369871a2c7e38f81b",
+    "status": "candidate-awaiting-root-review-not-product-integrated-not-release-cleared",
     "prior_files_and_patch_hashes_retained": true,
-    "acceptance_record": {
-      "scope": "consumer recipe and audit evidence only; no product Cargo/lock integration or license/release approval",
+    "historical_acceptance_record": {
+      "ci_jobs": [
+        {
+          "conclusion": "success",
+          "job_id": 145921872960,
+          "name": "windows-latest (fmt, clippy, test, build)"
+        },
+        {
+          "conclusion": "success",
+          "job_id": 145921873113,
+          "name": "ubuntu-latest (platform-independent crates)"
+        }
+      ],
+      "ci_run_id": 47598762216,
+      "ci_url": "https://github.com/oops11111/nextfo/actions/runs/47598762216",
+      "merge_commit": "feccf8484f1ee73812cb1c69feeca42322ca34c6",
       "pull_request": 218,
       "pull_request_url": "https://github.com/oops11111/nextfo/pull/218",
       "reviewed_head": "fbdebe96b430e25c853d0d19623fe31d9cb5f55f",
-      "merge_commit": "feccf8484f1ee73812cb1c69feeca42322ca34c6",
-      "ci_run_id": 47598762216,
-      "ci_url": "https://github.com/oops11111/nextfo/actions/runs/47598762216",
-      "ci_jobs": [
-        {
-          "name": "windows-latest (fmt, clippy, test, build)",
-          "job_id": 145921872960,
-          "conclusion": "success"
-        },
-        {
-          "name": "ubuntu-latest (platform-independent crates)",
-          "job_id": 145921873113,
-          "conclusion": "success"
-        }
-      ]
-    }
+      "scope": "consumer recipe and audit evidence only; no product Cargo/lock integration or license/release approval"
+    },
+    "current_validation": "static_revision_rebinding; Cargo BLOCKED, build/tests NOT_RUN"
   }
 }
