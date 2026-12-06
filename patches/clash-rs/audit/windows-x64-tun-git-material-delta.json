@@ -3,10 +3,34 @@
     "added_source": "src/platform/windows/tun/create_retry.rs",
     "checksum": null,
     "identity": {
-      "checkout_normalization": "raw Git blob identity, allowing CRLF-to-LF for checkout verification only; material raw and Git-content hashes separate",
-      "git_commit": "796bc563fb94b683763189f91d03d4db76749a6c",
-      "git_tree": "ab267422c01402f26a55d211cfe10f644bc49cf0",
-      "tracked_files_verified_against_git_blobs": 82
+      "checkout_normalization": "Current revision is bound by complete Git-tree comparison, not a new checkout byte scan; unchanged root LICENSE blob retains its historical raw-content evidence",
+      "git_commit": "670271e3302e735089ac867912d8747be8ca3c67",
+      "git_tree": "5d8fe9a419bdf6f3e417937677cf34c97876f97b",
+      "historical_checkout_verification": {
+        "git_commit": "796bc563fb94b683763189f91d03d4db76749a6c",
+        "tracked_files_verified_against_git_blobs": 82
+      },
+      "revision_rebinding": {
+        "cargo_manifest_blob": "f14c4b8786de45d2cb1074b0c222380b1881d4a0",
+        "changed_blobs": [
+          {
+            "after": "9fc4f5ce542528afa80b0bcd046f04b80d3a5a50",
+            "before": "1823b414f66cedc06da75cbe3466f2460610e70f",
+            "path": "src/platform/windows/device.rs"
+          }
+        ],
+        "complete_recursive_trees": true,
+        "from_git_commit": "796bc563fb94b683763189f91d03d4db76749a6c",
+        "from_git_tree": "ab267422c01402f26a55d211cfe10f644bc49cf0",
+        "historical_graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
+        "historical_nextfo_commit": "6c40a3e7053f610433dc6dd7881e616641a01335",
+        "kind": "static_revision_rebinding_not_cargo_resolution",
+        "to_git_commit": "670271e3302e735089ac867912d8747be8ca3c67",
+        "to_git_tree": "5d8fe9a419bdf6f3e417937677cf34c97876f97b",
+        "tracked_blob_entries": 82,
+        "truncated": false,
+        "unchanged_blob_entries": 81
+      }
     },
     "manifest_license": "Apache-2.0",
     "materials": [
@@ -24,7 +48,7 @@
       "src/platform/windows/tun/adapter.rs",
       "src/platform/windows/tun/adapter_win7.rs"
     ],
-    "source": "git+https://github.com/oops11111/tun-rs.git?rev=796bc563fb94b683763189f91d03d4db76749a6c#796bc563fb94b683763189f91d03d4db76749a6c",
+    "source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67",
     "status": "fixed_git_materials_present_not_release_cleared",
     "version": "2.8.16"
   },
@@ -32,13 +56,14 @@
     "Prior inventory remains historical for the original registry source; it is not silently relabeled as this Git package",
     "Other 504 package identities/checksums unchanged; prior material evidence is referenced, not rerun or elevated to legal clearance",
     "Root LICENSE presence and manifest license do not establish all source-file origins, DLL terms or final payload NOTICE applicability",
-    "No final NOTICE, installer, signature, runtime or distribution approval; R2/R4 HOLD remains"
+    "No final NOTICE, installer, signature, runtime or distribution approval; R2/R4 HOLD remains",
+    "Current 670 graph is a static revision remap, not a successful Cargo resolver/test/build; historical 796 validation and root LICENSE content evidence are not relabeled"
   ],
   "package_count": 505,
   "prior_inventory": "windows-x64-material-availability.json",
   "prior_inventory_sha256": "6064a5d949f5f7898e5a619062eac28b5835ce9adabae397b086d96e20f37ee2",
   "schema": "nextfo-tun-git-material-delta-v1",
   "selected_graph": "windows-x64-tun-git-selected.json",
-  "selected_graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
+  "selected_graph_sha256": "4720d217accb2e6d48a51e1829933aa9ccf15494f12cf8fafc1fcda4d90bad2a",
   "unchanged_other_package_identities": 504
 }

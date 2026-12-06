@@ -1,49 +1,101 @@
 {
   "files": {
     "Cargo.lock": {
-      "after_sha256": "1238fcfa429d3a1e1d283fb1fdc147d498549f40955280ac19ff65a7fe49ac1d",
+      "after_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
       "before_sha256": "2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc"
     },
     "Cargo.toml": {
-      "after_sha256": "052c3aadbda9c1c7e7d003ab212c9be2ea5aef967e4fffa32e1a74c61423c538",
+      "after_sha256": "97cde72927fad444fcea89b172808bc0661de0f73c1b8670039ca74bc32964b9",
       "before_sha256": "11d3ee5a6b3b40cf0ee44c78225cddf23e8ff645ea3075cc2705a9cfd3459c64"
     }
   },
   "graph": "audit/windows-x64-tun-git-selected.json",
-  "graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
+  "graph_sha256": "4720d217accb2e6d48a51e1829933aa9ccf15494f12cf8fafc1fcda4d90bad2a",
+  "historical_validation": {
+    "files": {
+      "Cargo.lock": {
+        "after_sha256": "1238fcfa429d3a1e1d283fb1fdc147d498549f40955280ac19ff65a7fe49ac1d",
+        "before_sha256": "2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc"
+      },
+      "Cargo.toml": {
+        "after_sha256": "052c3aadbda9c1c7e7d003ab212c9be2ea5aef967e4fffa32e1a74c61423c538",
+        "before_sha256": "11d3ee5a6b3b40cf0ee44c78225cddf23e8ff645ea3075cc2705a9cfd3459c64"
+      }
+    },
+    "graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
+    "nextfo_evidence_commit": "6c40a3e7053f610433dc6dd7881e616641a01335",
+    "patch_sha256": "34a09abe8ac149e06853a3604beed10a58a5aee0cc809e48d4af4e00783a12ef",
+    "record": {
+      "build_profile": "detailed-release",
+      "cargo": "1.99.1",
+      "changed_windows_sources_rustfmt_check_exit": 0,
+      "helper_only_strict_clippy_exit": 0,
+      "host": "Windows x64",
+      "isolated_cargo_home_and_target": true,
+      "locked_offline_build_exit": 0,
+      "locked_offline_metadata_tree_exit": 0,
+      "no_process_tests": {
+        "failed": 0,
+        "ignored": 0,
+        "passed": 4
+      },
+      "registry_refresh": false,
+      "retry_helper_fake_tests": {
+        "failed": 0,
+        "ignored": 0,
+        "passed": 4
+      },
+      "rustc": "1.99.1",
+      "sidecar_executable_bytes": 29774848,
+      "sidecar_executable_sha256": "29cfe63560366ed872fd12b3c17c05463bd9a17a068997e8afe1e40a70c386d5",
+      "sidecar_executed": false,
+      "whole_crate_strict_clippy": "not_claimed"
+    },
+    "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=796bc563fb94b683763189f91d03d4db76749a6c#796bc563fb94b683763189f91d03d4db76749a6c"
+  },
   "patch": "2f624526-tun-rs-git.patch",
-  "patch_sha256": "34a09abe8ac149e06853a3604beed10a58a5aee0cc809e48d4af4e00783a12ef",
+  "patch_sha256": "dca57b9ebd495b375fce82257af68ec2316dcbbd6c27fcc76fe31ba9c5fca979",
   "requires_prior_manifest": "manifest.json",
   "requires_prior_patch": "2f624526-no-process-rules.patch",
   "schema": "nextfo-clash-tun-git-consumer-v1",
+  "source_rebinding": {
+    "cargo_manifest_blob": "f14c4b8786de45d2cb1074b0c222380b1881d4a0",
+    "changed_blobs": [
+      {
+        "after": "9fc4f5ce542528afa80b0bcd046f04b80d3a5a50",
+        "before": "1823b414f66cedc06da75cbe3466f2460610e70f",
+        "path": "src/platform/windows/device.rs"
+      }
+    ],
+    "complete_recursive_trees": true,
+    "from_git_commit": "796bc563fb94b683763189f91d03d4db76749a6c",
+    "from_git_tree": "ab267422c01402f26a55d211cfe10f644bc49cf0",
+    "historical_graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
+    "historical_nextfo_commit": "6c40a3e7053f610433dc6dd7881e616641a01335",
+    "kind": "static_revision_rebinding_not_cargo_resolution",
+    "to_git_commit": "670271e3302e735089ac867912d8747be8ca3c67",
+    "to_git_tree": "5d8fe9a419bdf6f3e417937677cf34c97876f97b",
+    "tracked_blob_entries": 82,
+    "truncated": false,
+    "unchanged_blob_entries": 81
+  },
   "status": "candidate-not-integrated-not-release-cleared",
-  "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=796bc563fb94b683763189f91d03d4db76749a6c#796bc563fb94b683763189f91d03d4db76749a6c",
+  "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67",
   "tun_rs_version": "2.8.16",
   "upstream_commit": "2f62452678211746348b97e72fee0e78b8dc1b40",
   "validation": {
-    "build_profile": "detailed-release",
-    "cargo": "1.99.1",
-    "changed_windows_sources_rustfmt_check_exit": 0,
-    "helper_only_strict_clippy_exit": 0,
-    "host": "Windows x64",
-    "isolated_cargo_home_and_target": true,
-    "locked_offline_build_exit": 0,
-    "locked_offline_metadata_tree_exit": 0,
-    "no_process_tests": {
-      "failed": 0,
-      "ignored": 0,
-      "passed": 4
+    "blocker": {
+      "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
+      "package": "bitrs",
+      "prior_merged_pin_metadata_exit": 101,
+      "reason": "exact archive absent from authorized existing caches; no retry in this stage",
+      "version": "0.11.0"
     },
-    "registry_refresh": false,
-    "retry_helper_fake_tests": {
-      "failed": 0,
-      "ignored": 0,
-      "passed": 4
-    },
-    "rustc": "1.99.1",
-    "sidecar_executable_bytes": 29774848,
-    "sidecar_executable_sha256": "29cfe63560366ed872fd12b3c17c05463bd9a17a068997e8afe1e40a70c386d5",
-    "sidecar_executed": false,
-    "whole_crate_strict_clippy": "not_claimed"
+    "build": "NOT_RUN",
+    "cargo_locked_offline": "BLOCKED",
+    "dependency_archives_downloaded": false,
+    "kind": "static_revision_rebinding",
+    "new_executable": null,
+    "tests": "NOT_RUN"
   }
 }
