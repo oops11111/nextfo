@@ -42,6 +42,10 @@ pub struct Meta {
     pub check_url_present: Option<bool>,
 }
 
+/// Existing UI-local metadata limit, enforced on bytes actually read.
+#[cfg(any(windows, test))]
+const MAX_META_BYTES: u64 = 16 * 1024;
+
 /// Longest value kept (file names are short; anything longer is dropped).
 const MAX_VALUE_CHARS: usize = 120;
 
@@ -110,6 +114,25 @@ impl Meta {
         m
     }
 
+    /// Read one opened input within the existing size limit. A growing input
+    /// cannot bypass the bound; oversized, unreadable or non-UTF-8 data keeps
+    /// the existing best-effort default. This is not an atomic content snapshot.
+    #[cfg(any(windows, test))]
+    pub(crate) fn read_bounded(reader: impl std::io::Read) -> Self {
+        use std::io::Read;
+        let mut text = String::new();
+        if reader
+            .take(MAX_META_BYTES + 1)
+            .read_to_string(&mut text)
+            .is_err()
+            || text.len() > MAX_META_BYTES as usize
+        {
+            Self::default()
+        } else {
+            Self::from_text(&text)
+        }
+    }
+
     /// Whether a subscription is known to be stored (the UI saw it).
     /// A failed update is not a subscription: only a recorded success
     /// (time or usable count) means a stored link exists. `sub_failed`
@@ -151,6 +174,117 @@ pub fn format_civil(y: i64, mo: u32, d: u32, h: u32, mi: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TrackedReader<'a> {
+        bytes: &'a [u8],
+        consumed: usize,
+        chunk: usize,
+        fail_after: Option<usize>,
+    }
+    impl<'a> TrackedReader<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self {
+                bytes,
+                consumed: 0,
+                chunk: usize::MAX,
+                fail_after: None,
+            }
+        }
+    }
+    impl std::io::Read for TrackedReader<'_> {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if self.fail_after.is_some_and(|at| self.consumed >= at) {
+                return Err(std::io::Error::other("synthetic read failure"));
+            }
+            let until_error = self.fail_after.map_or(usize::MAX, |at| at - self.consumed);
+            let count = output
+                .len()
+                .min(self.chunk)
+                .min(self.bytes.len() - self.consumed)
+                .min(until_error);
+            output[..count].copy_from_slice(&self.bytes[self.consumed..self.consumed + count]);
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+    fn sample_meta() -> Meta {
+        Meta {
+            landing_file: Some("synthetic.yaml".into()),
+            front_ref: Some("opaque-synthetic".into()),
+            ..Meta::default()
+        }
+    }
+
+    #[test]
+    fn bounded_reader_preserves_legal_metadata() {
+        let expected = sample_meta();
+        let text = expected.to_text();
+        let mut reader = TrackedReader::new(text.as_bytes());
+        assert_eq!(Meta::read_bounded(&mut reader), expected);
+        assert_eq!(reader.consumed, text.len());
+    }
+
+    #[test]
+    fn bounded_reader_empty_is_default() {
+        let mut reader = TrackedReader::new(b"");
+        assert_eq!(Meta::read_bounded(&mut reader), Meta::default());
+        assert_eq!(reader.consumed, 0);
+    }
+
+    #[test]
+    fn bounded_reader_accepts_exact_limit() {
+        let expected = sample_meta();
+        let mut text = expected.to_text();
+        text.extend(std::iter::repeat_n(
+            ' ',
+            MAX_META_BYTES as usize - text.len(),
+        ));
+        let mut reader = TrackedReader::new(text.as_bytes());
+        assert_eq!(Meta::read_bounded(&mut reader), expected);
+        assert_eq!(reader.consumed, MAX_META_BYTES as usize);
+    }
+
+    #[test]
+    fn bounded_reader_rejects_oversize_without_reading_past_limit_plus_one() {
+        for length in [MAX_META_BYTES as usize + 1, MAX_META_BYTES as usize * 8] {
+            let mut text = sample_meta().to_text();
+            text.extend(std::iter::repeat_n(' ', length - text.len()));
+            let mut reader = TrackedReader::new(text.as_bytes());
+            assert_eq!(Meta::read_bounded(&mut reader), Meta::default());
+            assert_eq!(reader.consumed, MAX_META_BYTES as usize + 1);
+        }
+    }
+
+    #[test]
+    fn bounded_reader_handles_short_reads() {
+        let expected = sample_meta();
+        let text = expected.to_text();
+        for chunk in [1, 2, 3] {
+            let mut reader = TrackedReader::new(text.as_bytes());
+            reader.chunk = chunk;
+            assert_eq!(Meta::read_bounded(&mut reader), expected);
+            assert_eq!(reader.consumed, text.len());
+        }
+    }
+
+    #[test]
+    fn bounded_reader_discards_partial_data_after_error() {
+        let prefix = sample_meta().to_text();
+        let text = format!("{prefix}unused tail");
+        let mut reader = TrackedReader::new(text.as_bytes());
+        reader.fail_after = Some(prefix.len());
+        assert_eq!(Meta::read_bounded(&mut reader), Meta::default());
+        assert_eq!(reader.consumed, prefix.len());
+    }
+
+    #[test]
+    fn bounded_reader_invalid_utf8_is_default() {
+        let mut bytes = sample_meta().to_text().into_bytes();
+        bytes.push(0xff);
+        let mut reader = TrackedReader::new(&bytes);
+        assert_eq!(Meta::read_bounded(&mut reader), Meta::default());
+        assert!(reader.consumed <= MAX_META_BYTES as usize + 1);
+    }
 
     #[test]
     fn round_trips_and_ignores_junk() {
