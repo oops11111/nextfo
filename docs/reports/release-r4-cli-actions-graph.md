@@ -11,3 +11,20 @@ Deliverable: Actions artifact with command exits/logs, tool versions, six depth-
 Validation: local PowerShell AST syntax, relative links/privacy and whitespace checks; Actions supplies the actual graph evidence. There are no build/test/generator/script targets, stub/MSI/payload production, binary execution or installer/system operations in the graph job. Reading Cargo manifests/resolving trees does not execute build.rs or proc macros. Existing ordinary CI remains separately authorized and unchanged.
 
 Acceptance requires Root review of exact workflow/head, all six successful query exits, complete ledger and fixed lock identity, plus required CI. Full material/NOTICE applicability, generated stub/payload identity, installability and product integration remain unverified. **R2/R4 HOLD.** At authoring time this is an execution contract, not a successful graph-resolution report; results may be added only after complete outputs.
+
+## Follow-up: exact setup-stub target graph plan
+
+Dependencies: [fixed producer map](release-r4-setup-stub-static-binding.md), the existing
+MSVC graph/material and Lua54 records, and unchanged embala `a9da33563504e8b9848b8159d95e817aa5cb18d5`.
+Scope: append only setup-runtime `normal,build` tree queries with unchanged default features
+for `x86_64-pc-windows-gnu` and `aarch64-pc-windows-gnullvm` in the same isolated audit job.
+The existing fixed source fetch, exact Rust 1.100.0 host toolchain and lock blob/SHA checks
+remain mandatory. This extends the existing graph-only retrieval boundary; no build,
+`just stubs`, generator, installer, stub binary creation/execution or product dependency change.
+
+Deliverable after successful CI: target-labeled canonical outputs/hashes, exact package/source/
+feature sets and material deltas against the MSVC/Lua records. Current status is **pending
+artifact review**, not resolved target evidence. Validation requires successful commands,
+unchanged lock and unambiguous source identities; failed source/toolchain/query or unknown/
+incompatible material remains HOLD. Root reviews actual output and final report/head with
+required CI before merge; a workflow-only change is not evidence acceptance.
