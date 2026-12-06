@@ -30,7 +30,7 @@ jobs:
       GIT_TERMINAL_PROMPT: '0'
     steps:
       - uses: actions/checkout@v4
-      - name: Fixed source, exact host toolchain, six graph queries only
+      - name: Fixed source, exact host toolchain, eight graph queries only
         run: |
           $ErrorActionPreference = 'Stop'
           $evidence = Join-Path $env:RUNNER_TEMP 'r4-graph-evidence'
@@ -78,11 +78,25 @@ jobs:
                   $ledger.outputs += @{file="$label.txt"; sha256=(Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant(); bytes=(Get-Item -LiteralPath $output).Length}
                 }
               }
+              # Same fixed source/lock/default features; these query graphs, never build stubs.
+              foreach ($target in @('x86_64-pc-windows-gnu','aarch64-pc-windows-gnullvm')) {
+                $label = "embala-setup-runtime-$target-normal-build"
+                Invoke-Recorded $label { cargo +1.100.0-x86_64-pc-windows-msvc tree --locked --target $target -p embala-setup-runtime -e normal,build --no-dedupe --prefix depth --format '{p}|{f}' }
+                $after = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($after -ne $before) { throw 'lock changed' }
+                $raw = [IO.File]::ReadAllText((Join-Path $evidence "$label.log"))
+                $canonical = $raw.Replace($source,'<fixed-embala-workspace>').Replace($source.Replace('\','/'),'<fixed-embala-workspace>').Replace("`r`n","`n")
+                $output = Join-Path $evidence "$label.txt"
+                [IO.File]::WriteAllText($output,$canonical,[Text.UTF8Encoding]::new($false))
+                $ledger.outputs += @{file="$label.txt"; target=$target; package='embala-setup-runtime'; edges='normal,build'; features='unchanged defaults'; sha256=(Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant(); bytes=(Get-Item -LiteralPath $output).Length}
+              }
             } finally { Pop-Location }
             $ledger.lock_after_sha256 = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
             $ledger.complete = $true
           } finally {
             $ledger | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'ledger.json') -Encoding utf8NoBOM
+            # Bounded ledger contains only fixed identities, exits and output digests; no raw paths/logs.
+            Get-Content -LiteralPath (Join-Path $evidence 'ledger.json') | Write-Output
           }
       - name: Preserve graph outputs and exact failures
         if: always()
