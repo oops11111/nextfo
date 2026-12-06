@@ -1,5 +1,52 @@
 # Audit-only MSI dependency resolution
 
+## Committed CLI material-evidence integrity
+
+Design decision (2026-12-06): the #228/#229 evidence JSON is a different
+surface from the library-only Cargo graph below. Its fixed schemas have
+215 registry packages (212 production, three dev-only), seven workspace
+packages, 399 named materials, a 73-string lzma input array, and four zstd
+file groups (25/38/2/7). `material-integrity.ps1` validates those actual fields;
+it does not invent a package license graph or interpret license expressions.
+
+Run with existing PowerShell 7/.NET only:
+
+~~~powershell
+./tools/msi-source-audit/check-material-integrity.ps1
+./tools/msi-source-audit/test-material-integrity.ps1
+~~~
+
+The reader opens only three fixed files in `docs/reports`, requires strict
+UTF-8/LF without BOM, and rejects reparse points along those repository paths.
+No path supplied by JSON is opened. Package/archive URLs and exact VCS context
+are checked as strings only: no network, Cargo, external package/source cache,
+archive reads, process launch or generated output. The pure function checks
+identity uniqueness, lock/observed digest equality, strict material-key lists
+(no license excerpts), bounded declaration/observation fields, relative paths
+without traversal/encoding ambiguity, production/dev-only membership,
+workspace inheritance and zstd source/material cross-references. It compares
+the zstd file's actual SHA against its inventory reference and the lzma file's
+actual SHA against the reviewed canonical baseline. Source-file hashes are
+validated structurally, not re-proven against unavailable source archives.
+
+Fixtures mutate deep in-memory copies of the current schema-bearing evidence:
+valid/key-reordered data, duplicate identities/paths, malformed or mismatched
+hashes, source/URL mismatches, path traversal/absolute/encoded paths, missing or
+wrong scope, workspace/VCS exceptions, text fields, byte types and zstd
+cross-reference/count/feature drift. They never modify the evidence files.
+The stable Windows audit job is in ordinary `ci.yml`, with no path filter or
+change to existing Rust jobs/required-status settings. No new dependency or
+product Cargo/lock edit is needed.
+
+Acceptance is **data integrity only**. Equal recorded hashes do not establish
+that an archive was independently fetched again, that all source grants apply,
+that a final NOTICE is complete, or that an installer is safe/distributable.
+R2/R4 material, artifact, license and release HOLDs remain. Deliberate reviewed
+baseline/schema changes require corresponding checker/fixture review; do not
+silently normalize missing fields or mark unknown evidence as cleared.
+
+## Library-only Cargo audit root
+
 This isolated Cargo root is not a product dependency or release installer.
 It pins embala-msi to upstream commit `a9da33563504e8b9848b8159d95e817aa5cb18d5`
 with root default features disabled. The source-audit workflow still never
