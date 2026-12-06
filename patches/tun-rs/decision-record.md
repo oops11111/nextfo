@@ -1,5 +1,15 @@
 # Local tun-rs removal review checkpoint
 
+## Current status: fork merged, consumer pin unchanged (2026-12-06)
+
+[oops11111/tun-rs PR #1](https://github.com/oops11111/tun-rs/pull/1) is merged as squash commit [`670271e3302e735089ac867912d8747be8ca3c67`](https://github.com/oops11111/tun-rs/commit/670271e3302e735089ac867912d8747be8ca3c67). Its [final PR workflow run](https://github.com/oops11111/tun-rs/actions/runs/47646313177) completed successfully, **18/18 jobs**, on the final PR head; that head and the squash commit have the same tree. The merged tree removes `src/platform/windows/tun/adapter.rs` and `adapter_win7.rs` and retains `create_retry.rs`. These are source-tree/CI facts, not a provenance or legal clearance.
+
+Nextfo's [consumer candidate](../clash-rs/tun-rs-git-manifest.json) still pins pre-merge revision `796bc563fb94b683763189f91d03d4db76749a6c`; it is not product-integrated or release-cleared. Final-pin consumer resolution was attempted with `cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc`, but exited **101** because the exact `bitrs 0.11.0` archive was absent from the authorized existing caches. The index checksum was known, but an index entry is not the missing archive. No tests, build or new binary were produced for the merged pin; earlier build/artifact records remain historical and are not relabeled as merged-commit validation.
+
+This documentation update changes no patch, manifest, lock, graph or artifact hash. Source/notice, official DLL and final R2/R4 distribution gates remain **HOLD**. The OPEN/no-checks observations below are retained as pre-merge history and are superseded by this dated status only; they do not describe the current fork state.
+
+## Historical pre-merge checkpoint
+
 Date: 2026-12-05 (Perth). Nextfo base:
 `f6e70a4e36ae681968e48e6f8184a9d90d19dac2` for the original review.
 Nextfo candidate/evidence PR [#216](https://github.com/oops11111/nextfo/pull/216)
