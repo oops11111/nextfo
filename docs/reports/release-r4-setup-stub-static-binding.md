@@ -59,3 +59,80 @@ Icon authorization assessment therefore stops at **Unknown/HOLD**, without an in
 
 No stub EXE was generated, downloaded or executed. Actual x64/ARM64 output hashes, signatures, embedded resources, compiled-input attribution and distribution notices remain unverified.
 The source chain is not proof of build reproducibility, installability, service/guard behavior or release permission. R2/R4 and all live acceptance gates remain unchanged.
+
+## Follow-up: fixed Zig declaration and source binding
+
+2026-12-06; dependency/base main `015da36ae935cb020b46e9f6d1d20c9ee10754cb`, this producer map and
+[exact stub-target graph evidence](release-r4-cli-actions-graph.md).
+Scope/deliverable: a static Zig declaration/patch/source matrix only. Fixed embala remains
+`a9da33563504e8b9848b8159d95e817aa5cb18d5`; no Nix evaluation, archive/tool download,
+package Cargo/build/test, generator, stub or installer execution was performed. Ordinary
+required repository CI is a separate gate, not a Zig/stub build observation.
+Validation is fixed Git object/path and text inspection plus link/privacy/whitespace checks.
+Unknown actual source/material applicability stays HOLD; no distribution permission is inferred.
+
+Embala's `devenv.nix` / `devenv.lock` blobs are already fixed above.
+The lock binds `cachix/devenv-nixpkgs@958ba64a6f8820ccb96a433a2e28bfd5f5e91fd7` and its `nixpkgs-src` input to
+`NixOS/nixpkgs@5d2b81a7a3be3e2f832879028e4d60abbf58e9a0`.
+The wrapper's own `flake.lock` independently contains that same nixpkgs revision and
+`narHash=sha256-3GnIGIy15bMduoS9RnWqKTmsJLWThla42UFtm0S7+us=`.
+Both its compatibility import and flake package-set construction apply the declared patch
+collection and import the declared overlays. The wrapper recursive tree and the targeted
+nixpkgs directory-tree reads were not truncated.
+
+| Fixed declaration/source path | Git blob |
+| --- | --- |
+| [devenv-nixpkgs `default.nix`](https://github.com/cachix/devenv-nixpkgs/blob/958ba64a6f8820ccb96a433a2e28bfd5f5e91fd7/default.nix) | `3528cc996ebbd50d8e756b4ffd3c5687dbabf201` |
+| [devenv-nixpkgs `flake.nix`](https://github.com/cachix/devenv-nixpkgs/blob/958ba64a6f8820ccb96a433a2e28bfd5f5e91fd7/flake.nix) | `762947434ebeff303d07df94dce3b1b18939cd99` |
+| [devenv-nixpkgs `flake.lock`](https://github.com/cachix/devenv-nixpkgs/blob/958ba64a6f8820ccb96a433a2e28bfd5f5e91fd7/flake.lock) | `8c8fa588463028b6d567efe7afd886547fef0dcc` |
+| [devenv-nixpkgs `overlays/default.nix`](https://github.com/cachix/devenv-nixpkgs/blob/958ba64a6f8820ccb96a433a2e28bfd5f5e91fd7/overlays/default.nix) | `7a3e9a63f6b23bdc95078c58382a6679cd25400b` |
+| [devenv-nixpkgs `patches/default.nix`](https://github.com/cachix/devenv-nixpkgs/blob/958ba64a6f8820ccb96a433a2e28bfd5f5e91fd7/patches/default.nix) | `1a37c8074a716a7d9b27864b4503dc7443271247` |
+| [nixpkgs `pkgs/top-level/all-packages.nix`](https://github.com/NixOS/nixpkgs/blob/5d2b81a7a3be3e2f832879028e4d60abbf58e9a0/pkgs/top-level/all-packages.nix) | `a74534c82e4afb218af1c3fc7d7038a7c9e1ac54` |
+| [nixpkgs `pkgs/top-level/default.nix`](https://github.com/NixOS/nixpkgs/blob/5d2b81a7a3be3e2f832879028e4d60abbf58e9a0/pkgs/top-level/default.nix) | `c00efe313abde3a2f79aab713d61d3210d7fe91d` |
+| [nixpkgs `pkgs/top-level/impure-overlays.nix`](https://github.com/NixOS/nixpkgs/blob/5d2b81a7a3be3e2f832879028e4d60abbf58e9a0/pkgs/top-level/impure-overlays.nix) | `3d0c6831b919b21163728335c2b77483a2ed468a` |
+| [nixpkgs `pkgs/top-level/impure.nix`](https://github.com/NixOS/nixpkgs/blob/5d2b81a7a3be3e2f832879028e4d60abbf58e9a0/pkgs/top-level/impure.nix) | `b1371e5fef8e9c8b95b7d13ec632bd47058d65e1` |
+| [nixpkgs `pkgs/development/compilers/zig/default.nix`](https://github.com/NixOS/nixpkgs/blob/5d2b81a7a3be3e2f832879028e4d60abbf58e9a0/pkgs/development/compilers/zig/default.nix) | `a2e3764cc857aea724a552fc371d3dbc4000b4d4` |
+| [nixpkgs `pkgs/development/compilers/zig/generic.nix`](https://github.com/NixOS/nixpkgs/blob/5d2b81a7a3be3e2f832879028e4d60abbf58e9a0/pkgs/development/compilers/zig/generic.nix) | `a377293128fbe78ef35702e30f963bcd4c4fe089` |
+
+### Default selection and modifications
+
+- The fixed all-packages entry aliases `zig = zig_0_17`; `zig_0_17` selects
+  `zigPackages."0.17"`. The version table defines **0.17.1**, LLVM 22 and source SRI
+  `sha256-oC6L2B6kpxqLMZTOA7iScA3UrYF+T7t09ryfPeSwY5M=`, then calls generic.nix.
+  This is the default selection established by these declarations, not observed evaluation.
+- The wrapper overlay list is empty. Its seven unconditional patches target grpcio, httplib2,
+  Gradle, PHP, Deno, GitPython and pylint; its two Darwin-only patches target CherryPy and
+  pytest-services. All nine fixed patch texts were read: none targets the Zig entry/default/
+  generic paths or introduces a Zig reference. No wrapper patch/overlay changing this selection
+  was found within that complete declared collection.
+- Within nixpkgs's Zig declaration, `zigVersions` defaults to an empty override set; the
+  all-packages call supplies no explicit overrides. generic.nix takes `patches` from its
+  arguments or an empty list, and the selected version entry supplies no patch list.
+  **That is not an unmodified-source claim:** generic.nix's unconditional postPatch rewrites
+  the env executable reference in `lib/std/zig/system.zig`. Its separate Darwin substitution
+  applies only to versions older than 0.14, therefore not this 0.17.1 default. None of these
+  declaration branches changes the version selection recorded above.
+- The pure top-level import defaults to empty config/overlays, but impure.nix and
+  impure-overlays.nix permit environment/user-provided configuration and overlays. This review
+  read those source declarations, not anyone's actual configuration. Caller overrides,
+  generated development-shell configuration and evaluated derivation/environment identity
+  are not proven absent. The conclusion is restricted to the fixed default declaration chain.
+
+### Declared upstream source and material boundary
+
+generic.nix declares `fetchFromCodeberg` with owner `ziglang`, repository `zig`,
+revision equal to the selected version string **0.17.1**, and the SRI above.
+That is a Nix fetch-source hash declaration, **not a separately verified raw archive SHA-256
+or a resolved upstream Git commit**. No Codeberg content or archive was retrieved.
+The recipe declares `meta.license = lib.licenses.mit`; this is metadata, not an observed
+upstream LICENSE/COPYRIGHT inventory or a license determination for bundled components.
+
+The same recipe declares LLVM/Clang/lld, libxml2/zlib and build-tool inputs, static LLVM linking,
+and host-conditional SDK tooling. Their full source/material closure, Zig's vendored CRT/
+libunwind components and what any future GNU x64 / ARM64 gnullvm stub incorporates remain
+unreviewed here. Rust 1.100.0 and cargo-zigbuild 0.24.1 declarations in the earlier section
+remain separate tool inputs, not covered by Zig's MIT metadata.
+
+This adds a fixed default-version/source/modification binding without identifying an actual
+built compiler or stub byte, signature, final payload or complete attribution/NOTICE set.
+The icon and mlua-sys material gaps are unchanged. **R2/R4 and release HOLD remain**.
