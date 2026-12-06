@@ -562,16 +562,34 @@ impl NextfoApp {
                 }
             }
             Action::Import(path) => {
-                let _ = self.queue(Job::Data(DataCall::Import(
-                    path.to_string_lossy().into_owned(),
-                )));
+                if self
+                    .queue(Job::Data(DataCall::Import(
+                        path.to_string_lossy().into_owned(),
+                    )))
+                    .is_err()
+                {
+                    if let Some(fr) = &mut self.first_run {
+                        fr.import_finished(Err(crate::model::Failure::Unconfirmed));
+                    }
+                }
             }
             Action::Subscribe(url) => {
                 self.sub_input.clear();
-                let _ = self.queue(Job::Data(DataCall::Subscribe(Some(SecretUrl(url)))));
+                if self
+                    .queue(Job::Data(DataCall::Subscribe(Some(SecretUrl(url)))))
+                    .is_err()
+                {
+                    if let Some(fr) = &mut self.first_run {
+                        let _ = fr.subscribe_finished(Err(crate::model::Failure::Unconfirmed));
+                    }
+                }
             }
             Action::ListFronts => {
-                let _ = self.queue(Job::Data(DataCall::ListFronts));
+                if self.queue(Job::Data(DataCall::ListFronts)).is_err() {
+                    if let Some(fr) = &mut self.first_run {
+                        fr.fronts_finished(Err(crate::model::Failure::Unconfirmed));
+                    }
+                }
             }
             Action::Connect(front) => {
                 // Experimental two-hop only when a node was chosen; the
@@ -2525,5 +2543,248 @@ mod command_queue_tests {
         assert_eq!(app.first_run, first_run);
         assert_eq!(app.vm.pending(), Some(Command::Connect));
         assert_eq!(app.vm.last_failure(), None);
+    }
+}
+
+#[cfg(test)]
+mod first_run_data_queue_tests {
+    use super::*;
+    use crate::model::Failure;
+    use nextfo_service::protocol::{FrontEntry, LandingSummary};
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        Import,
+        Subscribe,
+        List,
+    }
+
+    const CASES: [Case; 3] = [Case::Import, Case::Subscribe, Case::List];
+    const URL: &str = "https://example.com/synthetic";
+
+    fn fronts() -> FrontsView {
+        FrontsView {
+            fronts: vec![FrontEntry {
+                id: "synthetic-front".into(),
+                name: "synthetic".into(),
+                protocol: "trojan".into(),
+            }],
+            skipped: 0,
+            unlisted: 0,
+        }
+    }
+
+    fn fixture(case: Case, jobs: Sender<Ticketed<Job>>) -> (NextfoApp, Action, DataCall) {
+        let (_updates, updates) = mpsc::channel();
+        let mut app = ui_submit_integration_tests::own_app(jobs, updates);
+        app.vm.apply_status(Some(first_run::blocking_status()));
+        app.vm.meta.landing_file = Some("previous.yaml".into());
+        app.vm.meta.sub_updated_at = Some(17);
+        app.vm.meta.sub_usable = Some(2);
+        app.vm.meta.front_ref = Some("synthetic-front".into());
+        app.saved_meta = app.vm.meta.clone();
+        app.sub_input = URL.into();
+        let mut fr = FirstRun::new();
+        fr.on_service(Some(&first_run::blocking_status()));
+        fr.understood();
+        fr.pick_exit_file().unwrap();
+        fr.file_picked(Some(PathBuf::from(r"Z:\previous.yaml")))
+            .unwrap();
+        fr.import_finished(Ok(LandingSummary {
+            protocol: "vless-reality".into(),
+            connect_ready: true,
+        }));
+        let (action, call) = match case {
+            Case::Import => {
+                fr.pick_exit_file().unwrap();
+                let path = PathBuf::from(r"Z:\synthetic.yaml");
+                (
+                    fr.file_picked(Some(path.clone())).unwrap(),
+                    DataCall::Import(path.to_string_lossy().into_owned()),
+                )
+            }
+            Case::Subscribe | Case::List => {
+                fr.exit_continue();
+                fr.subscribe(URL).unwrap();
+                fr.subscribe_finished(Ok((2, 0))).unwrap();
+                fr.fronts_finished(Ok(fronts()));
+                fr.choose_front(Some("synthetic-front".into()));
+                let subscribe = fr.subscribe(URL).unwrap();
+                if matches!(case, Case::Subscribe) {
+                    (subscribe, DataCall::Subscribe(Some(SecretUrl(URL.into()))))
+                } else {
+                    (
+                        fr.subscribe_finished(Ok((3, 1))).unwrap(),
+                        DataCall::ListFronts,
+                    )
+                }
+            }
+        };
+        app.first_run = Some(fr);
+        assert!(app.backend_started);
+        assert!(app.meta_path.is_none() && app.marker.is_none() && app.tray.is_none());
+        (app, action, call)
+    }
+
+    fn rejected(case: Case) {
+        let (jobs, receiver) = mpsc::channel();
+        drop(receiver); // Real SendError; no thread, worker, service or native call.
+        let (mut app, action, _) = fixture(case, jobs);
+        let vm = app.vm.clone();
+        let saved = app.saved_meta.clone();
+        let fr = app.first_run.clone().unwrap();
+        app.perform(&egui::Context::default(), action);
+        let after = app.first_run.as_ref().unwrap();
+        assert_eq!(after.busy(), None);
+        assert_eq!(after.step(), fr.step());
+        assert_eq!(after.exit(), fr.exit());
+        assert_eq!(after.accel(), fr.accel());
+        assert_eq!(after.fronts(), fr.fronts());
+        assert_eq!(after.chosen(), fr.chosen());
+        let problem = after.problem().unwrap();
+        assert_eq!(problem, first_run::Problem::Service(Failure::Unconfirmed));
+        assert_eq!(problem.key(), Key::ErrUnconfirmed);
+        assert_eq!(problem.code(), None);
+        for lang in [Lang::Zh, Lang::En] {
+            assert!(!problem.key().text(lang).is_empty());
+        }
+        assert_eq!(
+            app.vm, vm,
+            "no synthetic backend reply or service/meta change"
+        );
+        assert_eq!(app.saved_meta, saved);
+        assert_eq!(
+            app.sub_input,
+            if matches!(case, Case::Subscribe) {
+                ""
+            } else {
+                URL
+            }
+        );
+        assert!(app.side_rx.try_recv().is_err());
+        assert!(app.meta_path.is_none() && app.marker.is_none() && !app.exiting);
+    }
+
+    #[test]
+    fn first_run_data_queue_import_rejection_preserves_previous_exit_and_metadata() {
+        rejected(Case::Import);
+    }
+
+    #[test]
+    fn first_run_data_queue_subscribe_rejection_preserves_selection_without_followup() {
+        rejected(Case::Subscribe);
+    }
+
+    #[test]
+    fn first_run_data_queue_list_rejection_preserves_confirmed_subscription() {
+        rejected(Case::List);
+    }
+
+    #[test]
+    fn first_run_data_queue_successful_enqueue_does_not_settle_before_reply() {
+        for case in CASES {
+            let (jobs, receiver) = mpsc::channel();
+            let (mut app, action, call) = fixture(case, jobs);
+            let before = app.first_run.clone();
+            let vm = app.vm.clone();
+            let saved = app.saved_meta.clone();
+            app.perform(&egui::Context::default(), action);
+            let job = receiver.try_recv().unwrap();
+            assert_eq!(job.ticket, app.vm.ticket());
+            assert_eq!(job.value, Job::Data(call));
+            assert_eq!(app.first_run, before);
+            assert_eq!(app.vm, vm);
+            assert_eq!(app.saved_meta, saved);
+            assert_eq!(
+                app.sub_input,
+                if matches!(case, Case::Subscribe) {
+                    ""
+                } else {
+                    URL
+                }
+            );
+            assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn first_run_data_queue_existing_success_and_error_reply_paths_are_preserved() {
+        for case in CASES {
+            for success in [false, true] {
+                let (jobs, receiver) = mpsc::channel();
+                let (mut app, action, _) = fixture(case, jobs);
+                let previous = app.first_run.clone().unwrap();
+                let ctx = egui::Context::default();
+                app.perform(&ctx, action);
+                receiver.try_recv().unwrap();
+                let reply = match case {
+                    Case::Import => DataReply::Imported(if success {
+                        Ok(LandingSummary {
+                            protocol: "vless-reality".into(),
+                            connect_ready: true,
+                        })
+                    } else {
+                        Err(Failure::Unreachable)
+                    }),
+                    Case::Subscribe => DataReply::Subscribed(if success {
+                        Ok((4, 1))
+                    } else {
+                        Err(Failure::Unreachable)
+                    }),
+                    Case::List => DataReply::Fronts(if success {
+                        Ok(fronts())
+                    } else {
+                        Err(Failure::Unreachable)
+                    }),
+                };
+                app.handle_data_reply(&ctx, reply);
+                let after = app.first_run.as_ref().unwrap();
+                assert_eq!(after.step(), previous.step());
+                if !success {
+                    assert_eq!(after.busy(), None);
+                    assert_eq!(
+                        after.problem(),
+                        Some(first_run::Problem::Service(Failure::Unreachable))
+                    );
+                    assert!(receiver.try_recv().is_err());
+                } else {
+                    match case {
+                        Case::Import => {
+                            assert_eq!(after.busy(), None);
+                            assert_eq!(after.exit().unwrap().file_name, "synthetic.yaml");
+                            assert_eq!(app.vm.meta.landing_file.as_deref(), Some("synthetic.yaml"));
+                            assert!(receiver.try_recv().is_err());
+                        }
+                        Case::Subscribe => {
+                            assert_eq!(after.busy(), Some(Busy::List));
+                            assert_eq!(
+                                after.accel(),
+                                Accel::Subscribed {
+                                    usable: 4,
+                                    skipped: 1
+                                }
+                            );
+                            assert_eq!(app.vm.meta.sub_usable, Some(4));
+                            assert!(!app.vm.meta.sub_failed);
+                            assert_eq!(
+                                receiver.try_recv().unwrap().value,
+                                Job::Data(DataCall::ListFronts)
+                            );
+                            assert!(receiver.try_recv().is_err());
+                        }
+                        Case::List => {
+                            assert_eq!(after.busy(), None);
+                            assert_eq!(after.fronts(), Some(&fronts()));
+                            assert_eq!(
+                                receiver.try_recv().unwrap().value,
+                                Job::SetFront(Some("synthetic-front".into()))
+                            );
+                            assert!(receiver.try_recv().is_err());
+                        }
+                    }
+                }
+                assert!(app.meta_path.is_none() && app.marker.is_none() && !app.exiting);
+            }
+        }
     }
 }
