@@ -19,9 +19,11 @@ FILES = (
     AUDIT + "windows-x64-material-availability.json",
 )
 REV = "670271e3302e735089ac867912d8747be8ca3c67"
-# Fixed static evidence records, not a Cargo resolution/build attestation.
+# Fixed source records and Root-observed local results, not independent execution.
 REBINDING_SHA256 = "3ddcb27647e847e4780e176bbd3c9afe9bb6174ad98707f73d26e3a5144bf771"
-VALIDATION_SHA256 = "8222ae2293bf9de3169f6c0d088a519a025ad9d89e0eca9c71a3c4095e5dd306"
+VALIDATION_SHA256 = "0b7d449ddcd0fd8af97fd4517cec85332b4a3291951844559a8c4d95c7536fec"
+HISTORICAL_STATIC_VALIDATION_SHA256 = "8222ae2293bf9de3169f6c0d088a519a025ad9d89e0eca9c71a3c4095e5dd306"
+TREE_VALIDATION_SHA256 = "3f9b7351c7845aee1141dcf9f876c15b0e6f1276b2abff8c49c79c8c3e38586c"
 HISTORICAL_VALIDATION_SHA256 = "3281f0a75d59299a9f2ddd642e21863849d445e5687ce01061b1dd9946341ad3"
 UPSTREAM = "2f62452678211746348b97e72fee0e78b8dc1b40"
 SOURCE = f"git+https://github.com/oops11111/tun-rs.git?rev={REV}#{REV}"
@@ -145,8 +147,11 @@ def validate(raw):
     decode(raw[FILES[7]])
     candidate = main["tun_rs_git_consumer_candidate"]
     require(candidate["status"] ==
-            "static-rebind-candidate-not-product-integrated-not-consumer-validated-not-release-cleared",
+            "local-cache-resolved-built-candidate-tests-not-run-not-product-integrated-not-release-cleared",
             "parent_candidate_boundary")
+    require(candidate["current_validation"] ==
+            "Root observed locked fetch, locked/offline tree and detailed-release build PASS; tests NOT_RUN; executable not run/installed; no product integration or release clearance",
+            "parent_validation")
     require(relative(candidate["manifest"]) == "tun-rs-git-manifest.json" and
             candidate["manifest_sha256"] == hashes[FILES[1]], "consumer_hash")
     require(main["upstream_commit"] == consumer["upstream_commit"] == UPSTREAM, "upstream")
@@ -179,14 +184,40 @@ def validate(raw):
     require(selected["comparison_to_prior"]["prior_graph_sha256"] == hashes[FILES[4]], "prior_graph_hash")
     require(record_digest(consumer["source_rebinding"]) == REBINDING_SHA256 and
             consumer["source_rebinding"] == selected["revision_rebinding"], "static_rebinding")
-    require(record_digest(consumer["validation"]) == VALIDATION_SHA256, "static_validation")
+    validation = consumer["validation"]
+    require(record_digest(validation) == VALIDATION_SHA256, "local_validation")
+    require(record_digest(consumer["historical_670_static_validation"]) ==
+            HISTORICAL_STATIC_VALIDATION_SHA256 and
+            validation["historical_blocker"] == consumer["historical_670_static_validation"]["blocker"],
+            "historical_static_validation")
+    require(validation["kind"] == "root_observed_local_cache_validation" and
+            validation["cargo_locked_offline"] == "RESOLVED" and
+            validation["fetch"]["exit"] == validation["tree"]["exit"] == validation["build_exit"] == 0 and
+            validation["build"] == "PASS" and validation["tests"] == "NOT_RUN" and
+            validation["local_cache_specific"] is True and
+            validation["isolated_cargo_home_and_target"] is True and
+            validation["product_integrated"] is False and
+            validation["release_status"] == "NOT_RELEASE_CLEARED" and
+            validation["new_executable"] == {
+                "bytes": 29588992,
+                "sha256": "21934de8d67d6ef209fc06db08d179b6cb52c23d9a02c01258b9ef1e91734c38",
+                "executed": False, "installed": False,
+            } and validation["tun_rs_git_source"] == SOURCE and
+            validation["patched_lock_sha256"] == selected["patched_lock_sha256"],
+            "local_validation")
     require(record_digest(consumer["historical_validation"]) == HISTORICAL_VALIDATION_SHA256,
             "historical_validation")
-    require(selected["resolution_status"] == "NOT_RUN" and
+    tree_validation = selected["current_cargo_tree_validation"]
+    require(selected["resolution_status"] == "CARGO_LOCKED_OFFLINE_TREE_RESOLVED" and
+            tree_validation == validation["tree"] and
+            record_digest(tree_validation) == TREE_VALIDATION_SHA256 and
+            tree_validation["full_metadata_graph_regenerated"] is False and
+            tree_validation["local_cache_specific"] is True and
+            tree_validation["exit"] == 0 and tree_validation["stdout_lines"] == 1635 and
             selected["historical_cargo_version"] == "1.99.1" and
             "static" in selected["selection"].lower() and
             selected["historical_selection"].startswith("cargo tree --locked --offline"),
-            "static_graph_status")
+            "graph_validation_status")
     before, before_edges = graph(prior)
     after, after_edges = graph(selected)
     old = [p for p in before.values() if p["name"] == "tun-rs"]
@@ -336,13 +367,28 @@ def run_tests(original):
         ("parent_transient_review_status", 0, lambda r: r["tun_rs_git_consumer_candidate"].__setitem__("status", "candidate-awaiting-root-review-not-product-integrated-not-release-cleared"), "parent_candidate_boundary"),
         ("parent_cleared_status", 0, lambda r: r["tun_rs_git_consumer_candidate"].__setitem__("status", "release-cleared"), "parent_candidate_boundary"),
         ("static_binding_tamper", 1, lambda r: r["source_rebinding"].__setitem__("unchanged_blob_entries", 82), "static_rebinding"),
-        ("cargo_success_falsely_claimed", 1, lambda r: r["validation"].__setitem__("cargo_locked_offline", "PASS"), "static_validation"),
-        ("tests_falsely_claimed", 1, lambda r: r["validation"].__setitem__("tests", "PASS"), "static_validation"),
-        ("build_falsely_claimed", 1, lambda r: r["validation"].__setitem__("build", "PASS"), "static_validation"),
-        ("new_executable_falsely_claimed", 1, lambda r: r["validation"].__setitem__("new_executable", "0" * 64), "static_validation"),
-        ("blocker_checksum_tamper", 1, lambda r: r["validation"]["blocker"].__setitem__("checksum", "0" * 64), "static_validation"),
+        ("cargo_result_drift", 1, lambda r: r["validation"].__setitem__("cargo_locked_offline", "BLOCKED"), "local_validation"),
+        ("tests_falsely_claimed", 1, lambda r: r["validation"].__setitem__("tests", "PASS"), "local_validation"),
+        ("build_result_drift", 1, lambda r: r["validation"].__setitem__("build", "NOT_RUN"), "local_validation"),
+        ("new_executable_falsely_claimed", 1, lambda r: r["validation"].__setitem__("new_executable", "0" * 64), "local_validation"),
+        ("blocker_checksum_tamper", 1, lambda r: r["validation"]["historical_blocker"].__setitem__("checksum", "0" * 64), "local_validation"),
+        ("fetch_failure", 1, lambda r: r["validation"]["fetch"].__setitem__("exit", 1), "local_validation"),
+        ("fetch_checksum_drift", 1, lambda r: r["validation"]["fetch"]["verified_archives"][0].__setitem__("checksum", "0" * 64), "local_validation"),
+        ("tree_failure", 1, lambda r: r["validation"]["tree"].__setitem__("exit", 1), "local_validation"),
+        ("tree_stdout_drift", 1, lambda r: r["validation"]["tree"].__setitem__("stdout_lines", 0), "local_validation"),
+        ("tree_online_command", 1, lambda r: r["validation"]["tree"].__setitem__("command", r["validation"]["tree"]["command"].replace(" --offline", "")), "local_validation"),
+        ("build_failure", 1, lambda r: r["validation"].__setitem__("build_exit", 1), "local_validation"),
+        ("artifact_hash_drift", 1, lambda r: r["validation"]["new_executable"].__setitem__("sha256", "0" * 64), "local_validation"),
+        ("artifact_size_drift", 1, lambda r: r["validation"]["new_executable"].__setitem__("bytes", 0), "local_validation"),
+        ("artifact_executed", 1, lambda r: r["validation"]["new_executable"].__setitem__("executed", True), "local_validation"),
+        ("artifact_installed", 1, lambda r: r["validation"]["new_executable"].__setitem__("installed", True), "local_validation"),
+        ("product_integrated", 1, lambda r: r["validation"].__setitem__("product_integrated", True), "local_validation"),
+        ("release_cleared", 1, lambda r: r["validation"].__setitem__("release_status", "RELEASE_CLEARED"), "local_validation"),
+        ("historical_static_failure_erased", 1, lambda r: r["historical_670_static_validation"].__setitem__("cargo_locked_offline", "PASS"), "historical_static_validation"),
+        ("parent_validation_drift", 0, lambda r: r["tun_rs_git_consumer_candidate"].__setitem__("current_validation", "release-cleared"), "parent_validation"),
         ("historical_build_relabelled", 1, lambda r: r["historical_validation"].__setitem__("tun_rs_git_source", SOURCE), "historical_validation"),
-        ("graph_resolution_falsely_claimed", 5, set_key("resolution_status", "PASS"), "static_graph_status"),
+        ("graph_resolution_falsely_claimed", 5, set_key("resolution_status", "PASS"), "graph_validation_status"),
+        ("graph_metadata_regeneration_falsely_claimed", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("full_metadata_graph_regenerated", True), "graph_validation_status"),
         ("material_tree_relabelled", 6, lambda r: r["changed_package"]["identity"].__setitem__("git_tree", "0" * 40), "material_tree"),
         ("absolute_reference", 1, set_key("graph", "/outside.json"), "relative_path"),
         ("parent_reference", 1, set_key("graph", "audit/../outside.json"), "relative_path"),
