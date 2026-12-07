@@ -20,7 +20,7 @@
 
 **结论：在下述 feature 约束下，未发现 GPL / LGPL / AGPL / MPL 等需要本仓改许可证的依赖；有一个待处理缺口（`sock2proc` 无许可证声明），需协调方决定。**
 
-**发行现况（2026-12-03）：上句及下文早期统计是历史依赖元数据结论，不是逐段源码授权证明。PR #121 仅在固定补丁构建中移除了 `sock2proc`，不改变未打补丁的源码或既有二进制。§2.8 的 Windows TUN 辅助实现来源仍待澄清，完整 TUN 包发行保持 HOLD。**
+**发行现况（2026-12-07，更新原 2026-12-03 摘要）：上句及下文早期统计是历史依赖元数据结论，不是逐段源码授权证明。旧 registry tun-rs 2.8.16 曾发现 helper 来源风险；§2.8 的当前固定 fork 已完整撤回并移除这两个 helper，另有公开 API 映射、完整 PBL 材料及本地 tree/build 证据。这只更新当前候选的存在性/来源路径，不作版权法律 clearance。PR #121 仍只影响固定补丁构建的 sock2proc，不改变未打补丁源码或既有二进制；最终 manifest、通知/payload、签名/现场及完整 TUN package 的 R2/R4 继续 HOLD。**
 
 ### 2.1 clash-rs 本身
 
@@ -153,9 +153,23 @@ memcmp-difference 在时间不同时才为 true；两方调用者均跳过非 st
 
 ### 2.8 Windows TUN 辅助实现来源：发行 HOLD（2026-12-03）
 
-补充入口：[官方预编译 DLL 条款与验件缺口](reports/release-r2-wintun-binary-terms.md)、[固定 fork / 消费端 API 调用映射](reports/release-r2-wintun-selected-api-map.md)。后者仅绑定候选配方，不代表产品已集成或许可已清除；实际 DLL、签名、通知及整体集成仍待验，R2/R4 HOLD 不变。
+**当前候选（2026-12-07）：** [候选配方与验证记录](../patches/clash-rs/README.md)固定 tun-rs 2.8.16 fork
+`670271e3302e735089ac867912d8747be8ca3c67`。对 `319409c` 的完整、冲突解决 revert
+已移除 `tun/adapter.rs`、`tun/adapter_win7.rs` 及其 helper/orphan 分支，保留后续必要演进；
+另新增 bounded CreateAdapter retry，仅 NULL/即时 raw183 时等待 250/500ms、最多三次调用，
+不重试 OpenAdapter、不增加 open-fallback。这里仅确认这些 helper 在当前候选中不存在，
+以及通过 libloading 按公共 API 动态加载 DLL，不认定全部源码版权/授权已经 clear。
 
-**2026-12-06 消费端候选补充：** [独立 Git source 补丁](../patches/clash-rs/tun-rs-git-manifest.json)
+[已合并复核报告](reports/release-r2-official-wintun-payload-review.md)记录官方 API 14/14 符号声明对应，
+以及[完整 PBL 文本](../licenses/wintun-prebuilt-binaries-license.txt)已入库；公共 header 与实现文件许可、
+DLL 条款及最终材料适用性仍须分开判断。[PR #267](https://github.com/oops11111/nextfo/pull/267)
+与当前配方已记录 Root 的本机默认 Cargo cache 填充、locked fetch、locked/offline tree 和
+detailed-release build 成功；仅 scratch target 隔离，tests 仍 NOT_RUN，产物未运行、未安装、未产品集成。
+这些不是最终 MSI/package manifest、完整通知/payload、签名或现场验收，**R2/R4 及完整 TUN 包发行继续 HOLD**。
+
+原始补充入口：[官方预编译 DLL 条款与当时验件缺口](reports/release-r2-wintun-binary-terms.md)、[固定 fork / 消费端 API 调用映射](reports/release-r2-wintun-selected-api-map.md)。较早候选身份/缺口按其阶段保留，当前状态以上述复核与配方为准。
+
+**2026-12-06 消费端候选补充（历史 796 记录；所链清单以后续状态为准）：** [独立 Git source 补丁](../patches/clash-rs/tun-rs-git-manifest.json)
 将固定 clash-rs v0.10.12 的 tun-rs 2.8.16 绑定到公开 fork
 `796bc563fb94b683763189f91d03d4db76749a6c`，不是升级至 2.8.20。
 两份孤儿 helper 在该 revision 已移除；后续仅对 CreateAdapter 的即时 raw183
@@ -167,6 +181,8 @@ Win32_Devices_Properties feature 消失。旧 registry 图/材料保留历史范
 352提交完整历史审计及 a34 升级停点见[来源补记](reports/tun-rs-provenance-review-2026-12-04.md#fixed-git-consumer-candidate-2026-12-06)。
 候选源码移除不倒改原实现的来源结论，构建通过不等于最终payload、DLL条款、
 NOTICE、签名或实际路径/清理验收；R2/R4及外部分发继续 HOLD。
+
+以下保留原 registry 源码风险及旧版本核查，不将其中 helper 描述套用于当前 fork 候选，也不倒改历史来源结论。
 
 固定图中的 crates.io `tun-rs` 为 **2.8.16**，包 checksum 为
 `280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aae86e8b9d0b45dcd43`，
