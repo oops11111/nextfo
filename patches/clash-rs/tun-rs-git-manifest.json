@@ -10,7 +10,22 @@
     }
   },
   "graph": "audit/windows-x64-tun-git-selected.json",
-  "graph_sha256": "4720d217accb2e6d48a51e1829933aa9ccf15494f12cf8fafc1fcda4d90bad2a",
+  "graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
+  "historical_670_static_validation": {
+    "blocker": {
+      "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
+      "package": "bitrs",
+      "prior_merged_pin_metadata_exit": 101,
+      "reason": "exact archive absent from authorized existing caches; no retry in this stage",
+      "version": "0.11.0"
+    },
+    "build": "NOT_RUN",
+    "cargo_locked_offline": "BLOCKED",
+    "dependency_archives_downloaded": false,
+    "kind": "static_revision_rebinding",
+    "new_executable": null,
+    "tests": "NOT_RUN"
+  },
   "historical_validation": {
     "files": {
       "Cargo.lock": {
@@ -84,18 +99,67 @@
   "tun_rs_version": "2.8.16",
   "upstream_commit": "2f62452678211746348b97e72fee0e78b8dc1b40",
   "validation": {
-    "blocker": {
+    "build": "PASS",
+    "build_command": "cargo +1.99.1 build --locked --offline -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun",
+    "build_exit": 0,
+    "build_target": "default Windows x64 host target; no explicit --target",
+    "cargo": "1.99.1",
+    "cargo_home_scope": "user-default-local-cache-path-omitted",
+    "cargo_locked_offline": "RESOLVED",
+    "evidence_report": "docs/reports/release-r2-official-wintun-payload-review.md",
+    "fetch": {
+      "command": "cargo fetch --locked",
+      "exit": 0,
+      "verified_archives": [
+        {
+          "checksum": "896dc69748b78a3bc4b815084e15cb51efdedc22a6d0ef5a443f6bd5e92af89a",
+          "package": "bitrs-macro",
+          "version": "0.11.0"
+        },
+        {
+          "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
+          "package": "bitrs",
+          "version": "0.11.0"
+        }
+      ]
+    },
+    "historical_blocker": {
       "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
       "package": "bitrs",
       "prior_merged_pin_metadata_exit": 101,
       "reason": "exact archive absent from authorized existing caches; no retry in this stage",
       "version": "0.11.0"
     },
-    "build": "NOT_RUN",
-    "cargo_locked_offline": "BLOCKED",
-    "dependency_archives_downloaded": false,
-    "kind": "static_revision_rebinding",
-    "new_executable": null,
-    "tests": "NOT_RUN"
+    "host": "Windows x64",
+    "kind": "root_observed_local_cache_validation",
+    "local_cache_specific": true,
+    "lock_hash_normalization": "UTF-8 LF",
+    "new_executable": {
+      "bytes": 29588992,
+      "executed": false,
+      "installed": false,
+      "sha256": "21934de8d67d6ef209fc06db08d179b6cb52c23d9a02c01258b9ef1e91734c38"
+    },
+    "observed_by": "Root",
+    "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
+    "product_integrated": false,
+    "release_status": "NOT_RELEASE_CLEARED",
+    "target_scope": "scratch-source-tree",
+    "tests": "NOT_RUN",
+    "tree": {
+      "cargo": "1.99.1",
+      "cargo_home_scope": "user-default-local-cache-path-omitted",
+      "command": "cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'",
+      "exit": 0,
+      "full_metadata_graph_regenerated": false,
+      "local_cache_specific": true,
+      "lock_hash_normalization": "UTF-8 LF",
+      "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
+      "stdout_lines": 1635,
+      "target": "x86_64-pc-windows-msvc",
+      "target_scope": "scratch-source-tree",
+      "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"
+    },
+    "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"
   }
 }

@@ -1,27 +1,58 @@
 # Nextfo-only clash-rs build without process rules
 
-## Fixed tun-rs Git consumer candidate (static rebind 2026-12-07)
+## Fixed tun-rs Git consumer candidate (local validation update 2026-12-07)
 
 The current candidate additionally applies `2f624526-tun-rs-git.patch` after
 the original no-process patch below. It adds a workspace-root crates.io override
 for tun-rs 2.8.16 at
 `https://github.com/oops11111/tun-rs.git`, exact revision
 `670271e3302e735089ac867912d8747be8ca3c67` (merged fork PR #1).
-This update is **static source/lock/hash rebinding only**. Both complete Git trees
+The original rebinding was **static source/lock/hash evidence only**. Both complete Git trees
 have 82 blobs; 81 are identical, including Cargo.toml, LICENSE and create_retry.rs.
 Only device.rs differs, by the reviewed Clippy simplification. The two helper
 files remain absent; no package version or feature declaration changes.
 
-**Cargo resolution is BLOCKED; tests/build are NOT_RUN for this revision.**
-The previous merged-pin attempt exited 101 because the exact bitrs 0.11.0 archive
-was absent from authorized caches (checksum
-`ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309`).
-This stage runs no Cargo, archive/cache retrieval, dependency network or binary.
-No new executable exists. The manifest quarantines the successful 796 evidence
-under historical_validation, bound to that old source and graph; those results
-and artifact hashes are not current validation. The selected JSON is explicitly
-a static source-ID/edge remap, not a newly resolved active graph. A successful
-merged-source locked/offline resolver/test/build remains a separate unmet gate.
+**Root's current 670 observation: locked fetch, offline tree and offline
+detailed-release build succeeded; tests remain NOT_RUN.** The prior exit-101
+missing-archive attempt remains historical failure evidence, not the current
+resolver/build status. Root subsequently populated the user-local default Cargo
+cache (path omitted), without setting an independent CARGO_HOME,
+verified the exact archives and completed `cargo fetch --locked` successfully:
+
+| Input / observation | Exact binding and limit |
+| --- | --- |
+| bitrs-macro 0.11.0 archive checksum | `896dc69748b78a3bc4b815084e15cb51efdedc22a6d0ef5a443f6bd5e92af89a` |
+| bitrs 0.11.0 archive checksum | `ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309` |
+| Patched Cargo.lock SHA-256 | `2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b`; canonical UTF-8 LF (CRLF normalized), not the raw Windows file hash |
+| Toolchain / host / features | Cargo 1.99.1; Windows x64; defaults disabled; `shadowsocks,aws-lc-rs,tun`; isolated target in the scratch source tree; user-local default Cargo cache (path omitted) |
+| `cargo tree --locked --offline` | Success with explicit `--target x86_64-pc-windows-msvc`; Root recorded 1,635 output lines, not a claim of 1,635 unique packages |
+| Local detailed-release EXE | 29,588,992 bytes; SHA-256 `21934de8d67d6ef209fc06db08d179b6cb52c23d9a02c01258b9ef1e91734c38`; not executed or installed |
+
+Root's successful tree and build commands were:
+
+```text
+cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'
+cargo +1.99.1 build --locked --offline -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun
+```
+
+The build uses the default Windows x64 host target, without an explicit
+`--target`; the tree query explicitly selects Windows MSVC x64. These are
+**local-cache-specific observations**, recorded in the
+[merged source/payload report](../../docs/reports/release-r2-official-wintun-payload-review.md),
+not a clean-cache reproducibility claim. No private path or raw receipt is published.
+This audit-record update runs no new Cargo/cache/binary operations; it records Root's prior execution evidence.
+
+The machine-readable manifests now record Root's local 670 fetch/tree/build
+observations and preserve its earlier BLOCKED/NOT_RUN checkpoint explicitly
+under historical_670_static_validation, with the missing-archive blocker also
+retained in the current record's historical_blocker. Successful 796 evidence
+remains unchanged under historical_validation, bound to that old source and
+graph; it is not substituted for the 670 results above. Hash references and
+the read-only integrity checker are updated together. The selected JSON retains
+the same statically rebound package/edge structure: its current tree validation
+does not claim a regenerated/exported full metadata graph. Tests for 670 remain
+NOT_RUN; source/license/NOTICE review, product integration and final package
+acceptance remain separate HOLD gates. No sidecar was run or installed.
 It does not upgrade to upstream 2.8.20/a34a, add DLL embedding, or change Nextfo's
 product dependency graph. The fork removes the two orphan helpers via a real
 conflict-resolved revert and adds only bounded CreateAdapter raw-183 retries.
@@ -47,10 +78,13 @@ cargo build --locked --offline -p clash-rs --profile detailed-release --no-defau
 ```
 
 Run from the upstream source directory so its pinned Rust 1.99.1 toolchain and
-`.cargo/config.toml` (including upstream RUSTC_BOOTSTRAP) apply. Use a private
-CARGO_HOME and target for validation, without copying credentials. Populate only
-the fixed public fork source if absent; do not refresh registries or update
-dependency versions. Thereafter every graph/test/build query is locked/offline.
+`.cargo/config.toml` (including upstream RUSTC_BOOTSTRAP) apply.
+Root's actual run used the user-local default Cargo
+cache (path omitted) and a scratch-source-tree target. Repeating offline checks
+requires the exact fixed Git sources and locked registry archives already cached.
+Do not refresh registries or update dependency versions. Every subsequent
+graph/test/build query is locked/offline; commands here are reproduction
+instructions, not evidence that the NOT_RUN tests were executed.
 
 ### Historical restricted one-time Git cache seed (796 only)
 

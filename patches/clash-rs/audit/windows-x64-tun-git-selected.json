@@ -118,6 +118,20 @@
     "prior_graph_sha256": "96cb72e3944bd9c611f7427704c789115daae74dc3b5534e131b816e84bb572a"
   },
   "consumer_patch_sha256": "dca57b9ebd495b375fce82257af68ec2316dcbbd6c27fcc76fe31ba9c5fca979",
+  "current_cargo_tree_validation": {
+    "cargo": "1.99.1",
+    "cargo_home_scope": "user-default-local-cache-path-omitted",
+    "command": "cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'",
+    "exit": 0,
+    "full_metadata_graph_regenerated": false,
+    "local_cache_specific": true,
+    "lock_hash_normalization": "UTF-8 LF",
+    "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
+    "stdout_lines": 1635,
+    "target": "x86_64-pc-windows-msvc",
+    "target_scope": "scratch-source-tree",
+    "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"
+  },
   "default_features": false,
   "edge_count": 1615,
   "edge_selection": [
@@ -18071,7 +18085,7 @@
     }
   ],
   "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
-  "resolution_status": "NOT_RUN",
+  "resolution_status": "CARGO_LOCKED_OFFLINE_TREE_RESOLVED",
   "revision_rebinding": {
     "cargo_manifest_blob": "f14c4b8786de45d2cb1074b0c222380b1881d4a0",
     "changed_blobs": [
@@ -18099,7 +18113,7 @@
     "tun"
   ],
   "schema": "nextfo-patched-sidecar-selected-v2-tun-git",
-  "selection": "Static exact source-ID/edge remap of historical 796 graph; package versions/features and other identities retained; Cargo resolution NOT_RUN/BLOCKED for 670",
+  "selection": "Historical 796 graph structure statically source-ID/edge rebound to 670; Root verified the fixed 670 locked/offline normal/build cargo tree and build locally; full metadata graph was not regenerated or exported in this update",
   "target": "x86_64-pc-windows-msvc",
   "upstream_commit": "2f62452678211746348b97e72fee0e78b8dc1b40"
 }
