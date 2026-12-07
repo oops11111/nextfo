@@ -19,7 +19,7 @@ FILES = (
     AUDIT + "windows-x64-material-availability.json",
 )
 REV = "8b9148b4891c4b4676c7467d1a265b29b2f42527"
-# Fixed source records and Root-observed local results, not independent execution.
+# Fixed source and historical/current observations; this checker never builds or runs the consumer.
 REBINDING_SHA256 = "bb10d7afa78b85729a9f375348348a753da924e98072bf3414e41f2ee84e17fb"
 VALIDATION_SHA256 = "ff5e4ba2196ac31e248f3737b24240ce63c1755d0ff2a28dcd7f9ae501d41f86"
 HISTORICAL_STATIC_VALIDATION_SHA256 = "8222ae2293bf9de3169f6c0d088a519a025ad9d89e0eca9c71a3c4095e5dd306"

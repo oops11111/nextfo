@@ -42,8 +42,8 @@ older static projection and Root's later local results; it does not describe the
 current 8b candidate or relabel those old outcomes as a new validation.
 
 
-The current candidate additionally applies `2f624526-tun-rs-git.patch` after
-the original no-process patch below. It adds a workspace-root crates.io override
+The superseded 670 candidate applied the then-current version of `2f624526-tun-rs-git.patch` after
+the original no-process patch below. That patch version added a workspace-root crates.io override
 for tun-rs 2.8.16 at
 `https://github.com/oops11111/tun-rs.git`, exact revision
 `670271e3302e735089ac867912d8747be8ca3c67` (merged fork PR #1).
@@ -52,11 +52,11 @@ have 82 blobs; 81 are identical, including Cargo.toml, LICENSE and create_retry.
 Only device.rs differs, by the reviewed Clippy simplification. The two helper
 files remain absent; no package version or feature declaration changes.
 
-**Root's current 670 observation: locked fetch, offline tree and offline
+**Root's later 670 checkpoint observation: locked fetch, offline tree and offline
 detailed-release build succeeded; focused offline tests passed (4 no-process +
 4 retry fake), not the full test suite or runtime acceptance.** The prior exit-101
-missing-archive attempt remains historical failure evidence, not the current
-resolver/build status. Root subsequently populated the user-local default Cargo
+missing-archive attempt remained historical failure evidence; it did not describe
+that later 670 resolver/build result. Root subsequently populated the user-local default Cargo
 cache (path omitted), without setting an independent CARGO_HOME,
 verified the exact archives and completed `cargo fetch --locked` successfully:
 
@@ -76,37 +76,39 @@ cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msv
 cargo +1.99.1 build --locked --offline -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun
 ```
 
-The build uses the default Windows x64 host target, without an explicit
-`--target`; the tree query explicitly selects Windows MSVC x64. These are
+That build used the default Windows x64 host target, without an explicit
+`--target`; the tree query explicitly selected Windows MSVC x64. These were
 **local-cache-specific observations**, recorded in the
 [merged source/payload report](../../docs/reports/release-r2-official-wintun-payload-review.md),
 not a clean-cache reproducibility claim. No private path or raw receipt is published.
-This audit-record update runs no new Cargo/cache/binary operations; it records Root's prior execution evidence.
+That 670 audit-record update added no new execution evidence; it recorded Root's prior results.
 
-The machine-readable manifests now record Root's local 670 fetch/tree/build
-observations and preserve its earlier BLOCKED/NOT_RUN checkpoint explicitly
+At that checkpoint, the machine-readable manifests recorded Root's local 670 fetch/tree/build
+observations and preserved the earlier BLOCKED/NOT_RUN checkpoint explicitly
 under historical_670_static_validation, with the missing-archive blocker also
-retained in the current record's historical_blocker. Successful 796 evidence
+retained in that 670 record's historical_blocker. Successful 796 evidence
 remains unchanged under historical_validation, bound to that old source and
 graph; it is not substituted for the 670 results above. Hash references and
-the read-only integrity checker are updated together. The selected JSON retains
-the same statically rebound package/edge structure: its current tree validation
+the read-only integrity checker are updated together. The 670 selected JSON retained
+the same statically rebound package/edge structure: its 670 tree validation
 does not claim a regenerated/exported full metadata graph. Root subsequently
 reported the focused 670 tests below; source/license/NOTICE review, product integration and final package
 acceptance remain separate HOLD gates. No sidecar was run or installed.
-It does not upgrade to upstream 2.8.20/a34a, add DLL embedding, or change Nextfo's
-product dependency graph. The fork removes the two orphan helpers via a real
-conflict-resolved revert and adds only bounded CreateAdapter raw-183 retries.
+That 670 candidate did not upgrade to upstream 2.8.20/a34a, add DLL embedding, or change Nextfo's
+product dependency graph. The 670 fork candidate removed the two orphan helpers via a real
+conflict-resolved revert and added only bounded CreateAdapter raw-183 retries.
 
-`manifest.json` retains the original patch/file hashes and points to
+At the 670 checkpoint, `manifest.json` retained the original patch/file hashes and pointed to
 `tun-rs-git-manifest.json`, which binds the second patch, its before/after
-Cargo.toml/lock and the new selected graph. Verify every original after hash
+Cargo.toml/lock and the then-selected 670 graph. Verify every original after hash
 before applying the second patch; verify every second-stage after hash afterward.
 When working below another Git repository, first initialize a separate Git root
 in the disposable source directory: otherwise Git may filter patch paths relative
 to the ancestor repository despite an exit-0 apply. Hash verification is mandatory.
 
-Set `$tunPatch` to the second patch's path and, after the original application:
+The following reproduction block described the then-current 670 patch; use the
+current pin/manifest in the first section for 8b. Set `$tunPatch` to that second
+patch version and, after the original application:
 
 ```powershell
 git apply --check $tunPatch
@@ -216,18 +218,18 @@ must use `--locked --offline`; never propagate the seed's temporary online mode
 or local registry replacement to consumer resolution. No user/global cache is
 written, and no private seed files or raw resolver output enter the repository.
 
-The current `audit/windows-x64-tun-git-selected.json` retains 505 packages/1615 edges
+At the earlier static 670 checkpoint, `audit/windows-x64-tun-git-selected.json` retained 505 packages/1615 edges
 from the historical resolved 796 graph, with only its tun-rs source identity and
-incident edge IDs statically rebound to 670. Its provenance/NOT_RUN status is
-explicit. This is not proof that Cargo accepts the merged-source lock.
+incident edge IDs statically rebound to 670. Its provenance/NOT_RUN status described that early checkpoint, not the later 670
+results above or the fresh 8b validation in the first section.
 Compared with the original registry-source graph, only tun-rs source identity
 changes; windows-sys 0.61.2 loses
 Win32_Devices_Properties from its active feature union. SystemInformation remains
 selected through other dependencies. The old graph/inventory remain historical;
-`audit/windows-x64-tun-git-material-delta.json` binds the new Git LICENSE material
+the 670 `audit/windows-x64-tun-git-material-delta.json` bound the Git LICENSE material
 and references unchanged package identities without calling them legally cleared.
-Current material identity uses complete Git-tree object equality for the 81
-unchanged blobs and the one declared device.rs change. It is not a new checkout
+That static 670 material record used complete Git-tree object equality for the 81
+unchanged blobs and the one declared device.rs change. It was not a new checkout
 scan; the old 82-file checkout observation and identical LICENSE raw-byte hashes
 retain their historical origin.
 No sock2proc appears in the selected graph. No sidecar runtime or distribution
