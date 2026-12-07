@@ -27,6 +27,15 @@ The run's worker route and cleanup facts were independently projected to
 fixed enums, booleans, and bounded counts; raw receipts and private harness
 sources are not part of this report.
 
+The four private receipt content digests, independently recomputed from the
+retained run files, are: supervisor result
+`f8dcd2322faa1a7fc0a2350be0b3701cbe0944494b7d78ae71b74742f2c72888`; route
+facts `205187d75272ceee6a14ac8b47095fd352f67bc81ea74b34349cfe10bf0b31c7`;
+cleanup facts
+`2cd65b18e7e93cd1a2fc70dd09b18623e11ce4e2228ef1ea4bb8f4bf316d007d`; and
+worker final `d03fd4891640db335610f88b252858ce48c6b828b99a1dd9ef91b038d5bd6a8f`.
+These are digests only; the underlying receipts remain private.
+
 ## Scope and limits
 
 The executable under test was a private synthetic `p0-loopback-check` harness.
