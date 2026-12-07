@@ -40,3 +40,26 @@
 **不释放发行 installer 实施或发布。** 下一步是另行审查精确源补齐方法：只取上述五包的固定源码/校验材料并绑定 checksum，补齐八个 build target 的源级副作用/生成物记录和 Deno 归属材料；不编译、不执行脚本、不自动选择其它 installer。
 随后仍须定义最终完整 tool/stub/payload 图并审全部原始许可/NOTICE及 R2 来源；任一不兼容许可停止 MSI 路线，未知继续 HOLD，不自动改用 bootstrapper/WiX。
 文档验收只核引用、隐私、空白与证据范围；本地初次“单一 artifact 材料完整”和“原字节 blob 相同”的断言失败保留，已用跨 artifact SHA 与 LF 规范化准确限定，没有修写材料凑绿。
+
+## 2026-12-07：后续固定源/入口证据对账（保留历史检查点）
+
+基线 main `5dd041e7e0a0aa248bac4a3dceb6230f0169e349`；上文“五包完整源缺失/八入口待审”
+是早期检查点，不表示后来仍未补证。本次只读核当前锁/活动清单与已合并报告，不重新下载归档、
+运行 Cargo/build.rs/proc-macro/生成器或改变依赖；下列结论来自后续已记录审查，不是本轮重验原档。
+
+| 后续证据 | 已绑定范围及保留限制 |
+| --- | --- |
+| [发布源补核](release-r4-published-source-followup.md)、[R4b](release-r4b-source-graph-checkpoint.md) | byteorder 1.5.1、cab 0.6.0、cfb 0.16.0、lzxd 0.2.7、msi 0.11.1 的五份精确发布归档 checksum 已核；本轮五项 name/version/checksum 与当前锁及活动清单逐字段一致。发布源补核还记录58个 src Rust 文件的保守超集/资源范围，不是逐函数或全部历史来源证明。 |
+| 发布源补核的八入口表及[批6](release-r4-source-audit-batch-6.md)/[批7](release-r4-source-audit-batch-7.md)/[批8](release-r4-source-audit-batch-8.md) | 已记录相应 checksum 归档内 build entry/源码绑定、编译器/wrapper/环境输入、cfg、OUT_DIR probe 与 version.expr/private.rs 等生成输出；未执行脚本，也不证明任意构建环境安全或实际生成物身份。 |
+| [活动覆盖对账](release-r4-active-source-coverage.md) | 当前Windows x64 normal/build活动图为41外部包；历史八入口中crc32fast、encoding_rs、generic-array、proc-macro2、quote、rustversion、thiserror为七个活动项，serde_core仅作历史证据，不能称八项均活动。 |
+
+**材料枚举冲突仍未解决：** R4b 的 byteorder 行列出 COPYING、LICENSE-MIT、UNLICENSE，
+发布源补核则只以 COPYING/LICENSE-MIT 描述可核材料并说明 Unlicense 文本缺失。
+本次不声称 UNLICENSE 文本已在包/材料中，也不声称五包根材料清单已完全对账。
+下一独立 source-material verification 必须针对同一锁定 byteorder 归档核成员和材料字节/摘要，
+区分 COPYING 的许可选择声明与独立许可文本；在此之前该材料差额保持 **HOLD**。
+
+cfb uppercase 数据的精确生成来源/版本/NOTICE、Deno port 实际 revision/完整范围及通知映射仍按
+[开放来源门](release-r4-open-lineage-checkpoint.md)保留，完整 tool/stub/payload、受控构建环境/生成物和
+最终分发材料/签名/安装仍待审。本补记不作法律清权、不接受 R2/R4，也不释放 installer 实施。
+本轮验收仅为既有证据身份/选择范围对账、历史原文保留及链接/隐私/空白检查。
