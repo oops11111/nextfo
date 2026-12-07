@@ -80,6 +80,41 @@ build 没有显式 `--target`，使用 Windows x64 默认 host target；tree 查
 原始命令日志/本机环境路径与 source→artifact 收据不在本文发布；此处保留 Root 报告的观察范围，
 不冒称已由本文独立复现或已完成机器可核的最终发行来源链。产物未运行，不是产品依赖已集成或发行候选已验收。
 
+## 完整 PBL 材料入库与窄 API 对应补核
+
+2026-12-07；本补记基线 main `fd8e3d3054e170ae30e8d02fdc7eda863946663f`。
+依赖上文官方 payload 观察与固定 fork；范围/交付仅[完整 PBL 文本](../../licenses/wintun-prebuilt-binaries-license.txt)及本补记，
+不添加 DLL、不改 Cargo/产品或许可结论。材料来源为 WireGuard 官方固定提交的
+[prebuilt-binaries-license.txt](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/prebuilt-binaries-license.txt)。
+
+| 完整材料表示 | 字节身份与核对边界 |
+| --- | --- |
+| 官方 Git 文本 / 本仓库文件 | LF、5,347 bytes、SHA-256 `9aaf948856ce8845a762121306039ef09d0eeb4d9e4f4c355647d4081e818087`；Git blob `9ed50185ef7703b7af50167293b462ee8f929a8c`。本次从固定官方源读取全文，保留原 Git 行尾；staged blob 须与此对象相同。 |
+| 官方 0.14.1 ZIP 的 `LICENSE.txt` | Root scratch 实测为 CRLF、5,431 bytes、SHA-256 `183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2`；正文相同，仅行尾不同。本文作者将固定 Git 文本转换成 CRLF 后独立重算到同一摘要，没有重取 ZIP 或替代 Root 的成员观察。 |
+
+初次按 ZIP 摘要核固定 Git 文本时 hash gate 拒绝且未写文件；查明并区分 LF/CRLF 后，
+按 Root 审定保留 Git 全文，不改条款或为匹配摘要改变正文。完整材料已在仓库，可供 future distribution 纳入；
+实际 MSI/最终 package manifest 尚未绑定其路径、字节及 recipient-facing 交付，不称已完成再分发。
+
+另对固定 fork `670271e3302e735089ac867912d8747be8ca3c67` 做窄源码核对：
+[bindings_x86_64.rs:359–378](https://github.com/oops11111/tun-rs/blob/670271e3302e735089ac867912d8747be8ca3c67/src/platform/windows/tun/bindings_x86_64.rs#L359-L378)
+blob `27c87d692fff7440d17501bd979fe7e413c5bac0` 加载14个唯一 DLL 符号：
+`WintunCreateAdapter`、`WintunCloseAdapter`、`WintunOpenAdapter`、`WintunGetAdapterLUID`、
+`WintunGetRunningDriverVersion`、`WintunDeleteDriver`、`WintunSetLogger`、`WintunStartSession`、
+`WintunEndSession`、`WintunGetReadWaitEvent`、`WintunReceivePacket`、`WintunReleaseReceivePacket`、
+`WintunAllocateSendPacket`、`WintunSendPacket`。
+14/14 均有固定官方 [api/wintun.h](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/wintun.h)
+对应的 `WINTUN_*_FUNC` 声明；官方头与 fork 头同 Git blob `6b7e0da1341cd3f8d17a465db5ffb5174ae58660`、10,092 bytes。
+[tun/mod.rs](https://github.com/oops11111/tun-rs/blob/670271e3302e735089ac867912d8747be8ca3c67/src/platform/windows/tun/mod.rs)
+blob `5cdc020651c3ba58287cd5e372a604cbf8ecbf17` 直接引用其中13项；SetLogger 经
+[wintun_log.rs:9](https://github.com/oops11111/tun-rs/blob/670271e3302e735089ac867912d8747be8ca3c67/src/platform/windows/tun/wintun_log.rs#L9)
+（blob `ea96c994f3219d3d995c98b911de4c7ca5fe8491`）引用。
+这里只核符号加载/源码引用与公共声明对应，不是运行覆盖、完整 ABI 审计、法律结论或最终 packaging 审计。
+
+验证/接受限于全文 SHA/blob 身份、14项声明对应、文档链接/隐私/空白、Root 审查与必需 CI；
+若原始来源/正文/摘要不符立即停止，不补造材料。未下载 DLL、执行 Cargo/候选或改变系统；
+**实际 payload/许可适用与通知交付仍待审，R2/R4 HOLD 不变。**
+
 ## 分发材料计划与仍未通过的门
 
 候选分发方案是将该 DLL **原样 side-by-side** 放置于使用它的程序旁，并在 `licenses` 材料中保留完整 PBL；
