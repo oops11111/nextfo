@@ -35,3 +35,24 @@
 本轮仅 GitHub 固定 main/tree/文件读取、文档交叉核对与链接/隐私/空白校验；没有运行脚本、EXE、Cargo、测试、构建、生成器或安装器，没有下载二进制、访问 Program Files/现场、修改本地文件/dirty checkout 或联系上游。尝试不存在的 dataplane build.rs/embedded.rs 路径返回不可读，未据此冒全仓“无嵌入”证明；实际字体 include 和 sidecar 外置接口已分别取证。
 验收只覆盖上述库存分类/来源强弱与明确缺口，不新增实际包/签名/安装结果。引用的是已有历史合成证据，不是本轮重测。公开报告不包含本机路径、原始收据、密钥/用户地址或第三方源码/许可全文。
 R4 仍受最终 manifest、全 product/tool/stub/payload 源/材料及 lifecycle/API 合同阻塞；R2 TUN HOLD、质量 P0/N、M6/睡眠/可用 IPv6、真实候选/干净 VM/签名与发布授权门全部不变。发现明确不兼容来源即停止该组件/路线并报告，未知 HOLD；不自行删除、替换或分发。
+
+## 2026-12-07：Wintun/R2 当前证据增量
+
+以上“本轮未下载/未验 DLL”等文字是 12/4 库存检查点的历史观察，不是对后续证据的否定。
+依赖[12/7 官方 Wintun payload 复核及定向测试补记](release-r2-official-wintun-payload-review.md)；
+本次只同步已记录子项，不重下载、构建、运行或改变历史清单。
+
+- Root 已核官方 0.14.1 ZIP 摘要、amd64 DLL 原始摘要/427,552 bytes，以及当时环境下
+  Authenticode `Valid`、signer `WireGuard LLC`。这不是最终 Nextfo 包的签名或入包验件。
+- [完整 PBL](../../licenses/wintun-prebuilt-binaries-license.txt) 已入库：官方 Git LF 文本
+  5,347 bytes；ZIP 内同正文 CRLF `LICENSE.txt` 为 5,431 bytes，二者摘要分别见复核报告，不能混用。
+- 固定 tun-rs fork `670271e3302e735089ac867912d8747be8ca3c67` 已移除被质疑的两个
+  adapter helper；候选通过 libloading 外载 DLL，14/14 加载符号有固定官方头声明对应。
+  这只确认当前源码存在性/API 映射，不追溯清除历史来源风险或构成完整 ABI/法律意见。
+- 当前候选的 locked/offline tree、detailed-release build 已记录成功；Root 的定向
+  no-process integration tests 与 retry fake tests 各 4 passed / 0 failed。
+  不是完整测试或真实网络/Wintun/adapter/service/install 验收；EXE 未运行/安装，未产品集成。
+
+这些子项不等于完整 TUN/package 或最终 MSI payload manifest 已绑定：实际 DLL/完整许可文本的
+随包字节与目的路径、通知交付、最终签名、安装/升级/卸载和其它现场门仍待审。
+本补记不作法律清权，不接受 R2 overall/R4 或 release，也不改变其它来源、P0/N/VM 门。
