@@ -60,8 +60,52 @@ permitted.
 
 ## Stop conditions
 
-Any new dependency or feature, changed production NO_PROXY behavior, arbitrary
+Only the Phase-C synthetic TLS fixture may add exact dev-dependencies rcgen
+0.14.10 (`ring`, `crypto`, defaults disabled) and rustls 0.23.46 (`ring`, `std`,
+`tls12`, defaults disabled), after locked offline closure/license review and
+confirmation that the production normal/build graph is unchanged. This does not
+authorize their use in production code or a runtime attempt.
+
+Any other new dependency or feature, changed production NO_PROXY behavior, arbitrary
 proxy/URL input, certificate policy weakening, global trust-store mutation,
 external endpoint, service/WFP/install action, or unbounded child/worker/socket
 cleanup stops the phase. P0-2 and N1–N4 remain separate prerequisites; this
 plan does not release or implement them.
+
+## Phase C preparation contract (source-only, 2026-12-08)
+
+The ignored unit-test fixture is inside the service test crate, so it calls
+Phase B's private Case/get and the unchanged production Native/async engine.
+Two explicit opt-ins are required in addition to Root's fresh private approval;
+none is an authorization supplied by CI or by this plan. An initial preparation
+approval must bind the exact source/test executable/sidecar and fresh case ID
+before any fixture bind or certificate creation. Preparation holds its own
+listeners/certificate in memory and publishes only a private prepared digest.
+A separately supplied manifest, Root review, and one-shot release must all bind
+that same prepared digest and case, and their content hashes must link, before
+any sidecar launch or WinHTTP call. A mismatched/missing/old record refuses;
+no retry, no grant generation, and no automatic release repair is permitted.
+The attempt-33 records being mutually consistent does not bind them to v48.
+
+Default/offline checks exercise only pure validation and fake facts; they never
+invoke the ignored entry or generate/consume an authorization. Any future run
+requires Root's exact pre-run source/artifact/owner review, an externally owned
+exact inherited process Job with KILL_ON_JOB_CLOSE and no breakaway flags
+(the runner validates membership/flags and closes its inherited duplicate before
+fixture creation), explicit preparation permission, and the separate final release.
+This source-preparation PR does not execute Phase C or accept P0-1.
+
+Configuration/readiness address equality alone is not ingress ownership. The
+fixture must check the held Child is live before/after a read-only IPv4
+OWNER_PID_LISTENER table query and find exactly its PID on the loopback port;
+wrong/duplicate/wildcard/unknown evidence refuses before WinHTTP. The native
+query is not part of default checks.
+
+This PR does not supply a reviewed external owner launcher. The v48 supervisor
+is not such an entry for the new test executable/approval chain. Therefore the
+dynamic test is not yet executable for acceptance: a separate reviewed Rust
+launcher must create the exact kill-on-close/no-breakaway Job, create this exact
+test process suspended with a restricted inherited-handle list, assign the Job,
+resume it, and retain exact process/thread/Job handles with bounded terminal
+confirmation. No implicit Codex/CI host Job is accepted. This remains a hard
+pre-run blocker, not permission to launch with guessed handles.

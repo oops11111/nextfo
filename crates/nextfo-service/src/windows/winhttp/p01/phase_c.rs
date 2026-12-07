@@ -1,0 +1,1149 @@
+//! Source-preparation fixture only. The sole native entry is ignored, dual
+//! opt-in, and needs fresh Root-authored approval/review/release records.
+use super::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, GetHandleInformation, HANDLE_FLAG_INHERIT},
+    System::{
+        JobObjects::{
+            IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        },
+        Threading::{GetCurrentProcess, CREATE_NO_WINDOW},
+    },
+};
+
+const OPT_IN: &str = "source-reviewed-phase-c-only";
+const FIXTURE_OPT_IN: &str = "fresh-synthetic-fixture-only";
+const SIDECAR_SHA: &str = "745eb080fbc211f66a3b43e7f1dca76ada64caecc5d8a8332da3f9c8c62e67d6";
+const CASE: &str = "p01-production-engine-v1";
+const IO_BUDGET: Duration = Duration::from_secs(4);
+const RUN_BUDGET: Duration = Duration::from_secs(10);
+const APPROVAL_WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pins {
+    source: String,
+    executable: String,
+    sidecar: String,
+    prepared: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preparation {
+    case: String,
+    run_id: String,
+    source: String,
+    executable: String,
+    sidecar: String,
+    allowed_preparations: u8,
+    owner_job_handle: usize,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    case: String,
+    run_id: String,
+    pins: Pins,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Review {
+    case: String,
+    run_id: String,
+    manifest_sha256: String,
+    pins: Pins,
+    approved: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    case: String,
+    run_id: String,
+    manifest_sha256: String,
+    review_sha256: String,
+    pins: Pins,
+    allowed_invocations: u8,
+}
+fn hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && s.bytes().any(|b| b != b'0')
+}
+fn run_id(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+fn opt_in(a: Option<&str>, b: Option<&str>) -> bool {
+    a == Some(OPT_IN) && b == Some(FIXTURE_OPT_IN)
+}
+fn preparation_ok(p: &Preparation, observed: &Pins) -> bool {
+    p.case == CASE
+        && run_id(&p.run_id)
+        && p.allowed_preparations == 1
+        && p.owner_job_handle != 0
+        && p.owner_job_handle != usize::MAX
+        && p.source == observed.source
+        && p.executable == observed.executable
+        && p.sidecar == observed.sidecar
+        && [&p.source, &p.executable, &p.sidecar]
+            .into_iter()
+            .all(|p| digest(p))
+}
+fn binding_ok(
+    m: &Manifest,
+    r: &Review,
+    grant: &Release,
+    manifest_bytes: &[u8],
+    review_bytes: &[u8],
+    expected: &Manifest,
+) -> bool {
+    expected.case == CASE
+        && run_id(&expected.run_id)
+        && m.case == CASE
+        && r.case == CASE
+        && grant.case == CASE
+        && m.run_id == expected.run_id
+        && r.run_id == m.run_id
+        && grant.run_id == m.run_id
+        && m.pins == expected.pins
+        && r.pins == m.pins
+        && grant.pins == m.pins
+        && r.approved
+        && grant.allowed_invocations == 1
+        && [
+            &m.pins.source,
+            &m.pins.executable,
+            &m.pins.sidecar,
+            &m.pins.prepared,
+        ]
+        .into_iter()
+        .all(|p| digest(p))
+        && r.manifest_sha256 == hex(manifest_bytes)
+        && grant.manifest_sha256 == r.manifest_sha256
+        && grant.review_sha256 == hex(review_bytes)
+}
+fn fixed_read(path: &Path) -> Result<Vec<u8>, ()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| ())?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 65536 {
+        return Err(());
+    }
+    let mut b = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| ())?
+        .take(65537)
+        .read_to_end(&mut b)
+        .map_err(|_| ())?;
+    if b.len() > 65536 {
+        return Err(());
+    }
+    Ok(b)
+}
+fn file_hash(path: &Path) -> Result<String, ()> {
+    if !fs::symlink_metadata(path).map_err(|_| ())?.is_file() {
+        return Err(());
+    }
+    let mut f = fs::File::open(path).map_err(|_| ())?;
+    let mut h = Sha256::new();
+    let mut b = [0; 8192];
+    loop {
+        let n = f.read(&mut b).map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&b[..n]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+fn create(path: &Path, bytes: &[u8]) -> Result<(), ()> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|_| ())?;
+    f.write_all(bytes).map_err(|_| ())?;
+    f.sync_all().map_err(|_| ())
+}
+fn source_hash() -> String {
+    let mut h = Sha256::new();
+    for b in [
+        include_bytes!("../../winhttp.rs").as_slice(),
+        include_bytes!("../../winhttp_async.rs").as_slice(),
+        include_bytes!("../p01.rs").as_slice(),
+        include_bytes!("phase_c.rs").as_slice(),
+        include_bytes!("../../../../Cargo.toml").as_slice(),
+        include_bytes!("../../../http.rs").as_slice(),
+        include_bytes!("../../../../../../Cargo.lock").as_slice(),
+        include_bytes!("../../../../../../crates/nextfo-core/src/operation.rs").as_slice(),
+    ] {
+        h.update((b.len() as u64).to_be_bytes());
+        h.update(b);
+    }
+    format!("{:x}", h.finalize())
+}
+fn deadline_ok(stop: &AtomicBool, end: Instant) -> Result<(), ()> {
+    if stop.load(Ordering::SeqCst) || Instant::now() >= end {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+fn read_exact(
+    s: &mut std::net::TcpStream,
+    b: &mut [u8],
+    stop: &AtomicBool,
+    end: Instant,
+) -> Result<(), ()> {
+    let mut off = 0;
+    while off < b.len() {
+        deadline_ok(stop, end)?;
+        match s.read(&mut b[off..]) {
+            Ok(0) => return Err(()),
+            Ok(n) => off += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+fn accept(l: &TcpListener, stop: &AtomicBool, end: Instant) -> Result<std::net::TcpStream, ()> {
+    loop {
+        deadline_ok(stop, end)?;
+        match l.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false).map_err(|_| ())?;
+                s.set_read_timeout(Some(Duration::from_millis(20)))
+                    .map_err(|_| ())?;
+                s.set_write_timeout(Some(IO_BUDGET)).map_err(|_| ())?;
+                return Ok(s);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2))
+            }
+            Err(_) => return Err(()),
+        }
+    }
+}
+fn track(s: &std::net::TcpStream, sockets: &Mutex<Vec<std::net::TcpStream>>) -> Result<(), ()> {
+    sockets
+        .lock()
+        .map_err(|_| ())?
+        .push(s.try_clone().map_err(|_| ())?);
+    Ok(())
+}
+struct Pipe {
+    buf: [u8; 16384],
+    used: usize,
+    sent: usize,
+    eof: bool,
+    total: usize,
+}
+impl Pipe {
+    fn new() -> Self {
+        Self {
+            buf: [0; 16384],
+            used: 0,
+            sent: 0,
+            eof: false,
+            total: 0,
+        }
+    }
+}
+fn pump(
+    from: &mut std::net::TcpStream,
+    to: &mut std::net::TcpStream,
+    p: &mut Pipe,
+) -> Result<(), ()> {
+    if p.sent < p.used {
+        match to.write(&p.buf[p.sent..p.used]) {
+            Ok(0) => return Err(()),
+            Ok(n) => p.sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return Err(()),
+        }
+        return Ok(());
+    }
+    if p.eof {
+        return Ok(());
+    }
+    match from.read(&mut p.buf) {
+        Ok(0) => {
+            p.eof = true;
+            to.shutdown(std::net::Shutdown::Write).map_err(|_| ())?;
+        }
+        Ok(n) => {
+            p.used = n;
+            p.sent = 0;
+            p.total += n;
+            if p.total > 128 * 1024 {
+                return Err(());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(_) => return Err(()),
+    }
+    Ok(())
+}
+fn relay(
+    mut a: std::net::TcpStream,
+    mut b: std::net::TcpStream,
+    stop: &AtomicBool,
+    end: Instant,
+) -> Result<(), ()> {
+    a.set_nonblocking(true).map_err(|_| ())?;
+    b.set_nonblocking(true).map_err(|_| ())?;
+    let mut ab = Pipe::new();
+    let mut ba = Pipe::new();
+    while !(ab.eof && ba.eof && ab.sent == ab.used && ba.sent == ba.used) {
+        deadline_ok(stop, end)?;
+        pump(&mut a, &mut b, &mut ab)?;
+        pump(&mut b, &mut a, &mut ba)?;
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+fn socks(
+    l: Arc<TcpListener>,
+    expected_host: Vec<u8>,
+    target: SocketAddrV4,
+    stop: Arc<AtomicBool>,
+    sockets: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    count: Arc<AtomicUsize>,
+    end: Instant,
+) -> Result<(), ()> {
+    let mut s = accept(&l, &stop, end)?;
+    track(&s, &sockets)?;
+    let mut greeting = [0; 3];
+    read_exact(&mut s, &mut greeting, &stop, end)?;
+    if greeting != [5, 1, 0] {
+        return Err(());
+    }
+    s.write_all(&[5, 0]).map_err(|_| ())?;
+    let mut header = [0; 4];
+    read_exact(&mut s, &mut header, &stop, end)?;
+    if header[..3] != [5, 1, 0] {
+        return Err(());
+    }
+    let host = match header[3] {
+        1 => {
+            let mut ip = [0; 4];
+            read_exact(&mut s, &mut ip, &stop, end)?;
+            ip.to_vec()
+        }
+        3 => {
+            let mut n = [0];
+            read_exact(&mut s, &mut n, &stop, end)?;
+            if n[0] == 0 || n[0] > 253 {
+                return Err(());
+            }
+            let mut h = vec![0; n[0] as usize];
+            read_exact(&mut s, &mut h, &stop, end)?;
+            h
+        }
+        _ => return Err(()),
+    };
+    let mut port = [0; 2];
+    read_exact(&mut s, &mut port, &stop, end)?;
+    if host != expected_host || u16::from_be_bytes(port) != target.port() {
+        return Err(());
+    }
+    deadline_ok(&stop, end)?;
+    let next = std::net::TcpStream::connect_timeout(
+        &target.into(),
+        IO_BUDGET.min(end.saturating_duration_since(Instant::now())),
+    )
+    .map_err(|_| ())?;
+    track(&next, &sockets)?;
+    s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+        .map_err(|_| ())?;
+    relay(s, next, &stop, end)?;
+    count.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+fn origin(
+    l: Arc<TcpListener>,
+    config: Arc<rustls::ServerConfig>,
+    stop: Arc<AtomicBool>,
+    sockets: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    count: Arc<AtomicUsize>,
+    end: Instant,
+) -> Result<(), ()> {
+    let s = accept(&l, &stop, end)?;
+    track(&s, &sockets)?;
+    let connection = rustls::ServerConnection::new(config).map_err(|_| ())?;
+    let mut tls = rustls::StreamOwned::new(connection, s);
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        deadline_ok(&stop, end)?;
+        let mut b = [0];
+        match tls.read(&mut b) {
+            Ok(0) => return Err(()),
+            Ok(_) => request.push(b[0]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return Err(()),
+        }
+        if request.len() > BODY_CAP {
+            return Err(());
+        }
+    }
+    if !request.starts_with(format!("GET {PATH} HTTP/1.1\r\n").as_bytes()) {
+        return Err(());
+    }
+    tls.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            RESPONSE.len()
+        )
+        .as_bytes(),
+    )
+    .map_err(|_| ())?;
+    tls.write_all(RESPONSE).map_err(|_| ())?;
+    tls.conn.send_close_notify();
+    tls.flush().map_err(|_| ())?;
+    loop {
+        deadline_ok(&stop, end)?;
+        let mut b = [0];
+        match tls.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) => return Err(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    count.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+#[derive(Clone, Serialize)]
+struct Cleanup {
+    child_terminal: bool,
+    workers_joined: bool,
+    workers_success: bool,
+    sockets_shutdown: bool,
+    config_absent: bool,
+    ports_rebound: Vec<bool>,
+}
+impl Cleanup {
+    fn confirmed(&self) -> bool {
+        self.child_terminal
+            && self.workers_joined
+            && self.workers_success
+            && self.sockets_shutdown
+            && self.config_absent
+            && self.ports_rebound.len() == 4
+            && self.ports_rebound.iter().all(|v| *v)
+    }
+}
+struct Fixture {
+    cleanup_result: Option<Cleanup>,
+    config_owned: bool,
+    child: Option<Child>,
+    spawn_unknown: bool,
+    kill_attempted: bool,
+    workers: Vec<JoinHandle<Result<(), ()>>>,
+    stop: Arc<AtomicBool>,
+    sockets: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    listeners: Vec<Arc<TcpListener>>,
+    addresses: Vec<SocketAddrV4>,
+    config: PathBuf,
+}
+impl Fixture {
+    fn cleanup(&mut self) -> Cleanup {
+        if let Some(result) = &self.cleanup_result {
+            return result.clone();
+        }
+        let mut terminal = !self.spawn_unknown;
+        if let Some(c) = self.child.as_mut() {
+            terminal = matches!(c.try_wait(), Ok(Some(_)));
+            if !terminal && !self.kill_attempted {
+                self.kill_attempted = true;
+                let _ = c.kill();
+            }
+            let end = Instant::now() + IO_BUDGET;
+            while !terminal && Instant::now() < end {
+                terminal = matches!(c.try_wait(), Ok(Some(_)));
+                if !terminal {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        let sockets_shutdown = if let Ok(s) = self.sockets.lock() {
+            s.iter()
+                .all(|s| s.shutdown(std::net::Shutdown::Both).is_ok())
+        } else {
+            false
+        };
+        self.listeners.clear();
+        let end = Instant::now() + IO_BUDGET;
+        while self.workers.iter().any(|w| !w.is_finished()) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let joined = self.workers.iter().all(|w| w.is_finished());
+        let mut worker_success = joined;
+        if joined {
+            for w in self.workers.drain(..) {
+                worker_success &= matches!(w.join(), Ok(Ok(())));
+            }
+        }
+        if let Ok(mut s) = self.sockets.lock() {
+            s.clear();
+        }
+        let absent = if terminal && self.config_owned {
+            match fs::remove_file(&self.config) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        } else {
+            matches!(fs::symlink_metadata(&self.config), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        };
+        let mut rebound = Vec::new();
+        for a in &self.addresses {
+            rebound.push(if terminal && joined {
+                match TcpListener::bind(a) {
+                    Ok(l) => {
+                        drop(l);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            });
+        }
+        let result = Cleanup {
+            child_terminal: terminal,
+            workers_joined: joined,
+            workers_success: worker_success,
+            sockets_shutdown,
+            config_absent: absent,
+            ports_rebound: rebound,
+        };
+        self.cleanup_result = Some(result.clone());
+        result
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+fn bound() -> Result<(Arc<TcpListener>, SocketAddrV4), ()> {
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| ())?;
+    l.set_nonblocking(true).map_err(|_| ())?;
+    let a = loopback(l.local_addr().map_err(|_| ())?).map_err(|_| ())?;
+    Ok((Arc::new(l), a))
+}
+fn config(proxy: SocketAddrV4, front: SocketAddrV4, landing: SocketAddrV4) -> String {
+    format!("port: {}\nsocks-port: 0\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nipv6: false\nlog-level: silent\nproxies:\n  - name: front\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n  - name: landing\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n    connect-via: front\nrules:\n  - MATCH,landing\n",proxy.port(),front.port(),landing.port())
+}
+fn owner_evidence(inherited: bool, exact_member: bool, flags: u32) -> bool {
+    inherited
+        && exact_member
+        && flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0
+        && flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) == 0
+}
+fn verify_inherited_owner(value: usize) -> Result<(), ()> {
+    if value == 0 || value == usize::MAX {
+        return Err(());
+    }
+    let handle = value as *mut std::ffi::c_void;
+    let mut handle_flags = 0;
+    let mut member = 0;
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut length = 0;
+    if unsafe { GetHandleInformation(handle, &mut handle_flags) } == 0
+        || unsafe { IsProcessInJob(GetCurrentProcess(), handle, &mut member) } == 0
+        || unsafe {
+            QueryInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&info) as u32,
+                &mut length,
+            )
+        } == 0
+        || length as usize != size_of_val(&info)
+        || !owner_evidence(
+            handle_flags & HANDLE_FLAG_INHERIT != 0,
+            member != 0,
+            info.BasicLimitInformation.LimitFlags,
+        )
+    {
+        return Err(());
+    }
+    if unsafe { CloseHandle(handle) } == 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ListenerFact {
+    address: Ipv4Addr,
+    port: u16,
+    pid: u32,
+    listening: bool,
+}
+fn matching_listener(
+    pid: u32,
+    port: u16,
+    rows: impl IntoIterator<Item = ListenerFact>,
+) -> Result<SocketAddrV4, ()> {
+    if pid == 0 {
+        return Err(());
+    }
+    let matching: Vec<_> = rows
+        .into_iter()
+        .filter(|r| {
+            r.listening
+                && r.port == port
+                && (r.address == Ipv4Addr::LOCALHOST || r.address == Ipv4Addr::UNSPECIFIED)
+        })
+        .collect();
+    match matching.as_slice() {
+        [r] if r.pid == pid && r.address == Ipv4Addr::LOCALHOST => {
+            Ok(SocketAddrV4::new(r.address, r.port))
+        }
+        _ => Err(()),
+    }
+}
+fn owned_listener(child: &mut Child, expected: SocketAddrV4) -> Result<SocketAddrV4, ()> {
+    use windows_sys::Win32::{
+        Foundation::ERROR_INSUFFICIENT_BUFFER,
+        NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+            MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
+        },
+        Networking::WinSock::AF_INET,
+    };
+    if child.try_wait().map_err(|_| ())?.is_some() {
+        return Err(());
+    }
+    let mut length = 0;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            null_mut(),
+            &mut length,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER || !(4..=1024 * 1024).contains(&length) {
+        return Err(());
+    }
+    let mut table = vec![0u32; (length as usize).div_ceil(size_of::<u32>())];
+    let capacity = table.len() * size_of::<u32>();
+    length = capacity as u32;
+    if unsafe {
+        GetExtendedTcpTable(
+            table.as_mut_ptr().cast(),
+            &mut length,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    } != 0
+    {
+        return Err(());
+    }
+    let offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+    let count = table[0] as usize;
+    if length as usize > capacity
+        || count
+            .checked_mul(size_of::<MIB_TCPROW_OWNER_PID>())
+            .and_then(|n| n.checked_add(offset))
+            .is_none_or(|n| n > length as usize)
+    {
+        return Err(());
+    }
+    let mut relevant = Vec::new();
+    for i in 0..count {
+        let r = unsafe {
+            std::ptr::read_unaligned(
+                table
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(offset + i * size_of::<MIB_TCPROW_OWNER_PID>())
+                    .cast::<MIB_TCPROW_OWNER_PID>(),
+            )
+        };
+        let raw = r.dwLocalPort.to_ne_bytes();
+        let port = u16::from_be_bytes([raw[0], raw[1]]);
+        if port == expected.port() {
+            relevant.push(ListenerFact {
+                address: Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes()),
+                port,
+                pid: r.dwOwningPid,
+                listening: r.dwState == MIB_TCP_STATE_LISTEN as u32,
+            });
+        }
+    }
+    if child.try_wait().map_err(|_| ())?.is_some() {
+        return Err(());
+    }
+    matching_listener(child.id(), expected.port(), relevant)
+}
+fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
+    let approval: Preparation =
+        serde_json::from_slice(&fixed_read(approval_path)?).map_err(|_| ())?;
+    use std::os::windows::fs::OpenOptionsExt;
+    let sidecar_guard = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(sidecar)
+        .map_err(|_| ())?;
+    let observed = Pins {
+        source: source_hash(),
+        executable: file_hash(&std::env::current_exe().map_err(|_| ())?)?,
+        sidecar: file_hash(sidecar)?,
+        prepared: String::new(),
+    };
+    if observed.sidecar != SIDECAR_SHA || !preparation_ok(&approval, &observed) {
+        return Err(());
+    }
+    // Require the exact inherited Job, not membership in an arbitrary Job.
+    // Close this process's duplicate before any fixture resource is created so
+    // it cannot defeat the external owner's last-handle kill-on-close policy.
+    let owner_handle: usize = std::env::var("NEXTFO_P01_PHASE_C_OWNER_JOB")
+        .map_err(|_| ())?
+        .parse()
+        .map_err(|_| ())?;
+    if owner_handle != approval.owner_job_handle {
+        return Err(());
+    }
+    verify_inherited_owner(owner_handle)?;
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .map_err(|_| ())?;
+    let parent = workspace.join("target");
+    if !parent.exists() {
+        fs::create_dir(&parent).map_err(|_| ())?;
+    }
+    use std::os::windows::fs::MetadataExt;
+    if fs::symlink_metadata(&parent)
+        .map_err(|_| ())?
+        .file_attributes()
+        & 0x400
+        != 0
+        || !parent
+            .canonicalize()
+            .map_err(|_| ())?
+            .starts_with(&workspace)
+    {
+        return Err(());
+    }
+    let root = parent.join(format!("p01-phase-c-{}", approval.run_id));
+    fs::create_dir(&root).map_err(|_| ())?;
+    create(
+        &root.join("preparation-consumed"),
+        b"one fresh preparation\n",
+    )?;
+    let (front, fp) = bound()?;
+    let (landing, lp) = bound()?;
+    let (origin_listener, op) = bound()?;
+    let (reservation, proxy) = bound()?;
+    let key = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).map_err(|_| ())?;
+    let leaf = key.cert.der().to_vec();
+    let server = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![key.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
+        )
+        .map_err(|_| ())?;
+    let cfg = config(proxy, fp, lp);
+    let mut input = Sha256::new();
+    for b in [
+        cfg.as_bytes(),
+        HOST.as_bytes(),
+        PATH.as_bytes(),
+        RESPONSE,
+        &leaf,
+        proxy.to_string().as_bytes(),
+        op.to_string().as_bytes(),
+    ] {
+        input.update((b.len() as u64).to_be_bytes());
+        input.update(b);
+    }
+    input.update(owner_handle.to_le_bytes());
+    let expected = Manifest {
+        case: CASE.into(),
+        run_id: approval.run_id,
+        pins: Pins {
+            prepared: format!("{:x}", input.finalize()),
+            ..observed
+        },
+    };
+    create(
+        &root.join("prepared.json"),
+        &serde_json::to_vec(&expected).map_err(|_| ())?,
+    )?;
+    let end = Instant::now() + APPROVAL_WAIT;
+    while !root.join("release.json").is_file() {
+        if Instant::now() >= end {
+            return Err(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mb = fixed_read(&root.join("manifest.json"))?;
+    let rb = fixed_read(&root.join("review.json"))?;
+    let m: Manifest = serde_json::from_slice(&mb).map_err(|_| ())?;
+    let review: Review = serde_json::from_slice(&rb).map_err(|_| ())?;
+    let release_bytes = fixed_read(&root.join("release.json"))?;
+    let release: Release = serde_json::from_slice(&release_bytes).map_err(|_| ())?;
+    if !binding_ok(&m, &review, &release, &mb, &rb, &expected) {
+        return Err(());
+    }
+    let consumed = serde_json::json!({"case":CASE,"run_id":expected.run_id,"pins":expected.pins,
+        "manifest_sha256":hex(&mb),"review_sha256":hex(&rb),"release_sha256":hex(&release_bytes),
+        "allowed_invocations":1,"consumed_before_child_launch":true});
+    create(
+        &root.join("release-consumed"),
+        &serde_json::to_vec(&consumed).map_err(|_| ())?,
+    )?;
+    let mut fixture = Fixture {
+        cleanup_result: None,
+        config_owned: false,
+        child: None,
+        spawn_unknown: false,
+        kill_attempted: false,
+        workers: Vec::new(),
+        stop: Arc::new(AtomicBool::new(false)),
+        sockets: Arc::new(Mutex::new(Vec::new())),
+        listeners: vec![front.clone(), landing.clone(), origin_listener.clone()],
+        addresses: vec![fp, lp, op, proxy],
+        config: root.join("synthetic.yaml"),
+    };
+    let result = (|| {
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&fixture.config)
+            .map_err(|_| ())?;
+        fixture.config_owned = true;
+        output.write_all(cfg.as_bytes()).map_err(|_| ())?;
+        output.sync_all().map_err(|_| ())?;
+        drop(output);
+        let end = Instant::now() + RUN_BUDGET;
+        let counts: [Arc<AtomicUsize>; 3] = std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
+        for (l, host, target, count) in [
+            (
+                front.clone(),
+                Ipv4Addr::LOCALHOST.octets().to_vec(),
+                lp,
+                counts[0].clone(),
+            ),
+            (
+                landing.clone(),
+                HOST.as_bytes().to_vec(),
+                op,
+                counts[1].clone(),
+            ),
+        ] {
+            let stop = fixture.stop.clone();
+            let sockets = fixture.sockets.clone();
+            fixture.workers.push(
+                thread::Builder::new()
+                    .spawn(move || socks(l, host, target, stop, sockets, count, end))
+                    .map_err(|_| ())?,
+            );
+        }
+        let stop = fixture.stop.clone();
+        let sockets = fixture.sockets.clone();
+        let count = counts[2].clone();
+        let listener = origin_listener.clone();
+        fixture.workers.push(
+            thread::Builder::new()
+                .spawn(move || origin(listener, Arc::new(server), stop, sockets, count, end))
+                .map_err(|_| ())?,
+        );
+        drop(reservation);
+        use std::os::windows::process::CommandExt;
+        let system_root = std::env::var_os("SystemRoot").ok_or(())?;
+        fixture.child = match Command::new(sidecar)
+            .env_clear()
+            .env("SystemRoot", system_root)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-d"])
+            .arg(&root)
+            .arg("-f")
+            .arg(&fixture.config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => Some(c),
+            Err(_) => {
+                fixture.spawn_unknown = true;
+                return Err(());
+            }
+        };
+        let ready_end = Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        while Instant::now() < ready_end {
+            if fixture
+                .child
+                .as_mut()
+                .ok_or(())?
+                .try_wait()
+                .map_err(|_| ())?
+                .is_some()
+            {
+                return Err(());
+            }
+            if let Ok(s) =
+                std::net::TcpStream::connect_timeout(&proxy.into(), Duration::from_millis(20))
+            {
+                // This transient readiness stream is settled synchronously;
+                // retaining a clone would require a second shutdown at cleanup.
+                s.shutdown(std::net::Shutdown::Both).map_err(|_| ())?;
+                drop(s);
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !ready {
+            return Err(());
+        }
+        let observed = owned_listener(fixture.child.as_mut().ok_or(())?, proxy)?;
+        let checked = CheckedProxyPort::from_config_and_readiness(proxy.into(), observed.into())
+            .map_err(|_| ())?;
+        let origin = OriginFixture::from_memory(&origin_listener, &leaf).map_err(|_| ())?;
+        let context = OperationContext::with_budget(
+            end.saturating_duration_since(Instant::now()),
+            Arc::new(|| false),
+        );
+        let mut case = super::Case::new(
+            fixture.child.as_mut().ok_or(())?,
+            checked,
+            &origin,
+            &context,
+        )
+        .map_err(|_| ())?;
+        super::get(&mut case, &context).map_err(|_| ())?;
+        while fixture.workers.iter().any(|w| !w.is_finished()) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if counts.iter().any(|n| n.load(Ordering::SeqCst) != 1) {
+            return Err(());
+        }
+        Ok(())
+    })();
+    drop(front);
+    drop(landing);
+    drop(origin_listener);
+    let _sidecar_guard = &sidecar_guard;
+    let cleanup = fixture.cleanup();
+    create(
+        &root.join("cleanup.json"),
+        &serde_json::to_vec(&cleanup).map_err(|_| ())?,
+    )?;
+    if result.is_err() || !cleanup.confirmed() {
+        return Err(());
+    }
+    Ok(())
+}
+#[test]
+#[ignore = "Phase C: explicit Root-reviewed fresh preparation/release; real loopback/WinHTTP/sidecar; never CI"]
+fn production_engine_phase_c_fresh_run() {
+    let a = std::env::var("NEXTFO_P01_PHASE_C_OPT_IN").ok();
+    let b = std::env::var("NEXTFO_P01_PHASE_C_FIXTURE_OPT_IN").ok();
+    assert!(opt_in(a.as_deref(), b.as_deref()), "Phase C not opted in");
+    let approval = std::env::var_os("NEXTFO_P01_PHASE_C_PREPARATION")
+        .expect("private preparation approval required");
+    let sidecar = std::env::var_os("NEXTFO_P01_PHASE_C_SIDECAR").expect("pinned sidecar required");
+    assert!(
+        run(Path::new(&approval), Path::new(&sidecar)).is_ok(),
+        "Phase C incomplete; retain private evidence; no retry"
+    );
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (Manifest, Review, Release, Vec<u8>, Vec<u8>) {
+        let m = Manifest {
+            case: CASE.into(),
+            run_id: "1".repeat(32),
+            pins: Pins {
+                source: "2".repeat(64),
+                executable: "3".repeat(64),
+                sidecar: "4".repeat(64),
+                prepared: "5".repeat(64),
+            },
+        };
+        let mb = serde_json::to_vec(&m).unwrap();
+        let r = Review {
+            case: CASE.into(),
+            run_id: m.run_id.clone(),
+            manifest_sha256: hex(&mb),
+            pins: m.pins.clone(),
+            approved: true,
+        };
+        let rb=serde_json::to_vec(&serde_json::json!({"case":r.case,"run_id":r.run_id,"manifest_sha256":r.manifest_sha256,"pins":r.pins,"approved":true})).unwrap();
+        let grant = Release {
+            case: CASE.into(),
+            run_id: m.run_id.clone(),
+            manifest_sha256: hex(&mb),
+            review_sha256: hex(&rb),
+            pins: m.pins.clone(),
+            allowed_invocations: 1,
+        };
+        (m, r, grant, mb, rb)
+    }
+    #[test]
+    fn phase_c_requires_two_exact_opt_ins() {
+        for (a, b) in [
+            (None, None),
+            (Some(OPT_IN), None),
+            (None, Some(FIXTURE_OPT_IN)),
+            (Some("yes"), Some(FIXTURE_OPT_IN)),
+        ] {
+            assert!(!opt_in(a, b));
+        }
+        assert!(opt_in(Some(OPT_IN), Some(FIXTURE_OPT_IN)));
+    }
+    #[test]
+    fn phase_c_complete_chain_matches_only_same_prepared_case() {
+        let (m, r, g, mb, rb) = fixture();
+        assert!(binding_ok(&m, &r, &g, &mb, &rb, &m));
+    }
+    #[test]
+    fn phase_c_old_attempt_internal_consistency_does_not_bind_new_preparation() {
+        let (m, r, g, mb, rb) = fixture();
+        let mut new = Manifest {
+            case: m.case.clone(),
+            run_id: m.run_id.clone(),
+            pins: m.pins.clone(),
+        };
+        new.pins.prepared = "6".repeat(64);
+        assert!(!binding_ok(&m, &r, &g, &mb, &rb, &new));
+        new.pins = m.pins.clone();
+        new.run_id = "7".repeat(32);
+        assert!(!binding_ok(&m, &r, &g, &mb, &rb, &new));
+    }
+    #[test]
+    fn phase_c_every_identity_and_authorization_mismatch_refuses() {
+        for i in 0..9 {
+            let (m, mut r, mut g, mb, rb) = fixture();
+            match i {
+                0 => r.pins.source = "6".repeat(64),
+                1 => r.pins.executable = "6".repeat(64),
+                2 => g.pins.sidecar = "6".repeat(64),
+                3 => g.pins.prepared = "6".repeat(64),
+                4 => r.manifest_sha256 = "6".repeat(64),
+                5 => g.review_sha256 = "6".repeat(64),
+                6 => g.allowed_invocations = 2,
+                7 => r.approved = false,
+                _ => g.run_id = "7".repeat(32),
+            }
+            assert!(!binding_ok(&m, &r, &g, &mb, &rb, &m));
+        }
+    }
+    #[test]
+    fn phase_c_missing_fields_unknown_fields_and_malformed_json_refuse() {
+        for b in [b"{}".as_slice(), b"{", br#"{"case":"bad","extra":true}"#] {
+            assert!(serde_json::from_slice::<Release>(b).is_err());
+        }
+    }
+    #[test]
+    fn phase_c_preparation_permission_is_separate_and_exact() {
+        let (m, _, _, _, _) = fixture();
+        let mut p = Preparation {
+            case: CASE.into(),
+            run_id: m.run_id.clone(),
+            source: m.pins.source.clone(),
+            executable: m.pins.executable.clone(),
+            sidecar: m.pins.sidecar.clone(),
+            allowed_preparations: 1,
+            owner_job_handle: 1,
+        };
+        assert!(preparation_ok(&p, &m.pins));
+        p.allowed_preparations = 2;
+        assert!(!preparation_ok(&p, &m.pins));
+    }
+    #[test]
+    fn phase_c_exact_inherited_kill_on_close_job_is_required() {
+        let kill = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        assert!(owner_evidence(true, true, kill));
+        for (inherited, member, flags) in [
+            (false, true, kill),
+            (true, false, kill),
+            (true, true, 0),
+            (true, true, kill | JOB_OBJECT_LIMIT_BREAKAWAY_OK),
+            (true, true, kill | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK),
+        ] {
+            assert!(!owner_evidence(inherited, member, flags));
+        }
+    }
+    #[test]
+    fn phase_c_listener_requires_exact_unique_child_pid_and_loopback_address() {
+        let good = ListenerFact {
+            address: Ipv4Addr::LOCALHOST,
+            port: 52000,
+            pid: 42,
+            listening: true,
+        };
+        assert!(matching_listener(42, 52000, [good]).is_ok());
+        assert!(matching_listener(43, 52000, [good]).is_err());
+        assert!(matching_listener(42, 52000, []).is_err());
+        assert!(matching_listener(42, 52000, [good, good]).is_err());
+        assert!(matching_listener(
+            42,
+            52000,
+            [ListenerFact {
+                address: Ipv4Addr::UNSPECIFIED,
+                ..good
+            }]
+        )
+        .is_err());
+        assert!(matching_listener(
+            42,
+            52000,
+            [ListenerFact {
+                listening: false,
+                ..good
+            }]
+        )
+        .is_err());
+        assert!(matching_listener(42, 52001, [good]).is_err());
+    }
+}
