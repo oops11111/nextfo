@@ -250,3 +250,19 @@ simd-json候选common路径历史第一页返回9项，未取第二页，不冒�
 三段路径历史均设置 per_page=100：旧 implementation 路径在上述 b765efb1 父锚点查询返回2项，中间路径在0743fcc3父锚点返回12项，发布新路径在87ee8d9 VCS返回26项；各第二页均为空。共40个返回的路径提交逐项核 parents/files（单提交最多23个返回文件），并用 commit 指向的真实 root tree 核父端/发布端，相关 recursive tree 均 `truncated=false`。这是这些路径/锚点的有界覆盖，不冒称全仓、所有分支或全部合并父历史完整，也不把在发布锚点下旧路径的空查询解释为无历史。
 
 本次仅补足明确 rename 链及发布文件终点，不认定实际 import revision、内容相似度、作者归属或许可清权；既有完整来源/适用通知缺口及 **R2/R4 HOLD** 保持。仅读公开固定 GitHub 对象；无下载、代码执行、相似度重算、上游联系或产品/依赖/manifest 修改。
+
+## 2026-12-07：flate2 引入提交的明示 vendoring 与保留署名
+
+基线 main `4e0135afa1e67f06e9b426f70a085c51a48c9dae`；仅补明示来源证据，不改前述历史结论。
+[引入提交 b91748a](https://github.com/rust-lang/flate2-rs/commit/b91748acd93c023c2bf374094afb7fca7c55aea5)
+（2016-02-07）的公开提交说明明确称本地 BufReader implementation 为支持 `reset()` 而 vendored；
+[新增文件](https://github.com/rust-lang/flate2-rs/blob/b91748acd93c023c2bf374094afb7fca7c55aea5/src/bufreader.rs)
+blob `6919f1affaa7cde9869dae6271271cb61d080d68` 保留 Rust Project Developers 2013 版权署名及
+Apache-2.0 OR MIT 许可头。这里确认作者明示 vendoring 与实际保留的来源提示，不仅是内容相关性。
+
+[Rust 标准库候选 cb343c33](https://github.com/rust-lang/rust/blob/cb343c33acf0f9833d8d6eb637234acf4321976b/src/libstd/io/buffered.rs)
+blob `ccebf3682c217c2683dc2a6450566d59915cc531` 与该初始 flate2 blob 不同；
+内容相关不能证明它是实际采用的精确 Rust revision，也不能确定完整改写范围。
+实际 revision 与最终适用通知/版权材料映射仍 **HOLD**；本文不作法律结论，不接受 R2/R4。
+本次仅官方公开固定对象与文档核对、链接/隐私/空白检查；无源码或许可全文复制、归档下载、
+Cargo/代码执行、产品/依赖修改或上游联系。
