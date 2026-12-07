@@ -1,0 +1,72 @@
+# R2/R4：tun-rs 撤回与官方 Wintun 候选材料复核
+
+日期：2026-12-07（Perth）；Nextfo 基线 `19f95c7f50de1567923f07f85220f4114c7dcc5c`。
+**本报告记录候选来源路径与官方文件的复核证据，不接受 R2 overall 或 R4，不授权分发、安装或运行。**
+
+## 阶段合同与证据来源
+
+- 依赖：[M2](../m2-clash-rs-license.md)、[M3](../m3-wintun.md)、[预编译 DLL 条款](release-r2-wintun-binary-terms.md)、[选中 API 映射](release-r2-wintun-selected-api-map.md)及[当前候选配方](../../patches/clash-rs/README.md)。历史报告的失败、未观察项和当时的候选身份保留，不倒改为本轮成功。
+- 范围/交付：仅本文及发行计划的最小状态链接；固定 fork 源码观察、Root 本轮官方 ZIP/DLL/许可材料与消费端构建记录分列。无产品 Cargo/lock 集成、依赖或二进制提交。
+- 方法：本文作者只读固定 GitHub 源码/tree，并核对 Root 在本轮交付的实际下载、摘要、签名与 Cargo 结果；未重复下载、读取本机 payload、构建或运行。Root 的原始本地日志/文件留在 ignored target，不随本文公开。
+- 验证/接受：固定来源与摘要准确、源码事实和操作员实测来源明确、文档链接/隐私/空白检查通过，Root 审查及必需 CI 通过。文档 CI 不独立验证签名、原始日志、构建复现或安装行为。
+- 停止：来源/摘要/签名身份不符或材料不明时保持对应 HOLD；不能以构建成功、公共头 MIT 选项或本报告代替全部许可/通知与 payload 审查。
+
+## 固定 fork：移除被质疑 helper 的候选来源路径
+
+固定 revision 为 [670271e3302e735089ac867912d8747be8ca3c67](https://github.com/oops11111/tun-rs/commit/670271e3302e735089ac867912d8747be8ca3c67)，
+即 [fork PR #1](https://github.com/oops11111/tun-rs/pull/1) 的 squash；其最终 [Actions run 47646313177](https://github.com/oops11111/tun-rs/actions/runs/47646313177) 为 18/18 成功。
+它承接对 [319409c](https://github.com/tun-rs/tun-rs/commit/319409c70675d889505d067b840036d3bc852166) 的完整、冲突解决撤回及后续 bounded retry/Clippy 修订；
+不是把固定 2.8.16 之后的其它版本带入候选，也不是要求整个现代文件回到历史字节。
+
+| 固定源码事实 | 绑定及边界 |
+| --- | --- |
+| 删除 `src/platform/windows/tun/adapter.rs`、`adapter_win7.rs` | [完整 recursive tree](https://api.github.com/repos/oops11111/tun-rs/git/trees/670271e3302e735089ac867912d8747be8ca3c67?recursive=1) 返回 `truncated=false`，两路径均无条目。不存在性只针对该精确候选，不追溯改变历史文件授权。 |
+| 撤回原 device/tap/manifest 的 helper 改动与 orphan 分支 | [固定 base 至 merged fork 比较](https://github.com/oops11111/tun-rs/compare/97eeaedbb76a9149d7445ec82de96ddbeffc9f9a...670271e3302e735089ac867912d8747be8ca3c67)；保留后续必要 TAP/SetupAPI、Windows 依赖与日志演进。GUID 回到 TAP iface，不保留原 helper 调用。 |
+| 新增 `tun/create_retry.rs` | blob `3411b1e601e80292f548bc0489864b8d5862de4d`；只对 CreateAdapter 返回 NULL 且即时 raw error 183，等待 250/500 ms、最多三次调用；不重试 OpenAdapter，不增加 open-fallback 或 adapter 枚举 helper。 |
+| 2.8.16 的 manifest 与加载方式 | [Cargo.toml](https://github.com/oops11111/tun-rs/blob/670271e3302e735089ac867912d8747be8ca3c67/Cargo.toml) blob `f14c4b8786de45d2cb1074b0c222380b1881d4a0`，声明 Apache-2.0、使用 libloading，无 wintun-embed；[TunDevice](https://github.com/oops11111/tun-rs/blob/670271e3302e735089ac867912d8747be8ca3c67/src/platform/windows/tun/mod.rs) 外载 DLL。manifest 声明不是全部源码/分发许可证明。 |
+| 公共 API header | [wintun.h](https://github.com/oops11111/tun-rs/blob/670271e3302e735089ac867912d8747be8ca3c67/src/platform/windows/tun/wintun.h) blob `6b7e0da1341cd3f8d17a465db5ffb5174ae58660`，声明 GPL-2.0 OR MIT；此选择不覆盖 GPL 实现文件或替代 DLL 的单独条款。 |
+
+这解决的是被质疑 helper 文件在**当前候选中的存在性/来源路径**，不是 blanket 法律意见，
+也不把源码文件的修改/版权提示等同于已满足完整再分发条件。剩余源码材料、Permitted API 条件和最终通知仍需按实际集成核定。
+
+## Root 本轮实测：官方 ZIP、amd64 DLL 与随包许可
+
+下载来源为[官方 0.14.1 ZIP](https://www.wintun.net/builds/wintun-0.14.1.zip)，
+Root 记录其存于 ignored target；没有把 ZIP/DLL 纳入 Git、执行 DLL、运行 sidecar 或安装。
+以下是 Root 本轮交付的测量值，不是本文作者重新执行工具的结果。
+
+| 对象/检查 | 实际记录 |
+| --- | --- |
+| 官方 ZIP SHA-256 | `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`，与[官网](https://www.wintun.net/)公布值一致。 |
+| ZIP 内 amd64 `wintun.dll` | 427,552 bytes；SHA-256 `e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce`。 |
+| Authenticode | Status `Valid`；signer `WireGuard LLC`。该结果属于所检查 DLL 及检查时的环境，不是 Nextfo 最终安装包签名或未来信任状态的保证。 |
+| 随包 `LICENSE.txt` | SHA-256 `183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2`；保留完整 Wintun Prebuilt Binaries License（PBL），不只保留 SPDX 或摘要。 |
+
+此前条款报告只有公布身份/固定文本、未进行 ZIP member 对账；本轮补上实际官方文件的摘要和签名观察，
+不将那些历史限制改写为当时已测。[条件许可的范围](release-r2-wintun-binary-terms.md)仍单独适用。
+
+Root 另比较该 fork checkout 的 `src/platform/windows/tun/wintun.h` 与官方 ZIP 的
+`include/wintun.h`：仅换行符不同，CRLF→LF 后均为 10,092 bytes、SHA-256
+`1c484d46851582c6800b1c3e608cee231ad4690df3e45d6959d4fb8468b8cf69`。
+这是 Root 实测的规范化内容对应，加强公共 Permitted API header 的身份关联；
+不把规范化摘要当作两个原始成员的字节摘要，也不单独证明全部调用或分发条件已满足。
+
+## Root 本轮消费端记录与适用限度
+
+Root 报告针对 merged fork 候选的 `cargo fetch --locked` 成功，随后 offline tree 与 build 成功；
+构建 EXE SHA-256 为 `21934de8d67d6ef209fc06db08d179b6cb52c23d9a02c01258b9ef1e91734c38`。
+这次记录不同于[既有静态绑定清单](../../patches/clash-rs/tun-rs-git-manifest.json)中的历史 bitrs 缓存阻塞，
+但本 docs-only PR 不重生成该清单/锁/图，不将旧失败抹除，也不复用旧构建摘要。
+完整命令/环境与 source→artifact 收据不在本文发布；此处保留 Root 报告的观察范围，
+不冒称已由本文独立复现或已完成机器可核的最终发行来源链。产物未运行，不是产品依赖已集成或发行候选已验收。
+
+## 分发材料计划与仍未通过的门
+
+候选分发方案是将该 DLL **原样 side-by-side** 放置于使用它的程序旁，并在 `licenses` 材料中保留完整 PBL；
+这是待 payload 落实的材料要求，不是本文生成了安装包或已证明满足所有条款。
+实际 MSI payload manifest 必须绑定 DLL 的精确字节、架构、材料路径及上述 LICENSE.txt，
+并核对实际 API 集成、修改声明、其它第三方材料和后续安装/签名审查；这些对应子门完成后才可更新相应状态。
+
+**R2 overall、R4 及整个 release 仍未接受。** P0-1/P0-2、N1–N4、clean-VM/首装升级卸载、
+守卫安全闭合、签名及其它已采纳发行门仍独立阻塞。本文不作产品依赖集成、不处理安装目录或现场，
+不因官方 DLL 的条件许可清除其它 Rust 源码/资源的授权或 NOTICE 缺口。

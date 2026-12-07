@@ -12,7 +12,7 @@
 - [生产订阅有限组](../reports/rust-hardening-d-subscription-native-live.md)不等于
   全新安装后的完整首次运行，也不证明当前 main 的安装产物已经部署验收。
 - 完整 Windows TUN 包发行 **HOLD**：[tun-rs 来源边界](../m2-clash-rs-license.md#28-windows-tun-辅助实现来源发行-hold2026-12-03)
-  尚未澄清。[PR #121 配方](../../patches/clash-rs/README.md)只移除固定补丁构建的
+  的历史问题与[merged fork/官方 DLL 本轮证据](../reports/release-r2-official-wintun-payload-review.md)须分开核定；后者未清除最终材料/payload/签名门。[PR #121 配方](../../patches/clash-rs/README.md)只移除固定补丁构建的
   sock2proc，未修复既有二进制，也未解除其余依赖或 DLL 的分发条件。
 - 质量功能独立于 A–F；L1–L3 及 stale 字段跟进已合并，属于离线协议、纯逻辑及规格交付，不能替代 P0 或原生验收。
   已采纳的工作基线将完整 P0-1/P0-2/N1–N4 列为首发必需，未验收项仍必须完成；这不是原生阶段释放或通过声明。
@@ -28,6 +28,8 @@
 ## R2：TUN 来源与第三方许可闭合
 
 **证据状态（2026-12-04）：** [固定输入/来源/DLL/通知差额矩阵](../reports/release-r2-r4-input-artifact-binding.md)仅补充源码复核及绑定限制；R2/R4 均 HOLD，未证明 Rust helper 的 GPL 派生或独立实现，不声称兼容。官方 DLL 的条件许可不解除源码来源门；实际 payload/签名/完整通知仍缺。
+
+**补充状态（2026-12-07）：** [merged tun-rs 与官方 Wintun payload 复核](../reports/release-r2-official-wintun-payload-review.md)记录 `670271e` 完整撤回争议 helper 的当前候选来源路径，以及 Root 实测官方 ZIP/DLL/PBL 摘要、DLL 有效签名和消费端构建结果。源码移除不作 blanket 法律结论，构建未运行、未产品集成；DLL 原样 side-by-side 与完整 PBL 的 `licenses` 材料仍须绑定实际 MSI payload manifest，并完成对应安装/签名审查后才更新相应子门。R2 overall/R4 及 P0/N/VM 等发行门不因此通过。
 
 **依赖：** R1 的组件范围；本项阻挡完整 TUN 包分发。
 **范围：** 澄清固定 tun-rs Windows adapter 辅助实现来源/授权，或另审合法移除、替换方案；不凭升级版本或补 NOTICE 视为解决。
