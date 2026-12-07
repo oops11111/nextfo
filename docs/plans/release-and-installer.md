@@ -68,6 +68,9 @@ clash-rs 的上游 LICENSE/NOTICE、补丁修改声明及各独立依赖声明�
 
 上述表格只安排后继，不授权本轮诊断、联网或 N1–N4。已采纳的工作基线包含完整质量功能；不能借打包或延期将未验收项目改为通过。
 
+2026-12-08 的[私有合成 runtime follow-up](../reports/front-quality-p0-1-runtime-followup-2026-12-08.md)
+通过了 sidecar 两跳/TLS 合成互操作及 harness 自有资源收尾子门；它没有运行生产 `nextfo-service` WinHTTP 路径，故不改变 P0-1 的 NOT ACCEPTED 状态，也不抹除上述历史失败。
+
 ## R4：包形态、签名与产物方案
 
 **依赖：** R1 已采纳的条件 MSI 工作首选路线；分发完整 TUN 组件还须 R2 通过。此依赖不是实施或发布释放。
