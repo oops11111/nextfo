@@ -55,9 +55,29 @@ Root 另比较该 fork checkout 的 `src/platform/windows/tun/wintun.h` 与官�
 
 Root 报告针对 merged fork 候选的 `cargo fetch --locked` 成功，随后 offline tree 与 build 成功；
 构建 EXE SHA-256 为 `21934de8d67d6ef209fc06db08d179b6cb52c23d9a02c01258b9ef1e91734c38`。
+Root 本轮 source→build 记录同时绑定下列候选输入；这里的源码补丁身份来自上述固定配方，
+构建观察来自 Root，不是本文作者另跑一次编译：
+
+| 输入/环境 | 固定身份 |
+| --- | --- |
+| clash-rs upstream / tun-rs Git revision | `2f62452678211746348b97e72fee0e78b8dc1b40` / `670271e3302e735089ac867912d8747be8ca3c67` |
+| [no-process 补丁](../../patches/clash-rs/2f624526-no-process-rules.patch) SHA-256 | `3f4933e642c02dc2d0b73a01b0f40e1fa677b57f09d467ca5c053d74a0c4f18f` |
+| [tun-rs Git 补丁](../../patches/clash-rs/2f624526-tun-rs-git.patch) SHA-256 | `dca57b9ebd495b375fce82257af68ec2316dcbbd6c27fcc76fe31ba9c5fca979` |
+| 应用两补丁后的 Cargo.lock SHA-256 | `2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b`；CRLF→LF canonical 文本摘要，不冒称原始 Windows 文件字节摘要。 |
+| 工具/平台/特性 | Cargo 1.99.1、Windows x64；禁用默认 features，仅 `shadowsocks,aws-lc-rs,tun`；使用隔离 target，绝对路径不公开。 |
+
+Root 实际成功的 build 命令为：
+
+```text
+cargo +1.99.1 build --locked --offline -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun
+```
+
+build 没有显式 `--target`，使用 Windows x64 默认 host target；tree 查询则显式指定
+`--target x86_64-pc-windows-msvc`。两者不混写；隔离 target 的本机路径和原始日志不公开。
+
 这次记录不同于[既有静态绑定清单](../../patches/clash-rs/tun-rs-git-manifest.json)中的历史 bitrs 缓存阻塞，
 但本 docs-only PR 不重生成该清单/锁/图，不将旧失败抹除，也不复用旧构建摘要。
-完整命令/环境与 source→artifact 收据不在本文发布；此处保留 Root 报告的观察范围，
+原始命令日志/本机环境路径与 source→artifact 收据不在本文发布；此处保留 Root 报告的观察范围，
 不冒称已由本文独立复现或已完成机器可核的最终发行来源链。产物未运行，不是产品依赖已集成或发行候选已验收。
 
 ## 分发材料计划与仍未通过的门
