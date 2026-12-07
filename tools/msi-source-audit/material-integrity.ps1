@@ -3,6 +3,21 @@ Set-StrictMode -Version Latest
 function Assert-R4($condition, [string]$message) {
     if (-not $condition) { throw "R4 material integrity: $message" }
 }
+function Test-R4WintunPblBytes([byte[]]$bytes) {
+    # Exact committed bytes: no decoding, line-ending normalization or clearance.
+    Assert-R4 ($bytes.Length -eq 5347) 'Wintun PBL byte count'
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    Assert-R4 ($hash -ceq '9aaf948856ce8845a762121306039ef09d0eeb4d9e4f4c355647d4081e818087') 'Wintun PBL SHA-256'
+}
+function Read-R4WintunPbl([string]$repositoryRoot) {
+    $root = [IO.Path]::GetFullPath($repositoryRoot)
+    $directory = Join-Path $root 'licenses'
+    $file = Join-Path $directory 'wintun-prebuilt-binaries-license.txt'
+    foreach ($path in @($root, $directory, $file)) {
+        Assert-R4 (((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'reparse path rejected'
+    }
+    return ,([IO.File]::ReadAllBytes($file))
+}
 function Assert-R4Keys($value, [string[]]$allowed, [string[]]$required) {
     Assert-R4 ($value -is [System.Collections.IDictionary]) 'object required'
     foreach ($key in $value.Keys) { Assert-R4 ($key -cin $allowed) "unexpected field $key" }

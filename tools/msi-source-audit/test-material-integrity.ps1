@@ -88,4 +88,26 @@ Run-Case 'Lua wrong observation' { param($d) $d.lua.c_inputs[0].observation = 'l
 Run-Case 'Lua bad hash format' { param($d) $d.lua.c_inputs[0].sha256 = 'not-a-hash' }
 Run-Case 'Lua root material drift' { param($d) $d.lua.materials[0].sha256 = '0' * 64 }
 Run-Case 'Lua header notice mismatch' { param($d) $d.lua.materials[1].sha256 = '0' * 64 }
-Write-Output "R4 pure fixtures: $passed passed; no license clearance."
+# Reuse the fixed repository bytes; mutations below stay exclusively in memory.
+$pbl = Read-R4WintunPbl $repository
+function Run-PblCase([string]$name, [byte[]]$bytes, [bool]$reject = $true) {
+    $failed = $false
+    try { Test-R4WintunPblBytes $bytes }
+    catch { $failed = $true }
+    if ($failed -ne $reject) { throw "fixture result mismatch: $name" }
+    $script:passed++
+    Write-Output "PASS $name"
+}
+Run-PblCase 'Wintun PBL fixed expected bytes' $pbl $false
+$changed = [byte[]]$pbl.Clone()
+$changed[0] = $changed[0] -bxor 1
+Run-PblCase 'Wintun PBL single-byte mutation' $changed
+Run-PblCase 'Wintun PBL truncation' ([byte[]]$pbl[0..($pbl.Length - 2)])
+$crlf = [Text.Encoding]::UTF8.GetBytes([Text.Encoding]::UTF8.GetString($pbl).Replace("`n", "`r`n"))
+Run-PblCase 'Wintun PBL CRLF conversion' $crlf
+$changed = [byte[]]$pbl.Clone()
+$newline = [Array]::IndexOf($changed, [byte]10)
+if ($newline -lt 0) { throw 'fixed PBL fixture has no LF' }
+$changed[$newline] = 13
+Run-PblCase 'Wintun PBL same-length newline mutation' $changed
+Write-Output "R4 pure fixtures: $passed passed; no license clearance or package acceptance."
