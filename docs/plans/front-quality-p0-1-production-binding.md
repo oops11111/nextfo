@@ -109,3 +109,17 @@ test process suspended with a restricted inherited-handle list, assign the Job,
 resume it, and retain exact process/thread/Job handles with bounded terminal
 confirmation. No implicit Codex/CI host Job is accepted. This remains a hard
 pre-run blocker, not permission to launch with guessed handles.
+
+## Owner-launcher source stage
+
+See the [owner-launcher contract](front-quality-p0-1-owner-launcher.md). A separate
+workspace tool creates only the fixed service unit-test process. Its compiled
+source inventory, executable SHA and workspace manifest SHA are mandatory in
+Preparation and all later pins; workspace Cargo.toml/lock and launcher lifecycle
+sources are covered by fixture source identity. A future Job handle is not a
+pre-approval field: only the reviewed tool's sole inherited Job is delivered in
+the private environment, validated by the child and incorporated into same-run
+prepared identity. Owner/source/env mismatch refuses before fixture resources.
+This source/fake/compile stage creates or consumes no authorization and starts
+no launcher, Job, test executable, sidecar, socket or WinHTTP operation. Native
+owner behavior remains unaccepted until a separate exact pre-run review/release.

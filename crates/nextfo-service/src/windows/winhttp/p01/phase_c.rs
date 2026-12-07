@@ -42,6 +42,9 @@ struct Pins {
     executable: String,
     sidecar: String,
     prepared: String,
+    owner_source: String,
+    owner_executable: String,
+    workspace_manifest: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +55,9 @@ struct Preparation {
     executable: String,
     sidecar: String,
     allowed_preparations: u8,
-    owner_job_handle: usize,
+    owner_source: String,
+    owner_executable: String,
+    workspace_manifest: String,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,14 +106,22 @@ fn preparation_ok(p: &Preparation, observed: &Pins) -> bool {
     p.case == CASE
         && run_id(&p.run_id)
         && p.allowed_preparations == 1
-        && p.owner_job_handle != 0
-        && p.owner_job_handle != usize::MAX
+        && p.owner_source == observed.owner_source
+        && p.owner_executable == observed.owner_executable
+        && p.workspace_manifest == observed.workspace_manifest
         && p.source == observed.source
         && p.executable == observed.executable
         && p.sidecar == observed.sidecar
-        && [&p.source, &p.executable, &p.sidecar]
-            .into_iter()
-            .all(|p| digest(p))
+        && [
+            &p.source,
+            &p.executable,
+            &p.sidecar,
+            &p.owner_source,
+            &p.owner_executable,
+            &p.workspace_manifest,
+        ]
+        .into_iter()
+        .all(|p| digest(p))
 }
 fn binding_ok(
     m: &Manifest,
@@ -136,6 +149,9 @@ fn binding_ok(
             &m.pins.executable,
             &m.pins.sidecar,
             &m.pins.prepared,
+            &m.pins.owner_source,
+            &m.pins.owner_executable,
+            &m.pins.workspace_manifest,
         ]
         .into_iter()
         .all(|p| digest(p))
@@ -194,11 +210,13 @@ fn source_hash() -> String {
         include_bytes!("../../../../Cargo.toml").as_slice(),
         include_bytes!("../../../http.rs").as_slice(),
         include_bytes!("../../../../../../Cargo.lock").as_slice(),
+        include_bytes!("../../../../../../Cargo.toml").as_slice(),
         include_bytes!("../../../../../../crates/nextfo-core/src/operation.rs").as_slice(),
     ] {
         h.update((b.len() as u64).to_be_bytes());
         h.update(b);
     }
+    h.update(nextfo_p01_owner_launcher::source_hash().as_bytes());
     format!("{:x}", h.finalize())
 }
 fn deadline_ok(stop: &AtomicBool, end: Instant) -> Result<(), ()> {
@@ -728,13 +746,25 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         .share_mode(1)
         .open(sidecar)
         .map_err(|_| ())?;
+    let actual_parent =
+        nextfo_p01_owner_launcher::observe_parent(&approval.owner_executable).map_err(|_| ())?;
     let observed = Pins {
+        owner_source: nextfo_p01_owner_launcher::source_hash(),
+        owner_executable: actual_parent.image_sha().to_owned(),
+        workspace_manifest: nextfo_p01_owner_launcher::workspace_manifest_sha(),
         source: source_hash(),
         executable: file_hash(&std::env::current_exe().map_err(|_| ())?)?,
         sidecar: file_hash(sidecar)?,
         prepared: String::new(),
     };
-    if observed.sidecar != SIDECAR_SHA || !preparation_ok(&approval, &observed) {
+    if std::env::var("NEXTFO_P01_OWNER_SOURCE").map_err(|_| ())? != observed.owner_source
+        || std::env::var("NEXTFO_P01_OWNER_EXECUTABLE_SHA256").map_err(|_| ())?
+            != observed.owner_executable
+        || std::env::var("NEXTFO_P01_WORKSPACE_MANIFEST").map_err(|_| ())?
+            != observed.workspace_manifest
+        || observed.sidecar != SIDECAR_SHA
+        || !preparation_ok(&approval, &observed)
+    {
         return Err(());
     }
     // Require the exact inherited Job, not membership in an arbitrary Job.
@@ -744,7 +774,7 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         .map_err(|_| ())?
         .parse()
         .map_err(|_| ())?;
-    if owner_handle != approval.owner_job_handle {
+    if !actual_parent.still_running() {
         return Err(());
     }
     verify_inherited_owner(owner_handle)?;
@@ -944,6 +974,9 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         if !ready {
             return Err(());
         }
+        if !actual_parent.still_running() {
+            return Err(());
+        }
         let observed = owned_listener(fixture.child.as_mut().ok_or(())?, proxy)?;
         let checked = CheckedProxyPort::from_config_and_readiness(proxy.into(), observed.into())
             .map_err(|_| ())?;
@@ -1008,6 +1041,9 @@ mod tests {
                 executable: "3".repeat(64),
                 sidecar: "4".repeat(64),
                 prepared: "5".repeat(64),
+                owner_source: "6".repeat(64),
+                owner_executable: "7".repeat(64),
+                workspace_manifest: "8".repeat(64),
             },
         };
         let mb = serde_json::to_vec(&m).unwrap();
@@ -1094,7 +1130,9 @@ mod tests {
             executable: m.pins.executable.clone(),
             sidecar: m.pins.sidecar.clone(),
             allowed_preparations: 1,
-            owner_job_handle: 1,
+            owner_source: m.pins.owner_source.clone(),
+            owner_executable: m.pins.owner_executable.clone(),
+            workspace_manifest: m.pins.workspace_manifest.clone(),
         };
         assert!(preparation_ok(&p, &m.pins));
         p.allowed_preparations = 2;
@@ -1145,5 +1183,23 @@ mod tests {
         )
         .is_err());
         assert!(matching_listener(42, 52001, [good]).is_err());
+    }
+    #[test]
+    fn phase_c_owner_source_executable_and_workspace_pins_must_match() {
+        for field in 0..3 {
+            let (m, r, mut g, mb, rb) = fixture();
+            match field {
+                0 => g.pins.owner_source = "9".repeat(64),
+                1 => g.pins.owner_executable = "9".repeat(64),
+                _ => g.pins.workspace_manifest = "9".repeat(64),
+            }
+            assert!(!binding_ok(&m, &r, &g, &mb, &rb, &m));
+        }
+        let (m, _, _, _, _) = fixture();
+        for field in ["owner_source", "owner_executable", "workspace_manifest"] {
+            let mut value = serde_json::to_value(&m).unwrap();
+            value["pins"].as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Manifest>(value).is_err());
+        }
     }
 }
