@@ -52,6 +52,12 @@ permitted.
   response content. Logs use only fixed phases, error classes, booleans and
   bounded counts.
 
+## Microsoft primary references
+
+- [WinHTTP option flags](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags): review the exact `WINHTTP_OPTION_SECURITY_FLAGS` meanings and certificate-error flags; do not infer that pinning alone preserves the platform's normal checks.
+- [SSL in WinHTTP](https://learn.microsoft.com/en-us/windows/win32/winhttp/ssl-in-winhttp): use the documented certificate and TLS APIs when assessing whether the synthetic-certificate contract is implementable without changing production validation.
+- [WinHTTP Security Considerations](https://learn.microsoft.com/en-us/windows/win32/winhttp/winhttp-security-considerations): account for session-scoped certificate validation and keep automatic proxy discovery outside the test path.
+
 ## Stop conditions
 
 Any new dependency or feature, changed production NO_PROXY behavior, arbitrary
