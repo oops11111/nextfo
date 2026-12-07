@@ -231,6 +231,23 @@ impl Api for ProjectorApi {
 }
 
 fn projector_api(rows: [MIB_IPFORWARD_ROW2; 2]) -> ProjectorApi {
+    let interfaces = [projector_interface(7, 2), MIB_IF_ROW2::default()];
+    projector_tables(interfaces, 1, rows)
+}
+
+fn projector_interface(luid: u64, index: u32) -> MIB_IF_ROW2 {
+    let mut row = MIB_IF_ROW2::default();
+    row.InterfaceLuid.Value = luid;
+    row.InterfaceIndex = index;
+    row
+}
+
+fn projector_tables(
+    interfaces: [MIB_IF_ROW2; 2],
+    interface_count: u32,
+    rows: [MIB_IPFORWARD_ROW2; 2],
+) -> ProjectorApi {
+    assert!((1..=2).contains(&interface_count));
     assert_eq!(
         std::mem::offset_of!(IfFixture, rows),
         std::mem::offset_of!(MIB_IF_TABLE2, Table)
@@ -239,11 +256,8 @@ fn projector_api(rows: [MIB_IPFORWARD_ROW2; 2]) -> ProjectorApi {
         std::mem::offset_of!(RouteFixture, rows),
         std::mem::offset_of!(MIB_IPFORWARD_TABLE2, Table)
     );
-    let mut interfaces = [MIB_IF_ROW2::default(); 2];
-    interfaces[0].InterfaceLuid.Value = 7;
-    interfaces[0].InterfaceIndex = 2;
     let interface_ptr = Box::into_raw(Box::new(IfFixture {
-        count: 1,
+        count: interface_count,
         rows: interfaces,
     }));
     let route_ptr = Box::into_raw(Box::new(RouteFixture { count: 2, rows }));
@@ -333,6 +347,120 @@ fn owned_route_projector_accepts_exact_family_prefix_limits_as_unbound_facts() {
     assert!(facts.generation_binding().is_none());
     assert!(facts.age_policy().is_none());
     assert_eq!(api.calls, (1, 1));
+    drop(api);
+    assert_eq!(
+        PROJECTOR_RELEASES.with(Cell::get),
+        (before.0 + 1, before.1 + 1)
+    );
+}
+
+#[test]
+fn owned_identity_projector_rejects_interface_identities_before_route_query() {
+    // Zero fields, duplicate LUID, duplicate index and exact duplicate pair.
+    // Reversal exercises both row positions without returning partial Facts.
+    for identities in [
+        [(7, 2), (0, 3)],
+        [(7, 2), (8, 0)],
+        [(7, 2), (7, 3)],
+        [(7, 2), (8, 2)],
+        [(7, 2), (7, 2)],
+    ] {
+        for values in [identities, [identities[1], identities[0]]] {
+            let before = PROJECTOR_RELEASES.with(Cell::get);
+            let mut api = projector_tables(
+                values.map(|(luid, index)| projector_interface(luid, index)),
+                2,
+                [projector_route(AF_INET, 0); 2],
+            );
+            for (i, (luid, index)) in values.into_iter().enumerate() {
+                let row = api.interfaces.as_ref().unwrap().row(i).unwrap();
+                assert!(row.identity == Identity { luid, index });
+            }
+            assert!(matches!(collect(&mut api), Err(Unknown::Malformed)));
+            assert_eq!(api.calls, (1, 0));
+            assert!(api.interfaces.is_none() && api.routes.is_some());
+            // The unqueried route table is still owned by the fake Api.
+            assert_eq!(PROJECTOR_RELEASES.with(Cell::get), (before.0 + 1, before.1));
+            drop(api);
+            assert_eq!(
+                PROJECTOR_RELEASES.with(Cell::get),
+                (before.0 + 1, before.1 + 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn owned_identity_projector_rejects_route_identities_without_partial_facts() {
+    for (luid, index, expected) in [
+        (0, 2, Unknown::Malformed),
+        (7, 0, Unknown::Malformed),
+        (9, 2, Unknown::MissingInterface),
+        (7, 9, Unknown::MissingInterface),
+        // Each field exists in the interface table, but not this pair.
+        (7, 3, Unknown::MissingInterface),
+        (8, 2, Unknown::MissingInterface),
+    ] {
+        let good = projector_route(AF_INET, 0);
+        let mut bad = projector_route(AF_INET6, 0);
+        bad.InterfaceLuid.Value = luid;
+        bad.InterfaceIndex = index;
+        for (bad_index, rows) in [(0, [bad, good]), (1, [good, bad])] {
+            let before = PROJECTOR_RELEASES.with(Cell::get);
+            let mut api = projector_tables(
+                [projector_interface(7, 2), projector_interface(8, 3)],
+                2,
+                rows,
+            );
+            let row = api.routes.as_ref().unwrap().row(bad_index).unwrap();
+            assert!(row.identity == Identity { luid, index });
+            assert!(matches!(collect(&mut api), Err(actual) if actual == expected));
+            assert_eq!(api.calls, (1, 1));
+            assert!(api.interfaces.is_none() && api.routes.is_none());
+            assert_eq!(
+                PROJECTOR_RELEASES.with(Cell::get),
+                (before.0 + 1, before.1 + 1)
+            );
+            drop(api);
+            assert_eq!(
+                PROJECTOR_RELEASES.with(Cell::get),
+                (before.0 + 1, before.1 + 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn owned_identity_projector_preserves_high_luid_bits_in_both_tables() {
+    // Same low 32 bits: a truncated LUID would collide or misbind the pair.
+    let identities = [(0x1_0000_0007, 2), (0x2_0000_0007, 3)];
+    let interfaces = identities.map(|(luid, index)| projector_interface(luid, index));
+    let routes = identities.map(|(luid, index)| {
+        let mut row = projector_route(AF_INET, 0);
+        row.InterfaceLuid.Value = luid;
+        row.InterfaceIndex = index;
+        row
+    });
+    let before = PROJECTOR_RELEASES.with(Cell::get);
+    let mut api = projector_tables(interfaces, 2, routes);
+    let facts = collect(&mut api).unwrap_or_else(|_| panic!("valid high-bit identity pairs"));
+    assert_eq!(api.calls, (1, 1));
+    assert_eq!(facts.interfaces.len(), 2);
+    assert_eq!(facts.routes.len(), 2);
+    for (i, (luid, index)) in identities.into_iter().enumerate() {
+        let expected = Identity { luid, index };
+        assert!(facts.interfaces[i].identity == expected);
+        assert!(facts.routes[i].identity == expected);
+    }
+    assert!(facts.independent_path_evidence().is_none());
+    assert!(facts.generation_binding().is_none());
+    assert!(facts.age_policy().is_none());
+    assert!(api.interfaces.is_none() && api.routes.is_none());
+    assert_eq!(
+        PROJECTOR_RELEASES.with(Cell::get),
+        (before.0 + 1, before.1 + 1)
+    );
+    drop(facts);
     drop(api);
     assert_eq!(
         PROJECTOR_RELEASES.with(Cell::get),
