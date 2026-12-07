@@ -45,8 +45,8 @@
   "source_hash_normalization": "UTF-8 text with CRLF normalized to LF (Git blob text)",
   "tun_rs_git_consumer_candidate": {
     "manifest": "tun-rs-git-manifest.json",
-    "manifest_sha256": "3f43398c17ea30e43497fb4f39fe47f02916cba96f8416f0a93fd032cda461b1",
-    "status": "local-cache-resolved-built-candidate-tests-not-run-not-product-integrated-not-release-cleared",
+    "manifest_sha256": "4d18c632428c8162865fd6df84e3c39e0ad3cf37e73ff0b110073cac34269dd1",
+    "status": "local-cache-resolved-built-candidate-focused-tests-passed-not-product-integrated-not-release-cleared",
     "prior_files_and_patch_hashes_retained": true,
     "historical_acceptance_record": {
       "ci_jobs": [
@@ -69,6 +69,6 @@
       "reviewed_head": "fbdebe96b430e25c853d0d19623fe31d9cb5f55f",
       "scope": "consumer recipe and audit evidence only; no product Cargo/lock integration or license/release approval"
     },
-    "current_validation": "Root observed locked fetch, locked/offline tree and detailed-release build PASS; tests NOT_RUN; executable not run/installed; no product integration or release clearance"
+    "current_validation": "Root observed locked fetch, locked/offline tree and detailed-release build PASS; focused offline tests PASS (4 no-process + 4 retry fake); full suite/runtime NOT_CLAIMED; executable not run/installed; no product integration or release clearance"
   }
 }
