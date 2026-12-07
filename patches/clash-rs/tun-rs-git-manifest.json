@@ -123,6 +123,27 @@
         }
       ]
     },
+    "focused_tests": {
+      "create_retry_fake": {
+        "failed": 0,
+        "method": "rustc --test with a temporary pure Rust wrapper and fake closures",
+        "passed": 4,
+        "source_commit": "670271e3302e735089ac867912d8747be8ca3c67",
+        "source_path": "src/platform/windows/tun/create_retry.rs"
+      },
+      "date": "2026-12-07",
+      "no_process_rules": {
+        "command": "cargo test --locked --offline -p clash-rs --test nextfo_no_process_rules --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun",
+        "duration_seconds": 338,
+        "exit": 0,
+        "failed": 0,
+        "passed": 4
+      },
+      "observed_by": "Root",
+      "real_network_wintun_adapter_service_install": false,
+      "scope": "focused offline tests only; not the full suite or runtime acceptance",
+      "temporary_source_and_target_cleaned": true
+    },
     "historical_blocker": {
       "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
       "package": "bitrs",
@@ -145,7 +166,7 @@
     "product_integrated": false,
     "release_status": "NOT_RELEASE_CLEARED",
     "target_scope": "scratch-source-tree",
-    "tests": "NOT_RUN",
+    "tests": "FOCUSED_PASS_NOT_FULL_SUITE",
     "tree": {
       "cargo": "1.99.1",
       "cargo_home_scope": "user-default-local-cache-path-omitted",

@@ -125,3 +125,19 @@ blob `5cdc020651c3ba58287cd5e372a604cbf8ecbf17` 直接引用其中13项；SetLog
 **R2 overall、R4 及整个 release 仍未接受。** P0-1/P0-2、N1–N4、clean-VM/首装升级卸载、
 守卫安全闭合、签名及其它已采纳发行门仍独立阻塞。本文不作产品依赖集成、不处理安装目录或现场，
 不因官方 DLL 的条件许可清除其它 Rust 源码/资源的授权或 NOTICE 缺口。
+
+## 2026-12-07：当前 merged 670 候选的定向离线测试补记
+
+依赖为上文固定 source/patch/canonical lock、Cargo 1.99.1 与 Windows x64；
+范围仅补记 Root 实跑结果及同步当前验证字段/摘要链，不改历史 670 static checkpoint、
+796 historical results 或 selected graph/material。本文作者未重新执行 Cargo 或候选程序。
+
+| Root 实测 | 精确范围与结果 |
+| --- | --- |
+| `cargo test --locked --offline -p clash-rs --test nextfo_no_process_rules --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun` | exit 0；4 passed / 0 failed；5m38s。只覆盖该 integration test。 |
+| 临时纯 Rust wrapper，`rustc --test` | 固定 fork `670271e3302e735089ac867912d8747be8ca3c67` 的 `src/platform/windows/tun/create_retry.rs`，fake closures：4 passed / 0 failed；不调用 Wintun。 |
+
+Root 确认没有真实网络、Wintun/adapter、service/install 调用，临时源码/target 已清理。
+这不改变既有 EXE 摘要或未运行/未安装状态，不声称完整测试、runtime、DLL 法律清权或发行接受。
+验收仅为当前计数/命令与来源准确、历史对象保持、JSON/摘要链/负例及文档链接/隐私/空白通过；
+若记录或摘要不一致则停止。实际最终 package manifest、通知/payload/签名/现场以及 R2/R4 仍 HOLD。

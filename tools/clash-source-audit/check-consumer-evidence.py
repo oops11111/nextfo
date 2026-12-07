@@ -21,10 +21,31 @@ FILES = (
 REV = "670271e3302e735089ac867912d8747be8ca3c67"
 # Fixed source records and Root-observed local results, not independent execution.
 REBINDING_SHA256 = "3ddcb27647e847e4780e176bbd3c9afe9bb6174ad98707f73d26e3a5144bf771"
-VALIDATION_SHA256 = "ad0c8b81983e6e6f35097d5c33a9ed2e205323fd0dd608c33f52bfbf57b087cb"
+VALIDATION_SHA256 = "0fcde7c8f5db3d5d75522b42df6dd0cdf775307a41dfa7578065bc507038c2be"
 HISTORICAL_STATIC_VALIDATION_SHA256 = "8222ae2293bf9de3169f6c0d088a519a025ad9d89e0eca9c71a3c4095e5dd306"
 TREE_VALIDATION_SHA256 = "243f5bcb460265428fc7de67648b31be8edf04a26e53fe960e19a805145698d6"
 HISTORICAL_VALIDATION_SHA256 = "3281f0a75d59299a9f2ddd642e21863849d445e5687ce01061b1dd9946341ad3"
+FOCUSED_TESTS = {
+    "create_retry_fake": {
+        "failed": 0,
+        "method": "rustc --test with a temporary pure Rust wrapper and fake closures",
+        "passed": 4,
+        "source_commit": "670271e3302e735089ac867912d8747be8ca3c67",
+        "source_path": "src/platform/windows/tun/create_retry.rs"
+    },
+    "date": "2026-12-07",
+    "no_process_rules": {
+        "command": "cargo test --locked --offline -p clash-rs --test nextfo_no_process_rules --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun",
+        "duration_seconds": 338,
+        "exit": 0,
+        "failed": 0,
+        "passed": 4
+    },
+    "observed_by": "Root",
+    "real_network_wintun_adapter_service_install": False,
+    "scope": "focused offline tests only; not the full suite or runtime acceptance",
+    "temporary_source_and_target_cleaned": True
+}
 UPSTREAM = "2f62452678211746348b97e72fee0e78b8dc1b40"
 SOURCE = f"git+https://github.com/oops11111/tun-rs.git?rev={REV}#{REV}"
 SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -147,10 +168,10 @@ def validate(raw):
     decode(raw[FILES[7]])
     candidate = main["tun_rs_git_consumer_candidate"]
     require(candidate["status"] ==
-            "local-cache-resolved-built-candidate-tests-not-run-not-product-integrated-not-release-cleared",
+            "local-cache-resolved-built-candidate-focused-tests-passed-not-product-integrated-not-release-cleared",
             "parent_candidate_boundary")
     require(candidate["current_validation"] ==
-            "Root observed locked fetch, locked/offline tree and detailed-release build PASS; tests NOT_RUN; executable not run/installed; no product integration or release clearance",
+            "Root observed locked fetch, locked/offline tree and detailed-release build PASS; focused offline tests PASS (4 no-process + 4 retry fake); full suite/runtime NOT_CLAIMED; executable not run/installed; no product integration or release clearance",
             "parent_validation")
     require(relative(candidate["manifest"]) == "tun-rs-git-manifest.json" and
             candidate["manifest_sha256"] == hashes[FILES[1]], "consumer_hash")
@@ -193,7 +214,7 @@ def validate(raw):
     require(validation["kind"] == "root_observed_local_cache_validation" and
             validation["cargo_locked_offline"] == "RESOLVED" and
             validation["fetch"]["exit"] == validation["tree"]["exit"] == validation["build_exit"] == 0 and
-            validation["build"] == "PASS" and validation["tests"] == "NOT_RUN" and
+            validation["build"] == "PASS" and validation["tests"] == "FOCUSED_PASS_NOT_FULL_SUITE" and
             validation["local_cache_specific"] is True and
             "isolated_cargo_home_and_target" not in validation and
             validation["cargo_home_scope"] == "user-default-local-cache-path-omitted" and
@@ -207,6 +228,7 @@ def validate(raw):
             } and validation["tun_rs_git_source"] == SOURCE and
             validation["patched_lock_sha256"] == selected["patched_lock_sha256"],
             "local_validation")
+    require(validation["focused_tests"] == FOCUSED_TESTS, "focused_tests")
     require(record_digest(consumer["historical_validation"]) == HISTORICAL_VALIDATION_SHA256,
             "historical_validation")
     tree_validation = selected["current_cargo_tree_validation"]
@@ -373,6 +395,12 @@ def run_tests(original):
         ("static_binding_tamper", 1, lambda r: r["source_rebinding"].__setitem__("unchanged_blob_entries", 82), "static_rebinding"),
         ("cargo_result_drift", 1, lambda r: r["validation"].__setitem__("cargo_locked_offline", "BLOCKED"), "local_validation"),
         ("tests_falsely_claimed", 1, lambda r: r["validation"].__setitem__("tests", "PASS"), "local_validation"),
+        ("focused_test_count", 1, lambda r: r["validation"]["focused_tests"]["no_process_rules"].__setitem__("passed", 5), "local_validation"),
+        ("focused_test_failure", 1, lambda r: r["validation"]["focused_tests"]["no_process_rules"].__setitem__("exit", 1), "local_validation"),
+        ("retry_source_drift", 1, lambda r: r["validation"]["focused_tests"]["create_retry_fake"].__setitem__("source_commit", "0" * 40), "local_validation"),
+        ("retry_test_count", 1, lambda r: r["validation"]["focused_tests"]["create_retry_fake"].__setitem__("passed", 0), "local_validation"),
+        ("live_test_falsely_claimed", 1, lambda r: r["validation"]["focused_tests"].__setitem__("real_network_wintun_adapter_service_install", True), "local_validation"),
+        ("focused_test_record_missing", 1, lambda r: r["validation"].pop("focused_tests"), "local_validation"),
         ("build_result_drift", 1, lambda r: r["validation"].__setitem__("build", "NOT_RUN"), "local_validation"),
         ("new_executable_falsely_claimed", 1, lambda r: r["validation"].__setitem__("new_executable", "0" * 64), "local_validation"),
         ("blocker_checksum_tamper", 1, lambda r: r["validation"]["historical_blocker"].__setitem__("checksum", "0" * 64), "local_validation"),

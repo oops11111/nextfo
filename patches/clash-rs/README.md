@@ -13,7 +13,8 @@ Only device.rs differs, by the reviewed Clippy simplification. The two helper
 files remain absent; no package version or feature declaration changes.
 
 **Root's current 670 observation: locked fetch, offline tree and offline
-detailed-release build succeeded; tests remain NOT_RUN.** The prior exit-101
+detailed-release build succeeded; focused offline tests passed (4 no-process +
+4 retry fake), not the full test suite or runtime acceptance.** The prior exit-101
 missing-archive attempt remains historical failure evidence, not the current
 resolver/build status. Root subsequently populated the user-local default Cargo
 cache (path omitted), without setting an independent CARGO_HOME,
@@ -50,8 +51,8 @@ remains unchanged under historical_validation, bound to that old source and
 graph; it is not substituted for the 670 results above. Hash references and
 the read-only integrity checker are updated together. The selected JSON retains
 the same statically rebound package/edge structure: its current tree validation
-does not claim a regenerated/exported full metadata graph. Tests for 670 remain
-NOT_RUN; source/license/NOTICE review, product integration and final package
+does not claim a regenerated/exported full metadata graph. Root subsequently
+reported the focused 670 tests below; source/license/NOTICE review, product integration and final package
 acceptance remain separate HOLD gates. No sidecar was run or installed.
 It does not upgrade to upstream 2.8.20/a34a, add DLL embedding, or change Nextfo's
 product dependency graph. The fork removes the two orphan helpers via a real
@@ -84,7 +85,19 @@ cache (path omitted) and a scratch-source-tree target. Repeating offline checks
 requires the exact fixed Git sources and locked registry archives already cached.
 Do not refresh registries or update dependency versions. Every subsequent
 graph/test/build query is locked/offline; commands here are reproduction
-instructions, not evidence that the NOT_RUN tests were executed.
+instructions; only the specifically recorded executions below are test evidence.
+
+### Root-observed focused tests (2026-12-07, merged 670 candidate)
+
+Root ran the exact `cargo test --locked --offline -p clash-rs --test nextfo_no_process_rules --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun`
+command: exit 0, 4 passed / 0 failed, 5m38s. A temporary pure Rust wrapper
+compiled with `rustc --test` separately exercised the fixed fork's
+`src/platform/windows/tun/create_retry.rs` with fake closures: 4 passed / 0 failed.
+These are Root-reported executions, not a rerun by this documentation update.
+No real network, Wintun/adapter, service or installation calls were made;
+temporary source/target files were cleaned. This establishes only those focused
+cases, not the full suite, live routing, source/license clearance or release
+acceptance. The prior EXE identity is unchanged and was not executed or installed.
 
 ### Historical restricted one-time Git cache seed (796 only)
 
