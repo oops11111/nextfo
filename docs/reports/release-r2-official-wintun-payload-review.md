@@ -187,3 +187,16 @@ EXE 29,773,824 bytes，SHA-256 `3285be2a097a08a629c4ecf3272ce33ac7a9693babe94ca1
 
 验收限精确pin、源/锁/图/材料摘要链、实际定向结果及文档/CI；新来源或身份不符即停。
 完整作者/版权/通知、官方DLL实际入包、最终payload/签名/安装及 **R2/R4 HOLD** 均不因本次通过。
+
+## 2026-12-07：官方 DLL 的条件性 PBL 路径与最终交付门
+
+依赖 main `8c1a7aa4f0e62bb211317a83e560c533ffc94f52`、本报告官方0.14.1观察、[当前8b API映射](release-r2-wintun-selected-api-map.md#current-candidate-8b9148b-2026-12-07)与[完整PBL](../../licenses/wintun-prebuilt-binaries-license.txt)。本次仅澄清DLL子门状态，不改历史检查点、源码/依赖/产品或分发路线。
+
+| 子门 | 当前证据与结论边界 |
+| --- | --- |
+| 源码包与DLL分别审查 | 固定fork `8b9148b4891c4b4676c7467d1a265b29b2f42527` 的[Cargo.toml](https://github.com/oops11111/tun-rs/blob/8b9148b4891c4b4676c7467d1a265b29b2f42527/Cargo.toml)及[根LICENSE](https://github.com/oops11111/tun-rs/blob/8b9148b4891c4b4676c7467d1a265b29b2f42527/LICENSE)为Apache-2.0；这不替代具体源文件、helper历史归属/权利人和通知审查，也不覆盖官方预编译DLL的独立PBL。 |
+| 条件性条款路径已核 | [固定官方PBL](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/prebuilt-binaries-license.txt) §3(d)为随其他软件分发、且该软件仅经随附官方 `wintun.h` Permitted API使用DLL的情形规定例外；§3(a)/(c)的不得修改及保留专有提示要求仍适用。按官方未修改0.14.1 DLL side-by-side、仅公共API的既定方案，**满足这些条件时，当前未识别独立PBL条款障碍**；这不是无条件授权或法律清权。 |
+| 候选API与材料已核 | 当前8b候选通过libloading外载、没有wintun-embed；14/14解析导出与匹配公共头的源码映射已记录。完整PBL已入库，LF 5,347 bytes、SHA-256 `9aaf948856ce8845a762121306039ef09d0eeb4d9e4f4c355647d4081e818087`。候选源码映射与仓库材料不等于实际最终包已满足条件。 |
+| 最终包交付仍HOLD | 尚缺实际最终包内DLL未修改原字节/哈希、签名、架构、相邻路径，以及完整PBL实际随包交付的manifest/收据绑定。此前官方DLL测量不能代替这些最终包证据；不得标记DLL分发验收或R2 overall通过。 |
+
+下一门是对实际最终包逐项绑定上述DLL/PBL证据并核实际调用/交付条件；tun-rs辅助源码/历史作者权利归属、完整通知与R4来源链仍独立HOLD，不能由package-level Apache声明或PBL例外清除。**R2/R4整体HOLD不变**。验收仅固定条款/引用/摘要、历史保留、链接/隐私/空白及离线证据完整性检查；来源冲突即停，不新增Cargo、下载DLL、安装或runtime证据。
