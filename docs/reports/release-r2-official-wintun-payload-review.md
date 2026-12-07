@@ -141,3 +141,49 @@ Root 确认没有真实网络、Wintun/adapter、service/install 调用，临时
 这不改变既有 EXE 摘要或未运行/未安装状态，不声称完整测试、runtime、DLL 法律清权或发行接受。
 验收仅为当前计数/命令与来源准确、历史对象保持、JSON/摘要链/负例及文档链接/隐私/空白通过；
 若记录或摘要不一致则停止。实际最终 package manifest、通知/payload/签名/现场以及 R2/R4 仍 HOLD。
+
+## Notice follow-up candidate 8b9148b (2026-12-07)
+
+依赖基线 main `5b81da323a08883c86ad94a56a53fcfb1f45134c`、已审[fork PR #2](https://github.com/oops11111/tun-rs/pull/2)
+及[当前消费端配方](../../patches/clash-rs/README.md)；范围仅staged candidate pin/lock/图/材料/检查器与本记录，
+不改产品依赖。上文670及796实测严格保留为历史，不将旧产物或Root观察改挂新revision。
+
+最终merge为 `8b9148b4891c4b4676c7467d1a265b29b2f42527`，tree为
+`21ad9227898f4e060f9175f261862553e14e168c`，与已审PR head tree一致；不把预merge head当pin。
+83/83 checkout文件原始LF字节匹配Git blob；其中77个旧blob不变、五个文件新增显著修改通知、
+新增NEXTFO-MODIFICATIONS.md。剥离五段通知后原文及TOML语义与670一致；两adapter helper仍缺席。
+通知及说明不核实历史audit trailer的作者/权利人，也不构成新许可授予或清权。
+
+以下由implementation agent实际执行，非Root旧实测：独立源码/CARGO_HOME/target只使用公开缓存子目录副本，
+不复制用户配置/凭据、禁prompt/credential providers；原no-process与新Git补丁每次apply后均核after-hash。
+先target fetch及后续精确无target fetch均exit0，锁原始字节不变；后者新增archive为0，
+bitrs/bitrs-macro 0.11.0各一份与锁checksum相等，二者在Windows活动树均未选。
+这仅证明scratch缓存，**不声称修改或补齐用户默认/global Cargo cache**。
+
+```text
+cargo +1.99.1 fetch --locked
+cargo +1.99.1 metadata --locked --offline --manifest-path clash-bin/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun
+cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'
+cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --no-dedupe --prefix depth --format '{p} | {l} | {f}'
+cargo +1.99.1 test --locked --offline -p clash-rs --test nextfo_no_process_rules --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun
+cargo +1.99.1 build --locked --offline -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun
+```
+
+metadata/tree/test/build均exit0且锁不变；图为真实tree包/feature并集和已观察边，metadata/lock只提供唯一身份、
+checksum/许可及观察边的kind，不复制metadata宽feature union。505包/1615边与670仅Git source身份不同；
+普通树1635行、详树176792行；493/493活动registry归档SHA匹配。不是编译器精确裁剪或全图法律审定。
+新canonical LF锁SHA-256 `6c07a019480ed4829e655b1adcf7c1b6a62e1ccefe0e153319207cf64c32c669`。
+
+no-process integration tests为4 passed/0 failed；Cargo编译阶段5m15s，测试用例0.00s。
+实际8b源码的临时纯Rust wrapper另4/4 fake tests、helper-only strict clippy及fork fmt均exit0；
+不宣称whole-consumer strict clippy/全测试通过。build为同revision测试编译后的增量复用。
+EXE 29,773,824 bytes，SHA-256 `3285be2a097a08a629c4ecf3272ce33ac7a9693babe94ca1334e916e47cb1d6b`，
+未运行/安装，scratch证据保留待Root复核。旧EXE摘要未复用；没有真实Wintun/adapter/service或网络流量试验。
+
+准备失败保留：早期临时目录权限失败/未用于验证；图解析初次拒绝proc-macro标记及编码Git URL，
+按metadata target和精确URL等价补核后唯一绑定；一次记录更新误假设bitrs属于活动集合而提前拒绝，
+旧checker对中间草稿亦拒绝，未将这些轮次算通过或改版本筛绿。最终证据checker与82个内存fixture通过。
+上游LINK忽略`/threads:0`警告保留。仅工具进程/纯测试，不运行sidecar或触碰安装/服务/WFP/现场。
+
+验收限精确pin、源/锁/图/材料摘要链、实际定向结果及文档/CI；新来源或身份不符即停。
+完整作者/版权/通知、官方DLL实际入包、最终payload/签名/安装及 **R2/R4 HOLD** 均不因本次通过。

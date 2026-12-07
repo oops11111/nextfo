@@ -44,10 +44,7 @@
   "upstream_notice_sha256": "33d61371b176b57576975ac99b491465433713767dfb2b47e66a75a2b54bd411",
   "source_hash_normalization": "UTF-8 text with CRLF normalized to LF (Git blob text)",
   "tun_rs_git_consumer_candidate": {
-    "manifest": "tun-rs-git-manifest.json",
-    "manifest_sha256": "4d18c632428c8162865fd6df84e3c39e0ad3cf37e73ff0b110073cac34269dd1",
-    "status": "local-cache-resolved-built-candidate-focused-tests-passed-not-product-integrated-not-release-cleared",
-    "prior_files_and_patch_hashes_retained": true,
+    "current_validation": "Implementation agent observed exact merged notice-follow-up revision: isolated locked fetch, offline metadata/tree, 4 no-process + 4 retry fake tests and detailed-release build PASS; executable not run/installed; no product integration or release clearance",
     "historical_acceptance_record": {
       "ci_jobs": [
         {
@@ -69,6 +66,9 @@
       "reviewed_head": "fbdebe96b430e25c853d0d19623fe31d9cb5f55f",
       "scope": "consumer recipe and audit evidence only; no product Cargo/lock integration or license/release approval"
     },
-    "current_validation": "Root observed locked fetch, locked/offline tree and detailed-release build PASS; focused offline tests PASS (4 no-process + 4 retry fake); full suite/runtime NOT_CLAIMED; executable not run/installed; no product integration or release clearance"
+    "manifest": "tun-rs-git-manifest.json",
+    "manifest_sha256": "b80e77619eb962722fe0505a012db421472ed8bae2c740d7e9d56538469849b4",
+    "prior_files_and_patch_hashes_retained": true,
+    "status": "isolated-locked-offline-built-candidate-focused-tests-passed-not-product-integrated-not-release-cleared"
   }
 }

@@ -153,7 +153,12 @@ memcmp-difference 在时间不同时才为 true；两方调用者均跳过非 st
 
 ### 2.8 Windows TUN 辅助实现来源：发行 HOLD（2026-12-03）
 
-**当前候选（2026-12-07）：** [候选配方与验证记录](../patches/clash-rs/README.md)固定 tun-rs 2.8.16 fork
+**当前notice-follow-up候选（2026-12-07）：** [配方](../patches/clash-rs/README.md)现pin
+`8b9148b4891c4b4676c7467d1a265b29b2f42527`；[本轮源/缓存/测试/构建记录](reports/release-r2-official-wintun-payload-review.md#notice-follow-up-candidate-8b9148b-2026-12-07)
+仅验证staged consumer及独立scratch cache，不是用户global缓存或产品依赖集成。
+文件通知不核实历史audit trailer作者/权利人；完整材料/最终包/签名/现场及R2/R4 HOLD保持。
+
+**670候选检查点（2026-12-07，以下为历史）：** [候选配方与验证记录](../patches/clash-rs/README.md)固定 tun-rs 2.8.16 fork
 `670271e3302e735089ac867912d8747be8ca3c67`。对 `319409c` 的完整、冲突解决 revert
 已移除 `tun/adapter.rs`、`tun/adapter_win7.rs` 及其 helper/orphan 分支，保留后续必要演进；
 另新增 bounded CreateAdapter retry，仅 NULL/即时 raw183 时等待 250/500ms、最多三次调用，

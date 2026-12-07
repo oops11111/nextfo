@@ -18,33 +18,38 @@ FILES = (
     AUDIT + "windows-x64-tun-git-material-delta.json",
     AUDIT + "windows-x64-material-availability.json",
 )
-REV = "670271e3302e735089ac867912d8747be8ca3c67"
-# Fixed source records and Root-observed local results, not independent execution.
-REBINDING_SHA256 = "3ddcb27647e847e4780e176bbd3c9afe9bb6174ad98707f73d26e3a5144bf771"
-VALIDATION_SHA256 = "0fcde7c8f5db3d5d75522b42df6dd0cdf775307a41dfa7578065bc507038c2be"
+REV = "8b9148b4891c4b4676c7467d1a265b29b2f42527"
+# Fixed source and historical/current observations; this checker never builds or runs the consumer.
+REBINDING_SHA256 = "bb10d7afa78b85729a9f375348348a753da924e98072bf3414e41f2ee84e17fb"
+VALIDATION_SHA256 = "ff5e4ba2196ac31e248f3737b24240ce63c1755d0ff2a28dcd7f9ae501d41f86"
 HISTORICAL_STATIC_VALIDATION_SHA256 = "8222ae2293bf9de3169f6c0d088a519a025ad9d89e0eca9c71a3c4095e5dd306"
-TREE_VALIDATION_SHA256 = "243f5bcb460265428fc7de67648b31be8edf04a26e53fe960e19a805145698d6"
+TREE_VALIDATION_SHA256 = "dcd53e73961ab839836339f212e0c2364f6dd513f79d3289c96535b4c37df990"
 HISTORICAL_VALIDATION_SHA256 = "3281f0a75d59299a9f2ddd642e21863849d445e5687ce01061b1dd9946341ad3"
+HISTORICAL_670_VALIDATION_SHA256 = "0fcde7c8f5db3d5d75522b42df6dd0cdf775307a41dfa7578065bc507038c2be"
+HISTORICAL_670_REBINDING_SHA256 = "3ddcb27647e847e4780e176bbd3c9afe9bb6174ad98707f73d26e3a5144bf771"
+MODIFICATION_NOTICES_SHA256 = "db56040950efee5e4d586e0d83794853774f469312b8f3b45aa70ecf7d9e0985"
 FOCUSED_TESTS = {
     "create_retry_fake": {
         "failed": 0,
-        "method": "rustc --test with a temporary pure Rust wrapper and fake closures",
+        "method": "rustc +1.99.1 --test with a temporary pure Rust wrapper including the exact cached Git source and fake closures",
         "passed": 4,
-        "source_commit": "670271e3302e735089ac867912d8747be8ca3c67",
+        "source_commit": "8b9148b4891c4b4676c7467d1a265b29b2f42527",
         "source_path": "src/platform/windows/tun/create_retry.rs"
     },
     "date": "2026-12-07",
     "no_process_rules": {
-        "command": "cargo test --locked --offline -p clash-rs --test nextfo_no_process_rules --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun",
-        "duration_seconds": 338,
+        "cargo_profile_finish": "5m 15s; test cases finished in 0.00s",
+        "command": "cargo +1.99.1 test --locked --offline -p clash-rs --test nextfo_no_process_rules --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun",
         "exit": 0,
         "failed": 0,
+        "ignored": 0,
         "passed": 4
     },
-    "observed_by": "Root",
+    "observed_by": "implementation agent",
     "real_network_wintun_adapter_service_install": False,
     "scope": "focused offline tests only; not the full suite or runtime acceptance",
-    "temporary_source_and_target_cleaned": True
+    "scratch_retained_for_root_review": True,
+    "temporary_source_and_target_cleaned": False
 }
 UPSTREAM = "2f62452678211746348b97e72fee0e78b8dc1b40"
 SOURCE = f"git+https://github.com/oops11111/tun-rs.git?rev={REV}#{REV}"
@@ -168,10 +173,10 @@ def validate(raw):
     decode(raw[FILES[7]])
     candidate = main["tun_rs_git_consumer_candidate"]
     require(candidate["status"] ==
-            "local-cache-resolved-built-candidate-focused-tests-passed-not-product-integrated-not-release-cleared",
+            "isolated-locked-offline-built-candidate-focused-tests-passed-not-product-integrated-not-release-cleared",
             "parent_candidate_boundary")
     require(candidate["current_validation"] ==
-            "Root observed locked fetch, locked/offline tree and detailed-release build PASS; focused offline tests PASS (4 no-process + 4 retry fake); full suite/runtime NOT_CLAIMED; executable not run/installed; no product integration or release clearance",
+            "Implementation agent observed exact merged notice-follow-up revision: isolated locked fetch, offline metadata/tree, 4 no-process + 4 retry fake tests and detailed-release build PASS; executable not run/installed; no product integration or release clearance",
             "parent_validation")
     require(relative(candidate["manifest"]) == "tun-rs-git-manifest.json" and
             candidate["manifest_sha256"] == hashes[FILES[1]], "consumer_hash")
@@ -211,37 +216,48 @@ def validate(raw):
             HISTORICAL_STATIC_VALIDATION_SHA256 and
             validation["historical_blocker"] == consumer["historical_670_static_validation"]["blocker"],
             "historical_static_validation")
-    require(validation["kind"] == "root_observed_local_cache_validation" and
+    require(validation["kind"] == "isolated_locked_offline_consumer_validation" and
             validation["cargo_locked_offline"] == "RESOLVED" and
             validation["fetch"]["exit"] == validation["tree"]["exit"] == validation["build_exit"] == 0 and
             validation["build"] == "PASS" and validation["tests"] == "FOCUSED_PASS_NOT_FULL_SUITE" and
             validation["local_cache_specific"] is True and
             "isolated_cargo_home_and_target" not in validation and
-            validation["cargo_home_scope"] == "user-default-local-cache-path-omitted" and
-            validation["target_scope"] == "scratch-source-tree" and
+            validation["cargo_home_scope"] == "isolated-public-cache-copy-no-user-config" and
+            validation["target_scope"] == "isolated-scratch-target" and
             validation["product_integrated"] is False and
             validation["release_status"] == "NOT_RELEASE_CLEARED" and
             validation["new_executable"] == {
-                "bytes": 29588992,
-                "sha256": "21934de8d67d6ef209fc06db08d179b6cb52c23d9a02c01258b9ef1e91734c38",
+                "bytes": 29773824,
+                "sha256": "3285be2a097a08a629c4ecf3272ce33ac7a9693babe94ca1334e916e47cb1d6b",
                 "executed": False, "installed": False,
             } and validation["tun_rs_git_source"] == SOURCE and
             validation["patched_lock_sha256"] == selected["patched_lock_sha256"],
             "local_validation")
     require(validation["focused_tests"] == FOCUSED_TESTS, "focused_tests")
+    require(record_digest(consumer["historical_670_validation"]) == HISTORICAL_670_VALIDATION_SHA256,
+            "historical_670_validation")
+    require(record_digest(consumer["historical_670_source_rebinding"]) == HISTORICAL_670_REBINDING_SHA256,
+            "historical_670_rebinding")
+    require(selected["historical_670_cargo_tree_validation"] == consumer["historical_670_validation"]["tree"],
+            "historical_670_tree")
+
     require(record_digest(consumer["historical_validation"]) == HISTORICAL_VALIDATION_SHA256,
             "historical_validation")
     tree_validation = selected["current_cargo_tree_validation"]
     require(selected["resolution_status"] == "CARGO_LOCKED_OFFLINE_TREE_RESOLVED" and
             tree_validation == validation["tree"] and
             record_digest(tree_validation) == TREE_VALIDATION_SHA256 and
-            tree_validation["full_metadata_graph_regenerated"] is False and
+            tree_validation["full_metadata_graph_regenerated"] is True and
+            tree_validation["metadata_exported"] is True and
+            tree_validation["metadata_node_features_used"] is False and
+            tree_validation["selected_graph_regenerated_from_locked_offline_tree"] is True and
+            tree_validation["identity_ambiguities"] == 0 and
             tree_validation["local_cache_specific"] is True and
-            tree_validation["cargo_home_scope"] == "user-default-local-cache-path-omitted" and
-            tree_validation["target_scope"] == "scratch-source-tree" and
+            tree_validation["cargo_home_scope"] == "isolated-public-cache-copy-no-user-config" and
+            tree_validation["target_scope"] == "isolated-scratch-target" and
             tree_validation["exit"] == 0 and tree_validation["stdout_lines"] == 1635 and
             selected["historical_cargo_version"] == "1.99.1" and
-            "static" in selected["selection"].lower() and
+            "locked/offline" in selected["selection"].lower() and
             selected["historical_selection"].startswith("cargo tree --locked --offline"),
             "graph_validation_status")
     before, before_edges = graph(prior)
@@ -299,7 +315,7 @@ def validate(raw):
             material["identity"]["git_commit"] == REV and material["manifest_license"] == new["license"],
             "material_identity")
     require(material["status"] == "fixed_git_materials_present_not_release_cleared", "material_boundary")
-    require(material["identity"]["git_tree"] == "5d8fe9a419bdf6f3e417937677cf34c97876f97b" and
+    require(material["identity"]["git_tree"] == "21ad9227898f4e060f9175f261862553e14e168c" and
             material["identity"]["revision_rebinding"] == consumer["source_rebinding"] and
             material["identity"]["historical_checkout_verification"] == {
                 "git_commit": "796bc563fb94b683763189f91d03d4db76749a6c",
@@ -328,6 +344,18 @@ def validate(raw):
             m["raw_checkout_bytes"] == 11337 and
             m["git_blob_content_sha256"] == m["raw_checkout_sha256"] ==
             "71c1eb4a9b4476c4ce38f5d723fbdd3572a743fcc9338fa23a3c5b9d40a6547a", "fixed_material")
+    require(material["identity"]["current_checkout_verification"] == {
+        "git_commit": REV, "tracked_files_verified_against_git_blobs": 83, "raw_lf_files": 83}, "current_checkout")
+    require(record_digest(material["modification_notices"]) == MODIFICATION_NOTICES_SHA256, "modification_notices")
+    notices = material["modification_notices"]
+    require(notices["authorship_identity"] == notices["rights_holder"] == "UNVERIFIED" and
+            notices["legal_clearance"] is False, "modification_boundary")
+    require(exact_set([relative(x["path"]) for x in notices["file_notices"]], "notice_paths") == {
+        "Cargo.toml", "src/platform/windows/device.rs", "src/platform/windows/tap/iface.rs",
+        "src/platform/windows/tun/create_retry.rs", "src/platform/windows/tun/mod.rs"}, "notice_paths")
+    require(relative(notices["modification_statement"]["path"]) == "NEXTFO-MODIFICATIONS.md" and
+            notices["modification_statement"]["scope"] == "fork-modification-and-attribution-statement-not-license-grant",
+            "notice_statement")
     return {"packages": len(after), "edges": len(after_edges), "unchanged_identities": 504}
 
 
@@ -423,9 +451,19 @@ def run_tests(original):
         ("parent_validation_drift", 0, lambda r: r["tun_rs_git_consumer_candidate"].__setitem__("current_validation", "release-cleared"), "parent_validation"),
         ("historical_build_relabelled", 1, lambda r: r["historical_validation"].__setitem__("tun_rs_git_source", SOURCE), "historical_validation"),
         ("graph_resolution_falsely_claimed", 5, set_key("resolution_status", "PASS"), "graph_validation_status"),
-        ("graph_metadata_regeneration_falsely_claimed", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("full_metadata_graph_regenerated", True), "graph_validation_status"),
+        ("graph_metadata_export_missing", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("full_metadata_graph_regenerated", False), "graph_validation_status"),
         ("graph_cargo_home_scope_drift", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("cargo_home_scope", "isolated-private-cache"), "graph_validation_status"),
         ("graph_target_scope_drift", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("target_scope", "shared-target"), "graph_validation_status"),
+        ("old_670_results_relabelled", 1, lambda r: r["historical_670_validation"].__setitem__("tun_rs_git_source", SOURCE), "historical_670_validation"),
+        ("old_670_binding_tamper", 1, lambda r: r["historical_670_source_rebinding"].__setitem__("tracked_blob_entries", 83), "historical_670_rebinding"),
+        ("metadata_feature_union_used", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("metadata_node_features_used", True), "graph_validation_status"),
+        ("tree_identity_ambiguous", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("identity_ambiguities", 1), "graph_validation_status"),
+        ("notice_roster_missing", 6, lambda r: r["changed_package"]["modification_notices"]["file_notices"].pop(), "modification_notices"),
+        ("notice_hash_tamper", 6, lambda r: r["changed_package"]["modification_notices"]["file_notices"][0].__setitem__("git_blob_content_sha256", "0" * 64), "modification_notices"),
+        ("notice_statement_tamper", 6, lambda r: r["changed_package"]["modification_notices"]["modification_statement"].__setitem__("git_blob", "0" * 40), "modification_notices"),
+        ("notice_owner_invented", 6, lambda r: r["changed_package"]["modification_notices"].__setitem__("rights_holder", "verified"), "modification_notices"),
+        ("notice_legal_clearance", 6, lambda r: r["changed_package"]["modification_notices"].__setitem__("legal_clearance", True), "modification_notices"),
+        ("checkout_count_tamper", 6, lambda r: r["changed_package"]["identity"]["current_checkout_verification"].__setitem__("tracked_files_verified_against_git_blobs", 82), "current_checkout"),
         ("material_tree_relabelled", 6, lambda r: r["changed_package"]["identity"].__setitem__("git_tree", "0" * 40), "material_tree"),
         ("absolute_reference", 1, set_key("graph", "/outside.json"), "relative_path"),
         ("parent_reference", 1, set_key("graph", "audit/../outside.json"), "relative_path"),
