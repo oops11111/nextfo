@@ -149,3 +149,33 @@ hostile writer; the dedicated audit runner must not run untrusted build scripts.
 This workflow requires ordinary CI source/index access. A resolution failure
 preserves diagnostics; do not change TLS or substitute an installer to bypass it.
 Product Cargo files, service/WFP behavior and live machines remain untouched.
+
+## Embedded-font repository material gate (2026-12-08)
+
+The existing Windows R4 integrity job also checks the committed font, material
+and cmap bytes plus the two fixed `EMBEDDED_CJK` / `EMBEDDED_CJK_UNICODES` includes
+in `crates/nextfo-ui/src/fonts.rs`. It uses fixed repository paths and rejects
+missing/extra/case-different keys, wrong byte types, size/digest changes and
+redirected/duplicate textual declarations. This is a source-text guard, not a
+Rust parser or proof of the compiled executable. The reader refuses reparse components;
+this is a repository audit, not an atomic filesystem trust guarantee.
+
+| Repository asset basename | Bytes | SHA-256 (Git LF for text) |
+| --- | --- | --- |
+| noto-sans-cjk-sc-subset.ttf | 70848 | eb06229212c39b89e2fe10051aed7fe54f3f83a5963b3d4abae41aa489ba6834 |
+| OFL-1.1-Noto-Sans-CJK.txt | 4301 | 6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2 |
+| subset-unicodes.txt | 3038 | 3371dbdc8297bc9bbbb844958da6b6089a4ac46464e54d01f80e86af954ba2da |
+
+Run `pwsh -NoProfile -File tools/msi-source-audit/check-material-integrity.ps1`
+and `pwsh -NoProfile -File tools/msi-source-audit/test-material-integrity.ps1`
+from the repository root. New negative fixtures mutate only in-memory bytes,
+keys and source text; no system fonts, font parsing/generation, Cargo, network,
+product/native entry or artifact creation is involved. The text bytes are checked
+without line-ending normalization; `.gitattributes` pins repository text to LF.
+
+These constants bind current repository objects and their include relationships.
+They do not prove the exact original upstream TTC version, independently validate
+the cmap, establish full attribution/legal applicability, or bind a built EXE/MSI
+to recipient-facing material delivery. The existing asset README remains the
+subset/source statement. R2/R4 and final embedded/payload/notice gates remain HOLD;
+no full license/source text is copied into this audit output.

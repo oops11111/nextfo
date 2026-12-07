@@ -110,4 +110,71 @@ $newline = [Array]::IndexOf($changed, [byte]10)
 if ($newline -lt 0) { throw 'fixed PBL fixture has no LF' }
 $changed[$newline] = 13
 Run-PblCase 'Wintun PBL same-length newline mutation' $changed
+# The font/material fixtures mutate byte arrays/keys only; no font parsing or IO writes.
+$fontBaseline = Read-R4EmbeddedFont $repository
+$fontPassed = 0
+function Run-FontCase([string]$name, [scriptblock]$mutate, [bool]$reject = $true) {
+    $d = @{ files = [ordered]@{}; source = [byte[]]$fontBaseline.source.Clone() }
+    foreach ($key in $fontBaseline.files.Keys) { $d.files[$key] = [byte[]]$fontBaseline.files[$key].Clone() }
+    & $mutate $d
+    $failed = $false
+    try { Test-R4EmbeddedFontBytes $d.files $d.source }
+    catch { $failed = $true }
+    if ($failed -ne $reject) { throw "fixture result mismatch: $name" }
+    $script:passed++
+    $script:fontPassed++
+    Write-Output "PASS $name"
+}
+Run-FontCase 'font fixed repository bytes and includes' { param($d) } $false
+foreach ($path in (Get-R4FontBindings).Keys) {
+    $selected = $path
+    Run-FontCase 'font material single-byte mutation' { param($d) $d.files[$selected][0] = $d.files[$selected][0] -bxor 1 }
+    Run-FontCase 'font material truncation' { param($d) $v = $d.files[$selected]; $d.files[$selected] = [byte[]]$v[0..($v.Length - 2)] }
+    Run-FontCase 'font material missing' { param($d) $d.files.Remove($selected) }
+}
+foreach ($path in @('crates/nextfo-ui/assets/OFL-1.1-Noto-Sans-CJK.txt', 'crates/nextfo-ui/assets/subset-unicodes.txt')) {
+    $selected = $path
+    Run-FontCase 'font text CRLF conversion' { param($d)
+        $d.files[$selected] = [Text.Encoding]::UTF8.GetBytes([Text.Encoding]::UTF8.GetString($d.files[$selected]).Replace("`n", "`r`n"))
+    }
+    Run-FontCase 'font text same-length newline mutation' { param($d)
+        $index = [Array]::IndexOf($d.files[$selected], [byte]10)
+        if ($index -lt 0) { throw 'font text fixture needs LF' }
+        $d.files[$selected][$index] = 13
+    }
+}
+foreach ($path in @('../font.ttf', '/font.ttf', 'C:/font.ttf', 'crates\font.ttf', 'crates/nextfo-ui/assets/other.ttf')) {
+    $wrongPath = $path
+    Run-FontCase 'font unexpected or unsafe path key' { param($d)
+        $key = 'crates/nextfo-ui/assets/noto-sans-cjk-sc-subset.ttf'
+        $bytes = $d.files[$key]; $d.files.Remove($key); $d.files[$wrongPath] = $bytes
+    }
+}
+Run-FontCase 'font case-different path key' { param($d)
+    $key = 'crates/nextfo-ui/assets/noto-sans-cjk-sc-subset.ttf'
+    $bytes = $d.files[$key]; $d.files.Remove($key); $d.files[$key.ToUpperInvariant()] = $bytes
+}
+Run-FontCase 'font duplicate case-alias path' { param($d)
+    $files = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($key in $d.files.Keys) { $files.Add($key, $d.files[$key]) }
+    $key = 'crates/nextfo-ui/assets/noto-sans-cjk-sc-subset.ttf'
+    $files.Add($key.ToUpperInvariant(), $files[$key]); $d.files = $files
+}
+Run-FontCase 'font wrong material mapping' { param($d)
+    $d.files['crates/nextfo-ui/assets/OFL-1.1-Noto-Sans-CJK.txt'] = $d.files['crates/nextfo-ui/assets/subset-unicodes.txt']
+}
+Run-FontCase 'font material is not bytes' { param($d)
+    $d.files['crates/nextfo-ui/assets/OFL-1.1-Noto-Sans-CJK.txt'] = 'synthetic'
+}
+foreach ($name in @('noto-sans-cjk-sc-subset.ttf', 'subset-unicodes.txt')) {
+    $selected = $name
+    Run-FontCase 'font include redirected' { param($d)
+        $d.source = [Text.Encoding]::UTF8.GetBytes([Text.Encoding]::UTF8.GetString($d.source).Replace($selected, 'wrong.synthetic'))
+    }
+}
+Run-FontCase 'font duplicate include declaration' { param($d)
+    $d.source = [Text.Encoding]::UTF8.GetBytes([Text.Encoding]::UTF8.GetString($d.source) + "`n" + 'pub const EMBEDDED_CJK: &[u8] = include_bytes!("../assets/noto-sans-cjk-sc-subset.ttf");' + "`n")
+}
+Run-FontCase 'font include source invalid UTF-8' { param($d) $d.source = [byte[]]@(255) }
+Write-Output "R4 embedded-font fixtures: $fontPassed passed; repository identity only."
 Write-Output "R4 pure fixtures: $passed passed; no license clearance or package acceptance."
