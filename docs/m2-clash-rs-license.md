@@ -167,6 +167,14 @@ DLL 条款及最终材料适用性仍须分开判断。[PR #267](https://github.
 detailed-release build 成功；仅 scratch target 隔离，tests 仍 NOT_RUN，产物未运行、未安装、未产品集成。
 这些不是最终 MSI/package manifest、完整通知/payload、签名或现场验收，**R2/R4 及完整 TUN 包发行继续 HOLD**。
 
+**2026-12-07 定向测试状态澄清（PR #271 后）：** 上述 `tests 仍 NOT_RUN` 是该补记之前的检查点。
+[已合并定向测试记录](reports/release-r2-official-wintun-payload-review.md#2026-12-07当前-merged-670-候选的定向离线测试补记)
+及[当前配方](../patches/clash-rs/README.md#root-observed-focused-tests-2026-12-07-merged-670-candidate)
+记录 Root 对固定 670 候选的 no-process integration tests 4 passed / 0 failed，
+以及 create_retry fake tests 4 passed / 0 failed；未调用真实网络/Wintun/adapter/service/install。
+仅这些定向用例通过，不称完整测试或 runtime 验收；EXE 未运行/安装，未产品集成，
+最终包/通知/签名/现场与发行仍待审，**R2/R4 HOLD 不变**。
+
 原始补充入口：[官方预编译 DLL 条款与当时验件缺口](reports/release-r2-wintun-binary-terms.md)、[固定 fork / 消费端 API 调用映射](reports/release-r2-wintun-selected-api-map.md)。较早候选身份/缺口按其阶段保留，当前状态以上述复核与配方为准。
 
 **2026-12-06 消费端候选补充（历史 796 记录；所链清单以后续状态为准）：** [独立 Git source 补丁](../patches/clash-rs/tun-rs-git-manifest.json)
