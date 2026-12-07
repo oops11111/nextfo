@@ -120,6 +120,7 @@
   "consumer_patch_sha256": "dca57b9ebd495b375fce82257af68ec2316dcbbd6c27fcc76fe31ba9c5fca979",
   "current_cargo_tree_validation": {
     "cargo": "1.99.1",
+    "cargo_home_scope": "user-default-local-cache-path-omitted",
     "command": "cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'",
     "exit": 0,
     "full_metadata_graph_regenerated": false,
@@ -128,6 +129,7 @@
     "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
     "stdout_lines": 1635,
     "target": "x86_64-pc-windows-msvc",
+    "target_scope": "scratch-source-tree",
     "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"
   },
   "default_features": false,

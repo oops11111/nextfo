@@ -64,6 +64,6 @@
   "prior_inventory_sha256": "6064a5d949f5f7898e5a619062eac28b5835ce9adabae397b086d96e20f37ee2",
   "schema": "nextfo-tun-git-material-delta-v1",
   "selected_graph": "windows-x64-tun-git-selected.json",
-  "selected_graph_sha256": "0a3ce7df61ee5c5aab53afec2d01c160a2f99ff4298eadf77e32a77260daaf25",
+  "selected_graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
   "unchanged_other_package_identities": 504
 }

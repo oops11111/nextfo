@@ -15,7 +15,8 @@ files remain absent; no package version or feature declaration changes.
 **Root's current 670 observation: locked fetch, offline tree and offline
 detailed-release build succeeded; tests remain NOT_RUN.** The prior exit-101
 missing-archive attempt remains historical failure evidence, not the current
-resolver/build status. Root subsequently populated the isolated local cache,
+resolver/build status. Root subsequently populated the user-local default Cargo
+cache (path omitted), without setting an independent CARGO_HOME,
 verified the exact archives and completed `cargo fetch --locked` successfully:
 
 | Input / observation | Exact binding and limit |
@@ -23,7 +24,7 @@ verified the exact archives and completed `cargo fetch --locked` successfully:
 | bitrs-macro 0.11.0 archive checksum | `896dc69748b78a3bc4b815084e15cb51efdedc22a6d0ef5a443f6bd5e92af89a` |
 | bitrs 0.11.0 archive checksum | `ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309` |
 | Patched Cargo.lock SHA-256 | `2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b`; canonical UTF-8 LF (CRLF normalized), not the raw Windows file hash |
-| Toolchain / host / features | Cargo 1.99.1; Windows x64; defaults disabled; `shadowsocks,aws-lc-rs,tun`; isolated target |
+| Toolchain / host / features | Cargo 1.99.1; Windows x64; defaults disabled; `shadowsocks,aws-lc-rs,tun`; isolated target in the scratch source tree; user-local default Cargo cache (path omitted) |
 | `cargo tree --locked --offline` | Success with explicit `--target x86_64-pc-windows-msvc`; Root recorded 1,635 output lines, not a claim of 1,635 unique packages |
 | Local detailed-release EXE | 29,588,992 bytes; SHA-256 `21934de8d67d6ef209fc06db08d179b6cb52c23d9a02c01258b9ef1e91734c38`; not executed or installed |
 
@@ -77,10 +78,10 @@ cargo build --locked --offline -p clash-rs --profile detailed-release --no-defau
 ```
 
 Run from the upstream source directory so its pinned Rust 1.99.1 toolchain and
-`.cargo/config.toml` (including upstream RUSTC_BOOTSTRAP) apply. Use a private
-CARGO_HOME and target for validation, without copying credentials. Populate only
-the fixed public fork source if absent; repeating offline checks also requires
-the exact locked registry archives already present in that isolated cache.
+`.cargo/config.toml` (including upstream RUSTC_BOOTSTRAP) apply.
+Root's actual run used the user-local default Cargo
+cache (path omitted) and a scratch-source-tree target. Repeating offline checks
+requires the exact fixed Git sources and locked registry archives already cached.
 Do not refresh registries or update dependency versions. Every subsequent
 graph/test/build query is locked/offline; commands here are reproduction
 instructions, not evidence that the NOT_RUN tests were executed.

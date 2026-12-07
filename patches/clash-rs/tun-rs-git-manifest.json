@@ -10,7 +10,7 @@
     }
   },
   "graph": "audit/windows-x64-tun-git-selected.json",
-  "graph_sha256": "0a3ce7df61ee5c5aab53afec2d01c160a2f99ff4298eadf77e32a77260daaf25",
+  "graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
   "historical_670_static_validation": {
     "blocker": {
       "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
@@ -104,6 +104,7 @@
     "build_exit": 0,
     "build_target": "default Windows x64 host target; no explicit --target",
     "cargo": "1.99.1",
+    "cargo_home_scope": "user-default-local-cache-path-omitted",
     "cargo_locked_offline": "RESOLVED",
     "evidence_report": "docs/reports/release-r2-official-wintun-payload-review.md",
     "fetch": {
@@ -130,7 +131,6 @@
       "version": "0.11.0"
     },
     "host": "Windows x64",
-    "isolated_cargo_home_and_target": true,
     "kind": "root_observed_local_cache_validation",
     "local_cache_specific": true,
     "lock_hash_normalization": "UTF-8 LF",
@@ -144,9 +144,11 @@
     "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
     "product_integrated": false,
     "release_status": "NOT_RELEASE_CLEARED",
+    "target_scope": "scratch-source-tree",
     "tests": "NOT_RUN",
     "tree": {
       "cargo": "1.99.1",
+      "cargo_home_scope": "user-default-local-cache-path-omitted",
       "command": "cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'",
       "exit": 0,
       "full_metadata_graph_regenerated": false,
@@ -155,6 +157,7 @@
       "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
       "stdout_lines": 1635,
       "target": "x86_64-pc-windows-msvc",
+      "target_scope": "scratch-source-tree",
       "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"
     },
     "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"

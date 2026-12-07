@@ -45,7 +45,7 @@
   "source_hash_normalization": "UTF-8 text with CRLF normalized to LF (Git blob text)",
   "tun_rs_git_consumer_candidate": {
     "manifest": "tun-rs-git-manifest.json",
-    "manifest_sha256": "8b72cd7044f2f940ef874ca72cd237609186d188fedbc2c09c50baad989fe225",
+    "manifest_sha256": "3f43398c17ea30e43497fb4f39fe47f02916cba96f8416f0a93fd032cda461b1",
     "status": "local-cache-resolved-built-candidate-tests-not-run-not-product-integrated-not-release-cleared",
     "prior_files_and_patch_hashes_retained": true,
     "historical_acceptance_record": {

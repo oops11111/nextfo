@@ -21,9 +21,9 @@ FILES = (
 REV = "670271e3302e735089ac867912d8747be8ca3c67"
 # Fixed source records and Root-observed local results, not independent execution.
 REBINDING_SHA256 = "3ddcb27647e847e4780e176bbd3c9afe9bb6174ad98707f73d26e3a5144bf771"
-VALIDATION_SHA256 = "0b7d449ddcd0fd8af97fd4517cec85332b4a3291951844559a8c4d95c7536fec"
+VALIDATION_SHA256 = "ad0c8b81983e6e6f35097d5c33a9ed2e205323fd0dd608c33f52bfbf57b087cb"
 HISTORICAL_STATIC_VALIDATION_SHA256 = "8222ae2293bf9de3169f6c0d088a519a025ad9d89e0eca9c71a3c4095e5dd306"
-TREE_VALIDATION_SHA256 = "3f9b7351c7845aee1141dcf9f876c15b0e6f1276b2abff8c49c79c8c3e38586c"
+TREE_VALIDATION_SHA256 = "243f5bcb460265428fc7de67648b31be8edf04a26e53fe960e19a805145698d6"
 HISTORICAL_VALIDATION_SHA256 = "3281f0a75d59299a9f2ddd642e21863849d445e5687ce01061b1dd9946341ad3"
 UPSTREAM = "2f62452678211746348b97e72fee0e78b8dc1b40"
 SOURCE = f"git+https://github.com/oops11111/tun-rs.git?rev={REV}#{REV}"
@@ -195,7 +195,9 @@ def validate(raw):
             validation["fetch"]["exit"] == validation["tree"]["exit"] == validation["build_exit"] == 0 and
             validation["build"] == "PASS" and validation["tests"] == "NOT_RUN" and
             validation["local_cache_specific"] is True and
-            validation["isolated_cargo_home_and_target"] is True and
+            "isolated_cargo_home_and_target" not in validation and
+            validation["cargo_home_scope"] == "user-default-local-cache-path-omitted" and
+            validation["target_scope"] == "scratch-source-tree" and
             validation["product_integrated"] is False and
             validation["release_status"] == "NOT_RELEASE_CLEARED" and
             validation["new_executable"] == {
@@ -213,6 +215,8 @@ def validate(raw):
             record_digest(tree_validation) == TREE_VALIDATION_SHA256 and
             tree_validation["full_metadata_graph_regenerated"] is False and
             tree_validation["local_cache_specific"] is True and
+            tree_validation["cargo_home_scope"] == "user-default-local-cache-path-omitted" and
+            tree_validation["target_scope"] == "scratch-source-tree" and
             tree_validation["exit"] == 0 and tree_validation["stdout_lines"] == 1635 and
             selected["historical_cargo_version"] == "1.99.1" and
             "static" in selected["selection"].lower() and
@@ -373,6 +377,9 @@ def run_tests(original):
         ("new_executable_falsely_claimed", 1, lambda r: r["validation"].__setitem__("new_executable", "0" * 64), "local_validation"),
         ("blocker_checksum_tamper", 1, lambda r: r["validation"]["historical_blocker"].__setitem__("checksum", "0" * 64), "local_validation"),
         ("fetch_failure", 1, lambda r: r["validation"]["fetch"].__setitem__("exit", 1), "local_validation"),
+        ("cargo_home_isolation_falsely_claimed", 1, lambda r: r["validation"].__setitem__("cargo_home_scope", "isolated-private-cache"), "local_validation"),
+        ("target_scope_drift", 1, lambda r: r["validation"].__setitem__("target_scope", "shared-target"), "local_validation"),
+        ("combined_isolation_falsely_claimed", 1, lambda r: r["validation"].__setitem__("isolated_cargo_home_and_target", True), "local_validation"),
         ("fetch_checksum_drift", 1, lambda r: r["validation"]["fetch"]["verified_archives"][0].__setitem__("checksum", "0" * 64), "local_validation"),
         ("tree_failure", 1, lambda r: r["validation"]["tree"].__setitem__("exit", 1), "local_validation"),
         ("tree_stdout_drift", 1, lambda r: r["validation"]["tree"].__setitem__("stdout_lines", 0), "local_validation"),
@@ -389,6 +396,8 @@ def run_tests(original):
         ("historical_build_relabelled", 1, lambda r: r["historical_validation"].__setitem__("tun_rs_git_source", SOURCE), "historical_validation"),
         ("graph_resolution_falsely_claimed", 5, set_key("resolution_status", "PASS"), "graph_validation_status"),
         ("graph_metadata_regeneration_falsely_claimed", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("full_metadata_graph_regenerated", True), "graph_validation_status"),
+        ("graph_cargo_home_scope_drift", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("cargo_home_scope", "isolated-private-cache"), "graph_validation_status"),
+        ("graph_target_scope_drift", 5, lambda r: r["current_cargo_tree_validation"].__setitem__("target_scope", "shared-target"), "graph_validation_status"),
         ("material_tree_relabelled", 6, lambda r: r["changed_package"]["identity"].__setitem__("git_tree", "0" * 40), "material_tree"),
         ("absolute_reference", 1, set_key("graph", "/outside.json"), "relative_path"),
         ("parent_reference", 1, set_key("graph", "audit/../outside.json"), "relative_path"),
