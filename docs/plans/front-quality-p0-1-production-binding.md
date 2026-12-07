@@ -1,0 +1,67 @@
+# P0-1: production WinHTTP binding plan
+
+Date: 2026-12-08 (Perth). Baseline: main `97106d552c610e66f30d005c359ce7113a494898`.
+
+## Goal and boundary
+
+P0-1 must show that the pinned sidecar HTTP/mixed ingress can carry a fixed
+WinHTTP HTTPS request through the synthetic two-hop route and TLS origin, with
+bounded, independently confirmed cleanup. The 2026-12-08 private run exercised
+WinHTTP and the sidecar through a standalone harness, but not the product's
+`nextfo-service` WinHTTP engine. It remains diagnostic evidence because its
+retained pre-run authorization does not bind the recorded run preparation
+digest. The [private runtime follow-up](../reports/front-quality-p0-1-runtime-followup-2026-12-08.md)
+records the narrow result; P0-1 remains NOT ACCEPTED.
+
+This plan binds the next synthetic test to the production WinHTTP implementation
+without enabling a new product measurement feature. Subscription fetches and
+the existing egress check keep their current NO_PROXY behavior. No service,
+Core, guard, WFP, protocol, DNS, UI, route, or persistent configuration change
+is included. The test must use only a test-owned loopback proxy and fixed
+synthetic request data. No external destination or third-party proxy is
+permitted.
+
+## Phases
+
+| Phase | Dependencies | Scope | Deliverable | Tests and acceptance |
+| --- | --- | --- | --- | --- |
+| A. Source contract | Latest main and the adopted P0-1 plan | Root source review of `ServiceSession::egress_probe`, `WindowsHost::http_get`, `winhttp::Native`, and `winhttp_async::execute`; mark existing production defaults and missing binding | This plan and an exact file/function inventory | Review confirms the current production path remains NO_PROXY and the private harness is not treated as product evidence; no product or OS action |
+| B. Shared-engine test seam | A accepted; existing `windows-sys`, no new dependency | Make WinHTTP open policy explicit internally. Keep all production callers on NO_PROXY. Add a test-only, fixed-input named-proxy path that accepts only an owned numeric loopback address and reuses the same `Native`, callback, async state machine, cancellation and close/drain code | Small source diff and focused Windows unit/native test entry | Pure/fake tests reject missing, non-loopback, malformed or expired inputs before a native call; existing NO_PROXY defaults and redirect/cookie/auth/TLS behavior remain unchanged; fmt, strict clippy, targeted tests and product build pass |
+| C. One synthetic production-engine run | B merged; offline tests and Root pinned pre-run review | Execute the exact `nextfo-service` WinHTTP engine through the exact hash-pinned v0.10.12 sidecar, two loopback SOCKS fixtures and a synthetic TLS origin; no service, WFP or external network | Fresh private candidate, exact source/EXE/sidecar/input pins, one-shot release, bounded result and independent cleanup receipts | WinHTTP send/receive/read and fixed response observed; two hops and TLS complete; exact child terminal; every owned worker/socket/listener/port/config closes or is independently confirmed absent; any unknown or mismatch is HOLD, no retry |
+| D. P0-1 closeout | C passes and evidence is Root reviewed | Add a sanitized report and update the release plan status | Documentation-only evidence record | Preserve the earlier failed attempt. Accept only the exact reviewed run; public record contains fixed enums/counts and approved digests, no private paths, ports, raw receipts, credentials, URL or address |
+
+## Transport and TLS constraints
+
+- The test-only proxy path is a typed/internal capability, never a general URL
+  or user-selectable proxy API. Its address must be numeric loopback and owned
+  by the current test. It cannot read WinHTTP, user, PAC, WPAD, or third-party
+  proxy settings.
+- The production entry point continues to call `WinHttpOpen` with
+  `WINHTTP_ACCESS_TYPE_NO_PROXY`; the test proxy entry is unavailable to
+  normal service requests. Redirects stay disabled; cookies and authentication
+  stay disabled; body and operation budgets remain unchanged.
+- Do not add a TLS validation exception to production code. If the synthetic
+  self-signed origin needs a test-only exception, it must be limited to the
+  exact synthetic certificate, verify its exact DER pin before accepting the
+  fixed response, preserve hostname/date checks where supported, and be
+  reviewed call-by-call. If WinHTTP cannot provide that contract without a
+  broad validation bypass or persistent trust-store change, stop; do not add
+  a crate, import a global root, or weaken production TLS.
+- No runtime result may disclose the synthetic listener addresses/ports,
+  private paths, raw WinHTTP text, certificate/private key, or arbitrary
+  response content. Logs use only fixed phases, error classes, booleans and
+  bounded counts.
+
+## Microsoft primary references
+
+- [WinHTTP option flags](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags): review the exact `WINHTTP_OPTION_SECURITY_FLAGS` meanings and certificate-error flags; do not infer that pinning alone preserves the platform's normal checks.
+- [SSL in WinHTTP](https://learn.microsoft.com/en-us/windows/win32/winhttp/ssl-in-winhttp): use the documented certificate and TLS APIs when assessing whether the synthetic-certificate contract is implementable without changing production validation.
+- [WinHTTP Security Considerations](https://learn.microsoft.com/en-us/windows/win32/winhttp/winhttp-security-considerations): account for session-scoped certificate validation and keep automatic proxy discovery outside the test path.
+
+## Stop conditions
+
+Any new dependency or feature, changed production NO_PROXY behavior, arbitrary
+proxy/URL input, certificate policy weakening, global trust-store mutation,
+external endpoint, service/WFP/install action, or unbounded child/worker/socket
+cleanup stops the phase. P0-2 and N1–N4 remain separate prerequisites; this
+plan does not release or implement them.

@@ -27,19 +27,34 @@ The run's worker route and cleanup facts were independently projected to
 fixed enums, booleans, and bounded counts; raw receipts and private harness
 sources are not part of this report.
 
+The four private receipt content digests, independently recomputed from the
+retained run files, are: supervisor result
+`f8dcd2322faa1a7fc0a2350be0b3701cbe0944494b7d78ae71b74742f2c72888`; route
+facts `205187d75272ceee6a14ac8b47095fd352f67bc81ea74b34349cfe10bf0b31c7`;
+cleanup facts
+`2cd65b18e7e93cd1a2fc70dd09b18623e11ce4e2228ef1ea4bb8f4bf316d007d`; and
+worker final `d03fd4891640db335610f88b252858ce48c6b828b99a1dd9ef91b038d5bd6a8f`.
+These are digests only; the underlying receipts remain private.
+
 ## Scope and limits
 
-The executable under test was a private synthetic `p0-loopback-check` harness,
-not the product `nextfo-service` binary or its production WinHTTP module. The
-candidate changes repaired the harness's accepted-socket blocking mode,
-bounded SOCKS address handling, TLS close exchange, socket completion
-accounting, and join-before-fallback-shutdown order. They do not establish that
-the production egress probe selects the sidecar, nor do they validate its
-production request path.
+The executable under test was a private synthetic `p0-loopback-check` harness.
+It exercised the actual Windows WinHTTP APIs and pinned sidecar, but its client
+implementation did not reuse the product `nextfo-service` `Native`/async state
+machine. The candidate changes repaired the harness's accepted-socket blocking
+mode, bounded SOCKS address handling, TLS close exchange, socket completion
+accounting, and join-before-fallback-shutdown order.
 
-Accordingly this is a **synthetic sidecar interoperability and harness-cleanup
-subgate pass only**. The original failed run remains a historical failure and
-is not rewritten. **P0-1 remains NOT ACCEPTED** until an independently reviewed
-test exercises the production path or the product integration contract is
-otherwise demonstrated under the adopted plan. P0-2, N1–N4, native acceptance,
-R2/R4, and release status are unchanged.
+The run's `prepared` marker SHA-256 was
+`1716ddaca7062637444f93e24def43a0226ea0f6ca18b522361bb597d2256910`. No matching
+value was found in the retained candidate manifest, root review, or one-shot
+release. The retained attempt-33 authorization binds to a different fresh run
+root. This pin/authorization-chain mismatch means the run is diagnostic evidence
+only.
+
+Accordingly this is **diagnostic evidence only**, not an accepted P0-1 result.
+The original failed run remains a historical failure and is not rewritten.
+**P0-1 remains NOT ACCEPTED** because this run's prepared pin/authorization
+chain did not match and production-engine binding remains to be completed under
+[phases B/C of the production binding plan](../plans/front-quality-p0-1-production-binding.md#phases).
+P0-2, N1–N4, native acceptance, R2/R4, and release status are unchanged.
