@@ -9,6 +9,34 @@ use std::sync::Arc;
 use std::time::Duration;
 use windows_sys::Win32::Networking::WinHttp::*;
 
+#[cfg(test)]
+mod p01;
+
+struct OpenPolicy {
+    access_type: u32,
+    proxy: Option<Vec<u16>>,
+    #[cfg(test)]
+    synthetic_leaf: Option<Box<[u8]>>,
+}
+impl OpenPolicy {
+    fn no_proxy() -> Self {
+        Self {
+            access_type: WINHTTP_ACCESS_TYPE_NO_PROXY,
+            proxy: None,
+            #[cfg(test)]
+            synthetic_leaf: None,
+        }
+    }
+    #[cfg(test)]
+    fn p01(case: &p01::CaseInputs) -> Self {
+        Self {
+            access_type: WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            proxy: Some(case.proxy_wide()),
+            synthetic_leaf: Some(case.leaf_pin()),
+        }
+    }
+}
+
 const TIMEOUTS_MS: [i32; 4] = [10_000, 10_000, 10_000, 15_000];
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
@@ -68,6 +96,8 @@ struct Native {
     issued: bool,
     close_attempted: bool,
     retired: bool,
+    #[cfg(test)]
+    synthetic_leaf: Option<Box<[u8]>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InitPhase {
@@ -116,6 +146,14 @@ impl Native {
     fn open_with_hook(
         url: &str,
         context: &OperationContext,
+        hook: impl FnMut(InitPhase, &Self) -> Result<(), FetchError>,
+    ) -> Result<Self, FetchError> {
+        Self::open_policy(url, context, OpenPolicy::no_proxy(), hook)
+    }
+    fn open_policy(
+        url: &str,
+        context: &OperationContext,
+        policy: OpenPolicy,
         mut hook: impl FnMut(InitPhase, &Self) -> Result<(), FetchError>,
     ) -> Result<Self, FetchError> {
         let parts = parse_url(url)?;
@@ -133,12 +171,14 @@ impl Native {
             issued: false,
             close_attempted: false,
             retired: false,
+            #[cfg(test)]
+            synthetic_leaf: policy.synthetic_leaf,
         };
         unsafe {
             owner.session = WinHttpOpen(
                 wide(concat!("Nextfo/", env!("CARGO_PKG_VERSION"))).as_ptr(),
-                WINHTTP_ACCESS_TYPE_NO_PROXY,
-                null(),
+                policy.access_type,
+                policy.proxy.as_ref().map_or(null(), |value| value.as_ptr()),
                 null(),
                 WINHTTP_FLAG_ASYNC,
             );
@@ -239,6 +279,10 @@ impl Engine for Native {
         }
     }
     fn status(&mut self) -> Result<u16, FetchError> {
+        #[cfg(test)]
+        if let Some(pin) = self.synthetic_leaf.as_deref() {
+            p01::verify_native_leaf(self.request, pin)?;
+        }
         let mut status = 0u32;
         let mut length = size_of_val(&status) as u32;
         // QueryHeaders is synchronous, including for an asynchronous session.
