@@ -30,3 +30,12 @@
 下一阻塞点分别是与表相连的完整生成来源材料，以及 port 的精确 upstream revision/范围与适用材料；不得用当前版本许可、MSRV 评论、元数据无 GPL 字符串或重复候选对照代替。
 可继续只读核对已有固定 provenance 材料；若无新的可绑定来源，应由 Root 另审处置方案而非擅自换库/改算法。最终 tool/stub/payload 与签名/VM/安全合同仍按[已采纳规划](../plans/release-r1-adopted-planning-baseline.md)另审；任何明确不兼容许可停止 MSI 路线，未知 HOLD，不自动换安装器。
 检查仅文档引用、隐私、空白及声称范围；两次 docs.rs 历史锁页面不可达，未把不可达当“该发布物不存在锁”的证明。无代码、依赖、产品/现场测试或发行授权，dirty workspace 保持。
+
+## 2026-12-07：Deno port 公开关联与比较范围补记
+
+依赖上述固定 port 与候选状态；本次仅追加公开 GitHub 元数据核查，不改写历史结论，不运行工具或生成物。
+[port commit 的关联 PR 查询](https://api.github.com/repos/hurricanehrndz/embala/commits/3bf6830dda4230506a8fa031730df18276198abc/pulls?per_page=100&page=1)返回空数组；这仅说明该公开 API 查询没有返回关联 PR，不证明不存在其他来源记录。该 commit 自身明确声明模块 ported from Deno desktop、MIT，但没有点名实际 upstream SHA；本补记不复制提交正文或其附带链接。
+
+[Deno Windows MSI 引入提交 222d30dd](https://github.com/denoland/deno/commit/222d30dd731c14c836b453347e02587bcd9ca7d5)日期为 2026-06-21。它与后来候选 `1d0ea85880cbaff6ceb5dfc1cd7f8ad5c9921af5` 的[固定比较](https://github.com/denoland/deno/compare/222d30dd731c14c836b453347e02587bcd9ca7d5...1d0ea85880cbaff6ceb5dfc1cd7f8ad5c9921af5)由 API 汇总为 131 个提交；`cli/tools/desktop.rs` 有 1190 行新增、199 行删除，终点 blob 为 `b5d76b5a104effea6c6fcd51545a7fc49dd481e6`。比较包含多项较新的无关功能，不能把整个后来文件当作已证明的实际 port 源快照，也不能由该汇总划定实际复制/改写范围。
+
+本轮 compare 查询使用 `per_page=100&page=1`，返回 100 个提交；131 是 API 的 `total_commits` 汇总，不是逐个审阅全部提交的声明。上述有限公开索引结果加强了候选范围的边界，**没有唯一绑定实际采用的 Deno revision、复制范围或最终适用通知材料**。下一有效证据仍须是直接指明实际 upstream revision/范围的公开来源记录；没有该对象则保持未知。来源声明不是法律结论，R2/R4 继续 HOLD，最终 payload/NOTICE、安装运行与发行验收均未因此通过。
