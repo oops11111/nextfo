@@ -39,3 +39,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+# Phase-C synthetic TLS fixture only; never used by production code.
+[dev-dependencies]
+rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "crypto"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
