@@ -40,7 +40,7 @@ The build uses the default Windows x64 host target, without an explicit
 **local-cache-specific observations**, recorded in the
 [merged source/payload report](../../docs/reports/release-r2-official-wintun-payload-review.md),
 not a clean-cache reproducibility claim. No private path or raw receipt is published.
-This README-only update runs no Cargo, cache retrieval or binary.
+This audit-record update runs no new Cargo/cache/binary operations; it records Root's prior execution evidence.
 
 The machine-readable manifests now record Root's local 670 fetch/tree/build
 observations and preserve its earlier BLOCKED/NOT_RUN checkpoint explicitly
