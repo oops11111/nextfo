@@ -1,4 +1,4 @@
-# Audit data only. No Cargo, network, cache/source reads, or license decisions.
+# Audit data only. No Cargo, network, dependency-cache access or license decisions.
 Set-StrictMode -Version Latest
 function Assert-R4($condition, [string]$message) {
     if (-not $condition) { throw "R4 material integrity: $message" }
@@ -17,6 +17,51 @@ function Read-R4WintunPbl([string]$repositoryRoot) {
         Assert-R4 (((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'reparse path rejected'
     }
     return ,([IO.File]::ReadAllBytes($file))
+}
+# Fixed repository material, not a final payload manifest or upstream provenance.
+function Get-R4FontBindings {
+    return @{
+        'crates/nextfo-ui/assets/noto-sans-cjk-sc-subset.ttf' = @(70848, 'eb06229212c39b89e2fe10051aed7fe54f3f83a5963b3d4abae41aa489ba6834')
+        'crates/nextfo-ui/assets/OFL-1.1-Noto-Sans-CJK.txt' = @(4301, '6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2')
+        'crates/nextfo-ui/assets/subset-unicodes.txt' = @(3038, '3371dbdc8297bc9bbbb844958da6b6089a4ac46464e54d01f80e86af954ba2da')
+    }
+}
+function Test-R4EmbeddedFontBytes($files, [byte[]]$sourceBytes) {
+    $expected = Get-R4FontBindings
+    Assert-R4Keys $files @($expected.Keys) @($expected.Keys)
+    foreach ($path in $expected.Keys) {
+        $bytes = $files[$path]
+        Assert-R4 ($bytes -is [byte[]]) 'font material byte array required'
+        Assert-R4 ($bytes.Length -eq $expected[$path][0]) 'font material byte count'
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        Assert-R4 ($hash -ceq $expected[$path][1]) 'font material SHA-256'
+    }
+    $source = [Text.UTF8Encoding]::new($false, $true).GetString($sourceBytes)
+    foreach ($binding in @(
+        @('EMBEDDED_CJK', 'pub const EMBEDDED_CJK: &[u8] = include_bytes!("../assets/noto-sans-cjk-sc-subset.ttf");'),
+        @('EMBEDDED_CJK_UNICODES', 'pub const EMBEDDED_CJK_UNICODES: &str = include_str!("../assets/subset-unicodes.txt");')
+    )) {
+        $declarations = [regex]::Matches($source, ('(?m)^pub const ' + $binding[0] + ':'))
+        $exact = [regex]::Matches($source, ('(?m)^' + [regex]::Escape($binding[1]) + '$'))
+        Assert-R4 ($declarations.Count -eq 1 -and $exact.Count -eq 1) 'font include relationship'
+    }
+}
+function Read-R4EmbeddedFont([string]$repositoryRoot) {
+    $root = [IO.Path]::GetFullPath($repositoryRoot)
+    $files = [ordered]@{}
+    $sourcePath = 'crates/nextfo-ui/src/fonts.rs'
+    # Every read path is a constant; no manifest/input can select another file.
+    foreach ($relative in @(@((Get-R4FontBindings).Keys) + $sourcePath)) {
+        $path = $root
+        foreach ($part in @('') + $relative.Split('/')) {
+            if ($part.Length -gt 0) { $path = Join-Path $path $part }
+            Assert-R4 (((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'font reparse path rejected'
+        }
+        $bytes = [IO.File]::ReadAllBytes($path)
+        if ($relative -ceq $sourcePath) { $source = $bytes }
+        else { $files[$relative] = $bytes }
+    }
+    return @{ files = $files; source = $source }
 }
 function Assert-R4Keys($value, [string[]]$allowed, [string[]]$required) {
     Assert-R4 ($value -is [System.Collections.IDictionary]) 'object required'
