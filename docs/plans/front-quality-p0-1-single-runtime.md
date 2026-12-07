@@ -26,6 +26,23 @@ TLS 沿既有审查的合成合同：临时证书/私钥仅在内存；保留 ho
 - WinHTTP 每个失败 API 返回后，任何日志/其它API前立即捕获数值 GetLastError；固定阶段/错误类别/有界数值，sticky 首错不被 deadline/清理/后续失败覆盖。不记录 FormatMessage、原始API文本或敏感字段，不据错误码猜旧失败根因。
 - 固定普通 owning process、实际 Process/held child handle与出生身份、stdout/stderr EOF、实际 Wait/exit；未知启动结果不重放、不按名称/PID猜终止。预算沿已审工具值，不放宽；总时限、accept/transfer/join/child wait和独立核验上限必须在私有清单明确，任一缺失不得释放。
 
+## 静态模板与动态实例绑定合同（2026-12-07 补记，仅计划）
+
+静态核查已证明四项源码原始字符串拼写与既有摘要 4/4 匹配，但最终输入字节仅 2/4 已证明；
+原始转义拼写、Rust 解码字节和格式化后的实例不得混称。三个格式参数来自运行期 `local_addr()`，
+不能用模板摘要或旧实例证明本次动态输入；这些计数只描述静态核查边界，不是功能接受。
+
+另获明确授权的一次 fresh loopback 执行中，须在数据实际消费/WinHTTP 调用之前，
+在内存取实际最终字节，并以同一次成功 owned bind 的 `SocketAddr` 事实独立重建期望字节，
+逐字比较；不能只比较模板、长度、同一 producer 的重复输出或事后摘要。
+缺角色、重复角色、未成功 bind、字节不等或任一 Unknown 均保持拒绝，必须在数据消费前失败，
+不得补猜端口、改目标或重试。校验不得改变请求路径、TLS、目的地 allowlist、预算或 owner/cleanup 合同。
+
+地址、端口及其可枚举/unsalted digest 不得进入公开日志/报告；公开仅出固定 role、matched count/status，
+不发布私有源码、输入或可逆标识。本合同不授权工具源码释放、联网/WinHTTP/socket、sidecar、候选或运行；
+单次执行仍须新鲜完整 source/owner/manifest/artifact 审查及独立明确的一次性释放。
+若既有路径不能在消费前取得并比较同一最终字节，须 HOLD 并另审最小方案，不据此直接改数据路径。
+
 ## 定向离线检查（须另获工具阶段释放）
 
 | 检查 | 接受条件 / 停止点 |
