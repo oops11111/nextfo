@@ -282,3 +282,17 @@ Deno补核限于[既有固定路径历史窗口](release-r4-deno-port-state-evid
 Root对初始222与后来[1d0ea858候选](https://github.com/denoland/deno/blob/1d0ea85880cbaff6ceb5dfc1cd7f8ad5c9921af5/cli/tools/desktop.rs)的MSI函数范围逐行LCS对照记录为562个共同行、578行比较基准，差异集中在launcher块；不是此前整个desktop.rs文件的1190新增/199删除统计，也不是字节相等或作者取用记录。这加强MSI功能起源及后续局部演化trace，**不证明Embala实际检出的snapshot，亦不界定完整复制/改写scope**。Deno MIT署名、许可/免责声明及适用材料保留要求不变，实际revision与最终通知映射仍HOLD。
 
 验收仅固定引用、候选/直证区分及上述有界核查记录；任何来源身份不符或不能确定的输入均不提升为已闭合。验证限相对链接、隐私、空白与仓库离线证据完整性检查；无代码、依赖、Cargo、归档/二进制下载、payload、生成器、运行或上游联系。**不作法律判断，R2/R4 HOLD保持。**
+
+## 2026-12-07：ICU 1.5.0/1.5.1 候选的固定对象等同性
+
+基线 main `f2dc7a1aaf15a86a5ab1ed71d0e74fc5b87e2d89`；依赖前述候选范围及Root独立非递归Git tree核查。本次仅追加固定对象/代码路径边界，历史解析与材料缺口不改。编写时又以两个固定commit的目录API独立核对下列tree/blob及provider六项成员，不运行候选代码。
+
+| 固定范围 | 两端对象与限制 |
+| --- | --- |
+| ICU4X `icu@1.5.0` commit [599f3366](https://github.com/unicode-org/icu4x/tree/599f3366f901eb0cc0af9de6c9de99998734bb8a/provider/baked/casemap/data)与1.5.1候选VCS [044c9659](https://github.com/unicode-org/icu4x/tree/044c9659f217ad1e197fb778701829e4f597646c/provider/baked/casemap/data) | `provider/baked/casemap/data` 同tree `65ffef074367561b814cdf77b26ae244e61408f3`，证明该子树完整Git内容对象相同，不是仅由版本名推测。 |
+| 两端 `components/casemap/src/casemapper.rs`：[1.5.0](https://github.com/unicode-org/icu4x/blob/599f3366f901eb0cc0af9de6c9de99998734bb8a/components/casemap/src/casemapper.rs) / [1.5.1候选](https://github.com/unicode-org/icu4x/blob/044c9659f217ad1e197fb778701829e4f597646c/components/casemap/src/casemapper.rs) | 同blob `751b79429f3dae9d59c7d2891f6400beab6ca766`；Root源码核对确认 `CaseMapper::simple_uppercase` 实现相同并调用 `CaseMapV1::simple_upper`。 |
+| `components/casemap/src/provider` 六个文件 | `data.rs`、`exception_helpers.rs`、`exceptions.rs`、`mod.rs`、`unfold.rs` 两端blob均不变；仅 `exceptions_builder.rs` 从 `80c5c8f1e48b5db896d828282d641ef9d316c6a9` 变为 `133f92b99259daecce0ba25972c66fc528cfca29`。Root核对的相关变化为 `repr(packed)` → `repr(C, packed)`；这是构建辅助表示变化，不把整个provider子树说成字节不变。 |
+
+[docs.rs 1.5.0](https://docs.rs/crate/icu_casemap_data/1.5.0)与[1.5.1](https://docs.rs/crate/icu_casemap_data/1.5.1)候选元数据分别声明CLDR45.0与46.0.0-BETA2；该声明差异不改变上述已观察到的数据子树/调用入口对象等同性。结论限于**这两个源码候选的ICU case-map数据与所查代码路径相同**，不是证明cfb实际resolved/run了哪一版本，也不是完整工具链、特性或运行输出等价试验。
+
+cfb生成测试还比较Rust `char::to_uppercase`；其Unicode版本/工具链与真实generator execution仍未绑定。相同ICU候选对象不能代替实际生成记录，更不解决通知义务：Unicode-3.0候选文本仍须与最终适用材料映射。验收仅固定对象/路径及候选边界，未知保持HOLD；文档链接/隐私/空白及仓库离线证据检查不构成法律或发行判断。**R2/R4 HOLD保持**；无Cargo、生成器、工具/二进制下载、runtime/installer、依赖或产品改动。
