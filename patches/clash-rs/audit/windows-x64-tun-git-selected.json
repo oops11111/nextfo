@@ -101,11 +101,11 @@
             "before": "280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aae86e8b9d0b45dcd43"
           },
           "package_id": {
-            "after": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+            "after": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
             "before": "registry+https://github.com/rust-lang/crates.io-index#tun-rs@2.8.16"
           },
           "source": {
-            "after": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67",
+            "after": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#8b9148b4891c4b4676c7467d1a265b29b2f42527",
             "before": "registry+https://github.com/rust-lang/crates.io-index"
           }
         },
@@ -117,20 +117,27 @@
     "package_versions_unchanged": true,
     "prior_graph_sha256": "96cb72e3944bd9c611f7427704c789115daae74dc3b5534e131b816e84bb572a"
   },
-  "consumer_patch_sha256": "dca57b9ebd495b375fce82257af68ec2316dcbbd6c27fcc76fe31ba9c5fca979",
+  "consumer_patch_sha256": "8d301fab1d7678c8ea935a2120db638a2e43a8090950e29cb4b93ea553124bbb",
   "current_cargo_tree_validation": {
     "cargo": "1.99.1",
-    "cargo_home_scope": "user-default-local-cache-path-omitted",
+    "cargo_home_scope": "isolated-public-cache-copy-no-user-config",
     "command": "cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'",
     "exit": 0,
-    "full_metadata_graph_regenerated": false,
+    "feature_tree_command": "cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --no-dedupe --prefix depth --format '{p} | {l} | {f}'",
+    "feature_tree_lines": 176792,
+    "full_metadata_graph_regenerated": true,
+    "identity_ambiguities": 0,
     "local_cache_specific": true,
     "lock_hash_normalization": "UTF-8 LF",
-    "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
+    "metadata_command": "cargo +1.99.1 metadata --locked --offline --manifest-path clash-bin/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun",
+    "metadata_exported": true,
+    "metadata_node_features_used": false,
+    "patched_lock_sha256": "6c07a019480ed4829e655b1adcf7c1b6a62e1ccefe0e153319207cf64c32c669",
+    "selected_graph_regenerated_from_locked_offline_tree": true,
     "stdout_lines": 1635,
     "target": "x86_64-pc-windows-msvc",
-    "target_scope": "scratch-source-tree",
-    "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"
+    "target_scope": "isolated-scratch-target",
+    "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#8b9148b4891c4b4676c7467d1a265b29b2f42527"
   },
   "default_features": false,
   "edge_count": 1615,
@@ -336,112 +343,112 @@
       "to": "registry+https://github.com/rust-lang/crates.io-index#syn@2.0.117"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#blocking@1.6.2"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.12.1"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#encoding_rs@0.8.35"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#futures-core@0.3.34"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#futures@0.3.34"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#getifaddrs@0.6.2"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#ipnet@2.12.2"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#libloading@0.9.0"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#log@0.4.34"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#netconfig-rs@0.1.6"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#scopeguard@1.2.0"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.54.1"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#widestring@1.2.1"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
       "to": "registry+https://github.com/rust-lang/crates.io-index#windows-sys@0.61.2"
     },
     {
-      "from": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
+      "from": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
       "kinds": [
         "normal"
       ],
@@ -10610,7 +10617,7 @@
       "kinds": [
         "normal"
       ],
-      "to": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16"
+      "to": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16"
     },
     {
       "from": "workspace:clash-lib@0.10.12",
@@ -11447,6 +11454,22 @@
       "to": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.54.1"
     }
   ],
+  "historical_670_cargo_tree_validation": {
+    "cargo": "1.99.1",
+    "cargo_home_scope": "user-default-local-cache-path-omitted",
+    "command": "cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'",
+    "exit": 0,
+    "full_metadata_graph_regenerated": false,
+    "local_cache_specific": true,
+    "lock_hash_normalization": "UTF-8 LF",
+    "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
+    "stdout_lines": 1635,
+    "target": "x86_64-pc-windows-msvc",
+    "target_scope": "scratch-source-tree",
+    "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"
+  },
+  "historical_670_graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
+  "historical_670_selection": "Historical 796 graph structure statically source-ID/edge rebound to 670; Root verified the fixed 670 locked/offline normal/build cargo tree and build locally; full metadata graph was not regenerated or exported in this update",
   "historical_cargo_version": "1.99.1",
   "historical_selection": "cargo tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --no-dedupe --prefix depth --format {p} | {l} | {f}; metadata maps identities and kinds only",
   "lock_hash_normalization": "UTF-8 LF",
@@ -11535,8 +11558,8 @@
       "license": "Apache-2.0",
       "license_file": null,
       "name": "tun-rs",
-      "package_id": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#tun-rs@2.8.16",
-      "source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67",
+      "package_id": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#tun-rs@2.8.16",
+      "source": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#8b9148b4891c4b4676c7467d1a265b29b2f42527",
       "version": "2.8.16"
     },
     {
@@ -18084,28 +18107,56 @@
       "version": "0.1.4"
     }
   ],
-  "patched_lock_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
+  "patched_lock_sha256": "6c07a019480ed4829e655b1adcf7c1b6a62e1ccefe0e153319207cf64c32c669",
   "resolution_status": "CARGO_LOCKED_OFFLINE_TREE_RESOLVED",
   "revision_rebinding": {
-    "cargo_manifest_blob": "f14c4b8786de45d2cb1074b0c222380b1881d4a0",
+    "cargo_manifest_blob": "5dc06bf038ec2a16d394effba810146924ab9a86",
     "changed_blobs": [
       {
-        "after": "9fc4f5ce542528afa80b0bcd046f04b80d3a5a50",
-        "before": "1823b414f66cedc06da75cbe3466f2460610e70f",
+        "after": "5dc06bf038ec2a16d394effba810146924ab9a86",
+        "before": "f14c4b8786de45d2cb1074b0c222380b1881d4a0",
+        "path": "Cargo.toml"
+      },
+      {
+        "after": "bdd5ef38f33cbdb9f34c67f55dc0bedbab6f3788",
+        "before": null,
+        "path": "NEXTFO-MODIFICATIONS.md"
+      },
+      {
+        "after": "568804bddca43908802771f65b2783d0817b23cd",
+        "before": "9fc4f5ce542528afa80b0bcd046f04b80d3a5a50",
         "path": "src/platform/windows/device.rs"
+      },
+      {
+        "after": "6f161193289b19db23727c9218ef14e895cb9740",
+        "before": "e4e04231a8ce27e1e3840d4fdca30342416ed150",
+        "path": "src/platform/windows/tap/iface.rs"
+      },
+      {
+        "after": "442ea7a53195b65af1337220ce5b6136f9bc334a",
+        "before": "3411b1e601e80292f548bc0489864b8d5862de4d",
+        "path": "src/platform/windows/tun/create_retry.rs"
+      },
+      {
+        "after": "3239f4aacafa46c31e2aec92106663c414c103df",
+        "before": "5cdc020651c3ba58287cd5e372a604cbf8ecbf17",
+        "path": "src/platform/windows/tun/mod.rs"
       }
     ],
     "complete_recursive_trees": true,
-    "from_git_commit": "796bc563fb94b683763189f91d03d4db76749a6c",
-    "from_git_tree": "ab267422c01402f26a55d211cfe10f644bc49cf0",
-    "historical_graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
-    "historical_nextfo_commit": "6c40a3e7053f610433dc6dd7881e616641a01335",
-    "kind": "static_revision_rebinding_not_cargo_resolution",
-    "to_git_commit": "670271e3302e735089ac867912d8747be8ca3c67",
-    "to_git_tree": "5d8fe9a419bdf6f3e417937677cf34c97876f97b",
-    "tracked_blob_entries": 82,
+    "current_checkout_files_verified": 83,
+    "from_git_commit": "670271e3302e735089ac867912d8747be8ca3c67",
+    "from_git_tree": "5d8fe9a419bdf6f3e417937677cf34c97876f97b",
+    "from_tracked_blob_entries": 82,
+    "historical_graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
+    "historical_nextfo_commit": "5b81da323a08883c86ad94a56a53fcfb1f45134c",
+    "kind": "notice_only_revision_rebinding_with_fresh_locked_offline_graph",
+    "runtime_code_and_manifest_semantics_unchanged": true,
+    "to_git_commit": "8b9148b4891c4b4676c7467d1a265b29b2f42527",
+    "to_git_tree": "21ad9227898f4e060f9175f261862553e14e168c",
+    "tracked_blob_entries": 83,
     "truncated": false,
-    "unchanged_blob_entries": 81
+    "unchanged_blob_entries": 77
   },
   "root_features": [
     "shadowsocks",
@@ -18113,7 +18164,7 @@
     "tun"
   ],
   "schema": "nextfo-patched-sidecar-selected-v2-tun-git",
-  "selection": "Historical 796 graph structure statically source-ID/edge rebound to 670; Root verified the fixed 670 locked/offline normal/build cargo tree and build locally; full metadata graph was not regenerated or exported in this update",
+  "selection": "Fresh locked/offline Windows x64 normal/build tree package/feature union and observed edges, identities/checksums/licenses mapped uniquely to metadata/lock; metadata node feature unions are not copied; compared to the historical 670 projection after only the tun-rs revision remap",
   "target": "x86_64-pc-windows-msvc",
   "upstream_commit": "2f62452678211746348b97e72fee0e78b8dc1b40"
 }

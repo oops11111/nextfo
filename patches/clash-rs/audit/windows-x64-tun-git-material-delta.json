@@ -3,33 +3,66 @@
     "added_source": "src/platform/windows/tun/create_retry.rs",
     "checksum": null,
     "identity": {
-      "checkout_normalization": "Current revision is bound by complete Git-tree comparison, not a new checkout byte scan; unchanged root LICENSE blob retains its historical raw-content evidence",
-      "git_commit": "670271e3302e735089ac867912d8747be8ca3c67",
-      "git_tree": "5d8fe9a419bdf6f3e417937677cf34c97876f97b",
+      "checkout_normalization": "All 83 current tracked files matched fixed Git blobs with raw LF bytes; no current checkout normalization was required",
+      "current_checkout_verification": {
+        "git_commit": "8b9148b4891c4b4676c7467d1a265b29b2f42527",
+        "raw_lf_files": 83,
+        "tracked_files_verified_against_git_blobs": 83
+      },
+      "git_commit": "8b9148b4891c4b4676c7467d1a265b29b2f42527",
+      "git_tree": "21ad9227898f4e060f9175f261862553e14e168c",
       "historical_checkout_verification": {
         "git_commit": "796bc563fb94b683763189f91d03d4db76749a6c",
         "tracked_files_verified_against_git_blobs": 82
       },
       "revision_rebinding": {
-        "cargo_manifest_blob": "f14c4b8786de45d2cb1074b0c222380b1881d4a0",
+        "cargo_manifest_blob": "5dc06bf038ec2a16d394effba810146924ab9a86",
         "changed_blobs": [
           {
-            "after": "9fc4f5ce542528afa80b0bcd046f04b80d3a5a50",
-            "before": "1823b414f66cedc06da75cbe3466f2460610e70f",
+            "after": "5dc06bf038ec2a16d394effba810146924ab9a86",
+            "before": "f14c4b8786de45d2cb1074b0c222380b1881d4a0",
+            "path": "Cargo.toml"
+          },
+          {
+            "after": "bdd5ef38f33cbdb9f34c67f55dc0bedbab6f3788",
+            "before": null,
+            "path": "NEXTFO-MODIFICATIONS.md"
+          },
+          {
+            "after": "568804bddca43908802771f65b2783d0817b23cd",
+            "before": "9fc4f5ce542528afa80b0bcd046f04b80d3a5a50",
             "path": "src/platform/windows/device.rs"
+          },
+          {
+            "after": "6f161193289b19db23727c9218ef14e895cb9740",
+            "before": "e4e04231a8ce27e1e3840d4fdca30342416ed150",
+            "path": "src/platform/windows/tap/iface.rs"
+          },
+          {
+            "after": "442ea7a53195b65af1337220ce5b6136f9bc334a",
+            "before": "3411b1e601e80292f548bc0489864b8d5862de4d",
+            "path": "src/platform/windows/tun/create_retry.rs"
+          },
+          {
+            "after": "3239f4aacafa46c31e2aec92106663c414c103df",
+            "before": "5cdc020651c3ba58287cd5e372a604cbf8ecbf17",
+            "path": "src/platform/windows/tun/mod.rs"
           }
         ],
         "complete_recursive_trees": true,
-        "from_git_commit": "796bc563fb94b683763189f91d03d4db76749a6c",
-        "from_git_tree": "ab267422c01402f26a55d211cfe10f644bc49cf0",
-        "historical_graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
-        "historical_nextfo_commit": "6c40a3e7053f610433dc6dd7881e616641a01335",
-        "kind": "static_revision_rebinding_not_cargo_resolution",
-        "to_git_commit": "670271e3302e735089ac867912d8747be8ca3c67",
-        "to_git_tree": "5d8fe9a419bdf6f3e417937677cf34c97876f97b",
-        "tracked_blob_entries": 82,
+        "current_checkout_files_verified": 83,
+        "from_git_commit": "670271e3302e735089ac867912d8747be8ca3c67",
+        "from_git_tree": "5d8fe9a419bdf6f3e417937677cf34c97876f97b",
+        "from_tracked_blob_entries": 82,
+        "historical_graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
+        "historical_nextfo_commit": "5b81da323a08883c86ad94a56a53fcfb1f45134c",
+        "kind": "notice_only_revision_rebinding_with_fresh_locked_offline_graph",
+        "runtime_code_and_manifest_semantics_unchanged": true,
+        "to_git_commit": "8b9148b4891c4b4676c7467d1a265b29b2f42527",
+        "to_git_tree": "21ad9227898f4e060f9175f261862553e14e168c",
+        "tracked_blob_entries": 83,
         "truncated": false,
-        "unchanged_blob_entries": 81
+        "unchanged_blob_entries": 77
       }
     },
     "manifest_license": "Apache-2.0",
@@ -43,27 +76,79 @@
         "scope": "repository-root"
       }
     ],
+    "modification_notices": {
+      "authorship_identity": "UNVERIFIED",
+      "file_notices": [
+        {
+          "git_blob": "5dc06bf038ec2a16d394effba810146924ab9a86",
+          "git_blob_bytes": 4995,
+          "git_blob_content_sha256": "5bcb8375b0b0b58c9df7a6d504c084a7c0f07e4377f30f83715d7125556e1514",
+          "path": "Cargo.toml"
+        },
+        {
+          "git_blob": "568804bddca43908802771f65b2783d0817b23cd",
+          "git_blob_bytes": 19265,
+          "git_blob_content_sha256": "91dc75eefbc47ad2c23155df1540796fbf5d9b7798dbe3bf47d5ded6f0ef47d6",
+          "path": "src/platform/windows/device.rs"
+        },
+        {
+          "git_blob": "6f161193289b19db23727c9218ef14e895cb9740",
+          "git_blob_bytes": 12808,
+          "git_blob_content_sha256": "125d27f694e1cc91bc09785c10053f5f5545a38a9dc57a4910de00df6a976eba",
+          "path": "src/platform/windows/tap/iface.rs"
+        },
+        {
+          "git_blob": "442ea7a53195b65af1337220ce5b6136f9bc334a",
+          "git_blob_bytes": 3496,
+          "git_blob_content_sha256": "09931216ec48f2911f474fc49db0d6eb155f50d956dec5c1063adbff0983d0f6",
+          "path": "src/platform/windows/tun/create_retry.rs"
+        },
+        {
+          "git_blob": "3239f4aacafa46c31e2aec92106663c414c103df",
+          "git_blob_bytes": 22516,
+          "git_blob_content_sha256": "9f3d567c91d178b6841aad7b42383392f7d63a028e73a276f28ee5fbbb15ea18",
+          "path": "src/platform/windows/tun/mod.rs"
+        }
+      ],
+      "legal_clearance": false,
+      "modification_statement": {
+        "git_blob": "bdd5ef38f33cbdb9f34c67f55dc0bedbab6f3788",
+        "git_blob_bytes": 3067,
+        "git_blob_content_sha256": "599bffdbb1abf77514b0bd5e1f44fab54073799d5a8ae19d6bbb93187b7a5f10",
+        "path": "NEXTFO-MODIFICATIONS.md",
+        "scope": "fork-modification-and-attribution-statement-not-license-grant"
+      },
+      "rights_holder": "UNVERIFIED"
+    },
     "name": "tun-rs",
     "removed_sources": [
       "src/platform/windows/tun/adapter.rs",
       "src/platform/windows/tun/adapter_win7.rs"
     ],
-    "source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67",
+    "source": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#8b9148b4891c4b4676c7467d1a265b29b2f42527",
     "status": "fixed_git_materials_present_not_release_cleared",
     "version": "2.8.16"
   },
-  "limits": [
+  "historical_670_limits": [
     "Prior inventory remains historical for the original registry source; it is not silently relabeled as this Git package",
     "Other 504 package identities/checksums unchanged; prior material evidence is referenced, not rerun or elevated to legal clearance",
     "Root LICENSE presence and manifest license do not establish all source-file origins, DLL terms or final payload NOTICE applicability",
     "No final NOTICE, installer, signature, runtime or distribution approval; R2/R4 HOLD remains",
     "Current 670 graph is a static revision remap, not a successful Cargo resolver/test/build; historical 796 validation and root LICENSE content evidence are not relabeled"
   ],
+  "limits": [
+    "Prior inventory remains historical for the original registry source; it is not silently relabeled as this Git package",
+    "Other 504 package identities/checksums unchanged; prior material evidence is referenced, not rerun or elevated to legal clearance",
+    "Root LICENSE presence and manifest license do not establish all source-file origins, DLL terms or final payload NOTICE applicability",
+    "No final NOTICE, installer, signature, runtime or distribution approval; R2/R4 HOLD remains",
+    "Current revision has fresh locked/offline metadata/tree, focused tests and build; old 670/796 results remain historical, not relabeled",
+    "Prominent notices record changes only; the historical audit trailer does not establish a verified author or rights holder"
+  ],
   "package_count": 505,
   "prior_inventory": "windows-x64-material-availability.json",
   "prior_inventory_sha256": "6064a5d949f5f7898e5a619062eac28b5835ce9adabae397b086d96e20f37ee2",
   "schema": "nextfo-tun-git-material-delta-v1",
   "selected_graph": "windows-x64-tun-git-selected.json",
-  "selected_graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
+  "selected_graph_sha256": "f53f75a398ed18dc94808c087e452adb8d2fb9eea600a20db898bb7f4d59353d",
   "unchanged_other_package_identities": 504
 }

@@ -1,6 +1,46 @@
 # Nextfo-only clash-rs build without process rules
 
-## Fixed tun-rs Git consumer candidate (local validation update 2026-12-07)
+## Current notice-follow-up candidate (2026-12-07)
+
+The staged consumer now pins tun-rs 2.8.16 at merged fork PR #2 revision
+`8b9148b4891c4b4676c7467d1a265b29b2f42527`, not its pre-merge PR head.
+The five file notices and `NEXTFO-MODIFICATIONS.md` preserve the uncertainty
+about the historical audit trailer's identity/rights holder; they are not legal clearance.
+Runtime code and manifest semantics match 670 after removing only the new notices.
+
+Fresh clash-rs `2f62452678211746348b97e72fee0e78b8dc1b40` was hash-gated after
+both patches. The implementation agent used an isolated public-cache copy and
+isolated target, without copying user config/credentials or enabling prompts.
+`cargo +1.99.1 fetch --locked` (no target) exited 0 with identical lock bytes;
+bitrs/bitrs-macro 0.11.0 archives were already present and their locked checksums
+matched; neither is active in the Windows normal/build tree. This is scratch-only
+cache evidence, not a claim about the user's default/global Cargo cache.
+
+Locked/offline metadata and target trees freshly produced 505 packages / 1,615
+edges: after only the tun-rs revision remap, all package fields, features and edges
+match the 670 projection. Tree-observed feature unions are used, not metadata
+node feature unions. The ordinary tree has 1,635 lines; the no-dedupe feature tree
+has 176,792. All 83 Git files and 493 active registry archives matched fixed identities.
+Canonical LF patched lock SHA-256 is
+`6c07a019480ed4829e655b1adcf7c1b6a62e1ccefe0e153319207cf64c32c669`.
+
+No-process tests passed 4/4; the exact new retry source passed four fake tests,
+helper-only strict clippy and fork formatting. The offline detailed-release build
+passed using incremental reuse of this same-revision test compilation; whole-consumer
+strict clippy is not claimed. New EXE: 29,773,824 bytes, SHA-256
+`3285be2a097a08a629c4ecf3272ce33ac7a9693babe94ca1334e916e47cb1d6b`;
+not executed/installed. Scratch evidence is retained for Root review, not reported cleaned.
+See [exact commands/limits](../../docs/reports/release-r2-official-wintun-payload-review.md#notice-follow-up-candidate-8b9148b-2026-12-07).
+The current manifest/hash/material/checker chain is refreshed together; 670 and
+796 outcomes remain historical. Product integration, final payload/notices/DLL
+terms and R2/R4 release gates remain HOLD.
+
+## Historical 670 candidate source/validation notes (superseded)
+
+The following section preserves earlier 670 checkpoint statements, including its
+older static projection and Root's later local results; it does not describe the
+current 8b candidate or relabel those old outcomes as a new validation.
+
 
 The current candidate additionally applies `2f624526-tun-rs-git.patch` after
 the original no-process patch below. It adds a workspace-root crates.io override

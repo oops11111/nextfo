@@ -1,79 +1,18 @@
 {
   "files": {
     "Cargo.lock": {
-      "after_sha256": "2e9f66f4097bd4f864c2390d52f2de7c59a1462b270cd44a5404b4fb3626417b",
+      "after_sha256": "6c07a019480ed4829e655b1adcf7c1b6a62e1ccefe0e153319207cf64c32c669",
       "before_sha256": "2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc"
     },
     "Cargo.toml": {
-      "after_sha256": "97cde72927fad444fcea89b172808bc0661de0f73c1b8670039ca74bc32964b9",
+      "after_sha256": "d74e2dbbc4e8089a5c3adba76727243bae5eeffb105c9cef256e1b659fecd76c",
       "before_sha256": "11d3ee5a6b3b40cf0ee44c78225cddf23e8ff645ea3075cc2705a9cfd3459c64"
     }
   },
   "graph": "audit/windows-x64-tun-git-selected.json",
-  "graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
-  "historical_670_static_validation": {
-    "blocker": {
-      "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
-      "package": "bitrs",
-      "prior_merged_pin_metadata_exit": 101,
-      "reason": "exact archive absent from authorized existing caches; no retry in this stage",
-      "version": "0.11.0"
-    },
-    "build": "NOT_RUN",
-    "cargo_locked_offline": "BLOCKED",
-    "dependency_archives_downloaded": false,
-    "kind": "static_revision_rebinding",
-    "new_executable": null,
-    "tests": "NOT_RUN"
-  },
-  "historical_validation": {
-    "files": {
-      "Cargo.lock": {
-        "after_sha256": "1238fcfa429d3a1e1d283fb1fdc147d498549f40955280ac19ff65a7fe49ac1d",
-        "before_sha256": "2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc"
-      },
-      "Cargo.toml": {
-        "after_sha256": "052c3aadbda9c1c7e7d003ab212c9be2ea5aef967e4fffa32e1a74c61423c538",
-        "before_sha256": "11d3ee5a6b3b40cf0ee44c78225cddf23e8ff645ea3075cc2705a9cfd3459c64"
-      }
-    },
-    "graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
-    "nextfo_evidence_commit": "6c40a3e7053f610433dc6dd7881e616641a01335",
-    "patch_sha256": "34a09abe8ac149e06853a3604beed10a58a5aee0cc809e48d4af4e00783a12ef",
-    "record": {
-      "build_profile": "detailed-release",
-      "cargo": "1.99.1",
-      "changed_windows_sources_rustfmt_check_exit": 0,
-      "helper_only_strict_clippy_exit": 0,
-      "host": "Windows x64",
-      "isolated_cargo_home_and_target": true,
-      "locked_offline_build_exit": 0,
-      "locked_offline_metadata_tree_exit": 0,
-      "no_process_tests": {
-        "failed": 0,
-        "ignored": 0,
-        "passed": 4
-      },
-      "registry_refresh": false,
-      "retry_helper_fake_tests": {
-        "failed": 0,
-        "ignored": 0,
-        "passed": 4
-      },
-      "rustc": "1.99.1",
-      "sidecar_executable_bytes": 29774848,
-      "sidecar_executable_sha256": "29cfe63560366ed872fd12b3c17c05463bd9a17a068997e8afe1e40a70c386d5",
-      "sidecar_executed": false,
-      "whole_crate_strict_clippy": "not_claimed"
-    },
-    "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=796bc563fb94b683763189f91d03d4db76749a6c#796bc563fb94b683763189f91d03d4db76749a6c"
-  },
-  "patch": "2f624526-tun-rs-git.patch",
-  "patch_sha256": "dca57b9ebd495b375fce82257af68ec2316dcbbd6c27fcc76fe31ba9c5fca979",
-  "requires_prior_manifest": "manifest.json",
-  "requires_prior_patch": "2f624526-no-process-rules.patch",
-  "schema": "nextfo-clash-tun-git-consumer-v1",
-  "source_rebinding": {
+  "graph_sha256": "f53f75a398ed18dc94808c087e452adb8d2fb9eea600a20db898bb7f4d59353d",
+  "historical_670_graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
+  "historical_670_source_rebinding": {
     "cargo_manifest_blob": "f14c4b8786de45d2cb1074b0c222380b1881d4a0",
     "changed_blobs": [
       {
@@ -94,11 +33,22 @@
     "truncated": false,
     "unchanged_blob_entries": 81
   },
-  "status": "candidate-not-integrated-not-release-cleared",
-  "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67",
-  "tun_rs_version": "2.8.16",
-  "upstream_commit": "2f62452678211746348b97e72fee0e78b8dc1b40",
-  "validation": {
+  "historical_670_static_validation": {
+    "blocker": {
+      "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
+      "package": "bitrs",
+      "prior_merged_pin_metadata_exit": 101,
+      "reason": "exact archive absent from authorized existing caches; no retry in this stage",
+      "version": "0.11.0"
+    },
+    "build": "NOT_RUN",
+    "cargo_locked_offline": "BLOCKED",
+    "dependency_archives_downloaded": false,
+    "kind": "static_revision_rebinding",
+    "new_executable": null,
+    "tests": "NOT_RUN"
+  },
+  "historical_670_validation": {
     "build": "PASS",
     "build_command": "cargo +1.99.1 build --locked --offline -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun",
     "build_exit": 0,
@@ -182,5 +132,221 @@
       "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"
     },
     "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=670271e3302e735089ac867912d8747be8ca3c67#670271e3302e735089ac867912d8747be8ca3c67"
+  },
+  "historical_validation": {
+    "files": {
+      "Cargo.lock": {
+        "after_sha256": "1238fcfa429d3a1e1d283fb1fdc147d498549f40955280ac19ff65a7fe49ac1d",
+        "before_sha256": "2f069fe0ac442650a4c28e10a3ce7572b407ce59e1f013ab5926e3859da346dc"
+      },
+      "Cargo.toml": {
+        "after_sha256": "052c3aadbda9c1c7e7d003ab212c9be2ea5aef967e4fffa32e1a74c61423c538",
+        "before_sha256": "11d3ee5a6b3b40cf0ee44c78225cddf23e8ff645ea3075cc2705a9cfd3459c64"
+      }
+    },
+    "graph_sha256": "7940dd981d8e085a59e72267205482ccd10b4a8fcf063c2f6b67783a92de0e61",
+    "nextfo_evidence_commit": "6c40a3e7053f610433dc6dd7881e616641a01335",
+    "patch_sha256": "34a09abe8ac149e06853a3604beed10a58a5aee0cc809e48d4af4e00783a12ef",
+    "record": {
+      "build_profile": "detailed-release",
+      "cargo": "1.99.1",
+      "changed_windows_sources_rustfmt_check_exit": 0,
+      "helper_only_strict_clippy_exit": 0,
+      "host": "Windows x64",
+      "isolated_cargo_home_and_target": true,
+      "locked_offline_build_exit": 0,
+      "locked_offline_metadata_tree_exit": 0,
+      "no_process_tests": {
+        "failed": 0,
+        "ignored": 0,
+        "passed": 4
+      },
+      "registry_refresh": false,
+      "retry_helper_fake_tests": {
+        "failed": 0,
+        "ignored": 0,
+        "passed": 4
+      },
+      "rustc": "1.99.1",
+      "sidecar_executable_bytes": 29774848,
+      "sidecar_executable_sha256": "29cfe63560366ed872fd12b3c17c05463bd9a17a068997e8afe1e40a70c386d5",
+      "sidecar_executed": false,
+      "whole_crate_strict_clippy": "not_claimed"
+    },
+    "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=796bc563fb94b683763189f91d03d4db76749a6c#796bc563fb94b683763189f91d03d4db76749a6c"
+  },
+  "patch": "2f624526-tun-rs-git.patch",
+  "patch_sha256": "8d301fab1d7678c8ea935a2120db638a2e43a8090950e29cb4b93ea553124bbb",
+  "requires_prior_manifest": "manifest.json",
+  "requires_prior_patch": "2f624526-no-process-rules.patch",
+  "schema": "nextfo-clash-tun-git-consumer-v1",
+  "source_rebinding": {
+    "cargo_manifest_blob": "5dc06bf038ec2a16d394effba810146924ab9a86",
+    "changed_blobs": [
+      {
+        "after": "5dc06bf038ec2a16d394effba810146924ab9a86",
+        "before": "f14c4b8786de45d2cb1074b0c222380b1881d4a0",
+        "path": "Cargo.toml"
+      },
+      {
+        "after": "bdd5ef38f33cbdb9f34c67f55dc0bedbab6f3788",
+        "before": null,
+        "path": "NEXTFO-MODIFICATIONS.md"
+      },
+      {
+        "after": "568804bddca43908802771f65b2783d0817b23cd",
+        "before": "9fc4f5ce542528afa80b0bcd046f04b80d3a5a50",
+        "path": "src/platform/windows/device.rs"
+      },
+      {
+        "after": "6f161193289b19db23727c9218ef14e895cb9740",
+        "before": "e4e04231a8ce27e1e3840d4fdca30342416ed150",
+        "path": "src/platform/windows/tap/iface.rs"
+      },
+      {
+        "after": "442ea7a53195b65af1337220ce5b6136f9bc334a",
+        "before": "3411b1e601e80292f548bc0489864b8d5862de4d",
+        "path": "src/platform/windows/tun/create_retry.rs"
+      },
+      {
+        "after": "3239f4aacafa46c31e2aec92106663c414c103df",
+        "before": "5cdc020651c3ba58287cd5e372a604cbf8ecbf17",
+        "path": "src/platform/windows/tun/mod.rs"
+      }
+    ],
+    "complete_recursive_trees": true,
+    "current_checkout_files_verified": 83,
+    "from_git_commit": "670271e3302e735089ac867912d8747be8ca3c67",
+    "from_git_tree": "5d8fe9a419bdf6f3e417937677cf34c97876f97b",
+    "from_tracked_blob_entries": 82,
+    "historical_graph_sha256": "fad2bd0cd5666d8aba70bf3b880f4fa7528626f022a78c93eb378c453ca2b43d",
+    "historical_nextfo_commit": "5b81da323a08883c86ad94a56a53fcfb1f45134c",
+    "kind": "notice_only_revision_rebinding_with_fresh_locked_offline_graph",
+    "runtime_code_and_manifest_semantics_unchanged": true,
+    "to_git_commit": "8b9148b4891c4b4676c7467d1a265b29b2f42527",
+    "to_git_tree": "21ad9227898f4e060f9175f261862553e14e168c",
+    "tracked_blob_entries": 83,
+    "truncated": false,
+    "unchanged_blob_entries": 77
+  },
+  "status": "candidate-not-integrated-not-release-cleared",
+  "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#8b9148b4891c4b4676c7467d1a265b29b2f42527",
+  "tun_rs_version": "2.8.16",
+  "upstream_commit": "2f62452678211746348b97e72fee0e78b8dc1b40",
+  "validation": {
+    "build": "PASS",
+    "build_cache_scope": "incremental reuse of this same-revision test compilation; not a clean rebuild claim",
+    "build_command": "cargo +1.99.1 build --locked --offline -p clash-rs --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun",
+    "build_exit": 0,
+    "build_target": "default Windows x64 host target; no explicit --target",
+    "cargo": "1.99.1",
+    "cargo_home_scope": "isolated-public-cache-copy-no-user-config",
+    "cargo_locked_offline": "RESOLVED",
+    "date": "2026-12-07",
+    "evidence_report": "docs/reports/release-r2-official-wintun-payload-review.md",
+    "fetch": {
+      "added_archives": 0,
+      "command": "cargo +1.99.1 fetch --locked",
+      "credentials_or_user_config_copied": false,
+      "exit": 0,
+      "lock_unchanged": true,
+      "prompting_enabled": false,
+      "public_locked_sources_only": true,
+      "registry_archives_verified": 493,
+      "verified_archives": [
+        {
+          "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
+          "package": "bitrs",
+          "version": "0.11.0",
+          "windows_tree_active": false
+        },
+        {
+          "checksum": "896dc69748b78a3bc4b815084e15cb51efdedc22a6d0ef5a443f6bd5e92af89a",
+          "package": "bitrs-macro",
+          "version": "0.11.0",
+          "windows_tree_active": false
+        }
+      ]
+    },
+    "focused_tests": {
+      "create_retry_fake": {
+        "failed": 0,
+        "method": "rustc +1.99.1 --test with a temporary pure Rust wrapper including the exact cached Git source and fake closures",
+        "passed": 4,
+        "source_commit": "8b9148b4891c4b4676c7467d1a265b29b2f42527",
+        "source_path": "src/platform/windows/tun/create_retry.rs"
+      },
+      "date": "2026-12-07",
+      "no_process_rules": {
+        "cargo_profile_finish": "5m 15s; test cases finished in 0.00s",
+        "command": "cargo +1.99.1 test --locked --offline -p clash-rs --test nextfo_no_process_rules --profile detailed-release --no-default-features --features shadowsocks,aws-lc-rs,tun",
+        "exit": 0,
+        "failed": 0,
+        "ignored": 0,
+        "passed": 4
+      },
+      "observed_by": "implementation agent",
+      "real_network_wintun_adapter_service_install": false,
+      "scope": "focused offline tests only; not the full suite or runtime acceptance",
+      "scratch_retained_for_root_review": true,
+      "temporary_source_and_target_cleaned": false
+    },
+    "fork_fmt_exit": 0,
+    "helper_only_strict_clippy_exit": 0,
+    "historical_blocker": {
+      "checksum": "ad65ba2eda683a8486f72c13f0e1f5afbaa99ccd08029e6a72b1cf46ef0f0309",
+      "package": "bitrs",
+      "prior_merged_pin_metadata_exit": 101,
+      "reason": "exact archive absent from authorized existing caches; no retry in this stage",
+      "version": "0.11.0"
+    },
+    "host": "Windows x64",
+    "kind": "isolated_locked_offline_consumer_validation",
+    "local_cache_specific": true,
+    "lock_hash_normalization": "UTF-8 LF",
+    "new_executable": {
+      "bytes": 29773824,
+      "executed": false,
+      "installed": false,
+      "sha256": "3285be2a097a08a629c4ecf3272ce33ac7a9693babe94ca1334e916e47cb1d6b"
+    },
+    "observed_by": "implementation agent",
+    "patched_lock_sha256": "6c07a019480ed4829e655b1adcf7c1b6a62e1ccefe0e153319207cf64c32c669",
+    "product_integrated": false,
+    "release_status": "NOT_RELEASE_CLEARED",
+    "target_scope": "isolated-scratch-target",
+    "tests": "FOCUSED_PASS_NOT_FULL_SUITE",
+    "tree": {
+      "cargo": "1.99.1",
+      "cargo_home_scope": "isolated-public-cache-copy-no-user-config",
+      "command": "cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --prefix none --format '{p} | {l}'",
+      "exit": 0,
+      "feature_tree_command": "cargo +1.99.1 tree --locked --offline -p clash-rs --target x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun -e normal,build --no-dedupe --prefix depth --format '{p} | {l} | {f}'",
+      "feature_tree_lines": 176792,
+      "full_metadata_graph_regenerated": true,
+      "identity_ambiguities": 0,
+      "local_cache_specific": true,
+      "lock_hash_normalization": "UTF-8 LF",
+      "metadata_command": "cargo +1.99.1 metadata --locked --offline --manifest-path clash-bin/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc --no-default-features --features shadowsocks,aws-lc-rs,tun",
+      "metadata_exported": true,
+      "metadata_node_features_used": false,
+      "patched_lock_sha256": "6c07a019480ed4829e655b1adcf7c1b6a62e1ccefe0e153319207cf64c32c669",
+      "selected_graph_regenerated_from_locked_offline_tree": true,
+      "stdout_lines": 1635,
+      "target": "x86_64-pc-windows-msvc",
+      "target_scope": "isolated-scratch-target",
+      "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#8b9148b4891c4b4676c7467d1a265b29b2f42527"
+    },
+    "tun_rs_git_source": "git+https://github.com/oops11111/tun-rs.git?rev=8b9148b4891c4b4676c7467d1a265b29b2f42527#8b9148b4891c4b4676c7467d1a265b29b2f42527",
+    "whole_consumer_strict_clippy": "NOT_CLAIMED",
+    "windows_target_fetch": {
+      "command": "cargo +1.99.1 fetch --locked --target x86_64-pc-windows-msvc",
+      "credentials_or_user_config_copied": false,
+      "exit": 0,
+      "lock_unchanged": true,
+      "prompting_enabled": false,
+      "public_locked_sources_only": true,
+      "registry_archives_verified": 493
+    }
   }
 }
