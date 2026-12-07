@@ -3,6 +3,10 @@
 Date: 2026-12-06 (Perth). Nextfo source baseline: `dc28e986021a40b00a57b6ab24e7f4534925a85a`.
 **R2/R4 HOLD. This source map is not a legal or distribution clearance.**
 
+Current selection update (2026-12-07): see the [8b9148b candidate section](#current-candidate-8b9148b-2026-12-07).
+Earlier selection/PR/notice statements below, including their use of “current”, describe the dated 796/670 checkpoints, not today's candidate or a revocation of later evidence.
+
+
 ## Stage contract and selection
 
 Dependencies are [M2](../m2-clash-rs-license.md), [M3](../m3-wintun.md), [binary terms](release-r2-wintun-binary-terms.md), and [PR #218](https://github.com/oops11111/nextfo/pull/218) (reviewed head `fbdebe96b430e25c853d0d19623fe31d9cb5f55f`, merged as `feccf8484f1ee73812cb1c69feeca42322ca34c6`). Deliverable/scope: map the fixed recipe's selected x64 source calls, removed helpers and remaining attribution limits. Validation is fixed public text/tree reading, manifest/graph consistency, links/privacy/whitespace; no archive/binary download, Cargo/build/tests/runtime/system action or maintainer contact. Acceptance is a reproducible source boundary with unknowns preserved, followed by Root review and required CI. Stop on identity ambiguity or incompatible-source evidence; never substitute source inspection for actual DLL/notice verification.
@@ -111,3 +115,78 @@ a binary or live test. No final NOTICE is generated. Official DLL terms/bytes/si
 other package materials, source permission, actual payload and **R2/R4 HOLD remain**.
 No archive/binary download, Cargo/build/test, upstream contact, system or runtime action
 was performed by this static audit; ordinary required repository CI is separate.
+
+## Current candidate 8b9148b (2026-12-07)
+
+Nextfo base `70887d2f62e6ec9092460f6d3d1f2ce8440417f0`. Dependencies are the merged
+[consumer recipe](../../patches/clash-rs/tun-rs-git-manifest.json), its
+[selected graph/material records](../../patches/clash-rs/audit/windows-x64-tun-git-material-delta.json),
+[adopted R1 direction](../plans/release-r1-adopted-planning-baseline.md) and the
+[official payload/source observations](release-r2-official-wintun-payload-review.md).
+Scope/deliverable: refresh only this exact x64 source/API map and M3 pointer;
+validation is fixed public objects, declaration/call-site matching and document
+links/privacy/whitespace. No Cargo, build/test, binary download, installer or runtime.
+Identity ambiguity stops the observation; source mapping never replaces final
+payload/license applicability. Root reviews the exact diff and required CI.
+
+The staged tun-rs 2.8.16 revision is **`8b9148b4891c4b4676c7467d1a265b29b2f42527`**,
+merged fork [PR #2](https://github.com/oops11111/tun-rs/pull/2), not its pre-merge head.
+The current graph's incoming normal edge is clash-lib, with features
+`address-management,async,async_framed,async_tokio,blocking,default,futures,futures-core,tokio`;
+`bindgen` is not selected. This is staged consumer evidence, not Nextfo product Cargo integration.
+[Cargo.toml](https://github.com/oops11111/tun-rs/blob/8b9148b4891c4b4676c7467d1a265b29b2f42527/Cargo.toml)
+blob `5dc06bf038ec2a16d394effba810146924ab9a86` declares 2.8.16, Apache-2.0 and
+libloading 0.9, with no wintun-embed dependency/feature.
+
+The [selector](https://github.com/oops11111/tun-rs/blob/8b9148b4891c4b4676c7467d1a265b29b2f42527/src/platform/windows/tun/wintun_raw.rs#L8-L17)
+(blob `614109c357dd97c768629265ff3a43dbb42cc051`) uses pregenerated x64 bindings
+for the selected target/features. The [loader](https://github.com/oops11111/tun-rs/blob/8b9148b4891c4b4676c7467d1a265b29b2f42527/src/platform/windows/tun/bindings_x86_64.rs#L320-L394)
+(blob `27c87d692fff7440d17501bd979fe7e413c5bac0`) loads an external library and
+resolves exactly 14 unique Wintun names at lines359–378, not embedded DLL bytes.
+The fork [header](https://github.com/oops11111/tun-rs/blob/8b9148b4891c4b4676c7467d1a265b29b2f42527/src/platform/windows/tun/wintun.h)
+and fixed official [api/wintun.h](https://github.com/WireGuard/wintun/blob/bfef136abfa1665c2592be09a7e383d646cdbe6e/api/wintun.h)
+are the same blob `6b7e0da1341cd3f8d17a465db5ffb5174ae58660`; their fetched text also
+matched. All 14 resolved exports have the following public typedef and source call sites.
+
+| Resolved export | Matching public typedef | Calls at this exact revision |
+| --- | --- | --- |
+| WintunCreateAdapter | WINTUN_CREATE_ADAPTER_FUNC | tun/mod.rs:498, create path |
+| WintunCloseAdapter | WINTUN_CLOSE_ADAPTER_FUNC | tun/mod.rs:61, adapter Drop |
+| WintunOpenAdapter | WINTUN_OPEN_ADAPTER_FUNC | tun/mod.rs:417, open path |
+| WintunGetAdapterLUID | WINTUN_GET_ADAPTER_LUID_FUNC | tun/mod.rs:422,514, open/create |
+| WintunGetRunningDriverVersion | WINTUN_GET_RUNNING_DRIVER_VERSION_FUNC | tun/mod.rs:141, version query |
+| WintunDeleteDriver | WINTUN_DELETE_DRIVER_FUNC | tun/mod.rs:63, conditional delete_driver |
+| WintunSetLogger | WINTUN_SET_LOGGER_FUNC | tun/wintun_log.rs:9, optional logger |
+| WintunStartSession | WINTUN_START_SESSION_FUNC | tun/mod.rs:119 |
+| WintunEndSession | WINTUN_END_SESSION_FUNC | tun/mod.rs:125,201, failure/session Drop |
+| WintunGetReadWaitEvent | WINTUN_GET_READ_WAIT_EVENT_FUNC | tun/mod.rs:123 |
+| WintunReceivePacket | WINTUN_RECEIVE_PACKET_FUNC | tun/mod.rs:301 |
+| WintunReleaseReceivePacket | WINTUN_RELEASE_RECEIVE_PACKET_FUNC | tun/mod.rs:313,318 |
+| WintunAllocateSendPacket | WINTUN_ALLOCATE_SEND_PACKET_FUNC | tun/mod.rs:275 |
+| WintunSendPacket | WINTUN_SEND_PACKET_FUNC | tun/mod.rs:285 |
+
+Call-site sources: [tun/mod.rs](https://github.com/oops11111/tun-rs/blob/8b9148b4891c4b4676c7467d1a265b29b2f42527/src/platform/windows/tun/mod.rs)
+blob `3239f4aacafa46c31e2aec92106663c414c103df`, and
+[wintun_log.rs](https://github.com/oops11111/tun-rs/blob/8b9148b4891c4b4676c7467d1a265b29b2f42527/src/platform/windows/tun/wintun_log.rs)
+blob `ea96c994f3219d3d995c98b911de4c7ca5fe8491`. Resolution/source references are not
+proof that every call ran, a complete ABI audit or interpretation of PBL compliance.
+Windows SetupAPI/CM/synchronization/IP Helper and separate L2 TAP operations are
+OS calls, not additional DLL exports; their source/attribution is not cleared by this list.
+
+The [complete fixed tree](https://api.github.com/repos/oops11111/tun-rs/git/trees/8b9148b4891c4b4676c7467d1a265b29b2f42527?recursive=1)
+returns truncated=false and has neither adapter.rs nor adapter_win7.rs. The five
+modified-file notices and [NEXTFO-MODIFICATIONS.md](https://github.com/oops11111/tun-rs/blob/8b9148b4891c4b4676c7467d1a265b29b2f42527/NEXTFO-MODIFICATIONS.md)
+(blob `bdd5ef38f33cbdb9f34c67f55dc0bedbab6f3788`) identify fork changes but explicitly
+do not establish the audit trailer's author/rights holder or cure that uncertainty.
+Removed-helper historical provenance, retained auxiliary source attribution and
+full applicable notices remain distinct unresolved questions; no new legal grant is inferred.
+
+Selected distribution direction remains the official original-byte 0.14.1 DLL as
+an independent side-by-side file next to its actual consumer, not embedded in a
+Nextfo EXE, with the [full unmodified PBL text](../../licenses/wintun-prebuilt-binaries-license.txt).
+This is the adopted plan/candidate, not evidence of an actual final MSI/payload.
+Prior official DLL/signature observations remain bounded to the reviewed artifact;
+actual final DLL/path/signature/payload binding, recipient-facing license delivery,
+all applicable notices and whole-integration review are still required.
+The independent sock2proc/other-material boundaries above and **R2/R4 HOLD remain**;
+this stage downloads no DLL/ZIP and authorizes no distribution, installation or runtime.

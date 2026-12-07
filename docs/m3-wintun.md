@@ -17,6 +17,17 @@ Keep a verified copy **outside** the repository, for example
 
 ## License
 
+Current staged candidate (2026-12-07): tun-rs 2.8.16 at
+`8b9148b4891c4b4676c7467d1a265b29b2f42527`; see the
+[fixed current x64 API map](reports/release-r2-wintun-selected-api-map.md#current-candidate-8b9148b-2026-12-07).
+It records external libloading, no wintun-embed, and 14/14 public-header export matches;
+source observations do not prove runtime or clear auxiliary attribution/rights holders.
+The [adopted direction](plans/release-r1-adopted-planning-baseline.md) is original official
+0.14.1 DLL side-by-side with its actual consumer plus the [full unmodified PBL](../licenses/wintun-prebuilt-binaries-license.txt).
+This remains a plan: final DLL/path/signature/payload, complete notices and R2/R4 stay HOLD.
+Older registry/796/670 selection, helper and inventory statements below are historical
+checkpoints; their old helper descriptions do not assert those files exist in this 8b tree.
+
 Evidence updates: [official prebuilt terms and artifact gaps](reports/release-r2-wintun-binary-terms.md) and [selected fork/consumer API map](reports/release-r2-wintun-selected-api-map.md). The map binds a candidate recipe only, not product integration or license clearance; actual DLL/signature/notices and whole-integration verification remain open. R2/R4 remain HOLD.
 
 The Wintun **driver source** is GPL-2.0. Nextfo does not vendor, compile,
