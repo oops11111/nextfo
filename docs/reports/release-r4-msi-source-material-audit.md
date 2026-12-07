@@ -63,3 +63,31 @@ cfb uppercase 数据的精确生成来源/版本/NOTICE、Deno port 实际 revis
 [开放来源门](release-r4-open-lineage-checkpoint.md)保留，完整 tool/stub/payload、受控构建环境/生成物和
 最终分发材料/签名/安装仍待审。本补记不作法律清权、不接受 R2/R4，也不释放 installer 实施。
 本轮验收仅为既有证据身份/选择范围对账、历史原文保留及链接/隐私/空白检查。
+
+## 2026-12-07：byteorder 1.5.1 材料枚举冲突的原归档复核
+
+基线 main `d32ebf34324cb69aa87fbb669a6a57129630baec`；仅解决上一补记的三份根材料存在性/字节身份。
+先查官方 registry/上游来源；定向既有默认 cache 未取得该归档，随后单次读取
+[官方精确发布源码归档](https://static.crates.io/crates/byteorder/byteorder-1.5.1.crate)，
+24,765 bytes，SHA-256 `34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816`，
+先与当前锁/活动基线相等才在内存清点。tar 共16个成员、无重复路径/链接/越界；
+下列三项各出现一次，路径均为 `byteorder-1.5.1/` 下对应根文件，没有用其它版本或 master 替代。
+
+| 根材料（均存在） | 原始长度 / SHA-256 | 内容性质及固定 Git blob |
+| --- | --- | --- |
+| COPYING | 126 bytes；`01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f` | 双许可选择说明，不是 MIT 或 Unlicense 完整正文；`bb9c20a094e41b7632d63bcff20c0b4b95e80777` |
+| LICENSE-MIT | 1,081 bytes；`0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f` | MIT 版权/许可/免责声明正文；`3b0a5dc09c1e16357459ddc9182a50f360f3cdba` |
+| UNLICENSE | 1,211 bytes；`7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c` | 独立 Unlicense 正文；`68a49daad8ff7e35068f2b7a97d643aab440eaec` |
+
+归档 `.cargo_vcs_info.json` 指向 `26fab7072f690578170fec7dc1563d8a7b0e15a6`、path为空；
+[该固定上游 recursive tree](https://api.github.com/repos/BurntSushi/byteorder/git/trees/26fab7072f690578170fec7dc1563d8a7b0e15a6?recursive=1)
+为 `truncated=false`，三项 blob/长度如表。另读同revision三份原文件，原字节长度/SHA-256及
+Git blob计算全部相符；manifest声明 `Unlicense OR MIT`，不把选择说明充当许可正文。
+
+因此[R4b](release-r4b-source-graph-checkpoint.md)对这三项存在性的列举获本轮原档支持；
+[发布源补核](release-r4-published-source-followup.md)的“Unlicense文本缺失”表述由本轮检查纠正。
+历史原文和先前未决状态保留，不倒改当时已验范围，也不据此宣布其它包/全部根材料已对账。
+本子项仅接受上述精确归档/三材料身份及内容分类；最终适用许可/版权/通知交付仍须按分发对象审阅，
+cfb/ICU、Deno及其它来源、tool/stub/payload和R2/R4 HOLD不变，不作法律清权或发行接受。
+检查为标准库内存tar读取/摘要、固定公开Git对象和文档链接/隐私/空白；未解包落盘、执行源码或
+build.rs/Cargo/测试、下载/运行二进制、改产品依赖或联系上游；没有源码/许可全文或私有路径入库。
