@@ -44,3 +44,5 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "crypto"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+
+nextfo-p01-owner-launcher = { path = "../../tools/p01-owner-launcher" }

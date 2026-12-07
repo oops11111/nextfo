@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "tools/p01-owner-launcher",
     "crates/nextfo-core",
     "crates/nextfo-exitfile",
     "crates/nextfo-sub",

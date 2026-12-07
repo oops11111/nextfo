@@ -1498,6 +1498,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextfo-p01-owner-launcher"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "nextfo-service"
 version = "0.1.0"
 dependencies = [
@@ -1506,6 +1516,7 @@ dependencies = [
  "nextfo-exitfile",
  "nextfo-guard",
  "nextfo-netwatch",
+ "nextfo-p01-owner-launcher",
  "nextfo-session",
  "nextfo-sub",
  "rcgen",
