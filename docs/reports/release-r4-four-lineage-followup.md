@@ -266,3 +266,19 @@ blob `ccebf3682c217c2683dc2a6450566d59915cc531` 与该初始 flate2 blob 不同�
 实际 revision 与最终适用通知/版权材料映射仍 **HOLD**；本文不作法律结论，不接受 R2/R4。
 本次仅官方公开固定对象与文档核对、链接/隐私/空白检查；无源码或许可全文复制、归档下载、
 Cargo/代码执行、产品/依赖修改或上游联系。
+
+## 2026-12-07：ICU 默认解析候选与 Deno MSI 函数演化边界
+
+依赖 main `222858bd6d05d9fa17222b7b2602ded48679141e`、既有开放来源门及下列固定对象；交付仅本报告的增补。以下新增历史范围/LCS结果为 Root 本轮独立公开来源核查，本文不重新运行生成器、解析依赖或计算相似度；既有历史失败记录保留。
+
+| 公开来源事实 | 候选与证明边界 |
+| --- | --- |
+| [cfb d48a87a](https://github.com/mdsteele/rust-cfb/commit/d48a87a0d3aad015e620f2f09c91a79d892ee372)明示 exceptional cases 从 icu_casemap 生成/提取；[父 manifest](https://github.com/mdsteele/rust-cfb/blob/26e8599a8cda92455e3038cd76727d83925f4eec/Cargo.toml)要求 `icu_casemap = "1.5"`。[固定 casemap index](https://github.com/rust-lang/crates.io-index/blob/e8aab19476fead14641ae22e68ded691a7a19b88/ic/u_/icu_casemap)与[data index](https://github.com/rust-lang/crates.io-index/blob/e8aab19476fead14641ae22e68ded691a7a19b88/ic/u_/icu_casemap_data)均有1.5.0/1.5.1，data依赖 `~1.5.0` 容许两者；固定发布记录为casemap 1.5.0/1.5.1分别2024-05-28/2024-06-24，data 1.5.0/1.5.1分别2024-05-28/2025-03-26；均早于d48。 | 在该范围、可用发布及默认解析假设下，1.5.1是较强的默认解析候选；d48根没有Cargo.lock，**不是实际 resolved version、实际生成运行或所用数据版本的证明**。不从“最新兼容”推定作者当时缓存、锁或命令。 |
+| [docs.rs 1.5.1 包页面](https://docs.rs/crate/icu_casemap_data/1.5.1)自述数据来自CLDR `46.0.0-BETA2`、ICU `icu4x/2024-05-16/75.x`、LSTM `v0.1.0`；[候选发布材料核验](release-r4-icu-casemap-data-151-material.md)另有归档/VCS/README绑定。 | 这是候选包的数据声明，不是cfb实际输入。Root已核该页面的公开搜索结果（亦列1.5.1发布于2025-03-26）；本次编写时web工具对该页面及crates.io版本页面返回不可访问，不将此误报为材料不存在。 |
+| 官方ICU4X [icu@1.5.0 workspace](https://github.com/unicode-org/icu4x/blob/icu%401.5.0/Cargo.toml)声明Unicode-3.0，[LICENSE](https://github.com/unicode-org/icu4x/blob/icu%401.5.0/LICENSE)提供Unicode V3候选材料。 | 不能仅由该tag确定data包的精确历史材料，更不能证明cfb表的实际适用NOTICE。精确生成来源/工具链/通知传递仍HOLD。 |
+
+Deno补核限于[既有固定路径历史窗口](release-r4-deno-port-state-evidence.md)：2026-06-21至2026-07-03共18个返回的路径提交，包含[222d30dd引入MSI函数](https://github.com/denoland/deno/commit/222d30dd731c14c836b453347e02587bcd9ca7d5)。其后17项中，仅[101ef287](https://github.com/denoland/deno/commit/101ef2872b847ab1e1f6da06e1f2930ddef2622a)的该路径diff hunk context命中 `fn create_windows_msi`，修改launcher target/arguments；其余16项未命中该函数的hunk context。这是固定窗口/返回diff的有界检查，不等于穷尽全部分支或证明所有非命中改动无间接影响。
+
+Root对初始222与后来[1d0ea858候选](https://github.com/denoland/deno/blob/1d0ea85880cbaff6ceb5dfc1cd7f8ad5c9921af5/cli/tools/desktop.rs)的MSI函数范围逐行LCS对照记录为562个共同行、578行比较基准，差异集中在launcher块；不是此前整个desktop.rs文件的1190新增/199删除统计，也不是字节相等或作者取用记录。这加强MSI功能起源及后续局部演化trace，**不证明Embala实际检出的snapshot，亦不界定完整复制/改写scope**。Deno MIT署名、许可/免责声明及适用材料保留要求不变，实际revision与最终通知映射仍HOLD。
+
+验收仅固定引用、候选/直证区分及上述有界核查记录；任何来源身份不符或不能确定的输入均不提升为已闭合。验证限相对链接、隐私、空白与仓库离线证据完整性检查；无代码、依赖、Cargo、归档/二进制下载、payload、生成器、运行或上游联系。**不作法律判断，R2/R4 HOLD保持。**
