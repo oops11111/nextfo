@@ -29,17 +29,23 @@ sources are not part of this report.
 
 ## Scope and limits
 
-The executable under test was a private synthetic `p0-loopback-check` harness,
-not the product `nextfo-service` binary or its production WinHTTP module. The
-candidate changes repaired the harness's accepted-socket blocking mode,
-bounded SOCKS address handling, TLS close exchange, socket completion
-accounting, and join-before-fallback-shutdown order. They do not establish that
-the production egress probe selects the sidecar, nor do they validate its
-production request path.
+The executable under test was a private synthetic `p0-loopback-check` harness.
+It exercised the actual Windows WinHTTP APIs and pinned sidecar, but its client
+implementation did not reuse the product `nextfo-service` `Native`/async state
+machine. The candidate changes repaired the harness's accepted-socket blocking
+mode, bounded SOCKS address handling, TLS close exchange, socket completion
+accounting, and join-before-fallback-shutdown order.
 
-Accordingly this is a **synthetic sidecar interoperability and harness-cleanup
-subgate pass only**. The original failed run remains a historical failure and
-is not rewritten. **P0-1 remains NOT ACCEPTED** until an independently reviewed
-test exercises the production path or the product integration contract is
-otherwise demonstrated under the adopted plan. P0-2, N1–N4, native acceptance,
-R2/R4, and release status are unchanged.
+The run's `prepared` marker SHA-256 was
+`1716ddaca7062637444f93e24def43a0226ea0f6ca18b522361bb597d2256910`. No matching
+value was found in the retained candidate manifest, root review, or one-shot
+release. The retained attempt-33 authorization binds to a different fresh run
+root. This pin/authorization-chain mismatch means the run is diagnostic evidence
+only.
+
+Accordingly this is **diagnostic evidence only**, not an accepted P0-1 result.
+The original failed run remains a historical failure and is not rewritten.
+**P0-1 remains NOT ACCEPTED** because this run's prepared pin/authorization
+chain did not match and production-engine binding remains to be completed under
+[phases B/C of the production binding plan](../plans/front-quality-p0-1-production-binding.md#phases).
+P0-2, N1–N4, native acceptance, R2/R4, and release status are unchanged.
