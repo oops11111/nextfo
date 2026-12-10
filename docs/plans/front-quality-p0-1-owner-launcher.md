@@ -62,3 +62,8 @@ source. Only the tool's Windows dependency adds ToolHelp support; no new package
 or production feature is added. PID absence/duplicates/zero, reuse-time inversion
 and image-hash mismatch have pure projection cases. This is parent-image binding,
 not a claim of cryptographic execution-flow or anti-administrator attestation.
+
+## Future-only owner wait amendment (2026-12-10)
+
+For future separately authorized Phase-C groups after this source change, the child-process observation wait limit is 120 seconds. The existing process identity, held-handle terminal observation, one termination attempt, bounded confirmation, exact Job membership, and zero-active-process success gate are unchanged. Earlier 60-second groups remain historical and are not reclassified. A source change does not establish runtime behavior.
+This bounds only child-process observation, not total owner lifetime; process creation and Job operations are outside this wait timeout.

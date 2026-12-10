@@ -149,3 +149,8 @@ inserted into the long-lived socket ledger. It is synchronously shut down and
 dropped in that block, avoiding a second cleanup shutdown of an already settled
 clone. Long-lived protocol/relay sockets retain their existing ledger behavior.
 This is source/fake evidence only; no readiness connection was executed.
+
+## Future-only review timing update (2026-12-10)
+
+A subsequent source change extends the Root approval window to 60 seconds and the child-process observation wait to 120 seconds for future separately authorized groups. The fixture run, I/O, and readiness budgets remain 10, 4, and 3 seconds. Prior groups retain their original timing, outcome, and evidence; this source-only update does not retry or reclassify them and provides no new runtime acceptance.
+The 120-second value bounds child-process observation only; it does not bound total owner lifetime or blocking native process/Job operations.
