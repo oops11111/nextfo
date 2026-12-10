@@ -33,7 +33,7 @@ const FIXTURE_OPT_IN: &str = "fresh-synthetic-fixture-only";
 const CASE: &str = "p01-production-engine-v1";
 const IO_BUDGET: Duration = Duration::from_secs(4);
 const RUN_BUDGET: Duration = Duration::from_secs(10);
-const APPROVAL_WAIT: Duration = Duration::from_secs(15);
+const APPROVAL_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Threading::*},
 };
 
-const WAIT_MS: u32 = 60_000;
+const WAIT_MS: u32 = 120_000;
 const CONFIRM_BUDGET: Duration = Duration::from_secs(5);
 fn native(ok: i32) -> Result<(), Status> {
     if ok == 0 {

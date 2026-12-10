@@ -134,3 +134,8 @@ reproducible from the current evidence, has not been run or installed, and does
 not change the Phase-C authorization contract. P0-1 remains NOT ACCEPTED;
 R2/R4 remain HOLD. A fresh exact pre-run review and separate authorization are
 still required.
+
+## Future-only review-window amendment (2026-12-10)
+
+For future separately authorized Phase-C groups after this source change, the fixture’s Root approval window is 60 seconds and the owner’s child-process observation wait is 120 seconds. This extends only the human review opportunity and owner observation budget. The 10-second fixture run budget, 4-second I/O budget, 3-second readiness budget, fresh one-shot approval, exact pin binding, and all child/Job/cleanup checks remain unchanged. Earlier group timings and results remain historical evidence and are not reclassified or extended by this amendment. Source/fake checks and CI do not prove the new window at runtime.
+This is a child-process observation bound, not a hard bound on total owner lifetime; native process and Job operations are outside this timed wait.
