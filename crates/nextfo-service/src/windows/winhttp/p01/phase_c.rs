@@ -546,6 +546,7 @@ struct FailureEvidence {
     primary_stage: FailureStage,
     primary_category: Option<FailureCategory>,
     workers: [WorkerEvidence; 3],
+    winhttp_trace: Option<super::machine::TraceSnapshot>,
     cleanup: Cleanup,
     cleanup_evidence_written: bool,
 }
@@ -590,11 +591,30 @@ fn create_failure_evidence(path: &Path, evidence: &FailureEvidence) -> Result<()
 }
 fn finalize_failure_evidence(
     run_succeeded: bool,
+    primary_stage: FailureStage,
+    primary_category: Option<FailureCategory>,
+    cleanup: Cleanup,
+    cleanup_written: bool,
+    workers: [WorkerEvidence; 3],
+) -> (FailureEvidence, bool) {
+    finalize_failure_evidence_with_trace(
+        run_succeeded,
+        primary_stage,
+        primary_category,
+        cleanup,
+        cleanup_written,
+        workers,
+        None,
+    )
+}
+fn finalize_failure_evidence_with_trace(
+    run_succeeded: bool,
     mut primary_stage: FailureStage,
     mut primary_category: Option<FailureCategory>,
     cleanup: Cleanup,
     cleanup_written: bool,
     workers: [WorkerEvidence; 3],
+    winhttp_trace: Option<super::machine::TraceSnapshot>,
 ) -> (FailureEvidence, bool) {
     let successful = run_succeeded && cleanup.confirmed() && cleanup_written;
     if successful {
@@ -608,11 +628,12 @@ fn finalize_failure_evidence(
     }
     (
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v1",
+            schema: "nextfo-p01-phase-c-failure-evidence-v2",
             outcome: if successful { "succeeded" } else { "failed" },
             primary_stage,
             primary_category,
             workers,
+            winhttp_trace,
             cleanup,
             cleanup_evidence_written: cleanup_written,
         },
@@ -636,6 +657,13 @@ fn finalize_and_persist_failure_evidence(
         cleanup_written,
         workers,
     );
+    persist_failure_evidence(path, evidence, successful)
+}
+fn persist_failure_evidence(
+    path: &Path,
+    evidence: FailureEvidence,
+    successful: bool,
+) -> Result<FailureEvidence, ()> {
     let evidence_written = create_failure_evidence(path, &evidence).is_ok();
     if successful && evidence_written {
         Ok(evidence)
@@ -1070,6 +1098,7 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
     };
     let mut stage = FailureStage::ConfigWrite;
     let mut category = None;
+    let mut winhttp_trace = None;
     let result = (|| {
         let mut output = fs::OpenOptions::new()
             .write(true)
@@ -1228,7 +1257,9 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
             category = Some(fetch_failure_category(error));
         })?;
         stage = FailureStage::WinHttpGet;
-        super::get(&mut case, &context).map_err(|error| {
+        let get_result = super::get(&mut case, &context);
+        winhttp_trace = Some(case.diagnostic_snapshot());
+        get_result.map_err(|error| {
             category = Some(fetch_failure_category(error));
         })?;
         while fixture.workers.iter().any(|w| !w.handle.is_finished()) && Instant::now() < end {
@@ -1252,14 +1283,19 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         .map_err(|_| ())
         .and_then(|bytes| create(&root.join("cleanup.json"), &bytes))
         .is_ok();
-    if finalize_and_persist_failure_evidence(
-        &root.join("failure-evidence.json"),
+    let (failure_evidence, successful) = finalize_failure_evidence_with_trace(
         result.is_ok(),
         stage,
         category,
         cleanup,
         cleanup_written,
         fixture.worker_evidence,
+        winhttp_trace,
+    );
+    if persist_failure_evidence(
+        &root.join("failure-evidence.json"),
+        failure_evidence,
+        successful,
     )
     .is_err()
     {
@@ -1288,7 +1324,7 @@ mod tests {
 
     fn sample_failure_evidence() -> FailureEvidence {
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v1",
+            schema: "nextfo-p01-phase-c-failure-evidence-v2",
             outcome: "failed",
             primary_stage: FailureStage::WinHttpGet,
             primary_category: Some(FailureCategory::Network),
@@ -1309,6 +1345,7 @@ mod tests {
                     request_count: 1,
                 },
             ],
+            winhttp_trace: None,
             cleanup: Cleanup {
                 child_terminal: true,
                 workers_joined: true,
@@ -1394,6 +1431,7 @@ mod tests {
             object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
         }
         let value = serde_json::to_value(sample_failure_evidence()).unwrap();
+        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v2");
         assert!(exact_keys(
             &value,
             &[
@@ -1402,6 +1440,7 @@ mod tests {
                 "primary_stage",
                 "primary_category",
                 "workers",
+                "winhttp_trace",
                 "cleanup",
                 "cleanup_evidence_written"
             ]
@@ -1435,6 +1474,89 @@ mod tests {
             .unwrap()
             .iter()
             .all(serde_json::Value::is_boolean));
+    }
+
+    #[test]
+    fn failure_evidence_trace_contains_only_fixed_enum_and_boolean_fields() {
+        let trace = super::super::machine::TraceSnapshot {
+            latest_stage: super::super::machine::TraceStage::SecureCallback,
+            first_failure: Some(super::super::machine::TraceFailure {
+                stage: super::super::machine::TraceStage::SecureCallback,
+                error: super::super::machine::TraceError::Secure,
+            }),
+            close_error: Some(super::super::machine::TraceError::Timeout),
+            secure_failure: Some(super::super::machine::SecureFailureFacts {
+                revocation_check_failed: true,
+                invalid_certificate: true,
+                certificate_revoked: true,
+                invalid_authority: true,
+                name_invalid: true,
+                date_invalid: true,
+                wrong_usage: true,
+                secure_channel_error: true,
+                unknown_flag_present: false,
+            }),
+        };
+        let sample = sample_failure_evidence();
+        let (evidence, successful) = finalize_failure_evidence_with_trace(
+            false,
+            FailureStage::WinHttpGet,
+            Some(FailureCategory::Network),
+            sample.cleanup,
+            true,
+            sample.workers,
+            Some(trace),
+        );
+        assert!(!successful);
+        let value = serde_json::to_value(evidence).unwrap();
+        let trace = &value["winhttp_trace"];
+        assert_eq!(
+            trace
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            [
+                "close_error",
+                "first_failure",
+                "latest_stage",
+                "secure_failure"
+            ]
+        );
+        assert_eq!(trace["latest_stage"], "secure_callback");
+        assert_eq!(trace["first_failure"]["stage"], "secure_callback");
+        assert_eq!(trace["first_failure"]["error"], "secure");
+        assert_eq!(trace["close_error"], "timeout");
+        let secure = &trace["secure_failure"];
+        assert_eq!(
+            secure
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            [
+                "certificate_revoked",
+                "date_invalid",
+                "invalid_authority",
+                "invalid_certificate",
+                "name_invalid",
+                "revocation_check_failed",
+                "secure_channel_error",
+                "unknown_flag_present",
+                "wrong_usage"
+            ]
+        );
+        assert!(secure
+            .as_object()
+            .unwrap()
+            .values()
+            .all(serde_json::Value::is_boolean));
+        let rendered = serde_json::to_string(&value).unwrap();
+        assert!(!rendered.contains("12002"));
+        assert!(!rendered.contains("12175"));
+        assert!(!rendered.contains("synthetic"));
     }
 
     #[test]

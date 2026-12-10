@@ -12,6 +12,7 @@ const RESPONSE: &[u8] = b"nextfo-p0-1-ok\n";
 const MAX_LEAF_BYTES: usize = 64 * 1024;
 const BODY_CAP: usize = 4096;
 const TLS_FLAGS: u32 = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+use super::machine::{DiagnosticTrace, TraceError, TraceStage};
 
 #[derive(Clone, Copy)]
 struct CheckedProxyPort(SocketAddrV4);
@@ -62,6 +63,7 @@ pub(super) struct CaseInputs {
     proxy: SocketAddrV4,
     url: String,
     leaf: Box<[u8]>,
+    diagnostic: Arc<DiagnosticTrace>,
 }
 impl CaseInputs {
     pub(super) fn proxy_wide(&self) -> Vec<u16> {
@@ -69,6 +71,9 @@ impl CaseInputs {
     }
     pub(super) fn leaf_pin(&self) -> Box<[u8]> {
         self.leaf.clone()
+    }
+    pub(super) fn diagnostic(&self) -> Arc<DiagnosticTrace> {
+        self.diagnostic.clone()
     }
 }
 struct Case<'a> {
@@ -96,6 +101,7 @@ fn prepare(
         proxy,
         url: format!("https://{HOST}:{}{PATH}", origin.port()),
         leaf: leaf.into(),
+        diagnostic: DiagnosticTrace::new(),
     })
 }
 impl<'a> Case<'a> {
@@ -119,11 +125,19 @@ impl<'a> Case<'a> {
             inputs,
         })
     }
+    pub(super) fn diagnostic_snapshot(&self) -> machine::TraceSnapshot {
+        self.inputs.diagnostic.snapshot()
+    }
 }
 // Private, cfg(test), no general URL/DER/address entry point. This is not a
 // runnable Phase-C test: that stage still needs its separately reviewed fixture.
 fn get(case: &mut Case<'_>, context: &OperationContext) -> Result<(), FetchError> {
-    context.remaining().map_err(|_| FetchError::Network)?;
+    let diagnostic = case.inputs.diagnostic.clone();
+    diagnostic.stage(TraceStage::Precondition);
+    if context.remaining().is_err() {
+        diagnostic.fail(TraceStage::Deadline, TraceError::Timeout);
+        return Err(FetchError::Network);
+    }
     if context.is_cleanup()
         || case
             .child
@@ -131,6 +145,7 @@ fn get(case: &mut Case<'_>, context: &OperationContext) -> Result<(), FetchError
             .map_err(|_| FetchError::Network)?
             .is_some()
     {
+        diagnostic.fail(TraceStage::Precondition, TraceError::Other);
         return Err(FetchError::Network);
     }
     let owner = Native::open_policy(
@@ -140,19 +155,29 @@ fn get(case: &mut Case<'_>, context: &OperationContext) -> Result<(), FetchError
         |phase, owner| {
             if phase == InitPhase::RequestReady {
                 owner.set_no_redirect()?;
-                set_test_tls(owner.request)?;
+                diagnostic.stage(TraceStage::TlsOption);
+                set_test_tls(owner.request, &Some(diagnostic.clone()))?;
             }
             Ok(())
         },
     )?;
     // Same production callback, async state machine, context and close/drain.
     let body = machine::execute(owner, context, &SystemClock, BODY_CAP)?;
+    fixed_response_gate(&body, &diagnostic)?;
+    diagnostic.stage(TraceStage::Complete);
+    Ok(())
+}
+fn fixed_response_gate(body: &[u8], diagnostic: &Arc<DiagnosticTrace>) -> Result<(), FetchError> {
     if body != RESPONSE {
+        diagnostic.fail(TraceStage::BodyMatch, TraceError::Other);
         return Err(FetchError::Network);
     }
     Ok(())
 }
-fn set_test_tls(request: *mut c_void) -> Result<(), FetchError> {
+fn set_test_tls(
+    request: *mut c_void,
+    diagnostic: &Option<Arc<DiagnosticTrace>>,
+) -> Result<(), FetchError> {
     // Only this exact synthetic request: never CN/date/wrong-usage bypass,
     // never a session/global root or production caller exception.
     let flags = TLS_FLAGS;
@@ -165,18 +190,44 @@ fn set_test_tls(request: *mut c_void) -> Result<(), FetchError> {
         )
     };
     if ok == 0 {
+        let error = unsafe { GetLastError() };
+        if let Some(trace) = diagnostic {
+            trace.observe_api_failure(TraceStage::TlsOption, error);
+        }
         return Err(FetchError::Network);
     }
     Ok(())
 }
-fn leaf_gate(expected: &[u8], observed: Result<&[u8], FetchError>) -> Result<(), FetchError> {
-    let observed = observed?;
+fn leaf_gate(
+    expected: &[u8],
+    observed: Result<&[u8], FetchError>,
+    diagnostic: &Option<Arc<DiagnosticTrace>>,
+) -> Result<(), FetchError> {
+    let observed = match observed {
+        Ok(observed) => observed,
+        Err(error) => {
+            if let Some(trace) = diagnostic {
+                trace.fail(TraceStage::LeafQuery, TraceError::Unknown);
+            }
+            return Err(error);
+        }
+    };
     if expected.is_empty() || expected.len() > MAX_LEAF_BYTES || expected != observed {
+        if let Some(trace) = diagnostic {
+            trace.fail(TraceStage::LeafPin, TraceError::Secure);
+        }
         return Err(FetchError::Network);
     }
     Ok(())
 }
-pub(super) fn verify_native_leaf(request: *mut c_void, expected: &[u8]) -> Result<(), FetchError> {
+pub(super) fn verify_native_leaf(
+    request: *mut c_void,
+    expected: &[u8],
+    diagnostic: &Option<Arc<DiagnosticTrace>>,
+) -> Result<(), FetchError> {
+    if let Some(trace) = diagnostic {
+        trace.stage(TraceStage::LeafQuery);
+    }
     let mut context: *mut CERT_CONTEXT = null_mut();
     let mut length = size_of_val(&context) as u32;
     let ok = unsafe {
@@ -187,7 +238,17 @@ pub(super) fn verify_native_leaf(request: *mut c_void, expected: &[u8]) -> Resul
             &mut length,
         )
     };
-    if ok == 0 || context.is_null() {
+    if ok == 0 {
+        let error = unsafe { GetLastError() };
+        if let Some(trace) = diagnostic {
+            trace.observe_api_failure(TraceStage::LeafQuery, error);
+        }
+        return Err(FetchError::Network);
+    }
+    if context.is_null() {
+        if let Some(trace) = diagnostic {
+            trace.fail(TraceStage::LeafQuery, TraceError::MalformedCallback);
+        }
         return Err(FetchError::Network);
     }
     struct Certificate(*mut CERT_CONTEXT);
@@ -200,6 +261,9 @@ pub(super) fn verify_native_leaf(request: *mut c_void, expected: &[u8]) -> Resul
     }
     let certificate = Certificate(context);
     if length as usize != size_of_val(&context) {
+        if let Some(trace) = diagnostic {
+            trace.fail(TraceStage::LeafQuery, TraceError::MalformedCallback);
+        }
         return Err(FetchError::Network);
     }
     let certificate = unsafe { &*certificate.0 };
@@ -207,6 +271,9 @@ pub(super) fn verify_native_leaf(request: *mut c_void, expected: &[u8]) -> Resul
         || certificate.cbCertEncoded == 0
         || certificate.cbCertEncoded as usize > MAX_LEAF_BYTES
     {
+        if let Some(trace) = diagnostic {
+            trace.fail(TraceStage::LeafQuery, TraceError::MalformedCallback);
+        }
         return Err(FetchError::Network);
     }
     // Queried after Receive but before status acceptance / any body read.
@@ -216,7 +283,7 @@ pub(super) fn verify_native_leaf(request: *mut c_void, expected: &[u8]) -> Resul
             certificate.cbCertEncoded as usize,
         )
     };
-    leaf_gate(expected, Ok(der))
+    leaf_gate(expected, Ok(der), diagnostic)
 }
 
 #[cfg(test)]
@@ -356,12 +423,38 @@ mod tests {
             Err(FetchError::Network),
         ] {
             let mut consumed = false;
-            if leaf_gate(&inputs.leaf, observed).is_ok() {
+            if leaf_gate(&inputs.leaf, observed, &None).is_ok() {
                 consumed = true;
             }
             assert!(!consumed);
         }
-        assert_eq!(leaf_gate(&inputs.leaf, Ok(&inputs.leaf)), Ok(()));
+        assert_eq!(leaf_gate(&inputs.leaf, Ok(&inputs.leaf), &None), Ok(()));
+    }
+    #[test]
+    fn trace_gates_distinguish_wrong_leaf_pin_from_wrong_fixed_body() {
+        let diagnostic = DiagnosticTrace::new();
+        assert_eq!(
+            leaf_gate(
+                b"expected-leaf",
+                Ok(b"different-leaf"),
+                &Some(diagnostic.clone())
+            ),
+            Err(FetchError::Network)
+        );
+        assert_eq!(
+            diagnostic.snapshot().first_failure.unwrap().stage,
+            TraceStage::LeafPin
+        );
+
+        let diagnostic = DiagnosticTrace::new();
+        assert_eq!(
+            fixed_response_gate(b"different-body", &diagnostic),
+            Err(FetchError::Network)
+        );
+        assert_eq!(
+            diagnostic.snapshot().first_failure.unwrap().stage,
+            TraceStage::BodyMatch
+        );
     }
     #[test]
     fn test_tls_flags_ignore_only_unknown_ca() {

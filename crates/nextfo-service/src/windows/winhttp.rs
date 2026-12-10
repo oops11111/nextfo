@@ -1,12 +1,16 @@
 //! Async NO_PROXY GET. Only the worker issues APIs; callbacks publish fixed
 //! events. Request close is drained before buffers, token or parents retire.
 use super::winhttp_async::{self as machine, Completion, Engine, Operation, State, READ_CAPACITY};
+#[cfg(test)]
+use super::winhttp_async::{DiagnosticTrace, TraceError, TraceStage};
 use crate::http::{parse_url, FetchError};
 use nextfo_core::operation::{OperationContext, SystemClock};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::*;
 
 #[cfg(test)]
@@ -17,6 +21,8 @@ struct OpenPolicy {
     proxy: Option<Vec<u16>>,
     #[cfg(test)]
     synthetic_leaf: Option<Box<[u8]>>,
+    #[cfg(test)]
+    diagnostic: Option<Arc<DiagnosticTrace>>,
 }
 impl OpenPolicy {
     fn no_proxy() -> Self {
@@ -25,6 +31,8 @@ impl OpenPolicy {
             proxy: None,
             #[cfg(test)]
             synthetic_leaf: None,
+            #[cfg(test)]
+            diagnostic: None,
         }
     }
     #[cfg(test)]
@@ -33,6 +41,7 @@ impl OpenPolicy {
             access_type: WINHTTP_ACCESS_TYPE_NAMED_PROXY,
             proxy: Some(case.proxy_wide()),
             synthetic_leaf: Some(case.leaf_pin()),
+            diagnostic: Some(case.diagnostic()),
         }
     }
 }
@@ -62,12 +71,33 @@ unsafe extern "system" fn callback(
                 if length as usize > READ_CAPACITY
                     || (length != 0 && information != state.buffer_ptr().cast())
                 {
+                    #[cfg(test)]
+                    state.observe_callback_failure(
+                        TraceStage::ReadCallback,
+                        TraceError::MalformedCallback,
+                    );
                     Completion::Failed
                 } else {
                     Completion::Read(length as usize)
                 }
             }
-            WINHTTP_CALLBACK_STATUS_REQUEST_ERROR | WINHTTP_CALLBACK_STATUS_SECURE_FAILURE => {
+            WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+                #[cfg(test)]
+                // SAFETY: WinHTTP supplies a readable WINHTTP_ASYNC_RESULT
+                // payload for this callback status; the helper checks shape
+                // and skips decoding when this request has no trace.
+                unsafe {
+                    record_request_error(&state, information, length)
+                };
+                Completion::Failed
+            }
+            WINHTTP_CALLBACK_STATUS_SECURE_FAILURE => {
+                #[cfg(test)]
+                // SAFETY: WinHTTP supplies a readable DWORD for this status;
+                // the helper checks the null/length shape before reading it.
+                unsafe {
+                    record_secure_failure(&state, information, length)
+                };
                 Completion::Failed
             }
             WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING => Completion::Closing,
@@ -80,9 +110,83 @@ unsafe extern "system" fn callback(
         }
     }));
     if result.is_err() {
+        #[cfg(test)]
+        state.observe_callback_failure(TraceStage::UnknownCallback, TraceError::Unknown);
         unsafe {
             state.notify(Completion::Failed);
         }
+    }
+}
+
+#[cfg(test)]
+/// # Safety
+/// If `information` is non-null and `length` matches the native structure,
+/// it must point to readable memory for that many bytes. The callback caller
+/// guarantees this from WinHTTP's payload contract; length alone does not
+/// establish pointer validity.
+unsafe fn request_error(information: *mut c_void, length: u32) -> Option<(TraceStage, TraceError)> {
+    if information.is_null() || length as usize != std::mem::size_of::<WINHTTP_ASYNC_RESULT>() {
+        return Some((TraceStage::UnknownCallback, TraceError::MalformedCallback));
+    }
+    // The callback payload is valid only during this call. Read its POD fields
+    // unaligned and retain only fixed enums, never the native error value.
+    let result = unsafe { std::ptr::read_unaligned(information.cast::<WINHTTP_ASYNC_RESULT>()) };
+    let stage = match result.dwResult {
+        1 => TraceStage::ReceiveCallback,
+        3 => TraceStage::ReadCallback,
+        5 => TraceStage::SendCallback,
+        _ => TraceStage::UnknownCallback,
+    };
+    Some((stage, machine::classify_native_error(result.dwError)))
+}
+
+#[cfg(test)]
+fn traced_callback_payload<T>(state: &State, read: impl FnOnce() -> T) -> Option<T> {
+    state.callback_diagnostics_active().then(read)
+}
+
+#[cfg(test)]
+/// # Safety
+/// When trace-enabled and payload shape is exact, `information` must point to
+/// readable callback memory. A disabled trace skips decoding but does not make
+/// an invalid pointer safe for callers to pass.
+unsafe fn record_request_error(state: &State, information: *mut c_void, length: u32) {
+    let Some(result) =
+        traced_callback_payload(state, || unsafe { request_error(information, length) })
+    else {
+        return;
+    };
+    if let Some((stage, error)) = result {
+        state.observe_callback_failure(stage, error);
+    }
+}
+
+#[cfg(test)]
+/// # Safety
+/// When trace-enabled and `length` is a DWORD, `information` must point to
+/// readable callback memory. Null/length checks alone cannot prove that.
+unsafe fn record_secure_failure(state: &State, information: *mut c_void, length: u32) {
+    let Some(flags) = traced_callback_payload(state, || {
+        if information.is_null() || length as usize != size_of::<u32>() {
+            return Err(());
+        }
+        // SAFETY: this decoder runs only for the sealed traced case; WinHTTP
+        // documents a DWORD payload and the caller checked pointer/length.
+        Ok(unsafe { std::ptr::read_unaligned(information.cast::<u32>()) })
+    }) else {
+        return;
+    };
+    match flags {
+        Ok(flags) => state.observe_secure_failure(flags),
+        Err(()) => state
+            .observe_callback_failure(TraceStage::SecureCallback, TraceError::MalformedCallback),
+    }
+}
+
+#[cfg(test)]
+fn record_api_failure(diagnostic: &Option<Arc<DiagnosticTrace>>, stage: TraceStage, error: u32) {
+    if let Some(trace) = diagnostic {
+        trace.observe_api_failure(stage, error);
     }
 }
 
@@ -98,6 +202,8 @@ struct Native {
     retired: bool,
     #[cfg(test)]
     synthetic_leaf: Option<Box<[u8]>>,
+    #[cfg(test)]
+    diagnostic: Option<Arc<DiagnosticTrace>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InitPhase {
@@ -119,6 +225,10 @@ impl Native {
     /// pinned windows-sys source, so this fix stays Partial on that
     /// half (see REPORT.md).
     fn set_no_redirect(&self) -> Result<(), FetchError> {
+        #[cfg(test)]
+        if let Some(trace) = &self.diagnostic {
+            trace.stage(TraceStage::RedirectOption);
+        }
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         // SAFETY: valid request handle; the policy is a plain u32 value.
         let result = unsafe {
@@ -130,6 +240,11 @@ impl Native {
             )
         };
         if result == 0 {
+            #[cfg(test)]
+            {
+                let error = unsafe { GetLastError() };
+                record_api_failure(&self.diagnostic, TraceStage::RedirectOption, error);
+            }
             return Err(FetchError::Network);
         }
         Ok(())
@@ -156,10 +271,48 @@ impl Native {
         policy: OpenPolicy,
         mut hook: impl FnMut(InitPhase, &Self) -> Result<(), FetchError>,
     ) -> Result<Self, FetchError> {
-        let parts = parse_url(url)?;
-        let remaining = context.remaining().map_err(|_| FetchError::Network)?;
+        #[cfg(test)]
+        let diagnostic = policy.diagnostic.clone();
+        #[cfg(test)]
+        if let Some(trace) = &diagnostic {
+            trace.stage(TraceStage::ParseUrl);
+        }
+        let parts = match parse_url(url) {
+            Ok(parts) => parts,
+            Err(error) => {
+                #[cfg(test)]
+                if let Some(trace) = &diagnostic {
+                    trace.fail(TraceStage::ParseUrl, TraceError::Other);
+                }
+                return Err(error);
+            }
+        };
+        let remaining = match context.remaining() {
+            Ok(remaining) => remaining,
+            Err(_) => {
+                #[cfg(test)]
+                if let Some(trace) = &diagnostic {
+                    trace.fail(TraceStage::Deadline, TraceError::Timeout);
+                }
+                return Err(FetchError::Network);
+            }
+        };
+        #[cfg(test)]
+        let state = diagnostic
+            .as_ref()
+            .map_or_else(State::new, |trace| State::new_traced(trace.clone()));
+        #[cfg(not(test))]
         let state = State::new();
-        let token = machine::register(state.clone())?;
+        let token = match machine::register(state.clone()) {
+            Ok(token) => token,
+            Err(error) => {
+                #[cfg(test)]
+                if let Some(trace) = &diagnostic {
+                    trace.fail(TraceStage::CallbackRegistration, TraceError::Unknown);
+                }
+                return Err(error);
+            }
+        };
         // Own initialization failures too; no issued request can outlive this.
         let mut owner = Self {
             state,
@@ -173,8 +326,14 @@ impl Native {
             retired: false,
             #[cfg(test)]
             synthetic_leaf: policy.synthetic_leaf,
+            #[cfg(test)]
+            diagnostic,
         };
         unsafe {
+            #[cfg(test)]
+            if let Some(trace) = &owner.diagnostic {
+                trace.stage(TraceStage::OpenSession);
+            }
             owner.session = WinHttpOpen(
                 wide(concat!("Nextfo/", env!("CARGO_PKG_VERSION"))).as_ptr(),
                 policy.access_type,
@@ -183,17 +342,44 @@ impl Native {
                 WINHTTP_FLAG_ASYNC,
             );
             if owner.session.is_null() {
+                #[cfg(test)]
+                {
+                    let error = GetLastError();
+                    record_api_failure(&owner.diagnostic, TraceStage::OpenSession, error);
+                }
                 return Err(FetchError::Network);
             }
             let cap = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
             let [r, c, s, recv] = TIMEOUTS_MS.map(|n| n.min(cap));
+            #[cfg(test)]
+            if let Some(trace) = &owner.diagnostic {
+                trace.stage(TraceStage::SetTimeout);
+            }
             if WinHttpSetTimeouts(owner.session, r, c, s, recv) == 0 {
+                #[cfg(test)]
+                {
+                    let error = GetLastError();
+                    record_api_failure(&owner.diagnostic, TraceStage::SetTimeout, error);
+                }
                 return Err(FetchError::Network);
+            }
+            #[cfg(test)]
+            if let Some(trace) = &owner.diagnostic {
+                trace.stage(TraceStage::Connect);
             }
             owner.connect =
                 WinHttpConnect(owner.session, wide(&parts.host).as_ptr(), parts.port, 0);
             if owner.connect.is_null() {
+                #[cfg(test)]
+                {
+                    let error = GetLastError();
+                    record_api_failure(&owner.diagnostic, TraceStage::Connect, error);
+                }
                 return Err(FetchError::Network);
+            }
+            #[cfg(test)]
+            if let Some(trace) = &owner.diagnostic {
+                trace.stage(TraceStage::OpenRequest);
             }
             owner.request = WinHttpOpenRequest(
                 owner.connect,
@@ -205,10 +391,19 @@ impl Native {
                 if parts.secure { WINHTTP_FLAG_SECURE } else { 0 },
             );
             if owner.request.is_null() {
+                #[cfg(test)]
+                {
+                    let error = GetLastError();
+                    record_api_failure(&owner.diagnostic, TraceStage::OpenRequest, error);
+                }
                 return Err(FetchError::Network);
             }
             hook(InitPhase::RequestReady, &owner)?;
             let disabled: u32 = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+            #[cfg(test)]
+            if let Some(trace) = &owner.diagnostic {
+                trace.stage(TraceStage::DisableFeatureOption);
+            }
             if WinHttpSetOption(
                 owner.request,
                 WINHTTP_OPTION_DISABLE_FEATURE,
@@ -216,7 +411,16 @@ impl Native {
                 size_of_val(&disabled) as u32,
             ) == 0
             {
+                #[cfg(test)]
+                {
+                    let error = GetLastError();
+                    record_api_failure(&owner.diagnostic, TraceStage::DisableFeatureOption, error);
+                }
                 return Err(FetchError::Network);
+            }
+            #[cfg(test)]
+            if let Some(trace) = &owner.diagnostic {
+                trace.stage(TraceStage::ContextOption);
             }
             if WinHttpSetOption(
                 owner.request,
@@ -225,6 +429,11 @@ impl Native {
                 size_of_val(&owner.token) as u32,
             ) == 0
             {
+                #[cfg(test)]
+                {
+                    let error = GetLastError();
+                    record_api_failure(&owner.diagnostic, TraceStage::ContextOption, error);
+                }
                 return Err(FetchError::Network);
             }
             hook(InitPhase::ContextReady, &owner)?;
@@ -235,14 +444,29 @@ impl Native {
                 | WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
                 | WINHTTP_CALLBACK_STATUS_HANDLE_CREATED
                 | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+            #[cfg(test)]
+            if let Some(trace) = &owner.diagnostic {
+                trace.stage(TraceStage::CallbackRegistration);
+            }
             let previous = WinHttpSetStatusCallback(owner.request, Some(callback), flags, 0);
             if previous.is_some_and(|function| function as usize == usize::MAX) {
+                #[cfg(test)]
+                {
+                    let error = GetLastError();
+                    record_api_failure(&owner.diagnostic, TraceStage::CallbackRegistration, error);
+                }
                 return Err(FetchError::Network);
             }
             owner.callback_registered = true;
             hook(InitPhase::Registered, &owner)?;
         }
-        context.remaining().map_err(|_| FetchError::Network)?;
+        if context.remaining().is_err() {
+            #[cfg(test)]
+            if let Some(trace) = &owner.diagnostic {
+                trace.fail(TraceStage::Deadline, TraceError::Timeout);
+            }
+            return Err(FetchError::Network);
+        }
         Ok(owner)
     }
 }
@@ -273,6 +497,16 @@ impl Engine for Native {
             }
         };
         if ok == 0 {
+            #[cfg(test)]
+            {
+                let error = unsafe { GetLastError() };
+                let stage = match operation {
+                    Operation::Send => TraceStage::SendApi,
+                    Operation::Receive => TraceStage::ReceiveApi,
+                    Operation::Read => TraceStage::ReadApi,
+                };
+                record_api_failure(&self.state.diagnostic(), stage, error);
+            }
             Err(FetchError::Network)
         } else {
             Ok(())
@@ -281,7 +515,7 @@ impl Engine for Native {
     fn status(&mut self) -> Result<u16, FetchError> {
         #[cfg(test)]
         if let Some(pin) = self.synthetic_leaf.as_deref() {
-            p01::verify_native_leaf(self.request, pin)?;
+            p01::verify_native_leaf(self.request, pin, &self.state.diagnostic())?;
         }
         let mut status = 0u32;
         let mut length = size_of_val(&status) as u32;
@@ -297,7 +531,16 @@ impl Engine for Native {
             )
         } == 0
         {
+            #[cfg(test)]
+            {
+                let error = unsafe { GetLastError() };
+                record_api_failure(&self.state.diagnostic(), TraceStage::StatusQuery, error);
+            }
             return Err(FetchError::Network);
+        }
+        #[cfg(test)]
+        if let Some(trace) = self.state.diagnostic() {
+            trace.stage(TraceStage::StatusQuery);
         }
         Ok(u16::try_from(status).unwrap_or(0))
     }
@@ -390,6 +633,118 @@ pub fn get_with_context(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn test_trace_records_native_and_async_errors_as_fixed_values() {
+        let trace = DiagnosticTrace::new();
+        record_api_failure(&Some(trace.clone()), TraceStage::SendApi, 12029);
+        let payload = WINHTTP_ASYNC_RESULT {
+            dwResult: 1,
+            dwError: 12007,
+        };
+        // SAFETY: the pointer targets this live local structure for its size.
+        unsafe {
+            record_request_error(
+                &State::new_traced(trace.clone()),
+                (&payload as *const WINHTTP_ASYNC_RESULT as *mut WINHTTP_ASYNC_RESULT).cast(),
+                size_of::<WINHTTP_ASYNC_RESULT>() as u32,
+            );
+        }
+        let snapshot = trace.snapshot();
+        assert_eq!(
+            snapshot.first_failure,
+            Some(machine::TraceFailure {
+                stage: TraceStage::SendApi,
+                error: TraceError::Connection,
+            })
+        );
+        assert_eq!(snapshot.latest_stage, TraceStage::ReceiveCallback);
+        assert_eq!(
+            machine::classify_native_error(payload.dwError),
+            TraceError::NameResolution
+        );
+    }
+
+    #[test]
+    fn test_trace_callback_payload_decoder_rejects_malformed_and_unknown_values() {
+        let trace = DiagnosticTrace::new();
+        let state = State::new_traced(trace.clone());
+        // SAFETY: null/zero is the malformed-input case and is rejected before reading.
+        unsafe { record_request_error(&state, null_mut(), 0) };
+        assert_eq!(
+            trace.snapshot().first_failure,
+            Some(machine::TraceFailure {
+                stage: TraceStage::UnknownCallback,
+                error: TraceError::MalformedCallback,
+            })
+        );
+
+        let trace = DiagnosticTrace::new();
+        let state = State::new_traced(trace.clone());
+        let payload = WINHTTP_ASYNC_RESULT {
+            dwResult: 77,
+            dwError: 0xfeed,
+        };
+        // SAFETY: the pointer targets this live local structure for its size.
+        unsafe {
+            record_request_error(
+                &state,
+                (&payload as *const WINHTTP_ASYNC_RESULT as *mut WINHTTP_ASYNC_RESULT).cast(),
+                size_of::<WINHTTP_ASYNC_RESULT>() as u32,
+            );
+        }
+        assert_eq!(
+            trace.snapshot().first_failure,
+            Some(machine::TraceFailure {
+                stage: TraceStage::UnknownCallback,
+                error: TraceError::Unknown,
+            })
+        );
+    }
+
+    #[test]
+    fn test_trace_secure_failure_is_shape_guarded_and_per_request_gated() {
+        let trace = DiagnosticTrace::new();
+        let state = State::new_traced(trace.clone());
+        let flags = WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID
+            | WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE
+            | WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR
+            | 0x0000_8000;
+        // SAFETY: the pointer targets this live local DWORD for its size.
+        unsafe {
+            record_secure_failure(
+                &state,
+                (&flags as *const u32 as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
+        let facts = trace.snapshot().secure_failure.unwrap();
+        assert!(facts.name_invalid && facts.wrong_usage && facts.secure_channel_error);
+        assert!(facts.unknown_flag_present);
+
+        let mut evaluated = false;
+        let untraced = State::new();
+        assert_eq!(
+            traced_callback_payload(&untraced, || {
+                evaluated = true;
+            }),
+            None
+        );
+        assert!(!evaluated);
+
+        let trace = DiagnosticTrace::new();
+        let closed = State::new_traced(trace.clone());
+        closed.start_close();
+        let mut evaluated = false;
+        assert_eq!(
+            traced_callback_payload(&closed, || {
+                evaluated = true;
+            }),
+            None
+        );
+        assert!(!evaluated);
+        assert_eq!(trace.snapshot().first_failure, None);
+    }
 
     pub(crate) const SUBSCRIPTION_ACK: &str = "fixed-public-corpus-temp-only-v1";
 

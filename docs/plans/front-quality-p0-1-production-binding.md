@@ -151,3 +151,23 @@ follow-up](../reports/front-quality-p0-1-phase-c-v6-diagnostics.md). The fixture
 now records fixed primary-stage/category values and named worker outcomes in a
 private CreateNew diagnostic alongside, and separate from, cleanup evidence.
 No new runtime result or acceptance is implied by this source change.
+
+## Future-only WinHTTP phase trace (2026-12-11)
+
+Root's separately authorized v7 attempt (source commit
+`cd4898581f66fc3623420a09fdef6bc5bc859d8c`, 2026-12-10 Australia/Perth)
+remains **NOT ACCEPTED**. Its pre-change record identified only `win_http_get`
+/ `network`; all three workers failed with completion request counts of zero.
+Those counts do not establish zero attempts or accepts. Fixture cleanup
+evidence reported worker joins, socket shutdown and config absence; independent
+checks observed config absence, four of four listener-port rebinds, and no
+matching candidate process, while worker success remained false. The record
+does not identify a WinHTTP API or cause;
+see the [sanitized v7 follow-up](../reports/front-quality-p0-1-phase-c-v7-diagnostic-followup.md).
+
+This source change adds per-request `cfg(test)` diagnostic evidence to private
+failure-evidence schema v2. The consumed v7 run used schema v1 and keeps its
+original result. The new trace records fixed stage/error enums and secure
+failure booleans only; production WinHTTP behavior, test proxy/TLS policy,
+async sequencing, budgets, owner protocol, and release authorization are
+unchanged. Source/fake tests and compilation do not validate a new live run.
