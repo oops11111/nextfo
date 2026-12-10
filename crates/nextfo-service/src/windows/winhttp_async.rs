@@ -7,7 +7,199 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use serde::Serialize;
+
 pub(super) const READ_CAPACITY: usize = 16 * 1024;
+
+/// Fixed, test-only stages for the sealed Phase-C request. This trace is
+/// attached to one request State; it is not a process-wide callback registry.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TraceStage {
+    Precondition,
+    ParseUrl,
+    OpenSession,
+    SetTimeout,
+    Connect,
+    OpenRequest,
+    RedirectOption,
+    TlsOption,
+    DisableFeatureOption,
+    ContextOption,
+    CallbackRegistration,
+    SendApi,
+    SendCallback,
+    ReceiveApi,
+    ReceiveCallback,
+    SecureCallback,
+    UnknownCallback,
+    StatusQuery,
+    StatusRejected,
+    LeafQuery,
+    LeafPin,
+    ReadApi,
+    ReadCallback,
+    ReadLimit,
+    ReadEof,
+    BodyMatch,
+    Deadline,
+    Complete,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TraceError {
+    Timeout,
+    Cancelled,
+    NameResolution,
+    Connection,
+    Secure,
+    CertificateName,
+    CertificateDate,
+    CertificateRevocation,
+    CertificateRevoked,
+    CertificateUsage,
+    CertificateAuthority,
+    CertificateInvalid,
+    SecureChannel,
+    InvalidParameter,
+    AccessDenied,
+    InvalidOption,
+    InvalidHandle,
+    InvalidHandleState,
+    Other,
+    Unknown,
+    MalformedCallback,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct TraceFailure {
+    pub(super) stage: TraceStage,
+    pub(super) error: TraceError,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct TraceSnapshot {
+    pub(super) latest_stage: TraceStage,
+    pub(super) first_failure: Option<TraceFailure>,
+    pub(super) close_error: Option<TraceError>,
+    pub(super) secure_failure: Option<SecureFailureFacts>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct SecureFailureFacts {
+    pub(super) revocation_check_failed: bool,
+    pub(super) invalid_certificate: bool,
+    pub(super) certificate_revoked: bool,
+    pub(super) invalid_authority: bool,
+    pub(super) name_invalid: bool,
+    pub(super) date_invalid: bool,
+    pub(super) wrong_usage: bool,
+    pub(super) secure_channel_error: bool,
+    pub(super) unknown_flag_present: bool,
+}
+
+#[cfg(test)]
+pub(super) struct DiagnosticTrace(Mutex<TraceSnapshot>);
+
+#[cfg(test)]
+impl DiagnosticTrace {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(TraceSnapshot {
+            latest_stage: TraceStage::Precondition,
+            first_failure: None,
+            close_error: None,
+            secure_failure: None,
+        })))
+    }
+
+    pub(super) fn stage(&self, stage: TraceStage) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_stage = stage;
+    }
+
+    pub(super) fn fail(&self, stage: TraceStage, error: TraceError) {
+        let mut trace = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        trace.latest_stage = stage;
+        if trace.first_failure.is_none() {
+            trace.first_failure = Some(TraceFailure { stage, error });
+        }
+    }
+
+    pub(super) fn close(&self, error: Option<TraceError>) {
+        let mut trace = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if trace.close_error.is_none() {
+            trace.close_error = error;
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> TraceSnapshot {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn observe_api_failure(&self, stage: TraceStage, error_code: u32) {
+        self.fail(stage, classify_native_error(error_code));
+    }
+
+    pub(super) fn observe_secure_failure(&self, flags: u32) {
+        const KNOWN: u32 = 0x0000_007f | 0x8000_0000;
+        let facts = SecureFailureFacts {
+            revocation_check_failed: flags & 0x01 != 0,
+            invalid_certificate: flags & 0x02 != 0,
+            certificate_revoked: flags & 0x04 != 0,
+            invalid_authority: flags & 0x08 != 0,
+            name_invalid: flags & 0x10 != 0,
+            date_invalid: flags & 0x20 != 0,
+            wrong_usage: flags & 0x40 != 0,
+            secure_channel_error: flags & 0x8000_0000 != 0,
+            unknown_flag_present: flags & !KNOWN != 0,
+        };
+        let mut trace = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        trace.latest_stage = TraceStage::SecureCallback;
+        if trace.first_failure.is_none() {
+            trace.first_failure = Some(TraceFailure {
+                stage: TraceStage::SecureCallback,
+                error: TraceError::Secure,
+            });
+        }
+        if trace.secure_failure.is_none() {
+            trace.secure_failure = Some(facts);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn classify_native_error(code: u32) -> TraceError {
+    match code {
+        12002 => TraceError::Timeout,               // ERROR_WINHTTP_TIMEOUT
+        12017 => TraceError::Cancelled,             // ERROR_WINHTTP_OPERATION_CANCELLED
+        12007 => TraceError::NameResolution,        // ERROR_WINHTTP_NAME_NOT_RESOLVED
+        12029 | 12030 => TraceError::Connection,    // CANNOT_CONNECT / CONNECTION_ERROR
+        12175 => TraceError::Secure,                // ERROR_WINHTTP_SECURE_FAILURE
+        12038 => TraceError::CertificateName,       // ERROR_WINHTTP_SECURE_CERT_CN_INVALID
+        12037 => TraceError::CertificateDate,       // ERROR_WINHTTP_SECURE_CERT_DATE_INVALID
+        12057 => TraceError::CertificateRevocation, // ERROR_WINHTTP_SECURE_CERT_REV_FAILED
+        12170 => TraceError::CertificateRevoked,    // ERROR_WINHTTP_SECURE_CERT_REVOKED
+        12179 => TraceError::CertificateUsage,      // ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE
+        12045 => TraceError::CertificateAuthority,  // ERROR_WINHTTP_SECURE_INVALID_CA
+        12169 => TraceError::CertificateInvalid,    // ERROR_WINHTTP_SECURE_INVALID_CERT
+        12157 => TraceError::SecureChannel,         // ERROR_WINHTTP_SECURE_CHANNEL_ERROR
+        87 => TraceError::InvalidParameter,         // ERROR_INVALID_PARAMETER
+        5 => TraceError::AccessDenied,              // ERROR_ACCESS_DENIED
+        12009 => TraceError::InvalidOption,         // ERROR_WINHTTP_INVALID_OPTION
+        12018 => TraceError::InvalidHandle,         // ERROR_WINHTTP_INCORRECT_HANDLE
+        12019 => TraceError::InvalidHandleState,    // ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+        _ => TraceError::Unknown,
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
     Send,
@@ -39,6 +231,8 @@ pub(super) struct State {
     progress: Mutex<Progress>,
     changed: Condvar,
     buffer: UnsafeCell<[u8; READ_CAPACITY]>,
+    #[cfg(test)]
+    diagnostic: Option<Arc<DiagnosticTrace>>,
 }
 // SAFETY: the sole worker issues at most one operation. WinHTTP writes only
 // buffer, only during Read. Completion callback publishes that the write has
@@ -63,7 +257,47 @@ impl State {
             progress: Mutex::new(Progress::default()),
             changed: Condvar::new(),
             buffer: UnsafeCell::new([0; READ_CAPACITY]),
+            #[cfg(test)]
+            diagnostic: None,
         })
+    }
+    #[cfg(test)]
+    pub(super) fn new_traced(diagnostic: Arc<DiagnosticTrace>) -> Arc<Self> {
+        Arc::new(Self {
+            progress: Mutex::new(Progress::default()),
+            changed: Condvar::new(),
+            buffer: UnsafeCell::new([0; READ_CAPACITY]),
+            diagnostic: Some(diagnostic),
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn diagnostic(&self) -> Option<Arc<DiagnosticTrace>> {
+        self.diagnostic.clone()
+    }
+    #[cfg(test)]
+    pub(super) fn observe_callback_failure(&self, stage: TraceStage, error: TraceError) {
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if progress.closing || progress.closed {
+            return;
+        }
+        if let Some(trace) = &self.diagnostic {
+            trace.fail(stage, error);
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn callback_diagnostics_active(&self) -> bool {
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        !progress.closing && !progress.closed && self.diagnostic.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn observe_secure_failure(&self, flags: u32) {
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if progress.closing || progress.closed {
+            return;
+        }
+        if let Some(trace) = &self.diagnostic {
+            trace.observe_secure_failure(flags);
+        }
     }
     pub fn buffer_ptr(&self) -> *mut u8 {
         self.buffer.get().cast()
@@ -297,21 +531,62 @@ fn step(
     context: &OperationContext,
     clock: &dyn Clock,
 ) -> Result<Completion, FetchError> {
-    context
-        .remaining_at(clock.now())
-        .map_err(|_| FetchError::Network)?;
+    #[cfg(test)]
+    let diagnostic = engine.state().diagnostic();
+    #[cfg(test)]
+    let api_stage = match operation {
+        Operation::Send => TraceStage::SendApi,
+        Operation::Receive => TraceStage::ReceiveApi,
+        Operation::Read => TraceStage::ReadApi,
+    };
+    #[cfg(test)]
+    if let Some(trace) = &diagnostic {
+        trace.stage(api_stage);
+    }
+    if context.remaining_at(clock.now()).is_err() {
+        #[cfg(test)]
+        if let Some(trace) = &diagnostic {
+            trace.fail(TraceStage::Deadline, TraceError::Timeout);
+        }
+        return Err(FetchError::Network);
+    }
     let state = engine.state();
     state.begin(operation)?;
     let call = ApiCall::try_new(state.clone())?;
     let result = engine.issue(operation);
     drop(call); // also runs before Request Drop if issue panics
     state.returned(result.is_ok());
+    #[cfg(test)]
+    if result.is_err() {
+        if let Some(trace) = &diagnostic {
+            trace.fail(api_stage, TraceError::Unknown);
+        }
+    }
     result?;
     loop {
-        let remaining = context
-            .remaining_at(clock.now())
-            .map_err(|_| FetchError::Network)?;
+        let remaining = match context.remaining_at(clock.now()) {
+            Ok(remaining) => remaining,
+            Err(_) => {
+                #[cfg(test)]
+                if let Some(trace) = &diagnostic {
+                    trace.fail(TraceStage::Deadline, TraceError::Timeout);
+                }
+                return Err(FetchError::Network);
+            }
+        };
         if let Some(event) = state.take() {
+            #[cfg(test)]
+            if let Some(trace) = &diagnostic {
+                let callback_stage = match operation {
+                    Operation::Send => TraceStage::SendCallback,
+                    Operation::Receive => TraceStage::ReceiveCallback,
+                    Operation::Read => TraceStage::ReadCallback,
+                };
+                match &event {
+                    Ok(_) => trace.stage(callback_stage),
+                    Err(_) => trace.fail(callback_stage, TraceError::Unknown),
+                }
+            }
             return event;
         }
         engine.wait(remaining.min(Duration::from_millis(10)));
@@ -325,39 +600,90 @@ pub(super) fn execute<E: Engine>(
     max_bytes: usize,
 ) -> Result<Vec<u8>, FetchError> {
     let mut request = Request(engine);
+    #[cfg(test)]
+    let diagnostic = request.0.state().diagnostic();
     let result = (|| {
         step(&mut request.0, Operation::Send, context, clock)?;
         step(&mut request.0, Operation::Receive, context, clock)?;
-        context
-            .remaining_at(clock.now())
-            .map_err(|_| FetchError::Network)?;
+        if context.remaining_at(clock.now()).is_err() {
+            #[cfg(test)]
+            if let Some(trace) = &diagnostic {
+                trace.fail(TraceStage::Deadline, TraceError::Timeout);
+            }
+            return Err(FetchError::Network);
+        }
         let call = ApiCall::try_new(request.0.state())?;
         let status = request.0.status();
         drop(call);
-        let status = status?;
+        let status = match status {
+            Ok(status) => {
+                #[cfg(test)]
+                if let Some(trace) = &diagnostic {
+                    trace.stage(TraceStage::StatusQuery);
+                }
+                status
+            }
+            Err(error) => {
+                #[cfg(test)]
+                if let Some(trace) = &diagnostic {
+                    trace.fail(TraceStage::StatusQuery, TraceError::Unknown);
+                }
+                return Err(error);
+            }
+        };
         if status != 200 {
+            #[cfg(test)]
+            if let Some(trace) = &diagnostic {
+                trace.fail(TraceStage::StatusRejected, TraceError::Other);
+            }
             return Err(FetchError::HttpStatus(status));
         }
         let mut body = Vec::new();
         loop {
             let Completion::Read(count) = step(&mut request.0, Operation::Read, context, clock)?
             else {
+                #[cfg(test)]
+                if let Some(trace) = &diagnostic {
+                    trace.fail(TraceStage::ReadCallback, TraceError::MalformedCallback);
+                }
                 return Err(FetchError::Network);
             };
             if count == 0 {
+                #[cfg(test)]
+                if let Some(trace) = &diagnostic {
+                    trace.stage(TraceStage::ReadEof);
+                }
                 return Ok(body);
             }
             if count > READ_CAPACITY || body.len().checked_add(count).is_none_or(|n| n > max_bytes)
             {
+                #[cfg(test)]
+                if let Some(trace) = &diagnostic {
+                    trace.fail(TraceStage::ReadLimit, TraceError::Other);
+                }
                 return Err(FetchError::TooLarge);
             }
-            body.extend_from_slice(&request.0.state().body(count)?);
+            match request.0.state().body(count) {
+                Ok(chunk) => body.extend_from_slice(&chunk),
+                Err(error) => {
+                    #[cfg(test)]
+                    if let Some(trace) = &diagnostic {
+                        trace.fail(TraceStage::ReadCallback, TraceError::MalformedCallback);
+                    }
+                    return Err(error);
+                }
+            }
         }
     })();
     let drained = close_and_drain(&mut request.0);
-    context
-        .remaining_at(clock.now())
-        .map_err(|_| FetchError::Network)?;
+    let deadline_expired = context.remaining_at(clock.now()).is_err();
+    #[cfg(test)]
+    if let Some(trace) = &diagnostic {
+        trace.close((!drained || deadline_expired).then_some(TraceError::Timeout));
+    }
+    if deadline_expired {
+        return Err(FetchError::Network);
+    }
     if !drained {
         // The close itself timed out and the stack was abandoned: record
         // the failure instead of reporting a fetch whose teardown wedged.
@@ -372,6 +698,219 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
+
+    #[test]
+    fn diagnostic_whitelist_keeps_primary_and_close_facts_separate() {
+        let trace = DiagnosticTrace::new();
+        trace.observe_api_failure(TraceStage::SendApi, 12029);
+        trace.fail(TraceStage::ReceiveApi, TraceError::Timeout);
+        trace.close(Some(TraceError::Timeout));
+        trace.close(None);
+        let snapshot = trace.snapshot();
+        assert_eq!(
+            snapshot.first_failure,
+            Some(TraceFailure {
+                stage: TraceStage::SendApi,
+                error: TraceError::Connection,
+            })
+        );
+        assert_eq!(snapshot.close_error, Some(TraceError::Timeout));
+        assert_eq!(snapshot.latest_stage, TraceStage::ReceiveApi);
+        assert_eq!(classify_native_error(12038), TraceError::CertificateName);
+        assert_eq!(classify_native_error(12179), TraceError::CertificateUsage);
+        assert_eq!(classify_native_error(0xfeed), TraceError::Unknown);
+
+        let close_only = DiagnosticTrace::new();
+        close_only.stage(TraceStage::Complete);
+        close_only.close(Some(TraceError::Timeout));
+        let snapshot = close_only.snapshot();
+        assert_eq!(snapshot.first_failure, None);
+        assert_eq!(snapshot.close_error, Some(TraceError::Timeout));
+        assert_eq!(snapshot.latest_stage, TraceStage::Complete);
+    }
+
+    #[test]
+    fn secure_callback_flags_are_fixed_booleans_with_unknown_presence() {
+        let trace = DiagnosticTrace::new();
+        trace.observe_secure_failure(0x8000_0000 | 0x40 | 0x10 | 0x04 | 0x8000);
+        trace.observe_secure_failure(0x0000_007f);
+        let snapshot = trace.snapshot();
+        assert_eq!(
+            snapshot.first_failure,
+            Some(TraceFailure {
+                stage: TraceStage::SecureCallback,
+                error: TraceError::Secure,
+            })
+        );
+        let facts = snapshot.secure_failure.unwrap();
+        assert!(facts.certificate_revoked);
+        assert!(facts.name_invalid);
+        assert!(facts.wrong_usage);
+        assert!(facts.secure_channel_error);
+        assert!(facts.unknown_flag_present);
+        assert!(!facts.date_invalid);
+
+        let all_known = DiagnosticTrace::new();
+        all_known.observe_secure_failure(0x8000_007f);
+        let facts = all_known.snapshot().secure_failure.unwrap();
+        assert!(facts.revocation_check_failed);
+        assert!(facts.invalid_certificate);
+        assert!(facts.certificate_revoked);
+        assert!(facts.invalid_authority);
+        assert!(facts.name_invalid);
+        assert!(facts.date_invalid);
+        assert!(facts.wrong_usage);
+        assert!(facts.secure_channel_error);
+        assert!(!facts.unknown_flag_present);
+    }
+
+    #[test]
+    fn traced_fake_execute_distinguishes_api_callback_status_limit_and_success() {
+        for (operation, expected_stage) in [
+            (Operation::Send, TraceStage::SendApi),
+            (Operation::Receive, TraceStage::ReceiveApi),
+            (Operation::Read, TraceStage::ReadApi),
+        ] {
+            let clock = TestClock::new();
+            let diagnostic = DiagnosticTrace::new();
+            let mut fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+            fake.fail_api = Some(operation);
+            assert_eq!(
+                execute(
+                    fake,
+                    &context(&clock, Duration::from_secs(1)),
+                    clock.as_ref(),
+                    100
+                ),
+                Err(FetchError::Network)
+            );
+            assert_eq!(
+                diagnostic.snapshot().first_failure.unwrap().stage,
+                expected_stage
+            );
+        }
+
+        let clock = TestClock::new();
+        let diagnostic = DiagnosticTrace::new();
+        let mut fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+        fake.actions[0].event = Completion::Failed;
+        assert_eq!(
+            execute(
+                fake,
+                &context(&clock, Duration::from_secs(1)),
+                clock.as_ref(),
+                100
+            ),
+            Err(FetchError::Network)
+        );
+        assert_eq!(
+            diagnostic.snapshot().first_failure.unwrap().stage,
+            TraceStage::SendCallback
+        );
+
+        let clock = TestClock::new();
+        let diagnostic = DiagnosticTrace::new();
+        let mut fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+        fake.status = 503;
+        assert_eq!(
+            execute(
+                fake,
+                &context(&clock, Duration::from_secs(1)),
+                clock.as_ref(),
+                100
+            ),
+            Err(FetchError::HttpStatus(503))
+        );
+        assert_eq!(
+            diagnostic.snapshot().first_failure.unwrap().stage,
+            TraceStage::StatusRejected
+        );
+
+        let clock = TestClock::new();
+        let diagnostic = DiagnosticTrace::new();
+        let fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+        assert_eq!(
+            execute(
+                fake,
+                &context(&clock, Duration::from_secs(1)),
+                clock.as_ref(),
+                2
+            ),
+            Err(FetchError::TooLarge)
+        );
+        assert_eq!(
+            diagnostic.snapshot().first_failure.unwrap().stage,
+            TraceStage::ReadLimit
+        );
+
+        let clock = TestClock::new();
+        let diagnostic = DiagnosticTrace::new();
+        let fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+        assert_eq!(
+            execute(
+                fake,
+                &context(&clock, Duration::from_secs(1)),
+                clock.as_ref(),
+                100
+            ),
+            Ok(b"abc".to_vec())
+        );
+        let snapshot = diagnostic.snapshot();
+        assert_eq!(snapshot.latest_stage, TraceStage::ReadEof);
+        assert_eq!(snapshot.first_failure, None);
+        assert_eq!(snapshot.close_error, None);
+    }
+
+    #[test]
+    fn traced_fake_execute_keeps_deadline_and_close_results_separate() {
+        let clock = TestClock::new();
+        let diagnostic = DiagnosticTrace::new();
+        let fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+        assert_eq!(
+            execute(fake, &context(&clock, Duration::ZERO), clock.as_ref(), 100),
+            Err(FetchError::Network)
+        );
+        assert_eq!(
+            diagnostic.snapshot().first_failure.unwrap().stage,
+            TraceStage::Deadline
+        );
+
+        let clock = TestClock::new();
+        let diagnostic = DiagnosticTrace::new();
+        let mut fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+        fake.close_advance = Duration::from_millis(200);
+        assert_eq!(
+            execute(
+                fake,
+                &context(&clock, Duration::from_millis(100)),
+                clock.as_ref(),
+                100
+            ),
+            Err(FetchError::Network)
+        );
+        let snapshot = diagnostic.snapshot();
+        assert_eq!(snapshot.latest_stage, TraceStage::ReadEof);
+        assert_eq!(snapshot.first_failure, None);
+        assert_eq!(snapshot.close_error, Some(TraceError::Timeout));
+
+        let clock = TestClock::new();
+        let diagnostic = DiagnosticTrace::new();
+        let mut fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+        fake.fail_api = Some(Operation::Send);
+        fake.close_advance = Duration::from_millis(200);
+        assert_eq!(
+            execute(
+                fake,
+                &context(&clock, Duration::from_millis(100)),
+                clock.as_ref(),
+                100
+            ),
+            Err(FetchError::Network)
+        );
+        let snapshot = diagnostic.snapshot();
+        assert_eq!(snapshot.first_failure.unwrap().stage, TraceStage::SendApi);
+        assert_eq!(snapshot.close_error, Some(TraceError::Timeout));
+    }
 
     #[test]
     fn token_allocator_refuses_zero_and_overflow_without_reusing_values() {
@@ -466,6 +1005,7 @@ mod tests {
         close_started: bool,
         retired: bool,
         close_ticks: usize,
+        close_advance: Duration,
         status: u16,
         cancel: Option<(Operation, Arc<AtomicBool>)>,
         panic_on: Option<Operation>,
@@ -474,7 +1014,9 @@ mod tests {
     }
     impl Fake {
         fn new(clock: Arc<TestClock>) -> Self {
-            let state = State::new();
+            Self::with_state(clock, State::new())
+        }
+        fn with_state(clock: Arc<TestClock>, state: Arc<State>) -> Self {
             let token = register(state.clone()).unwrap();
             Self {
                 state,
@@ -486,6 +1028,7 @@ mod tests {
                 close_started: false,
                 retired: false,
                 close_ticks: 2,
+                close_advance: Duration::ZERO,
                 status: 200,
                 cancel: None,
                 panic_on: None,
@@ -495,6 +1038,17 @@ mod tests {
         }
         fn standard(clock: Arc<TestClock>) -> Self {
             let mut fake = Self::new(clock);
+            fake.actions = [
+                Action::new(Operation::Send, Completion::Sent),
+                Action::new(Operation::Receive, Completion::Headers),
+                Action::body(b"abc", Duration::ZERO),
+                Action::body(b"", Duration::ZERO),
+            ]
+            .into();
+            fake
+        }
+        fn standard_traced(clock: Arc<TestClock>, trace: Arc<DiagnosticTrace>) -> Self {
+            let mut fake = Self::with_state(clock, State::new_traced(trace));
             fake.actions = [
                 Action::new(Operation::Send, Completion::Sent),
                 Action::new(Operation::Receive, Completion::Headers),
@@ -559,6 +1113,7 @@ mod tests {
                     "token must survive final callbacks"
                 );
                 self.trace.lock().unwrap().waits_after_close += 1;
+                self.clock.advance(self.close_advance);
                 if let Some(action) = self.pending.take() {
                     self.deliver(&action);
                 }
