@@ -345,48 +345,98 @@ pub fn stop(
     say: &mut dyn FnMut(String),
     warn: &mut dyn FnMut(String),
 ) -> Outcome {
+    let mut after_restore = |_| Ok(());
+    let mut callbacks = StopCallbacks {
+        after_restore: &mut after_restore,
+        say,
+        warn,
+    };
+    stop_with_post_restore(
+        session,
+        guard,
+        steps,
+        unlock_on_exit,
+        waited,
+        &mut callbacks,
+    )
+}
+
+struct StopCallbacks<'a> {
+    after_restore: &'a mut dyn FnMut(bool) -> Result<(), String>,
+    say: &'a mut dyn FnMut(String),
+    warn: &'a mut dyn FnMut(String),
+}
+
+fn stop_with_post_restore(
+    session: ActiveSession,
+    guard: &mut dyn GuardOps,
+    steps: &mut dyn TunSteps,
+    unlock_on_exit: bool,
+    waited: Result<(), String>,
+    callbacks: &mut StopCallbacks<'_>,
+) -> Outcome {
     drop(session);
     if let Err(why) = &waited {
-        warn(why.clone());
+        (callbacks.warn)(why.clone());
     }
-    if let Err(why) = steps.restore() {
-        warn(format!("failed to restore routes and DNS: {why}"));
-        warn(
+    let restore = steps.restore();
+    if let Err(why) = &restore {
+        (callbacks.warn)(format!("failed to restore routes and DNS: {why}"));
+        (callbacks.warn)(
             "the DNS hijack and bypass routes may still be installed: retry \
              stopping with the same physical adapter present before unlocking, \
              because `guard unlock` only removes WFP filters and does not \
              restore DNS or routes."
                 .into(),
         );
-        warn(format!(
+        (callbacks.warn)(format!(
             "the Nextfo WFP block is KEPT (fail-closed). Remove it with: {UNLOCK_COMMAND}"
         ));
+    }
+    if let Err(why) = (callbacks.after_restore)(restore.is_ok()) {
+        (callbacks.warn)(why);
+        (callbacks.warn)(format!(
+            "network-change notification cleanup is unresolved; the Nextfo WFP block is KEPT (fail-closed). Remove it with: {UNLOCK_COMMAND}"
+        ));
+        return if restore.is_err() {
+            Outcome::RestoreFailedBlockKept
+        } else {
+            Outcome::FailedBlockKept {
+                step: "network notification cleanup",
+            }
+        };
+    }
+    if restore.is_err() {
         return Outcome::RestoreFailedBlockKept;
     }
-    say("stopped; TUN, routes, and DNS restored; temporary clash-rs profile deleted.".into());
+    (callbacks.say)(
+        "stopped; TUN, routes, and DNS restored; temporary clash-rs profile deleted.".into(),
+    );
 
     if unlock_on_exit {
         match guard.cleanup() {
             Ok(report) => {
-                say(format!(
+                (callbacks.say)(format!(
                     "--unlock-on-exit: {report}. Protection is OFF: public traffic is no longer blocked."
                 ));
                 if waited.is_err() {
-                    say("the wait step failed, but the Nextfo WFP block was unlocked.".into());
+                    (callbacks.say)(
+                        "the wait step failed, but the Nextfo WFP block was unlocked.".into(),
+                    );
                     Outcome::WaitFailedUnlocked
                 } else {
                     Outcome::StoppedUnlocked
                 }
             }
             Err(e) => {
-                warn(format!(
+                (callbacks.warn)(format!(
                     "--unlock-on-exit cleanup failed: {e}. The block may still be installed; run: {UNLOCK_COMMAND}"
                 ));
                 Outcome::UnlockFailed
             }
         }
     } else {
-        say(format!(
+        (callbacks.say)(format!(
             "the Nextfo WFP block is KEPT (fail-closed): public traffic stays blocked. Remove it with: {UNLOCK_COMMAND}"
         ));
         if waited.is_err() {
@@ -461,6 +511,35 @@ pub fn run_guarded(
     say: &mut dyn FnMut(String),
     warn: &mut dyn FnMut(String),
 ) -> Outcome {
+    run_guarded_with_post_restore(
+        guard,
+        steps,
+        detector,
+        wait,
+        first_hop,
+        lan,
+        unlock_on_exit,
+        &mut |_| Ok(()),
+        say,
+        warn,
+    )
+}
+
+/// Blocking guarded composition with a cleanup barrier after route/DNS
+/// restoration has been attempted and before `unlock_on_exit` can run.
+#[allow(clippy::too_many_arguments)]
+pub fn run_guarded_with_post_restore(
+    guard: &mut dyn GuardOps,
+    steps: &mut dyn TunSteps,
+    detector: &mut dyn LanDetector,
+    wait: &mut dyn FnMut(&mut dyn LiveLan) -> Result<(), String>,
+    first_hop: &FirstHopInput,
+    lan: &LanSelection,
+    unlock_on_exit: bool,
+    after_restore: &mut dyn FnMut(bool) -> Result<(), String>,
+    say: &mut dyn FnMut(String),
+    warn: &mut dyn FnMut(String),
+) -> Outcome {
     let mut session = match start(
         guard,
         steps,
@@ -489,14 +568,18 @@ pub fn run_guarded(
             waited = Err(why);
         }
     }
-    stop(
+    let mut callbacks = StopCallbacks {
+        after_restore,
+        say,
+        warn,
+    };
+    stop_with_post_restore(
         session,
         guard,
         steps,
         unlock_on_exit && !dataplane_failed,
         waited,
-        say,
-        warn,
+        &mut callbacks,
     )
 }
 
@@ -590,11 +673,13 @@ mod tests {
         fail_cleanup: bool,
         cleanups: usize,
         log: Vec<&'static str>,
+        shared_trace: Rc<RefCell<Vec<&'static str>>>,
     }
 
     impl GuardOps for FakeGuard {
         fn apply(&mut self, policy: &GuardPolicy) -> Result<ApplyReport, GuardError> {
             self.log.push("apply");
+            self.shared_trace.borrow_mut().push("guard_apply");
             let n = self.applied.len();
             self.applied.push(policy.tun);
             self.policies.push(policy.clone());
@@ -617,6 +702,7 @@ mod tests {
         }
         fn cleanup(&mut self) -> Result<CleanupReport, GuardError> {
             self.log.push("cleanup");
+            self.shared_trace.borrow_mut().push("guard_cleanup");
             self.cleanups += 1;
             if self.fail_cleanup {
                 return Err(GuardError::Injected);
@@ -712,6 +798,34 @@ mod tests {
         (out, lines)
     }
 
+    fn run_with_post_restore(
+        guard: &mut FakeGuard,
+        steps: &mut FakeSteps,
+        detector: &mut dyn LanDetector,
+        wait: &mut dyn FnMut(&mut dyn LiveLan) -> Result<(), String>,
+        unlock: bool,
+        after_restore: &mut dyn FnMut(bool) -> Result<(), String>,
+    ) -> (Outcome, Vec<String>) {
+        let l = landing("203.0.113.10");
+        let hop = first_hop_input(&l, &[ip("203.0.113.10")], None);
+        let mut lines = Vec::new();
+        let mut errs = Vec::new();
+        let out = run_guarded_with_post_restore(
+            guard,
+            steps,
+            detector,
+            wait,
+            &hop,
+            &lan(),
+            unlock,
+            after_restore,
+            &mut |s| lines.push(s),
+            &mut |s| errs.push(s),
+        );
+        lines.extend(errs);
+        (out, lines)
+    }
+
     #[test]
     fn happy_path_applies_block_before_tun_then_tun_permit() {
         let mut g = FakeGuard::default();
@@ -748,6 +862,108 @@ mod tests {
         assert!(!g.installed);
         assert_eq!(s.log().last().copied(), Some("restore"));
         assert!(!s.tun_up);
+    }
+
+    #[test]
+    fn post_restore_barrier_precedes_unlock_and_failure_keeps_block() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut guard = FakeGuard {
+            shared_trace: trace.clone(),
+            ..Default::default()
+        };
+        let mut steps = FakeSteps {
+            shared: trace.clone(),
+            ..Default::default()
+        };
+        let mut wait = |_live: &mut dyn LiveLan| Ok(());
+        let mut barrier_called = false;
+        let (out, _) = run_with_post_restore(
+            &mut guard,
+            &mut steps,
+            &mut NoDetector,
+            &mut wait,
+            true,
+            &mut |restored| {
+                barrier_called = true;
+                assert!(restored);
+                assert_eq!(trace.borrow().last().copied(), Some("restore"));
+                Err("synthetic cancellation unresolved".into())
+            },
+        );
+        assert!(barrier_called);
+        assert_eq!(
+            out,
+            Outcome::FailedBlockKept {
+                step: "network notification cleanup"
+            }
+        );
+        assert_eq!(out.exit_code(), 1);
+        assert_eq!(guard.cleanups, 0);
+        assert!(guard.installed);
+    }
+
+    #[test]
+    fn successful_post_restore_barrier_precedes_unlock() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut guard = FakeGuard {
+            shared_trace: trace.clone(),
+            ..Default::default()
+        };
+        let mut steps = FakeSteps {
+            shared: trace.clone(),
+            ..Default::default()
+        };
+        let mut wait = |_live: &mut dyn LiveLan| Ok(());
+        let (out, _) = run_with_post_restore(
+            &mut guard,
+            &mut steps,
+            &mut NoDetector,
+            &mut wait,
+            true,
+            &mut |restored| {
+                assert!(restored);
+                trace.borrow_mut().push("notifier_cancel");
+                Ok(())
+            },
+        );
+        assert_eq!(out, Outcome::StoppedUnlocked);
+        let trace = trace.borrow();
+        let restore = trace.iter().position(|entry| *entry == "restore").unwrap();
+        let cancel = trace
+            .iter()
+            .position(|entry| *entry == "notifier_cancel")
+            .unwrap();
+        let unlock = trace
+            .iter()
+            .position(|entry| *entry == "guard_cleanup")
+            .unwrap();
+        assert!(restore < cancel && cancel < unlock, "{trace:?}");
+    }
+
+    #[test]
+    fn post_restore_barrier_runs_after_failed_restore_before_return() {
+        let mut guard = FakeGuard::default();
+        let mut steps = FakeSteps {
+            fail: Some("restore"),
+            ..Default::default()
+        };
+        let mut wait = |_live: &mut dyn LiveLan| Ok(());
+        let mut observed = None;
+        let (out, _) = run_with_post_restore(
+            &mut guard,
+            &mut steps,
+            &mut NoDetector,
+            &mut wait,
+            true,
+            &mut |restored| {
+                observed = Some(restored);
+                Ok(())
+            },
+        );
+        assert_eq!(observed, Some(false));
+        assert_eq!(out, Outcome::RestoreFailedBlockKept);
+        assert_eq!(guard.cleanups, 0);
+        assert!(guard.installed);
     }
 
     #[test]

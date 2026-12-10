@@ -112,6 +112,17 @@ fn completed_status(checkpoint: u32, failed: bool) -> Option<ServiceStatus> {
     })
 }
 
+fn finish_after_notifier_quiescence(
+    cancel_once: impl FnOnce() -> bool,
+    finish: impl FnOnce(),
+) -> bool {
+    if !cancel_once() {
+        return false;
+    }
+    finish();
+    true
+}
+
 struct StatusUpdates {
     handle: Mutex<Option<ServiceStatusHandle>>,
     stop: StopSignal,
@@ -338,13 +349,19 @@ fn run_service() -> windows_service::Result<()> {
     // Interface / address change notifications (read-only callbacks). If
     // registration fails the service still runs; resume events still work.
     let notify_tx = Mutex::new(event_tx);
-    let _notifier = ChangeNotifier::register(Box::new(move || {
+    let mut notifier = match ChangeNotifier::register(Box::new(move || {
         let _ = notify_tx
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .send(Event::NetChange);
-    }))
-    .ok();
+    })) {
+        Ok(notifier) => Some(notifier),
+        Err(failure) => {
+            let _ = failure.error;
+            eprintln!("nextfo-service: network-change notifications unavailable; resume events remain enabled");
+            failure.owner
+        }
+    };
 
     let running_status = updates.running();
 
@@ -376,7 +393,10 @@ fn run_service() -> windows_service::Result<()> {
     }
     stop.request();
     updates.pending();
-    drop(_notifier);
+    // Callbacks remain read-only and can only send into this channel. Closing
+    // the receiver first prevents any notification from reaching service work
+    // while stop cleanup proceeds.
+    drop(event_rx);
     let worker_joined = pipe_worker.join();
     updates.advance(2);
 
@@ -385,14 +405,26 @@ fn run_service() -> windows_service::Result<()> {
         core,
         |core| core.on_stop().disconnect_error.is_some(),
         || std::thread::sleep(Duration::from_millis(10)),
-        |failed| {
+        |failed| failed,
+    );
+    // Cancellation is synchronous and may not return. The core and pipe
+    // cleanup above are independent and complete first. Phase 3, successful
+    // timing publication, and Stopped are withheld until the notifier owner
+    // confirms every registration was cancelled.
+    let notifier_quiescent = finish_after_notifier_quiescence(
+        || notifier.as_mut().is_none_or(ChangeNotifier::shutdown_once),
+        || {
             updates.advance(3);
-            failed
+            crate::service_timing::publish(timing_publication, worker_joined, !cleanup_failed);
         },
     );
-    crate::service_timing::publish(timing_publication, worker_joined, !cleanup_failed);
-    // Stop the observer before publishing Stopped. A worker or cleanup
-    // which has not finished leaves StopPending at its last checkpoint.
+    if !notifier_quiescent {
+        loop {
+            std::thread::park();
+        }
+    }
+    // Stop the observer before publishing Stopped. A worker, cleanup, or
+    // notifier which has not finished leaves StopPending observable.
     drop(reporter);
     // The registered callback may still exist. Remove its publication
     // handle before Stopped so a late control cannot regress SCM state.
@@ -413,6 +445,40 @@ fn run_service() -> windows_service::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notifier_failure_withholds_phase_three_publication() {
+        use std::{cell::RefCell, rc::Rc};
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let cancel_trace = Rc::clone(&trace);
+        let finish_trace = Rc::clone(&trace);
+        let completed = finish_after_notifier_quiescence(
+            || {
+                cancel_trace.borrow_mut().push("cancel");
+                false
+            },
+            || finish_trace.borrow_mut().push("phase_three"),
+        );
+        assert!(!completed);
+        assert_eq!(&*trace.borrow(), &["cancel"]);
+    }
+
+    #[test]
+    fn notifier_quiescence_precedes_phase_three_publication() {
+        use std::{cell::RefCell, rc::Rc};
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let cancel_trace = Rc::clone(&trace);
+        let finish_trace = Rc::clone(&trace);
+        let completed = finish_after_notifier_quiescence(
+            || {
+                cancel_trace.borrow_mut().push("cancel");
+                true
+            },
+            || finish_trace.borrow_mut().push("phase_three"),
+        );
+        assert!(completed);
+        assert_eq!(&*trace.borrow(), &["cancel", "phase_three"]);
+    }
 
     #[test]
     fn publication_waits_for_the_real_core_destructor() {

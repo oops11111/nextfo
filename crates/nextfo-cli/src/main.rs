@@ -511,6 +511,7 @@ fn run_connect_windows_guarded(
     };
     let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(prepared, bin, dll, binding.1);
     let mut detector = adapter_detector(if_index);
+    let notifier_owner = std::cell::RefCell::new(None::<nextfo_netwatch::windows::ChangeNotifier>);
     let mut wait = |live: &mut dyn nextfo_session::LiveLan| -> Result<(), String> {
         // Startup is complete; a long-lived session must not age the setup
         // deadline into subsequent explicit cleanup or refresh operations.
@@ -519,9 +520,23 @@ fn run_connect_windows_guarded(
         println!(
             "guard: ON (WFP fail-closed; on exit the block is kept unless --unlock-on-exit; LAN re-applied on network change)"
         );
-        wait_for_ctrl_c_or_network(live)
+        wait_for_ctrl_c_or_network(live, &notifier_owner)
     };
-    let outcome = nextfo_session::run_guarded(
+    let mut after_restore = |_restored: bool| {
+        let quiescent = {
+            let mut owner = notifier_owner.borrow_mut();
+            owner
+                .as_mut()
+                .is_none_or(nextfo_netwatch::windows::ChangeNotifier::shutdown_once)
+        };
+        if quiescent {
+            drop(notifier_owner.borrow_mut().take());
+            Ok(())
+        } else {
+            Err("network-change notifications could not be safely cancelled".into())
+        }
+    };
+    let outcome = nextfo_session::run_guarded_with_post_restore(
         &mut RealGuard,
         &mut steps,
         &mut detector,
@@ -529,9 +544,16 @@ fn run_connect_windows_guarded(
         &hop,
         &lan,
         unlock_on_exit,
+        &mut after_restore,
         &mut |line| println!("{line}"),
         &mut |line| eprintln!("nextfo-cli: {line}"),
     );
+    if notifier_owner.borrow().is_some() {
+        eprintln!("nextfo-cli: stop remains pending with protection enabled; network-change notification ownership is unresolved");
+        loop {
+            std::thread::park();
+        }
+    }
     ExitCode::from(outcome.exit_code())
 }
 
@@ -541,7 +563,10 @@ fn run_connect_windows_guarded(
 /// resolves the PR-c deferral). If registration fails the session still
 /// runs, without re-detect.
 #[cfg(windows)]
-fn wait_for_ctrl_c_or_network(live: &mut dyn nextfo_session::LiveLan) -> Result<(), String> {
+fn wait_for_ctrl_c_or_network(
+    live: &mut dyn nextfo_session::LiveLan,
+    notifier_owner: &std::cell::RefCell<Option<nextfo_netwatch::windows::ChangeNotifier>>,
+) -> Result<(), String> {
     use std::time::{Duration, Instant};
     enum Ev {
         Stop,
@@ -554,18 +579,19 @@ fn wait_for_ctrl_c_or_network(live: &mut dyn nextfo_session::LiveLan) -> Result<
     })
     .map_err(|e| format!("failed to install Ctrl+C handler: {e}"))?;
     let net_tx = std::sync::Mutex::new(tx);
-    let _notifier = match nextfo_netwatch::windows::ChangeNotifier::register(Box::new(move || {
+    match nextfo_netwatch::windows::ChangeNotifier::register(Box::new(move || {
         let _ = net_tx
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .send(Ev::Net);
     })) {
-        Ok(n) => Some(n),
-        Err(e) => {
-            eprintln!("nextfo-cli: network-change notifications unavailable ({e}); the LAN exception will not follow network changes");
-            None
+        Ok(n) => *notifier_owner.borrow_mut() = Some(n),
+        Err(failure) => {
+            let _ = failure.error;
+            eprintln!("nextfo-cli: network-change notifications unavailable; the LAN exception will not follow network changes");
+            *notifier_owner.borrow_mut() = failure.owner;
         }
-    };
+    }
     let start = Instant::now();
     let now_ms = || start.elapsed().as_millis() as u64;
     loop {
