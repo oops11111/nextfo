@@ -29,7 +29,8 @@ pub mod plan;
 pub mod windows;
 
 pub use flow::{
-    describe_reapply, run_guarded, start, stop, ActiveSession, GuardOps, LiveLan, Outcome, TunSteps,
+    describe_reapply, run_guarded, run_guarded_with_post_restore, start, stop, ActiveSession,
+    GuardOps, LiveLan, Outcome, TunSteps,
 };
 pub use hop::{first_hop_input, front_transport, landing_transport, pin_front, pin_landing};
 pub use lan::{select_lan, AdapterDetector, AdapterLan, LanSelection, LanSource, StaticLan};

@@ -1,8 +1,7 @@
 //! Windows glue: adapter enumeration and change-notification registration.
 //!
-//! Neither function is called by the default test suite. Enumeration is
-//! read-only; registration only installs a callback (no system change) and
-//! is used by the service at run time.
+//! Enumeration is read-only; registration only installs callbacks, whose
+//! ownership is explicit through successful cancellation and shutdown.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -116,15 +115,128 @@ fn sockaddr_ip(s: &SOCKET_ADDRESS) -> Option<IpAddr> {
 /// unicast address change. Must be cheap and must not block.
 pub type ChangeCallback = Box<dyn Fn() + Send + Sync + 'static>;
 
-/// Registered `NotifyIpInterfaceChange` + `NotifyUnicastIpAddressChange`
-/// notifications. Dropping it cancels both (`CancelMibChangeNotify2`, which
-/// waits for in-flight callbacks) before the callback is freed.
-pub struct ChangeNotifier {
-    handles: Vec<HANDLE>,
-    ctx: *mut ChangeCallback,
+struct CallbackContext {
+    enabled: std::sync::atomic::AtomicBool,
+    callback: ChangeCallback,
 }
 
-// SAFETY: the handles are only used in Drop; the context is Send + Sync.
+impl CallbackContext {
+    fn enable(&self) {
+        self.enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn disable(&self) {
+        self.enabled
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    fn dispatch(&self) {
+        if self.enabled.load(std::sync::atomic::Ordering::Acquire) {
+            (self.callback)();
+        }
+    }
+}
+
+/// Registered `NotifyIpInterfaceChange` + `NotifyUnicastIpAddressChange`
+/// notifications. The callback is freed only after every registration has
+/// been explicitly cancelled successfully.
+pub struct ChangeNotifier {
+    owner: NotificationOwner<HANDLE, Box<CallbackContext>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelState {
+    Active,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Registration<H> {
+    handle: H,
+    state: CancelState,
+}
+
+/// In-memory registration owner. It has no Drop implementation so the
+/// cancellation policy can be tested with fake handles and status codes.
+struct NotificationOwner<H, T> {
+    registrations: Vec<Registration<H>>,
+    context: Option<T>,
+}
+
+impl<H: Copy, T> NotificationOwner<H, T> {
+    fn new(context: T) -> Self {
+        Self {
+            registrations: Vec::new(),
+            context: Some(context),
+        }
+    }
+
+    fn record_registration(
+        &mut self,
+        handle: H,
+        handle_returned: bool,
+        result: u32,
+    ) -> Result<(), u32> {
+        if handle_returned || result == ERROR_SUCCESS {
+            self.registrations.push(Registration {
+                handle,
+                state: CancelState::Active,
+            });
+        }
+        if result != ERROR_SUCCESS {
+            return Err(result);
+        }
+        if !handle_returned {
+            return Err(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE);
+        }
+        Ok(())
+    }
+
+    fn shutdown_once(&mut self, mut cancel: impl FnMut(H) -> u32) -> bool {
+        for registration in &mut self.registrations {
+            if registration.state != CancelState::Active {
+                continue;
+            }
+            registration.state = CancelState::Failed;
+            if cancel(registration.handle) == ERROR_SUCCESS {
+                registration.state = CancelState::Cancelled;
+            }
+        }
+        let quiescent = self
+            .registrations
+            .iter()
+            .all(|registration| registration.state == CancelState::Cancelled);
+        if quiescent {
+            self.context.take();
+        }
+        quiescent
+    }
+}
+
+/// Registration can fail after one or more handles have already been
+/// returned. In that case `owner` must remain alive until normal shutdown.
+pub struct RegisterFailure {
+    pub error: io::Error,
+    pub owner: Option<ChangeNotifier>,
+}
+
+fn registration_failure(owner: ChangeNotifier, code: u32) -> RegisterFailure {
+    let owner = if owner.owner.registrations.is_empty() {
+        drop(owner);
+        None
+    } else {
+        Some(owner)
+    };
+    RegisterFailure {
+        error: io::Error::from_raw_os_error(code as i32),
+        owner,
+    }
+}
+
+// SAFETY: notification handles may move between threads; the callback object
+// is Send + Sync and remains owned until each registration is cancelled.
 unsafe impl Send for ChangeNotifier {}
 
 unsafe extern "system" fn on_interface(
@@ -132,10 +244,10 @@ unsafe extern "system" fn on_interface(
     _row: *const MIB_IPINTERFACE_ROW,
     _kind: MIB_NOTIFICATION_TYPE,
 ) {
-    // SAFETY: `ctx` is the boxed callback, alive until all registrations
+    // SAFETY: `ctx` is the boxed callback context, alive until all registrations
     // are cancelled.
-    if let Some(cb) = unsafe { ctx.cast::<ChangeCallback>().as_ref() } {
-        cb();
+    if let Some(context) = unsafe { ctx.cast::<CallbackContext>().as_ref() } {
+        context.dispatch();
     }
 }
 
@@ -145,20 +257,27 @@ unsafe extern "system" fn on_address(
     _kind: MIB_NOTIFICATION_TYPE,
 ) {
     // SAFETY: as in `on_interface`.
-    if let Some(cb) = unsafe { ctx.cast::<ChangeCallback>().as_ref() } {
-        cb();
+    if let Some(context) = unsafe { ctx.cast::<CallbackContext>().as_ref() } {
+        context.dispatch();
     }
 }
 
 impl ChangeNotifier {
     /// Registers both notifications for IPv4 and IPv6. Read-only: no
     /// system state changes. Not used by the default tests.
-    pub fn register(callback: ChangeCallback) -> io::Result<Self> {
-        let ctx = Box::into_raw(Box::new(callback));
+    pub fn register(callback: ChangeCallback) -> Result<Self, RegisterFailure> {
         let mut me = ChangeNotifier {
-            handles: Vec::new(),
-            ctx,
+            owner: NotificationOwner::new(Box::new(CallbackContext {
+                enabled: std::sync::atomic::AtomicBool::new(false),
+                callback,
+            })),
         };
+        let ctx = me
+            .owner
+            .context
+            .as_deref()
+            .expect("callback context is present") as *const _
+            as *const core::ffi::c_void;
         let mut h: HANDLE = ptr::null_mut();
         // SAFETY: valid callback and context; `h` receives the handle.
         let rc = unsafe {
@@ -170,10 +289,9 @@ impl ChangeNotifier {
                 &mut h,
             )
         };
-        if rc != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(rc as i32));
+        if let Err(code) = me.owner.record_registration(h, !h.is_null(), rc) {
+            return Err(registration_failure(me, code));
         }
-        me.handles.push(h);
         let mut h2: HANDLE = ptr::null_mut();
         // SAFETY: as above.
         let rc = unsafe {
@@ -185,23 +303,177 @@ impl ChangeNotifier {
                 &mut h2,
             )
         };
-        if rc != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(rc as i32));
+        if let Err(code) = me.owner.record_registration(h2, !h2.is_null(), rc) {
+            return Err(registration_failure(me, code));
         }
-        me.handles.push(h2);
+        me.owner
+            .context
+            .as_deref()
+            .expect("callback context is present")
+            .enable();
         Ok(me)
+    }
+
+    /// Make one cancellation attempt for each registration not previously
+    /// attempted. On failure the owner remains alive and non-quiescent.
+    pub fn shutdown_once(&mut self) -> bool {
+        if let Some(context) = self.owner.context.as_deref() {
+            context.disable();
+        }
+        self.owner
+            .shutdown_once(|handle| unsafe { CancelMibChangeNotify2(handle) })
     }
 }
 
 impl Drop for ChangeNotifier {
     fn drop(&mut self) {
-        for h in self.handles.drain(..) {
-            // SAFETY: handle returned by a successful registration.
-            unsafe {
-                CancelMibChangeNotify2(h);
+        if self.shutdown_once() {
+            return;
+        }
+        // Cancellation failed or was previously unresolved. Park while this
+        // owner and its callback context remain live. `park` may wake
+        // spuriously, so loop without retrying any native cancellation.
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn partial_registration_returns_owner_and_releases_context_after_success() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        struct DropMarker(Arc<AtomicUsize>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
-        // SAFETY: all registrations are cancelled; no callback can run.
-        drop(unsafe { Box::from_raw(self.ctx) });
+        let drops = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let marker = DropMarker(Arc::clone(&drops));
+        let delivered_in_callback = Arc::clone(&delivered);
+        let context: ChangeCallback = Box::new(move || {
+            let _ = &marker;
+            delivered_in_callback.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut me = ChangeNotifier {
+            owner: NotificationOwner::new(Box::new(CallbackContext {
+                enabled: std::sync::atomic::AtomicBool::new(false),
+                callback: context,
+            })),
+        };
+        assert!(me
+            .owner
+            .record_registration(1usize as HANDLE, true, ERROR_SUCCESS)
+            .is_ok());
+        let failure = me.owner.record_registration(
+            ptr::null_mut(),
+            false,
+            windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER,
+        );
+        assert!(failure.is_err());
+        me.owner
+            .context
+            .as_deref()
+            .expect("partial owner retains callback context")
+            .dispatch();
+        assert_eq!(delivered.load(Ordering::SeqCst), 0);
+        let failure = registration_failure(me, 87);
+        let mut owner = failure.owner.expect("partial registration retains owner");
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let mut calls = Vec::new();
+        let complete = owner.owner.shutdown_once(|handle| {
+            calls.push(handle as usize);
+            ERROR_SUCCESS
+        });
+        assert!(complete);
+        assert_eq!(calls, [1]);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        drop(owner);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "context drops exactly once"
+        );
+    }
+
+    #[test]
+    fn callback_dispatch_is_enabled_only_after_complete_registration() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let delivered_in_callback = Arc::clone(&delivered);
+        let callback: ChangeCallback = Box::new(move || {
+            delivered_in_callback.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut owner = NotificationOwner::new(Box::new(CallbackContext {
+            enabled: std::sync::atomic::AtomicBool::new(false),
+            callback,
+        }));
+        assert!(owner
+            .record_registration(1usize as HANDLE, true, ERROR_SUCCESS)
+            .is_ok());
+        assert!(owner
+            .record_registration(2usize as HANDLE, true, ERROR_SUCCESS)
+            .is_ok());
+        owner
+            .context
+            .as_deref()
+            .expect("complete owner retains callback context")
+            .enable();
+        owner
+            .context
+            .as_deref()
+            .expect("complete owner retains callback context")
+            .dispatch();
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_cancellation_retains_context_and_does_not_retry() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        struct DropMarker(Arc<AtomicUsize>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let marker = DropMarker(Arc::clone(&drops));
+        let context: ChangeCallback = Box::new(move || {
+            let _ = &marker;
+        });
+        let mut core = NotificationOwner::new(Box::new(CallbackContext {
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            callback: context,
+        }));
+        assert!(core
+            .record_registration(1usize, true, ERROR_SUCCESS)
+            .is_ok());
+        let mut calls = 0;
+        assert!(!core.shutdown_once(|_| {
+            calls += 1;
+            5
+        }));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(!core.shutdown_once(|_| {
+            calls += 1;
+            ERROR_SUCCESS
+        }));
+        assert_eq!(calls, 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(core.context.is_some());
     }
 }
