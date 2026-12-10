@@ -1,6 +1,7 @@
 //! Source-preparation fixture only. The sole native entry is ignored, dual
 //! opt-in, and needs fresh Root-authored approval/review/release records.
 use super::*;
+use nextfo_p01_owner_launcher::SIDECAR_SHA;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,7 +30,6 @@ use windows_sys::Win32::{
 
 const OPT_IN: &str = "source-reviewed-phase-c-only";
 const FIXTURE_OPT_IN: &str = "fresh-synthetic-fixture-only";
-const SIDECAR_SHA: &str = "745eb080fbc211f66a3b43e7f1dca76ada64caecc5d8a8332da3f9c8c62e67d6";
 const CASE: &str = "p01-production-engine-v1";
 const IO_BUDGET: Duration = Duration::from_secs(4);
 const RUN_BUDGET: Duration = Duration::from_secs(10);
@@ -112,6 +112,7 @@ fn preparation_ok(p: &Preparation, observed: &Pins) -> bool {
         && p.source == observed.source
         && p.executable == observed.executable
         && p.sidecar == observed.sidecar
+        && p.sidecar == SIDECAR_SHA
         && [
             &p.source,
             &p.executable,
@@ -133,6 +134,7 @@ fn binding_ok(
 ) -> bool {
     expected.case == CASE
         && run_id(&expected.run_id)
+        && expected.pins.sidecar == SIDECAR_SHA
         && m.case == CASE
         && r.case == CASE
         && grant.case == CASE
@@ -1032,14 +1034,14 @@ fn production_engine_phase_c_fresh_run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> (Manifest, Review, Release, Vec<u8>, Vec<u8>) {
+    fn fixture_with_sidecar(sidecar: &str) -> (Manifest, Review, Release, Vec<u8>, Vec<u8>) {
         let m = Manifest {
             case: CASE.into(),
             run_id: "1".repeat(32),
             pins: Pins {
                 source: "2".repeat(64),
                 executable: "3".repeat(64),
-                sidecar: "4".repeat(64),
+                sidecar: sidecar.into(),
                 prepared: "5".repeat(64),
                 owner_source: "6".repeat(64),
                 owner_executable: "7".repeat(64),
@@ -1065,6 +1067,9 @@ mod tests {
         };
         (m, r, grant, mb, rb)
     }
+    fn fixture() -> (Manifest, Review, Release, Vec<u8>, Vec<u8>) {
+        fixture_with_sidecar(SIDECAR_SHA)
+    }
     #[test]
     fn phase_c_requires_two_exact_opt_ins() {
         for (a, b) in [
@@ -1077,6 +1082,48 @@ mod tests {
         }
         assert!(opt_in(Some(OPT_IN), Some(FIXTURE_OPT_IN)));
     }
+    #[test]
+    fn phase_c_sidecar_pin_rejects_old_and_inconsistent_values() {
+        const OLD: &str = "745eb080fbc211f66a3b43e7f1dca76ada64caecc5d8a8332da3f9c8c62e67d6";
+        assert_eq!(
+            SIDECAR_SHA,
+            "bd90ec88d904dde98f9b9345cb6d8cc9ef56fcb3785e10e52fb9df28f0040772"
+        );
+
+        let (m, r, g, mb, rb) = fixture();
+        assert!(binding_ok(&m, &r, &g, &mb, &rb, &m));
+
+        let (old, old_r, old_g, old_mb, old_rb) = fixture_with_sidecar(OLD);
+        assert!(!binding_ok(&old, &old_r, &old_g, &old_mb, &old_rb, &old));
+
+        let other_sha = "9".repeat(64);
+        let (other, other_r, other_g, other_mb, other_rb) = fixture_with_sidecar(&other_sha);
+        assert!(!binding_ok(
+            &other, &other_r, &other_g, &other_mb, &other_rb, &other
+        ));
+
+        let preparation = |sidecar: String| Preparation {
+            case: CASE.into(),
+            run_id: m.run_id.clone(),
+            source: m.pins.source.clone(),
+            executable: m.pins.executable.clone(),
+            sidecar,
+            allowed_preparations: 1,
+            owner_source: m.pins.owner_source.clone(),
+            owner_executable: m.pins.owner_executable.clone(),
+            workspace_manifest: m.pins.workspace_manifest.clone(),
+        };
+        let current_preparation = preparation(SIDECAR_SHA.into());
+        assert!(preparation_ok(&current_preparation, &m.pins));
+        let old_preparation = preparation(OLD.into());
+        assert!(!preparation_ok(&old_preparation, &m.pins));
+        let old_observed = Pins {
+            sidecar: OLD.into(),
+            ..m.pins.clone()
+        };
+        assert!(!preparation_ok(&current_preparation, &old_observed));
+    }
+
     #[test]
     fn phase_c_complete_chain_matches_only_same_prepared_case() {
         let (m, r, g, mb, rb) = fixture();
