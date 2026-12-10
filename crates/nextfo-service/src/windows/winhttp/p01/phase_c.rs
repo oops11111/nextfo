@@ -293,6 +293,91 @@ impl Pipe {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkerStage {
+    #[default]
+    NotStarted,
+    SocksAccept,
+    SocksGreeting,
+    SocksGreetingCheck,
+    SocksMethodReply,
+    SocksConnectHeader,
+    SocksConnectAddress,
+    SocksConnectCheck,
+    SocksTargetConnect,
+    SocksConnectReply,
+    SocksRelay,
+    OriginAccept,
+    OriginTlsSetup,
+    OriginTlsHandshake,
+    OriginRequestRead,
+    OriginRequestCheck,
+    OriginResponseHeaders,
+    OriginResponseBody,
+    OriginCloseNotifyFlush,
+    OriginPeerClose,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+struct WorkerProgressSnapshot {
+    last_stage: WorkerStage,
+    first_error_stage: Option<WorkerStage>,
+}
+
+#[derive(Clone)]
+struct WorkerProgress(Arc<Mutex<WorkerProgressSnapshot>>);
+
+impl WorkerProgress {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(WorkerProgressSnapshot {
+            last_stage: WorkerStage::NotStarted,
+            first_error_stage: None,
+        })))
+    }
+
+    fn stage(&self, stage: WorkerStage) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).last_stage = stage;
+    }
+
+    fn complete(&self) {
+        self.stage(WorkerStage::Complete);
+    }
+
+    fn fail(&self) {
+        let mut progress = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if progress.first_error_stage.is_none() {
+            progress.first_error_stage = Some(progress.last_stage);
+        }
+    }
+
+    fn snapshot(&self) -> WorkerProgressSnapshot {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn run<T>(&self, operation: impl FnOnce() -> Result<T, ()>) -> Result<T, ()> {
+        let result = operation();
+        if result.is_err() {
+            self.fail();
+        }
+        result
+    }
+}
+
+#[derive(Clone)]
+struct WorkerObservation {
+    count: Arc<AtomicUsize>,
+    progress: WorkerProgress,
+}
+
+impl WorkerObservation {
+    fn run<T>(&self, operation: impl FnOnce() -> Result<T, ()>) -> Result<T, ()> {
+        self.progress.run(operation)
+    }
+}
+
 fn pump(
     from: &mut std::net::TcpStream,
     to: &mut std::net::TcpStream,
@@ -352,22 +437,28 @@ fn socks(
     target: SocketAddrV4,
     stop: Arc<AtomicBool>,
     sockets: Arc<Mutex<Vec<std::net::TcpStream>>>,
-    count: Arc<AtomicUsize>,
+    observation: WorkerObservation,
     end: Instant,
 ) -> Result<(), ()> {
+    observation.progress.stage(WorkerStage::SocksAccept);
     let mut s = accept(&l, &stop, end)?;
+    observation.progress.stage(WorkerStage::SocksGreeting);
     track(&s, &sockets)?;
     let mut greeting = [0; 3];
     read_exact(&mut s, &mut greeting, &stop, end)?;
+    observation.progress.stage(WorkerStage::SocksGreetingCheck);
     if greeting != [5, 1, 0] {
         return Err(());
     }
+    observation.progress.stage(WorkerStage::SocksMethodReply);
     s.write_all(&[5, 0]).map_err(|_| ())?;
+    observation.progress.stage(WorkerStage::SocksConnectHeader);
     let mut header = [0; 4];
     read_exact(&mut s, &mut header, &stop, end)?;
     if header[..3] != [5, 1, 0] {
         return Err(());
     }
+    observation.progress.stage(WorkerStage::SocksConnectAddress);
     let host = match header[3] {
         1 => {
             let mut ip = [0; 4];
@@ -388,9 +479,11 @@ fn socks(
     };
     let mut port = [0; 2];
     read_exact(&mut s, &mut port, &stop, end)?;
+    observation.progress.stage(WorkerStage::SocksConnectCheck);
     if host != expected_host || u16::from_be_bytes(port) != target.port() {
         return Err(());
     }
+    observation.progress.stage(WorkerStage::SocksTargetConnect);
     deadline_ok(&stop, end)?;
     let next = std::net::TcpStream::connect_timeout(
         &target.into(),
@@ -398,10 +491,13 @@ fn socks(
     )
     .map_err(|_| ())?;
     track(&next, &sockets)?;
+    observation.progress.stage(WorkerStage::SocksConnectReply);
     s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
         .map_err(|_| ())?;
+    observation.progress.stage(WorkerStage::SocksRelay);
     relay(s, next, &stop, end)?;
-    count.fetch_add(1, Ordering::SeqCst);
+    observation.count.fetch_add(1, Ordering::SeqCst);
+    observation.progress.complete();
     Ok(())
 }
 fn origin(
@@ -409,15 +505,22 @@ fn origin(
     config: Arc<rustls::ServerConfig>,
     stop: Arc<AtomicBool>,
     sockets: Arc<Mutex<Vec<std::net::TcpStream>>>,
-    count: Arc<AtomicUsize>,
+    observation: WorkerObservation,
     end: Instant,
 ) -> Result<(), ()> {
+    observation.progress.stage(WorkerStage::OriginAccept);
     let s = accept(&l, &stop, end)?;
     track(&s, &sockets)?;
+    observation.progress.stage(WorkerStage::OriginTlsSetup);
     let connection = rustls::ServerConnection::new(config).map_err(|_| ())?;
     let mut tls = rustls::StreamOwned::new(connection, s);
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
+        observation.progress.stage(if tls.conn.is_handshaking() {
+            WorkerStage::OriginTlsHandshake
+        } else {
+            WorkerStage::OriginRequestRead
+        });
         deadline_ok(&stop, end)?;
         let mut b = [0];
         match tls.read(&mut b) {
@@ -434,9 +537,13 @@ fn origin(
             return Err(());
         }
     }
+    observation.progress.stage(WorkerStage::OriginRequestCheck);
     if !request.starts_with(format!("GET {PATH} HTTP/1.1\r\n").as_bytes()) {
         return Err(());
     }
+    observation
+        .progress
+        .stage(WorkerStage::OriginResponseHeaders);
     tls.write_all(
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -445,9 +552,14 @@ fn origin(
         .as_bytes(),
     )
     .map_err(|_| ())?;
+    observation.progress.stage(WorkerStage::OriginResponseBody);
     tls.write_all(RESPONSE).map_err(|_| ())?;
+    observation
+        .progress
+        .stage(WorkerStage::OriginCloseNotifyFlush);
     tls.conn.send_close_notify();
     tls.flush().map_err(|_| ())?;
+    observation.progress.stage(WorkerStage::OriginPeerClose);
     loop {
         deadline_ok(&stop, end)?;
         let mut b = [0];
@@ -462,7 +574,8 @@ fn origin(
             Err(_) => return Err(()),
         }
     }
-    count.fetch_add(1, Ordering::SeqCst);
+    observation.count.fetch_add(1, Ordering::SeqCst);
+    observation.progress.complete();
     Ok(())
 }
 #[derive(Clone, Serialize)]
@@ -520,6 +633,13 @@ enum WorkerSlot {
     Landing,
     Origin,
 }
+fn worker_slot_index(slot: WorkerSlot) -> usize {
+    match slot {
+        WorkerSlot::Front => 0,
+        WorkerSlot::Landing => 1,
+        WorkerSlot::Origin => 2,
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum WorkerOutcome {
@@ -534,6 +654,8 @@ struct WorkerEvidence {
     slot: WorkerSlot,
     outcome: WorkerOutcome,
     request_count: usize,
+    progress_before_cleanup: WorkerProgressSnapshot,
+    progress_after_cleanup: WorkerProgressSnapshot,
 }
 struct WorkerThread {
     slot: WorkerSlot,
@@ -628,7 +750,7 @@ fn finalize_failure_evidence_with_trace(
     }
     (
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v4",
+            schema: "nextfo-p01-phase-c-failure-evidence-v5",
             outcome: if successful { "succeeded" } else { "failed" },
             primary_stage,
             primary_category,
@@ -680,6 +802,7 @@ struct Fixture {
     workers: Vec<WorkerThread>,
     worker_evidence: [WorkerEvidence; 3],
     counts: [Arc<AtomicUsize>; 3],
+    worker_progress: [WorkerProgress; 3],
     stop: Arc<AtomicBool>,
     sockets: Arc<Mutex<Vec<std::net::TcpStream>>>,
     listeners: Vec<Arc<TcpListener>>,
@@ -1077,19 +1200,26 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
                 slot: WorkerSlot::Front,
                 outcome: WorkerOutcome::NotStarted,
                 request_count: 0,
+                progress_before_cleanup: WorkerProgressSnapshot::default(),
+                progress_after_cleanup: WorkerProgressSnapshot::default(),
             },
             WorkerEvidence {
                 slot: WorkerSlot::Landing,
                 outcome: WorkerOutcome::NotStarted,
                 request_count: 0,
+                progress_before_cleanup: WorkerProgressSnapshot::default(),
+                progress_after_cleanup: WorkerProgressSnapshot::default(),
             },
             WorkerEvidence {
                 slot: WorkerSlot::Origin,
                 outcome: WorkerOutcome::NotStarted,
                 request_count: 0,
+                progress_before_cleanup: WorkerProgressSnapshot::default(),
+                progress_after_cleanup: WorkerProgressSnapshot::default(),
             },
         ],
         counts: std::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
+        worker_progress: std::array::from_fn(|_| WorkerProgress::new()),
         stop: Arc::new(AtomicBool::new(false)),
         sockets: Arc::new(Mutex::new(Vec::new())),
         listeners: vec![front.clone(), landing.clone(), origin_listener.clone()],
@@ -1133,9 +1263,12 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
             };
             let stop = fixture.stop.clone();
             let sockets = fixture.sockets.clone();
-            match thread::Builder::new()
-                .spawn(move || socks(l, host, target, stop, sockets, count, end))
-            {
+            let progress = fixture.worker_progress[worker_slot_index(slot)].clone();
+            let observation = WorkerObservation { count, progress };
+            let thread_observation = observation.clone();
+            match thread::Builder::new().spawn(move || {
+                observation.run(|| socks(l, host, target, stop, sockets, thread_observation, end))
+            }) {
                 Ok(handle) => {
                     if let Some(evidence) = worker_evidence_mut(&mut fixture.worker_evidence, slot)
                     {
@@ -1156,10 +1289,22 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         let stop = fixture.stop.clone();
         let sockets = fixture.sockets.clone();
         let count = fixture.counts[2].clone();
+        let progress = fixture.worker_progress[worker_slot_index(WorkerSlot::Origin)].clone();
+        let observation = WorkerObservation { count, progress };
+        let thread_observation = observation.clone();
         let listener = origin_listener.clone();
-        match thread::Builder::new()
-            .spawn(move || origin(listener, Arc::new(server), stop, sockets, count, end))
-        {
+        match thread::Builder::new().spawn(move || {
+            observation.run(|| {
+                origin(
+                    listener,
+                    Arc::new(server),
+                    stop,
+                    sockets,
+                    thread_observation,
+                    end,
+                )
+            })
+        }) {
             Ok(handle) => {
                 if let Some(evidence) =
                     worker_evidence_mut(&mut fixture.worker_evidence, WorkerSlot::Origin)
@@ -1271,6 +1416,10 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         }
         Ok(())
     })();
+    for index in 0..fixture.worker_evidence.len() {
+        fixture.worker_evidence[index].progress_before_cleanup =
+            fixture.worker_progress[index].snapshot();
+    }
     drop(front);
     drop(landing);
     drop(origin_listener);
@@ -1278,6 +1427,10 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
     let cleanup = fixture.cleanup();
     for (worker, count) in fixture.worker_evidence.iter_mut().zip(&fixture.counts) {
         worker.request_count = count.load(Ordering::SeqCst);
+    }
+    for index in 0..fixture.worker_evidence.len() {
+        fixture.worker_evidence[index].progress_after_cleanup =
+            fixture.worker_progress[index].snapshot();
     }
     let cleanup_written = serde_json::to_vec(&cleanup)
         .map_err(|_| ())
@@ -1324,7 +1477,7 @@ mod tests {
 
     fn sample_failure_evidence() -> FailureEvidence {
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v4",
+            schema: "nextfo-p01-phase-c-failure-evidence-v5",
             outcome: "failed",
             primary_stage: FailureStage::WinHttpGet,
             primary_category: Some(FailureCategory::Network),
@@ -1333,16 +1486,40 @@ mod tests {
                     slot: WorkerSlot::Front,
                     outcome: WorkerOutcome::Failed,
                     request_count: 0,
+                    progress_before_cleanup: WorkerProgressSnapshot {
+                        last_stage: WorkerStage::SocksGreeting,
+                        first_error_stage: Some(WorkerStage::SocksGreeting),
+                    },
+                    progress_after_cleanup: WorkerProgressSnapshot {
+                        last_stage: WorkerStage::SocksGreeting,
+                        first_error_stage: Some(WorkerStage::SocksGreeting),
+                    },
                 },
                 WorkerEvidence {
                     slot: WorkerSlot::Landing,
                     outcome: WorkerOutcome::Ok,
                     request_count: 1,
+                    progress_before_cleanup: WorkerProgressSnapshot {
+                        last_stage: WorkerStage::Complete,
+                        first_error_stage: None,
+                    },
+                    progress_after_cleanup: WorkerProgressSnapshot {
+                        last_stage: WorkerStage::Complete,
+                        first_error_stage: None,
+                    },
                 },
                 WorkerEvidence {
                     slot: WorkerSlot::Origin,
                     outcome: WorkerOutcome::Ok,
                     request_count: 1,
+                    progress_before_cleanup: WorkerProgressSnapshot {
+                        last_stage: WorkerStage::Complete,
+                        first_error_stage: None,
+                    },
+                    progress_after_cleanup: WorkerProgressSnapshot {
+                        last_stage: WorkerStage::Complete,
+                        first_error_stage: None,
+                    },
                 },
             ],
             winhttp_trace: None,
@@ -1356,6 +1533,175 @@ mod tests {
             },
             cleanup_evidence_written: true,
         }
+    }
+
+    #[test]
+    fn worker_progress_run_preserves_error_and_freezes_first_error_stage() {
+        let progress = WorkerProgress::new();
+        progress.stage(WorkerStage::SocksGreeting);
+        let before_cleanup = progress.snapshot();
+        assert_eq!(before_cleanup.first_error_stage, None);
+        assert_eq!(
+            progress.run(|| Err::<(), ()>(())),
+            Err(()),
+            "recorder must return the worker's original error"
+        );
+        let failed = progress.snapshot();
+        assert_eq!(failed.last_stage, WorkerStage::SocksGreeting);
+        assert_eq!(failed.first_error_stage, Some(WorkerStage::SocksGreeting));
+
+        progress.stage(WorkerStage::SocksTargetConnect);
+        progress.fail();
+        let after_cleanup = progress.snapshot();
+        assert_eq!(after_cleanup.last_stage, WorkerStage::SocksTargetConnect);
+        assert_eq!(
+            after_cleanup.first_error_stage,
+            Some(WorkerStage::SocksGreeting)
+        );
+        assert_eq!(before_cleanup.first_error_stage, None);
+        assert_ne!(before_cleanup, after_cleanup);
+    }
+
+    #[test]
+    fn worker_progress_complete_follows_the_original_completion_counter() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let progress = WorkerProgress::new();
+        let observation = WorkerObservation {
+            count: count.clone(),
+            progress: progress.clone(),
+        };
+        let worker_observation = observation.clone();
+        assert_eq!(
+            observation.run(|| {
+                worker_observation
+                    .progress
+                    .stage(WorkerStage::OriginPeerClose);
+                worker_observation.count.fetch_add(1, Ordering::SeqCst);
+                worker_observation.progress.complete();
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            progress.snapshot(),
+            WorkerProgressSnapshot {
+                last_stage: WorkerStage::Complete,
+                first_error_stage: None,
+            }
+        );
+    }
+
+    #[test]
+    fn worker_progress_stage_serializes_only_fixed_enum_values() {
+        for (stage, expected) in [
+            (WorkerStage::NotStarted, "not_started"),
+            (WorkerStage::SocksAccept, "socks_accept"),
+            (WorkerStage::SocksGreeting, "socks_greeting"),
+            (WorkerStage::SocksGreetingCheck, "socks_greeting_check"),
+            (WorkerStage::SocksMethodReply, "socks_method_reply"),
+            (WorkerStage::SocksConnectHeader, "socks_connect_header"),
+            (WorkerStage::SocksConnectAddress, "socks_connect_address"),
+            (WorkerStage::SocksConnectCheck, "socks_connect_check"),
+            (WorkerStage::SocksTargetConnect, "socks_target_connect"),
+            (WorkerStage::SocksConnectReply, "socks_connect_reply"),
+            (WorkerStage::SocksRelay, "socks_relay"),
+            (WorkerStage::OriginAccept, "origin_accept"),
+            (WorkerStage::OriginTlsSetup, "origin_tls_setup"),
+            (WorkerStage::OriginTlsHandshake, "origin_tls_handshake"),
+            (WorkerStage::OriginRequestRead, "origin_request_read"),
+            (WorkerStage::OriginRequestCheck, "origin_request_check"),
+            (
+                WorkerStage::OriginResponseHeaders,
+                "origin_response_headers",
+            ),
+            (WorkerStage::OriginResponseBody, "origin_response_body"),
+            (
+                WorkerStage::OriginCloseNotifyFlush,
+                "origin_close_notify_flush",
+            ),
+            (WorkerStage::OriginPeerClose, "origin_peer_close"),
+            (WorkerStage::Complete, "complete"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&stage).unwrap(),
+                format!("\"{expected}\"")
+            );
+        }
+    }
+
+    #[test]
+    fn worker_progress_recorder_covers_each_operation_stage_without_incrementing_count() {
+        for stage in [
+            WorkerStage::SocksAccept,
+            WorkerStage::SocksGreeting,
+            WorkerStage::SocksGreetingCheck,
+            WorkerStage::SocksMethodReply,
+            WorkerStage::SocksConnectHeader,
+            WorkerStage::SocksConnectAddress,
+            WorkerStage::SocksConnectCheck,
+            WorkerStage::SocksTargetConnect,
+            WorkerStage::SocksConnectReply,
+            WorkerStage::SocksRelay,
+            WorkerStage::OriginAccept,
+            WorkerStage::OriginTlsSetup,
+            WorkerStage::OriginTlsHandshake,
+            WorkerStage::OriginRequestRead,
+            WorkerStage::OriginRequestCheck,
+            WorkerStage::OriginResponseHeaders,
+            WorkerStage::OriginResponseBody,
+            WorkerStage::OriginCloseNotifyFlush,
+            WorkerStage::OriginPeerClose,
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let progress = WorkerProgress::new();
+            let observation = WorkerObservation {
+                count: count.clone(),
+                progress: progress.clone(),
+            };
+            let worker_observation = observation.clone();
+            assert_eq!(
+                observation.run(|| {
+                    worker_observation.progress.stage(stage);
+                    Err::<(), ()>(())
+                }),
+                Err(())
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                progress.snapshot(),
+                WorkerProgressSnapshot {
+                    last_stage: stage,
+                    first_error_stage: Some(stage),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn worker_progress_panic_keeps_marker_without_synthesizing_first_error() {
+        let progress = WorkerProgress::new();
+        let observation = WorkerObservation {
+            count: Arc::new(AtomicUsize::new(0)),
+            progress: progress.clone(),
+        };
+        let worker_observation = observation.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            observation.run::<()>(|| {
+                worker_observation
+                    .progress
+                    .stage(WorkerStage::OriginTlsHandshake);
+                panic!("synthetic worker panic")
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            progress.snapshot(),
+            WorkerProgressSnapshot {
+                last_stage: WorkerStage::OriginTlsHandshake,
+                first_error_stage: None,
+            }
+        );
     }
 
     #[test]
@@ -1397,6 +1743,14 @@ mod tests {
         assert_eq!(workers[0].outcome, WorkerOutcome::Failed);
         assert_eq!(workers[1].outcome, WorkerOutcome::Unknown);
         assert_eq!(workers[2].outcome, WorkerOutcome::NotStarted);
+        assert_eq!(
+            workers[1].progress_before_cleanup.last_stage,
+            WorkerStage::Complete
+        );
+        assert_eq!(
+            workers[1].progress_after_cleanup.last_stage,
+            WorkerStage::Complete
+        );
     }
 
     #[test]
@@ -1431,7 +1785,7 @@ mod tests {
             object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
         }
         let value = serde_json::to_value(sample_failure_evidence()).unwrap();
-        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v4");
+        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v5");
         assert!(exact_keys(
             &value,
             &[
@@ -1464,11 +1818,37 @@ mod tests {
         ));
         assert!(value["cleanup_evidence_written"].is_boolean());
         assert!(value["workers"].as_array().unwrap().iter().all(|worker| {
-            exact_keys(worker, &["slot", "outcome", "request_count"])
-                && worker["slot"].is_string()
+            exact_keys(
+                worker,
+                &[
+                    "slot",
+                    "outcome",
+                    "request_count",
+                    "progress_before_cleanup",
+                    "progress_after_cleanup",
+                ],
+            ) && worker["slot"].is_string()
                 && worker["outcome"].is_string()
                 && worker["request_count"].is_u64()
+                && exact_keys(
+                    &worker["progress_before_cleanup"],
+                    &["last_stage", "first_error_stage"],
+                )
+                && exact_keys(
+                    &worker["progress_after_cleanup"],
+                    &["last_stage", "first_error_stage"],
+                )
+                && worker["progress_before_cleanup"]["last_stage"].is_string()
+                && worker["progress_after_cleanup"]["last_stage"].is_string()
+                && (worker["progress_before_cleanup"]["first_error_stage"].is_null()
+                    || worker["progress_before_cleanup"]["first_error_stage"].is_string())
+                && (worker["progress_after_cleanup"]["first_error_stage"].is_null()
+                    || worker["progress_after_cleanup"]["first_error_stage"].is_string())
         }));
+        let serialized = serde_json::to_string(&value).unwrap();
+        assert!(!serialized.contains("127.0.0.1"));
+        assert!(!serialized.contains("GET "));
+        assert!(!serialized.contains("read_length"));
         assert!(value["cleanup"]["ports_rebound"]
             .as_array()
             .unwrap()
