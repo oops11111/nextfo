@@ -201,3 +201,22 @@ The sanitized v9 result and source-derived limits are recorded in the
 This is test-only diagnostic evidence. It does not change deadline precedence,
 callback consumption, WinHTTP behavior, proxy/TLS policy, budgets, or release
 gates; source/fake checks do not establish live runtime behavior.
+
+## Future-only worker progress snapshots (2026-12-11)
+
+The separately authorized v10 result remains **NOT ACCEPTED** and is recorded in
+the [sanitized v10 worker-progress follow-up](../reports/front-quality-p0-1-phase-c-v10-worker-progress.md).
+Its worker completion counters do not localize progress through the SOCKS
+handlers or the origin TLS/HTTP exchange. A future candidate may use private
+failure-evidence schema v5 with each worker's fixed `last_stage` and
+`first_error_stage` copied immediately before cleanup and again after cleanup.
+These three worker snapshots are independent reads, not one cross-worker atomic
+instant. `first_error_stage` means the last marker when the worker returned
+`Err`; it is not an I/O, protocol, or root-cause classification. `None` does
+not mean success, and an error first recorded in the later snapshot does not
+by itself prove cleanup caused it. The consumed v10 schema-v4 record is
+unchanged.
+
+This diagnostic leaves worker I/O and protocol bytes, completion counters,
+deadlines, owner behavior and release gates unchanged. Fake tests and source
+review do not validate live phase progress or establish runtime acceptance.
