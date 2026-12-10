@@ -182,3 +182,22 @@ keeps close-drain completion separate from context expiry observed after close.
 Future candidates use private schema v3; the consumed v8 schema-v2 record is
 unchanged. No runtime cause, product behavior change, or new release acceptance
 is inferred.
+
+## Future-only first-deadline progress snapshot (2026-12-11)
+
+The separately authorized v9 attempt used source `b02220bb` and private failure-
+evidence schema v3; its record remains unchanged. A future candidate may use
+schema v4 with a fixed first-deadline progress snapshot: current admitted
+operation, API returned/in-API booleans, queued completion kind, and failed,
+closing, and closed booleans. A queued read completion records only `read`, not
+its byte count. `null` means no snapshot was captured. The snapshot is taken
+from the async machine's `Progress` at a deadline check and is attached only if
+that deadline is the first recorded failure. Native initialization deadline
+checks do not capture this snapshot.
+
+The sanitized v9 result and source-derived limits are recorded in the
+[v9 deadline-state follow-up](../reports/front-quality-p0-1-phase-c-v9-deadline-state.md).
+
+This is test-only diagnostic evidence. It does not change deadline precedence,
+callback consumption, WinHTTP behavior, proxy/TLS policy, budgets, or release
+gates; source/fake checks do not establish live runtime behavior.

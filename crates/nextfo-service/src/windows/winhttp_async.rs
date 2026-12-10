@@ -92,6 +92,39 @@ pub(super) struct TraceSnapshot {
     pub(super) close_drained: Option<bool>,
     pub(super) post_close_context_expired: Option<bool>,
     pub(super) secure_failure: Option<SecureFailureFacts>,
+    pub(super) deadline_progress: Option<DeadlineProgress>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TraceOperation {
+    Send,
+    Receive,
+    Read,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TraceCompletion {
+    Sent,
+    Headers,
+    Read,
+    Failed,
+    Closing,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct DeadlineProgress {
+    pub(super) operation: Option<TraceOperation>,
+    pub(super) returned: bool,
+    pub(super) in_api: bool,
+    pub(super) queued_completion: Option<TraceCompletion>,
+    pub(super) failed: bool,
+    pub(super) closing: bool,
+    pub(super) closed: bool,
 }
 
 #[cfg(test)]
@@ -122,6 +155,7 @@ impl DiagnosticTrace {
             close_drained: None,
             post_close_context_expired: None,
             secure_failure: None,
+            deadline_progress: None,
         })))
     }
 
@@ -139,6 +173,19 @@ impl DiagnosticTrace {
             trace.first_failure = Some(TraceFailure { stage, error });
         }
         trace.latest_stage = stage;
+    }
+
+    pub(super) fn fail_deadline(&self, progress: DeadlineProgress) {
+        let mut trace = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if trace.first_failure.is_none() {
+            trace.phase_at_first_failure = Some(trace.latest_stage);
+            trace.first_failure = Some(TraceFailure {
+                stage: TraceStage::Deadline,
+                error: TraceError::Timeout,
+            });
+            trace.deadline_progress = Some(progress);
+        }
+        trace.latest_stage = TraceStage::Deadline;
     }
 
     pub(super) fn close(&self, drained: bool, post_close_context_expired: bool) {
@@ -253,6 +300,29 @@ pub(super) struct State {
 unsafe impl Send for State {}
 unsafe impl Sync for State {}
 impl State {
+    #[cfg(test)]
+    fn deadline_progress(&self) -> DeadlineProgress {
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        DeadlineProgress {
+            operation: progress.operation.map(|operation| match operation {
+                Operation::Send => TraceOperation::Send,
+                Operation::Receive => TraceOperation::Receive,
+                Operation::Read => TraceOperation::Read,
+            }),
+            returned: progress.returned,
+            in_api: progress.in_api,
+            queued_completion: progress.completion.map(|completion| match completion {
+                Completion::Sent => TraceCompletion::Sent,
+                Completion::Headers => TraceCompletion::Headers,
+                Completion::Read(_) => TraceCompletion::Read,
+                Completion::Failed => TraceCompletion::Failed,
+                Completion::Closing => TraceCompletion::Closing,
+            }),
+            failed: progress.failed,
+            closing: progress.closing,
+            closed: progress.closed,
+        }
+    }
     #[cfg(test)]
     pub fn prepared_for_callback_test(operation: Operation) -> Arc<Self> {
         let state = Self::new();
@@ -554,7 +624,7 @@ fn step(
     if context.remaining_at(clock.now()).is_err() {
         #[cfg(test)]
         if let Some(trace) = &diagnostic {
-            trace.fail(TraceStage::Deadline, TraceError::Timeout);
+            trace.fail_deadline(engine.state().deadline_progress());
         }
         return Err(FetchError::Network);
     }
@@ -581,7 +651,7 @@ fn step(
             Err(_) => {
                 #[cfg(test)]
                 if let Some(trace) = &diagnostic {
-                    trace.fail(TraceStage::Deadline, TraceError::Timeout);
+                    trace.fail_deadline(state.deadline_progress());
                 }
                 return Err(FetchError::Network);
             }
@@ -625,7 +695,7 @@ pub(super) fn execute<E: Engine>(
         if context.remaining_at(clock.now()).is_err() {
             #[cfg(test)]
             if let Some(trace) = &diagnostic {
-                trace.fail(TraceStage::Deadline, TraceError::Timeout);
+                trace.fail_deadline(request.0.state().deadline_progress());
             }
             return Err(FetchError::Network);
         }
@@ -884,6 +954,7 @@ mod tests {
         let snapshot = diagnostic.snapshot();
         assert_eq!(snapshot.latest_stage, TraceStage::ReadEof);
         assert_eq!(snapshot.first_failure, None);
+        assert_eq!(snapshot.deadline_progress, None);
         assert_eq!(snapshot.close_drained, Some(true));
         assert_eq!(snapshot.post_close_context_expired, Some(false));
         assert_eq!(snapshot.close_error, None);
@@ -901,6 +972,18 @@ mod tests {
         );
         let snapshot = diagnostic.snapshot();
         assert_eq!(snapshot.first_failure.unwrap().stage, TraceStage::Deadline);
+        assert_eq!(
+            snapshot.deadline_progress,
+            Some(DeadlineProgress {
+                operation: None,
+                returned: false,
+                in_api: false,
+                queued_completion: None,
+                failed: false,
+                closing: false,
+                closed: false,
+            })
+        );
         assert_eq!(
             snapshot.phase_at_first_failure,
             Some(TraceStage::Precondition)
@@ -933,6 +1016,17 @@ mod tests {
             let snapshot = diagnostic.snapshot();
             assert_eq!(snapshot.first_failure.unwrap().stage, TraceStage::Deadline);
             assert_eq!(snapshot.phase_at_first_failure, Some(operation_stage));
+            assert!(snapshot.deadline_progress.unwrap().returned);
+            assert!(!snapshot.deadline_progress.unwrap().in_api);
+            assert!(snapshot.deadline_progress.unwrap().operation.is_some());
+            assert_eq!(
+                snapshot.deadline_progress.unwrap().queued_completion,
+                Some(match operation_index {
+                    0 => TraceCompletion::Sent,
+                    1 => TraceCompletion::Headers,
+                    _ => TraceCompletion::Read,
+                })
+            );
             assert_eq!(issued.lock().unwrap().issued.len(), operation_index + 1);
         }
 
@@ -972,10 +1066,129 @@ mod tests {
         );
         let snapshot = diagnostic.snapshot();
         assert_eq!(snapshot.first_failure.unwrap().stage, TraceStage::SendApi);
+        assert_eq!(snapshot.deadline_progress, None);
         assert_eq!(snapshot.phase_at_first_failure, Some(TraceStage::SendApi));
         assert_eq!(snapshot.close_error, None);
         assert_eq!(snapshot.close_drained, Some(true));
         assert_eq!(snapshot.post_close_context_expired, Some(true));
+    }
+
+    #[test]
+    fn deadline_snapshot_distinguishes_admitted_api_without_queued_completion() {
+        for operation in [Operation::Send, Operation::Receive, Operation::Read] {
+            let clock = TestClock::new();
+            let diagnostic = DiagnosticTrace::new();
+            let mut fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+            fake.hold_pending = Some(operation);
+            assert_eq!(
+                execute(
+                    fake,
+                    &context(&clock, Duration::from_millis(100)),
+                    clock.as_ref(),
+                    100
+                ),
+                Err(FetchError::Network)
+            );
+            let snapshot = diagnostic.snapshot();
+            assert_eq!(snapshot.first_failure.unwrap().stage, TraceStage::Deadline);
+            assert_eq!(
+                snapshot.deadline_progress,
+                Some(DeadlineProgress {
+                    operation: Some(match operation {
+                        Operation::Send => TraceOperation::Send,
+                        Operation::Receive => TraceOperation::Receive,
+                        Operation::Read => TraceOperation::Read,
+                    }),
+                    returned: true,
+                    in_api: false,
+                    queued_completion: None,
+                    failed: false,
+                    closing: false,
+                    closed: false,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn deadline_snapshot_records_completion_queued_before_late_api_return() {
+        for (operation, expected_completion) in [
+            (Operation::Send, TraceCompletion::Sent),
+            (Operation::Receive, TraceCompletion::Headers),
+            (Operation::Read, TraceCompletion::Read),
+        ] {
+            let clock = TestClock::new();
+            let diagnostic = DiagnosticTrace::new();
+            let mut fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+            fake.issue_advance = Some((operation, Duration::from_millis(200)));
+            assert_eq!(
+                execute(
+                    fake,
+                    &context(&clock, Duration::from_millis(100)),
+                    clock.as_ref(),
+                    100
+                ),
+                Err(FetchError::Network)
+            );
+            let snapshot = diagnostic.snapshot();
+            assert_eq!(snapshot.first_failure.unwrap().stage, TraceStage::Deadline);
+            assert_eq!(
+                snapshot.deadline_progress.unwrap().queued_completion,
+                Some(expected_completion)
+            );
+        }
+    }
+
+    #[test]
+    fn deadline_snapshot_is_fixed_and_does_not_record_read_length() {
+        let state = State::new();
+        state.begin(Operation::Read).unwrap();
+        state.returned(true);
+        unsafe { state.notify(Completion::Read(1234)) };
+        let progress = state.deadline_progress();
+        assert_eq!(
+            progress,
+            DeadlineProgress {
+                operation: Some(TraceOperation::Read),
+                returned: true,
+                in_api: false,
+                queued_completion: Some(TraceCompletion::Read),
+                failed: false,
+                closing: false,
+                closed: false,
+            }
+        );
+        assert!(state.take().is_some(), "snapshot must not consume callback");
+
+        let trace = DiagnosticTrace::new();
+        trace.fail_deadline(progress);
+        let frozen = trace.snapshot().deadline_progress;
+        state.start_close();
+        unsafe { state.notify(Completion::Closing) };
+        trace.close(true, false);
+        trace.fail_deadline(state.deadline_progress());
+        assert_eq!(trace.snapshot().deadline_progress, frozen);
+    }
+
+    #[test]
+    fn callback_first_failure_does_not_acquire_deadline_snapshot() {
+        let trace = DiagnosticTrace::new();
+        trace.fail(TraceStage::SendCallback, TraceError::Unknown);
+        trace.fail_deadline(DeadlineProgress {
+            operation: Some(TraceOperation::Send),
+            returned: true,
+            in_api: false,
+            queued_completion: Some(TraceCompletion::Failed),
+            failed: true,
+            closing: false,
+            closed: false,
+        });
+        let snapshot = trace.snapshot();
+        assert_eq!(
+            snapshot.first_failure.unwrap().stage,
+            TraceStage::SendCallback
+        );
+        assert_eq!(snapshot.deadline_progress, None);
     }
 
     #[test]
@@ -1101,6 +1314,8 @@ mod tests {
         panic_on: Option<Operation>,
         fail_api: Option<Operation>,
         configured: bool,
+        hold_pending: Option<Operation>,
+        issue_advance: Option<(Operation, Duration)>,
     }
     impl Fake {
         fn new(clock: Arc<TestClock>) -> Self {
@@ -1124,6 +1339,8 @@ mod tests {
                 panic_on: None,
                 fail_api: None,
                 configured: true,
+                hold_pending: None,
+                issue_advance: None,
             }
         }
         fn standard(clock: Arc<TestClock>) -> Self {
@@ -1179,7 +1396,9 @@ mod tests {
             }
             let action = self.actions.pop_front().expect("fixture action missing");
             assert_eq!(action.operation, operation);
-            if self.cancel.as_ref().is_some_and(|(at, _)| *at == operation) {
+            if self.cancel.as_ref().is_some_and(|(at, _)| *at == operation)
+                || self.hold_pending == Some(operation)
+            {
                 self.pending = Some(action);
             } else if action.early {
                 self.deliver(&action);
@@ -1191,12 +1410,17 @@ mod tests {
             } else {
                 self.pending = Some(action);
             }
+            if let Some((at, duration)) = self.issue_advance {
+                if at == operation {
+                    self.clock.advance(duration);
+                }
+            }
             Ok(())
         }
         fn status(&mut self) -> Result<u16, FetchError> {
             Ok(self.status)
         }
-        fn wait(&mut self, _: Duration) {
+        fn wait(&mut self, duration: Duration) {
             if self.close_started {
                 assert!(
                     lookup(self.token).is_some(),
@@ -1215,6 +1439,11 @@ mod tests {
                 }
             } else if let Some(action) = self.pending.take() {
                 self.trace.lock().unwrap().waits_before_close += 1;
+                if self.hold_pending == Some(action.operation) {
+                    self.clock.advance(duration);
+                    self.pending = Some(action);
+                    return;
+                }
                 if let Some((at, flag)) = &self.cancel {
                     if *at == action.operation {
                         assert!(!self.state.progress.lock().unwrap().in_api);

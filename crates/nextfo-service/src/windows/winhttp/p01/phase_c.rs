@@ -628,7 +628,7 @@ fn finalize_failure_evidence_with_trace(
     }
     (
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v3",
+            schema: "nextfo-p01-phase-c-failure-evidence-v4",
             outcome: if successful { "succeeded" } else { "failed" },
             primary_stage,
             primary_category,
@@ -1324,7 +1324,7 @@ mod tests {
 
     fn sample_failure_evidence() -> FailureEvidence {
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v3",
+            schema: "nextfo-p01-phase-c-failure-evidence-v4",
             outcome: "failed",
             primary_stage: FailureStage::WinHttpGet,
             primary_category: Some(FailureCategory::Network),
@@ -1431,7 +1431,7 @@ mod tests {
             object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
         }
         let value = serde_json::to_value(sample_failure_evidence()).unwrap();
-        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v3");
+        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v4");
         assert!(exact_keys(
             &value,
             &[
@@ -1499,6 +1499,15 @@ mod tests {
                 secure_channel_error: true,
                 unknown_flag_present: false,
             }),
+            deadline_progress: Some(super::super::machine::DeadlineProgress {
+                operation: Some(super::super::machine::TraceOperation::Read),
+                returned: true,
+                in_api: false,
+                queued_completion: Some(super::super::machine::TraceCompletion::Read),
+                failed: false,
+                closing: false,
+                closed: false,
+            }),
         };
         let sample = sample_failure_evidence();
         let (evidence, successful) = finalize_failure_evidence_with_trace(
@@ -1523,6 +1532,7 @@ mod tests {
             [
                 "close_drained",
                 "close_error",
+                "deadline_progress",
                 "first_failure",
                 "latest_stage",
                 "phase_at_first_failure",
@@ -1535,8 +1545,30 @@ mod tests {
         assert_eq!(trace["first_failure"]["error"], "secure");
         assert_eq!(trace["phase_at_first_failure"], "receive_callback");
         assert_eq!(trace["close_error"], "timeout");
-        assert_eq!(trace["close_drained"], false);
-        assert_eq!(trace["post_close_context_expired"], false);
+        assert!(!trace["close_drained"].as_bool().unwrap());
+        assert!(!trace["post_close_context_expired"].as_bool().unwrap());
+        let deadline = &trace["deadline_progress"];
+        assert_eq!(
+            deadline
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            [
+                "closed",
+                "closing",
+                "failed",
+                "in_api",
+                "operation",
+                "queued_completion",
+                "returned"
+            ]
+        );
+        assert_eq!(deadline["operation"], "read");
+        assert_eq!(deadline["queued_completion"], "read");
+        assert!(deadline["returned"].as_bool().unwrap());
+        assert!(!deadline.as_object().unwrap().contains_key("read_length"));
         let secure = &trace["secure_failure"];
         assert_eq!(
             secure
