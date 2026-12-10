@@ -1,0 +1,8 @@
+[package]
+name = "nextfo-payload-manifest-contract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Keep this pure contract checker outside the product and MSI audit workspaces.
+[workspace]
