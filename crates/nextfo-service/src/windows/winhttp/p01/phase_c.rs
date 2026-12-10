@@ -485,13 +485,173 @@ impl Cleanup {
             && self.ports_rebound.iter().all(|v| *v)
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureStage {
+    ConfigWrite,
+    WorkerStartFront,
+    WorkerStartLanding,
+    WorkerStartOrigin,
+    SidecarStart,
+    SidecarReady,
+    OwnerCheck,
+    ListenerCheck,
+    OriginSetup,
+    WinHttpCase,
+    WinHttpGet,
+    WorkerCounts,
+    Cleanup,
+    Complete,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureCategory {
+    Fixture,
+    InvalidUrl,
+    NotHttps,
+    Network,
+    HttpStatus,
+    TooLarge,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkerSlot {
+    Front,
+    Landing,
+    Origin,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkerOutcome {
+    NotStarted,
+    Ok,
+    Failed,
+    Panicked,
+    Unknown,
+}
+#[derive(Clone, Copy, Serialize)]
+struct WorkerEvidence {
+    slot: WorkerSlot,
+    outcome: WorkerOutcome,
+    request_count: usize,
+}
+struct WorkerThread {
+    slot: WorkerSlot,
+    handle: JoinHandle<Result<(), ()>>,
+}
+#[derive(Serialize)]
+struct FailureEvidence {
+    schema: &'static str,
+    outcome: &'static str,
+    primary_stage: FailureStage,
+    primary_category: Option<FailureCategory>,
+    workers: [WorkerEvidence; 3],
+    cleanup: Cleanup,
+    cleanup_evidence_written: bool,
+}
+fn fetch_failure_category(error: FetchError) -> FailureCategory {
+    match error {
+        FetchError::InvalidUrl => FailureCategory::InvalidUrl,
+        FetchError::NotHttps => FailureCategory::NotHttps,
+        FetchError::Network => FailureCategory::Network,
+        FetchError::HttpStatus(_) => FailureCategory::HttpStatus,
+        FetchError::TooLarge => FailureCategory::TooLarge,
+    }
+}
+fn worker_evidence_mut(
+    workers: &mut [WorkerEvidence; 3],
+    slot: WorkerSlot,
+) -> Option<&mut WorkerEvidence> {
+    workers.iter_mut().find(|worker| {
+        matches!(
+            (worker.slot, slot),
+            (WorkerSlot::Front, WorkerSlot::Front)
+                | (WorkerSlot::Landing, WorkerSlot::Landing)
+                | (WorkerSlot::Origin, WorkerSlot::Origin)
+        )
+    })
+}
+fn mark_unjoined_workers_unknown(workers: &mut [WorkerEvidence; 3], unjoined: &[WorkerSlot]) {
+    for slot in unjoined {
+        if let Some(evidence) = worker_evidence_mut(workers, *slot) {
+            evidence.outcome = WorkerOutcome::Unknown;
+        }
+    }
+}
+fn worker_outcome(result: Result<Result<(), ()>, Box<dyn std::any::Any + Send>>) -> WorkerOutcome {
+    match result {
+        Ok(Ok(())) => WorkerOutcome::Ok,
+        Ok(Err(())) => WorkerOutcome::Failed,
+        Err(_) => WorkerOutcome::Panicked,
+    }
+}
+fn create_failure_evidence(path: &Path, evidence: &FailureEvidence) -> Result<(), ()> {
+    create(path, &serde_json::to_vec(evidence).map_err(|_| ())?)
+}
+fn finalize_failure_evidence(
+    run_succeeded: bool,
+    mut primary_stage: FailureStage,
+    mut primary_category: Option<FailureCategory>,
+    cleanup: Cleanup,
+    cleanup_written: bool,
+    workers: [WorkerEvidence; 3],
+) -> (FailureEvidence, bool) {
+    let successful = run_succeeded && cleanup.confirmed() && cleanup_written;
+    if successful {
+        primary_stage = FailureStage::Complete;
+        primary_category = None;
+    } else if run_succeeded {
+        primary_stage = FailureStage::Cleanup;
+        primary_category = Some(FailureCategory::Fixture);
+    } else if primary_category.is_none() {
+        primary_category = Some(FailureCategory::Fixture);
+    }
+    (
+        FailureEvidence {
+            schema: "nextfo-p01-phase-c-failure-evidence-v1",
+            outcome: if successful { "succeeded" } else { "failed" },
+            primary_stage,
+            primary_category,
+            workers,
+            cleanup,
+            cleanup_evidence_written: cleanup_written,
+        },
+        successful,
+    )
+}
+fn finalize_and_persist_failure_evidence(
+    path: &Path,
+    run_succeeded: bool,
+    primary_stage: FailureStage,
+    primary_category: Option<FailureCategory>,
+    cleanup: Cleanup,
+    cleanup_written: bool,
+    workers: [WorkerEvidence; 3],
+) -> Result<FailureEvidence, ()> {
+    let (evidence, successful) = finalize_failure_evidence(
+        run_succeeded,
+        primary_stage,
+        primary_category,
+        cleanup,
+        cleanup_written,
+        workers,
+    );
+    let evidence_written = create_failure_evidence(path, &evidence).is_ok();
+    if successful && evidence_written {
+        Ok(evidence)
+    } else {
+        Err(())
+    }
+}
 struct Fixture {
     cleanup_result: Option<Cleanup>,
     config_owned: bool,
     child: Option<Child>,
     spawn_unknown: bool,
     kill_attempted: bool,
-    workers: Vec<JoinHandle<Result<(), ()>>>,
+    workers: Vec<WorkerThread>,
+    worker_evidence: [WorkerEvidence; 3],
+    counts: [Arc<AtomicUsize>; 3],
     stop: Arc<AtomicBool>,
     sockets: Arc<Mutex<Vec<std::net::TcpStream>>>,
     listeners: Vec<Arc<TcpListener>>,
@@ -527,15 +687,22 @@ impl Fixture {
         };
         self.listeners.clear();
         let end = Instant::now() + IO_BUDGET;
-        while self.workers.iter().any(|w| !w.is_finished()) && Instant::now() < end {
+        while self.workers.iter().any(|w| !w.handle.is_finished()) && Instant::now() < end {
             thread::sleep(Duration::from_millis(5));
         }
-        let joined = self.workers.iter().all(|w| w.is_finished());
+        let joined = self.workers.iter().all(|w| w.handle.is_finished());
         let mut worker_success = joined;
         if joined {
             for w in self.workers.drain(..) {
-                worker_success &= matches!(w.join(), Ok(Ok(())));
+                let outcome = worker_outcome(w.handle.join());
+                worker_success &= matches!(outcome, WorkerOutcome::Ok);
+                if let Some(evidence) = worker_evidence_mut(&mut self.worker_evidence, w.slot) {
+                    evidence.outcome = outcome;
+                }
             }
+        } else {
+            let unjoined: Vec<_> = self.workers.iter().map(|worker| worker.slot).collect();
+            mark_unjoined_workers_unknown(&mut self.worker_evidence, &unjoined);
         }
         if let Ok(mut s) = self.sockets.lock() {
             s.clear();
@@ -877,12 +1044,32 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         spawn_unknown: false,
         kill_attempted: false,
         workers: Vec::new(),
+        worker_evidence: [
+            WorkerEvidence {
+                slot: WorkerSlot::Front,
+                outcome: WorkerOutcome::NotStarted,
+                request_count: 0,
+            },
+            WorkerEvidence {
+                slot: WorkerSlot::Landing,
+                outcome: WorkerOutcome::NotStarted,
+                request_count: 0,
+            },
+            WorkerEvidence {
+                slot: WorkerSlot::Origin,
+                outcome: WorkerOutcome::NotStarted,
+                request_count: 0,
+            },
+        ],
+        counts: std::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
         stop: Arc::new(AtomicBool::new(false)),
         sockets: Arc::new(Mutex::new(Vec::new())),
         listeners: vec![front.clone(), landing.clone(), origin_listener.clone()],
         addresses: vec![fp, lp, op, proxy],
         config: root.join("synthetic.yaml"),
     };
+    let mut stage = FailureStage::ConfigWrite;
+    let mut category = None;
     let result = (|| {
         let mut output = fs::OpenOptions::new()
             .write(true)
@@ -894,39 +1081,78 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         output.sync_all().map_err(|_| ())?;
         drop(output);
         let end = Instant::now() + RUN_BUDGET;
-        let counts: [Arc<AtomicUsize>; 3] = std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
-        for (l, host, target, count) in [
+        for (slot, l, host, target, count) in [
             (
+                WorkerSlot::Front,
                 front.clone(),
                 Ipv4Addr::LOCALHOST.octets().to_vec(),
                 lp,
-                counts[0].clone(),
+                fixture.counts[0].clone(),
             ),
             (
+                WorkerSlot::Landing,
                 landing.clone(),
                 HOST.as_bytes().to_vec(),
                 op,
-                counts[1].clone(),
+                fixture.counts[1].clone(),
             ),
         ] {
+            stage = match slot {
+                WorkerSlot::Front => FailureStage::WorkerStartFront,
+                WorkerSlot::Landing => FailureStage::WorkerStartLanding,
+                WorkerSlot::Origin => unreachable!(),
+            };
             let stop = fixture.stop.clone();
             let sockets = fixture.sockets.clone();
-            fixture.workers.push(
-                thread::Builder::new()
-                    .spawn(move || socks(l, host, target, stop, sockets, count, end))
-                    .map_err(|_| ())?,
-            );
+            match thread::Builder::new()
+                .spawn(move || socks(l, host, target, stop, sockets, count, end))
+            {
+                Ok(handle) => {
+                    if let Some(evidence) = worker_evidence_mut(&mut fixture.worker_evidence, slot)
+                    {
+                        evidence.outcome = WorkerOutcome::Unknown;
+                    }
+                    fixture.workers.push(WorkerThread { slot, handle });
+                }
+                Err(_) => {
+                    if let Some(evidence) = worker_evidence_mut(&mut fixture.worker_evidence, slot)
+                    {
+                        evidence.outcome = WorkerOutcome::Failed;
+                    }
+                    return Err(());
+                }
+            }
         }
+        stage = FailureStage::WorkerStartOrigin;
         let stop = fixture.stop.clone();
         let sockets = fixture.sockets.clone();
-        let count = counts[2].clone();
+        let count = fixture.counts[2].clone();
         let listener = origin_listener.clone();
-        fixture.workers.push(
-            thread::Builder::new()
-                .spawn(move || origin(listener, Arc::new(server), stop, sockets, count, end))
-                .map_err(|_| ())?,
-        );
+        match thread::Builder::new()
+            .spawn(move || origin(listener, Arc::new(server), stop, sockets, count, end))
+        {
+            Ok(handle) => {
+                if let Some(evidence) =
+                    worker_evidence_mut(&mut fixture.worker_evidence, WorkerSlot::Origin)
+                {
+                    evidence.outcome = WorkerOutcome::Unknown;
+                }
+                fixture.workers.push(WorkerThread {
+                    slot: WorkerSlot::Origin,
+                    handle,
+                });
+            }
+            Err(_) => {
+                if let Some(evidence) =
+                    worker_evidence_mut(&mut fixture.worker_evidence, WorkerSlot::Origin)
+                {
+                    evidence.outcome = WorkerOutcome::Failed;
+                }
+                return Err(());
+            }
+        }
         drop(reservation);
+        stage = FailureStage::SidecarStart;
         use std::os::windows::process::CommandExt;
         let system_root = std::env::var_os("SystemRoot").ok_or(())?;
         fixture.child = match Command::new(sidecar)
@@ -948,6 +1174,7 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
                 return Err(());
             }
         };
+        stage = FailureStage::SidecarReady;
         let ready_end = Instant::now() + Duration::from_secs(3);
         let mut ready = false;
         while Instant::now() < ready_end {
@@ -976,29 +1203,39 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         if !ready {
             return Err(());
         }
+        stage = FailureStage::OwnerCheck;
         if !actual_parent.still_running() {
             return Err(());
         }
+        stage = FailureStage::ListenerCheck;
         let observed = owned_listener(fixture.child.as_mut().ok_or(())?, proxy)?;
         let checked = CheckedProxyPort::from_config_and_readiness(proxy.into(), observed.into())
             .map_err(|_| ())?;
+        stage = FailureStage::OriginSetup;
         let origin = OriginFixture::from_memory(&origin_listener, &leaf).map_err(|_| ())?;
         let context = OperationContext::with_budget(
             end.saturating_duration_since(Instant::now()),
             Arc::new(|| false),
         );
+        stage = FailureStage::WinHttpCase;
         let mut case = super::Case::new(
             fixture.child.as_mut().ok_or(())?,
             checked,
             &origin,
             &context,
         )
-        .map_err(|_| ())?;
-        super::get(&mut case, &context).map_err(|_| ())?;
-        while fixture.workers.iter().any(|w| !w.is_finished()) && Instant::now() < end {
+        .map_err(|error| {
+            category = Some(fetch_failure_category(error));
+        })?;
+        stage = FailureStage::WinHttpGet;
+        super::get(&mut case, &context).map_err(|error| {
+            category = Some(fetch_failure_category(error));
+        })?;
+        while fixture.workers.iter().any(|w| !w.handle.is_finished()) && Instant::now() < end {
             thread::sleep(Duration::from_millis(2));
         }
-        if counts.iter().any(|n| n.load(Ordering::SeqCst) != 1) {
+        stage = FailureStage::WorkerCounts;
+        if fixture.counts.iter().any(|n| n.load(Ordering::SeqCst) != 1) {
             return Err(());
         }
         Ok(())
@@ -1008,11 +1245,24 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
     drop(origin_listener);
     let _sidecar_guard = &sidecar_guard;
     let cleanup = fixture.cleanup();
-    create(
-        &root.join("cleanup.json"),
-        &serde_json::to_vec(&cleanup).map_err(|_| ())?,
-    )?;
-    if result.is_err() || !cleanup.confirmed() {
+    for (worker, count) in fixture.worker_evidence.iter_mut().zip(&fixture.counts) {
+        worker.request_count = count.load(Ordering::SeqCst);
+    }
+    let cleanup_written = serde_json::to_vec(&cleanup)
+        .map_err(|_| ())
+        .and_then(|bytes| create(&root.join("cleanup.json"), &bytes))
+        .is_ok();
+    if finalize_and_persist_failure_evidence(
+        &root.join("failure-evidence.json"),
+        result.is_ok(),
+        stage,
+        category,
+        cleanup,
+        cleanup_written,
+        fixture.worker_evidence,
+    )
+    .is_err()
+    {
         return Err(());
     }
     Ok(())
@@ -1034,6 +1284,244 @@ fn production_engine_phase_c_fresh_run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn sample_failure_evidence() -> FailureEvidence {
+        FailureEvidence {
+            schema: "nextfo-p01-phase-c-failure-evidence-v1",
+            outcome: "failed",
+            primary_stage: FailureStage::WinHttpGet,
+            primary_category: Some(FailureCategory::Network),
+            workers: [
+                WorkerEvidence {
+                    slot: WorkerSlot::Front,
+                    outcome: WorkerOutcome::Failed,
+                    request_count: 0,
+                },
+                WorkerEvidence {
+                    slot: WorkerSlot::Landing,
+                    outcome: WorkerOutcome::Ok,
+                    request_count: 1,
+                },
+                WorkerEvidence {
+                    slot: WorkerSlot::Origin,
+                    outcome: WorkerOutcome::Ok,
+                    request_count: 1,
+                },
+            ],
+            cleanup: Cleanup {
+                child_terminal: true,
+                workers_joined: true,
+                workers_success: false,
+                sockets_shutdown: true,
+                config_absent: true,
+                ports_rebound: vec![true; 4],
+            },
+            cleanup_evidence_written: true,
+        }
+    }
+
+    #[test]
+    fn failure_evidence_maps_fetch_errors_to_fixed_categories() {
+        for (error, expected) in [
+            (FetchError::InvalidUrl, "\"invalid_url\""),
+            (FetchError::NotHttps, "\"not_https\""),
+            (FetchError::Network, "\"network\""),
+            (FetchError::HttpStatus(418), "\"http_status\""),
+            (FetchError::TooLarge, "\"too_large\""),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&fetch_failure_category(error)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn failure_evidence_distinguishes_worker_failure_and_panic() {
+        let panic: Box<dyn std::any::Any + Send> = Box::new("synthetic panic payload");
+        assert_eq!(worker_outcome(Ok(Ok(()))), WorkerOutcome::Ok);
+        assert_eq!(worker_outcome(Ok(Err(()))), WorkerOutcome::Failed);
+        assert_eq!(worker_outcome(Err(panic)), WorkerOutcome::Panicked);
+        assert_eq!(sample_failure_evidence().workers[0].slot, WorkerSlot::Front);
+        assert_eq!(
+            sample_failure_evidence().workers[0].outcome,
+            WorkerOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn partial_worker_start_preserves_spawn_failure_and_unjoined_state() {
+        let mut workers = sample_failure_evidence().workers;
+        workers[0].outcome = WorkerOutcome::Failed;
+        workers[1].outcome = WorkerOutcome::Unknown;
+        workers[2].outcome = WorkerOutcome::NotStarted;
+        mark_unjoined_workers_unknown(&mut workers, &[WorkerSlot::Landing]);
+        assert_eq!(workers[0].outcome, WorkerOutcome::Failed);
+        assert_eq!(workers[1].outcome, WorkerOutcome::Unknown);
+        assert_eq!(workers[2].outcome, WorkerOutcome::NotStarted);
+    }
+
+    #[test]
+    fn failure_evidence_keeps_primary_and_cleanup_failures_separate() {
+        let sample = sample_failure_evidence();
+        let (evidence, successful) = finalize_failure_evidence(
+            false,
+            FailureStage::WinHttpGet,
+            Some(FailureCategory::Network),
+            sample.cleanup,
+            true,
+            sample.workers,
+        );
+        assert!(!successful);
+        assert_eq!(evidence.primary_stage, FailureStage::WinHttpGet);
+        assert_eq!(evidence.primary_category, Some(FailureCategory::Network));
+        assert_eq!(evidence.outcome, "failed");
+        let value = serde_json::to_value(&evidence).unwrap();
+        assert_eq!(value["primary_stage"], "win_http_get");
+        assert_eq!(value["primary_category"], "network");
+        assert!(!value["cleanup"]["workers_success"].as_bool().unwrap());
+        assert_eq!(value["workers"][0]["outcome"], "failed");
+        assert_eq!(value["workers"][1]["request_count"], 1);
+    }
+
+    #[test]
+    fn failure_evidence_schema_contains_only_fixed_fields_and_counts() {
+        fn exact_keys(value: &serde_json::Value, expected: &[&str]) -> bool {
+            let Some(object) = value.as_object() else {
+                return false;
+            };
+            object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
+        }
+        let value = serde_json::to_value(sample_failure_evidence()).unwrap();
+        assert!(exact_keys(
+            &value,
+            &[
+                "schema",
+                "outcome",
+                "primary_stage",
+                "primary_category",
+                "workers",
+                "cleanup",
+                "cleanup_evidence_written"
+            ]
+        ));
+        assert!(value["schema"].is_string());
+        assert!(value["outcome"].is_string());
+        assert!(value["primary_stage"].is_string());
+        assert!(value["primary_category"].is_string());
+        assert!(value["workers"].is_array());
+        assert!(value["cleanup"].is_object());
+        assert!(exact_keys(
+            &value["cleanup"],
+            &[
+                "child_terminal",
+                "workers_joined",
+                "workers_success",
+                "sockets_shutdown",
+                "config_absent",
+                "ports_rebound"
+            ]
+        ));
+        assert!(value["cleanup_evidence_written"].is_boolean());
+        assert!(value["workers"].as_array().unwrap().iter().all(|worker| {
+            exact_keys(worker, &["slot", "outcome", "request_count"])
+                && worker["slot"].is_string()
+                && worker["outcome"].is_string()
+                && worker["request_count"].is_u64()
+        }));
+        assert!(value["cleanup"]["ports_rebound"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(serde_json::Value::is_boolean));
+    }
+
+    #[test]
+    fn failure_evidence_create_new_refusal_fails_persisted_success() {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nextfo-p01-diagnostics-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("failure-evidence.json");
+        let sample = sample_failure_evidence();
+        let mut cleanup = sample.cleanup;
+        cleanup.workers_success = true;
+        let mut workers = sample.workers;
+        for worker in &mut workers {
+            worker.outcome = WorkerOutcome::Ok;
+            worker.request_count = 1;
+        }
+        let first = finalize_and_persist_failure_evidence(
+            &path,
+            true,
+            FailureStage::WorkerCounts,
+            None,
+            cleanup.clone(),
+            true,
+            workers,
+        )
+        .unwrap();
+        assert_eq!(first.outcome, "succeeded");
+        let before = fs::read(&path).unwrap();
+        assert!(finalize_and_persist_failure_evidence(
+            &path,
+            true,
+            FailureStage::Complete,
+            None,
+            cleanup,
+            true,
+            sample.workers,
+        )
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn failure_evidence_finalizer_requires_confirmed_cleanup_for_success() {
+        let sample = sample_failure_evidence();
+        let (failed, successful) = finalize_failure_evidence(
+            true,
+            FailureStage::WorkerCounts,
+            None,
+            sample.cleanup,
+            true,
+            sample.workers,
+        );
+        assert!(!successful);
+        assert_eq!(failed.outcome, "failed");
+        assert_eq!(failed.primary_stage, FailureStage::Cleanup);
+        assert_eq!(failed.primary_category, Some(FailureCategory::Fixture));
+
+        let mut cleanup = failed.cleanup;
+        cleanup.workers_success = true;
+        let mut workers = failed.workers;
+        for worker in &mut workers {
+            worker.outcome = WorkerOutcome::Ok;
+            worker.request_count = 1;
+        }
+        let (evidence, successful) = finalize_failure_evidence(
+            true,
+            FailureStage::WorkerCounts,
+            None,
+            cleanup,
+            true,
+            workers,
+        );
+        assert!(successful);
+        assert_eq!(evidence.primary_stage, FailureStage::Complete);
+        assert_eq!(evidence.primary_category, None);
+        let value = serde_json::to_value(evidence).unwrap();
+        assert_eq!(value["outcome"], "succeeded");
+        assert_eq!(value["primary_category"], serde_json::Value::Null);
+        assert!(value["cleanup"]["workers_success"].as_bool().unwrap());
+    }
+
     fn fixture_with_sidecar(sidecar: &str) -> (Manifest, Review, Release, Vec<u8>, Vec<u8>) {
         let m = Manifest {
             case: CASE.into(),

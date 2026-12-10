@@ -139,3 +139,15 @@ still required.
 
 For future separately authorized Phase-C groups after this source change, the fixture’s Root approval window is 60 seconds and the owner’s child-process observation wait is 120 seconds. This extends only the human review opportunity and owner observation budget. The 10-second fixture run budget, 4-second I/O budget, 3-second readiness budget, fresh one-shot approval, exact pin binding, and all child/Job/cleanup checks remain unchanged. Earlier group timings and results remain historical evidence and are not reclassified or extended by this amendment. Source/fake checks and CI do not prove the new window at runtime.
 This is a child-process observation bound, not a hard bound on total owner lifetime; native process and Job operations are outside this timed wait.
+
+## Sanitized v6 diagnostic follow-up (2026-12-10)
+
+The consumed v6 attempt remains **NOT ACCEPTED**: the owner returned `failed`,
+and `workers_success` was false even though the child was terminal, workers
+joined, sockets shut down, config absent, and four listeners independently
+rebound. The exact primary stage is unknown; release consumption does not prove
+that the sidecar started or WinHTTP ran. See the [sanitized diagnostic
+follow-up](../reports/front-quality-p0-1-phase-c-v6-diagnostics.md). The fixture
+now records fixed primary-stage/category values and named worker outcomes in a
+private CreateNew diagnostic alongside, and separate from, cleanup evidence.
+No new runtime result or acceptance is implied by this source change.
