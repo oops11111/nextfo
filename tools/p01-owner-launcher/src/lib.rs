@@ -10,7 +10,7 @@ use std::{
 pub const CASE: &str = "p01-production-engine-v1";
 pub const FILTER: &str = "windows::winhttp::p01::phase_c::production_engine_phase_c_fresh_run";
 pub const CLI_OPT_IN: &str = "--root-reviewed-phase-c-owner";
-pub const SIDECAR_SHA: &str = "745eb080fbc211f66a3b43e7f1dca76ada64caecc5d8a8332da3f9c8c62e67d6";
+pub const SIDECAR_SHA: &str = "bd90ec88d904dde98f9b9345cb6d8cc9ef56fcb3785e10e52fb9df28f0040772";
 pub const KILL_ONLY: u32 = 0x2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -591,6 +591,35 @@ mod tests {
         assert!(f.trace.contains(&Op::Confirm));
         assert_eq!(f.trace.iter().filter(|&&o| o == Op::Close).count(), 1);
     }
+    #[test]
+    fn claims_match_rejects_historical_and_inconsistent_sidecar_pins() {
+        const OLD: &str = "745eb080fbc211f66a3b43e7f1dca76ada64caecc5d8a8332da3f9c8c62e67d6";
+        assert_eq!(
+            SIDECAR_SHA,
+            "bd90ec88d904dde98f9b9345cb6d8cc9ef56fcb3785e10e52fb9df28f0040772"
+        );
+        let mut p = PreparationClaims {
+            case: CASE.into(),
+            run_id: "1".repeat(32),
+            source: "2".repeat(64),
+            executable: "3".repeat(64),
+            sidecar: SIDECAR_SHA.into(),
+            allowed_preparations: 1,
+            owner_source: source_hash(),
+            owner_executable: "4".repeat(64),
+            workspace_manifest: workspace_manifest_sha(),
+        };
+        assert!(claims_match(
+            &p,
+            &"3".repeat(64),
+            SIDECAR_SHA,
+            &"4".repeat(64)
+        ));
+        assert!(!claims_match(&p, &"3".repeat(64), OLD, &"4".repeat(64)));
+        p.sidecar = OLD.into();
+        assert!(!claims_match(&p, &"3".repeat(64), OLD, &"4".repeat(64)));
+    }
+
     #[test]
     fn owner_and_workspace_identity_mismatches_refuse() {
         let mut p = PreparationClaims {

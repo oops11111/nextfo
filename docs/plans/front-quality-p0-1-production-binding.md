@@ -123,3 +123,14 @@ prepared identity. Owner/source/env mismatch refuses before fixture resources.
 This source/fake/compile stage creates or consumes no authorization and starts
 no launcher, Job, test executable, sidecar, socket or WinHTTP operation. Native
 owner behavior remains unaccepted until a separate exact pre-run review/release.
+
+
+## 2026-12-10 test-sidecar pin update
+
+The owner launcher and Phase-C fixture now share one test-only pin for the
+source-bound candidate recorded in the [sidecar build-binding report](../reports/front-quality-p0-1-sidecar-build-binding.md).
+The prior `745eb080…` digest remains historical. The new candidate is not
+reproducible from the current evidence, has not been run or installed, and does
+not change the Phase-C authorization contract. P0-1 remains NOT ACCEPTED;
+R2/R4 remain HOLD. A fresh exact pre-run review and separate authorization are
+still required.
