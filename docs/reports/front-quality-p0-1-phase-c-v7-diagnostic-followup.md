@@ -1,7 +1,7 @@
 # Phase-C v7 diagnostic follow-up
 
 Runtime date: 2026-12-10 (Australia/Perth), source commit
-`cd4898581f66fc3623420a09fdef6bc5bc859d8c`. Follow-up date: 2026-12-11.  
+`cd4898581f66fc3623420a09fdef6bc5bc859d8c`. Follow-up date: 2026-12-11.
 Attribution: Root's review of the separately authorized v7 attempt and its
 private retained evidence.
 
