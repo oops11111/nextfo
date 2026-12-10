@@ -87,7 +87,10 @@ pub(super) struct TraceFailure {
 pub(super) struct TraceSnapshot {
     pub(super) latest_stage: TraceStage,
     pub(super) first_failure: Option<TraceFailure>,
+    pub(super) phase_at_first_failure: Option<TraceStage>,
     pub(super) close_error: Option<TraceError>,
+    pub(super) close_drained: Option<bool>,
+    pub(super) post_close_context_expired: Option<bool>,
     pub(super) secure_failure: Option<SecureFailureFacts>,
 }
 
@@ -114,7 +117,10 @@ impl DiagnosticTrace {
         Arc::new(Self(Mutex::new(TraceSnapshot {
             latest_stage: TraceStage::Precondition,
             first_failure: None,
+            phase_at_first_failure: None,
             close_error: None,
+            close_drained: None,
+            post_close_context_expired: None,
             secure_failure: None,
         })))
     }
@@ -128,16 +134,21 @@ impl DiagnosticTrace {
 
     pub(super) fn fail(&self, stage: TraceStage, error: TraceError) {
         let mut trace = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        trace.latest_stage = stage;
         if trace.first_failure.is_none() {
+            trace.phase_at_first_failure = Some(trace.latest_stage);
             trace.first_failure = Some(TraceFailure { stage, error });
         }
+        trace.latest_stage = stage;
     }
 
-    pub(super) fn close(&self, error: Option<TraceError>) {
+    pub(super) fn close(&self, drained: bool, post_close_context_expired: bool) {
         let mut trace = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if trace.close_error.is_none() {
-            trace.close_error = error;
+        if trace.close_drained.is_none() {
+            trace.close_drained = Some(drained);
+            trace.post_close_context_expired = Some(post_close_context_expired);
+            if !drained && trace.close_error.is_none() {
+                trace.close_error = Some(TraceError::Timeout);
+            }
         }
     }
 
@@ -163,13 +174,14 @@ impl DiagnosticTrace {
             unknown_flag_present: flags & !KNOWN != 0,
         };
         let mut trace = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        trace.latest_stage = TraceStage::SecureCallback;
         if trace.first_failure.is_none() {
+            trace.phase_at_first_failure = Some(trace.latest_stage);
             trace.first_failure = Some(TraceFailure {
                 stage: TraceStage::SecureCallback,
                 error: TraceError::Secure,
             });
         }
+        trace.latest_stage = TraceStage::SecureCallback;
         if trace.secure_failure.is_none() {
             trace.secure_failure = Some(facts);
         }
@@ -539,10 +551,6 @@ fn step(
         Operation::Receive => TraceStage::ReceiveApi,
         Operation::Read => TraceStage::ReadApi,
     };
-    #[cfg(test)]
-    if let Some(trace) = &diagnostic {
-        trace.stage(api_stage);
-    }
     if context.remaining_at(clock.now()).is_err() {
         #[cfg(test)]
         if let Some(trace) = &diagnostic {
@@ -553,6 +561,10 @@ fn step(
     let state = engine.state();
     state.begin(operation)?;
     let call = ApiCall::try_new(state.clone())?;
+    #[cfg(test)]
+    if let Some(trace) = &diagnostic {
+        trace.stage(api_stage);
+    }
     let result = engine.issue(operation);
     drop(call); // also runs before Request Drop if issue panics
     state.returned(result.is_ok());
@@ -591,6 +603,11 @@ fn step(
         }
         engine.wait(remaining.min(Duration::from_millis(10)));
     }
+}
+
+#[cfg(test)]
+fn record_close_result(trace: &DiagnosticTrace, drained: bool, post_close_context_expired: bool) {
+    trace.close(drained, post_close_context_expired);
 }
 
 pub(super) fn execute<E: Engine>(
@@ -679,7 +696,7 @@ pub(super) fn execute<E: Engine>(
     let deadline_expired = context.remaining_at(clock.now()).is_err();
     #[cfg(test)]
     if let Some(trace) = &diagnostic {
-        trace.close((!drained || deadline_expired).then_some(TraceError::Timeout));
+        record_close_result(trace, drained, deadline_expired);
     }
     if deadline_expired {
         return Err(FetchError::Network);
@@ -704,8 +721,8 @@ mod tests {
         let trace = DiagnosticTrace::new();
         trace.observe_api_failure(TraceStage::SendApi, 12029);
         trace.fail(TraceStage::ReceiveApi, TraceError::Timeout);
-        trace.close(Some(TraceError::Timeout));
-        trace.close(None);
+        trace.close(false, false);
+        trace.close(true, true);
         let snapshot = trace.snapshot();
         assert_eq!(
             snapshot.first_failure,
@@ -715,6 +732,12 @@ mod tests {
             })
         );
         assert_eq!(snapshot.close_error, Some(TraceError::Timeout));
+        assert_eq!(
+            snapshot.phase_at_first_failure,
+            Some(TraceStage::Precondition)
+        );
+        assert_eq!(snapshot.close_drained, Some(false));
+        assert_eq!(snapshot.post_close_context_expired, Some(false));
         assert_eq!(snapshot.latest_stage, TraceStage::ReceiveApi);
         assert_eq!(classify_native_error(12038), TraceError::CertificateName);
         assert_eq!(classify_native_error(12179), TraceError::CertificateUsage);
@@ -722,10 +745,13 @@ mod tests {
 
         let close_only = DiagnosticTrace::new();
         close_only.stage(TraceStage::Complete);
-        close_only.close(Some(TraceError::Timeout));
+        close_only.close(false, false);
         let snapshot = close_only.snapshot();
         assert_eq!(snapshot.first_failure, None);
+        assert_eq!(snapshot.phase_at_first_failure, None);
         assert_eq!(snapshot.close_error, Some(TraceError::Timeout));
+        assert_eq!(snapshot.close_drained, Some(false));
+        assert_eq!(snapshot.post_close_context_expired, Some(false));
         assert_eq!(snapshot.latest_stage, TraceStage::Complete);
     }
 
@@ -858,6 +884,8 @@ mod tests {
         let snapshot = diagnostic.snapshot();
         assert_eq!(snapshot.latest_stage, TraceStage::ReadEof);
         assert_eq!(snapshot.first_failure, None);
+        assert_eq!(snapshot.close_drained, Some(true));
+        assert_eq!(snapshot.post_close_context_expired, Some(false));
         assert_eq!(snapshot.close_error, None);
     }
 
@@ -866,14 +894,47 @@ mod tests {
         let clock = TestClock::new();
         let diagnostic = DiagnosticTrace::new();
         let fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+        let issued = fake.trace.clone();
         assert_eq!(
             execute(fake, &context(&clock, Duration::ZERO), clock.as_ref(), 100),
             Err(FetchError::Network)
         );
+        let snapshot = diagnostic.snapshot();
+        assert_eq!(snapshot.first_failure.unwrap().stage, TraceStage::Deadline);
         assert_eq!(
-            diagnostic.snapshot().first_failure.unwrap().stage,
-            TraceStage::Deadline
+            snapshot.phase_at_first_failure,
+            Some(TraceStage::Precondition)
         );
+        assert!(issued.lock().unwrap().issued.is_empty());
+
+        for (operation_index, operation_stage) in [
+            TraceStage::SendApi,
+            TraceStage::ReceiveApi,
+            TraceStage::ReadApi,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let clock = TestClock::new();
+            let diagnostic = DiagnosticTrace::new();
+            let mut fake = Fake::standard_traced(clock.clone(), diagnostic.clone());
+            fake.actions[operation_index].delay = Duration::from_millis(200);
+            fake.actions[operation_index].early = false;
+            let issued = fake.trace.clone();
+            assert_eq!(
+                execute(
+                    fake,
+                    &context(&clock, Duration::from_millis(100)),
+                    clock.as_ref(),
+                    100
+                ),
+                Err(FetchError::Network)
+            );
+            let snapshot = diagnostic.snapshot();
+            assert_eq!(snapshot.first_failure.unwrap().stage, TraceStage::Deadline);
+            assert_eq!(snapshot.phase_at_first_failure, Some(operation_stage));
+            assert_eq!(issued.lock().unwrap().issued.len(), operation_index + 1);
+        }
 
         let clock = TestClock::new();
         let diagnostic = DiagnosticTrace::new();
@@ -891,7 +952,9 @@ mod tests {
         let snapshot = diagnostic.snapshot();
         assert_eq!(snapshot.latest_stage, TraceStage::ReadEof);
         assert_eq!(snapshot.first_failure, None);
-        assert_eq!(snapshot.close_error, Some(TraceError::Timeout));
+        assert_eq!(snapshot.close_error, None);
+        assert_eq!(snapshot.close_drained, Some(true));
+        assert_eq!(snapshot.post_close_context_expired, Some(true));
 
         let clock = TestClock::new();
         let diagnostic = DiagnosticTrace::new();
@@ -909,6 +972,33 @@ mod tests {
         );
         let snapshot = diagnostic.snapshot();
         assert_eq!(snapshot.first_failure.unwrap().stage, TraceStage::SendApi);
+        assert_eq!(snapshot.phase_at_first_failure, Some(TraceStage::SendApi));
+        assert_eq!(snapshot.close_error, None);
+        assert_eq!(snapshot.close_drained, Some(true));
+        assert_eq!(snapshot.post_close_context_expired, Some(true));
+    }
+
+    #[test]
+    fn close_result_recorder_keeps_drain_and_post_close_expiry_independent() {
+        let drained_after_expiry = DiagnosticTrace::new();
+        record_close_result(&drained_after_expiry, true, true);
+        let snapshot = drained_after_expiry.snapshot();
+        assert_eq!(snapshot.close_drained, Some(true));
+        assert_eq!(snapshot.post_close_context_expired, Some(true));
+        assert_eq!(snapshot.close_error, None);
+
+        let drain_timeout = DiagnosticTrace::new();
+        record_close_result(&drain_timeout, false, false);
+        let snapshot = drain_timeout.snapshot();
+        assert_eq!(snapshot.close_drained, Some(false));
+        assert_eq!(snapshot.post_close_context_expired, Some(false));
+        assert_eq!(snapshot.close_error, Some(TraceError::Timeout));
+
+        let both = DiagnosticTrace::new();
+        record_close_result(&both, false, true);
+        let snapshot = both.snapshot();
+        assert_eq!(snapshot.close_drained, Some(false));
+        assert_eq!(snapshot.post_close_context_expired, Some(true));
         assert_eq!(snapshot.close_error, Some(TraceError::Timeout));
     }
 

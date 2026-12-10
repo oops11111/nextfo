@@ -171,3 +171,14 @@ original result. The new trace records fixed stage/error enums and secure
 failure booleans only; production WinHTTP behavior, test proxy/TLS policy,
 async sequencing, budgets, owner protocol, and release authorization are
 unchanged. Source/fake tests and compilation do not validate a new live run.
+
+## Future-only timeout and close context (2026-12-11)
+
+The separately authorized v8 run used private failure-evidence schema v2 and
+remains **NOT ACCEPTED**; its sanitized result and limits are recorded in the
+[v8 diagnostic follow-up](../reports/front-quality-p0-1-phase-c-v8-timeout-context.md).
+This source amendment adds the stage immediately before the first failure and
+keeps close-drain completion separate from context expiry observed after close.
+Future candidates use private schema v3; the consumed v8 schema-v2 record is
+unchanged. No runtime cause, product behavior change, or new release acceptance
+is inferred.

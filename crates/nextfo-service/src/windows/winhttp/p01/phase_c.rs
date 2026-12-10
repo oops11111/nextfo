@@ -628,7 +628,7 @@ fn finalize_failure_evidence_with_trace(
     }
     (
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v2",
+            schema: "nextfo-p01-phase-c-failure-evidence-v3",
             outcome: if successful { "succeeded" } else { "failed" },
             primary_stage,
             primary_category,
@@ -1324,7 +1324,7 @@ mod tests {
 
     fn sample_failure_evidence() -> FailureEvidence {
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v2",
+            schema: "nextfo-p01-phase-c-failure-evidence-v3",
             outcome: "failed",
             primary_stage: FailureStage::WinHttpGet,
             primary_category: Some(FailureCategory::Network),
@@ -1431,7 +1431,7 @@ mod tests {
             object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
         }
         let value = serde_json::to_value(sample_failure_evidence()).unwrap();
-        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v2");
+        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v3");
         assert!(exact_keys(
             &value,
             &[
@@ -1484,7 +1484,10 @@ mod tests {
                 stage: super::super::machine::TraceStage::SecureCallback,
                 error: super::super::machine::TraceError::Secure,
             }),
+            phase_at_first_failure: Some(super::super::machine::TraceStage::ReceiveCallback),
             close_error: Some(super::super::machine::TraceError::Timeout),
+            close_drained: Some(false),
+            post_close_context_expired: Some(false),
             secure_failure: Some(super::super::machine::SecureFailureFacts {
                 revocation_check_failed: true,
                 invalid_certificate: true,
@@ -1518,16 +1521,22 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>(),
             [
+                "close_drained",
                 "close_error",
                 "first_failure",
                 "latest_stage",
+                "phase_at_first_failure",
+                "post_close_context_expired",
                 "secure_failure"
             ]
         );
         assert_eq!(trace["latest_stage"], "secure_callback");
         assert_eq!(trace["first_failure"]["stage"], "secure_callback");
         assert_eq!(trace["first_failure"]["error"], "secure");
+        assert_eq!(trace["phase_at_first_failure"], "receive_callback");
         assert_eq!(trace["close_error"], "timeout");
+        assert_eq!(trace["close_drained"], false);
+        assert_eq!(trace["post_close_context_expired"], false);
         let secure = &trace["secure_failure"];
         assert_eq!(
             secure
