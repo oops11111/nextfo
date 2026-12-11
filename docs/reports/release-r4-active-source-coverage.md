@@ -162,3 +162,18 @@ import revision. This closes only the bounded current-source permission and
 attribution mapping, subject to review; it does not establish final binary
 membership, recipient-facing notice delivery, or overall R2/R4/release
 acceptance. Other dependency and payload notice work remains open.
+
+## 2026-12-12: bounded egui framework source and asset notice mapping
+
+The [egui framework mapping](release-r4-egui-framework-notice-mapping.md)
+binds the current selected eframe, egui, egui-winit, egui_glow, and epaint
+0.37.0 archives to their lock checksums, archived VCS metadata, selected
+features, and identified source-included icon and shader assets. It reuses
+the retained egui MIT text and records the Lyon flattening and cosmic-text
+glyph-binning attributions identified by epaint, with their current source
+MIT texts. Source-tree comparisons do not replace archive VCS metadata or
+prove compiled executable membership. The fragment shader also attributes a
+selected noise function to Shadertoy `llVGzG`; its applicable permission/notice
+remains unresolved, so this cohort mapping is partial. It does not establish
+historical import revisions, final payload membership, recipient-facing
+NOTICE, or overall R2/R4/release acceptance; those gates remain open.
