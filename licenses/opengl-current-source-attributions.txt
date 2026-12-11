@@ -1,0 +1,132 @@
+OpenGL, EGL, and WebGL source attribution excerpts
+
+These verbatim excerpts preserve source-specific copyright, permission, and disclaimer text for the bounded source inputs described in the accompanying report. They do not establish final binary membership or recipient delivery.
+
+[gl-rs source header]
+Source member: khronos_api-3.1.0/src/lib.rs
+Source SHA-256: befbc0e187097e6c9da1ecbd79e0e1af462b6f6466108247745f6aa38abe0673
+Excerpt SHA-256: 7eb15307bafc2e83b48490a5a4f1024f860d00c98b173fb5b8fa11e4e6692a31
+Bytes: 621
+
+// Copyright 2015 Brendan Zabarauskas and the gl-rs developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+The same 2015 notice text is present in the eight `gl_generator` Rust source members identified in the accompanying report.
+
+[gl_generator registry source header]
+Source member: gl_generator-0.14.0/registry/mod.rs
+Source SHA-256: 84eed5c113b322e5267b2b130987e6bb726b4e7c38ce50292cd6cc57b8e06994
+Excerpt SHA-256: b185f94aadadfc7d2ddcb32b94c39d84e38cbcef2d8b6ee603ad4d0072802d94
+Bytes: 626
+
+// Copyright 2015-2016 Brendan Zabarauskas and the gl-rs developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+[OpenGL Registry shared XML header]
+Source member: khronos_api-3.1.0/api/xml/gl.xml
+Source SHA-256: 7dae830ddacefd2af92aef2b438ff89f90fb5496f596dec8282b212eb4fc51e3
+The same header is present in `api/xml/glx.xml` (SHA-256 `338cee03c97e78aa167dd667407ab973f4bc656c58cf9002aa54fa78b2f9ff32`) and `api/xml/wgl.xml` (SHA-256 `41e0a2182217b099b1628757956cb103cea9660e830f4d2f9fa07bf3a3679feb`).
+Excerpt SHA-256: 966c337c1f690de86f2cdefc4685550dd1ccde5275b530c11714d4fa68522b77
+Bytes: 572
+
+Copyright (c) 2013-2018 The Khronos Group Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+
+[EGL Registry full source notice]
+Source member: khronos_api-3.1.0/api_egl/api/egl.xml
+Source SHA-256: 523fc17745545daca85c5b107b4a4c1a23dd3de39f70e499c77249e3dd6569ec
+Excerpt SHA-256: 3aab93b0353e83446ac2657bb661eef11f1553f327f2bb1e640f103bafb2525b
+Bytes: 1169
+
+    <!--
+    Copyright (c) 2013-2017 The Khronos Group Inc.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and/or associated documentation files (the
+    "Materials"), to deal in the Materials without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Materials, and to
+    permit persons to whom the Materials are furnished to do so, subject to
+    the following conditions:
+
+    The above copyright notice and this permission notice shall be included
+    in all copies or substantial portions of the Materials.
+
+    THE MATERIALS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+    IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+    TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+    MATERIALS OR THE USE OR OTHER DEALINGS IN THE MATERIALS.
+    -->
+
+
+[Shared WebGL IDL notice]
+Source member: khronos_api-3.1.0/api_webgl/specs/latest/1.0/webgl.idl
+Source SHA-256: 9bd8707845fb68ff349f95b320582160423ee4cdf47294cbd980933b3b25dae9
+The identical notice bytes also occur in `api_webgl/specs/latest/2.0/webgl2.idl` (SHA-256 `4e9ba68c298e76e85f312f86d474975da4ce656e35c2ad4a8c706437d50253a1`).
+Excerpt SHA-256: eac51b81804aa36aa7a4bbf6824f03c7cc8ad0ba30148549fc5849c38496c423
+Bytes: 1136
+
+// Copyright (c) 2018 The Khronos Group Inc.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and/or associated documentation files (the
+// "Materials"), to deal in the Materials without restriction, including
+// without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Materials, and to
+// permit persons to whom the Materials are furnished to do so, subject to
+// the following conditions:
+//
+// The above copyright notice and this permission notice shall be included
+// in all copies or substantial portions of the Materials.
+//
+// THE MATERIALS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+// EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+// IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+// CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+// TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+// MATERIALS OR THE USE OR OTHER DEALINGS IN THE MATERIALS.
+
+[ANGLE XML source attribution]
+The two selected ANGLE XML inputs identify Copyright 2018 ANGLE Project Authors and refer to the BSD-style license. The full pinned license text is retained separately in licenses/angle-BSD.txt; source inputs and hashes are listed in the accompanying report.
+
+[WebGL extension XML attribution scope]
+The 36 selected extension XML members do not contain per-file copyright/license headers. The report records their identified WebGL repository scope, the current README snapshot, and the bounded permission basis; no per-file author or year is inferred here.
