@@ -112,3 +112,16 @@ revision. This closes only the bounded current-source permission/notice mapping
 under the evidence policy, subject to Root review; it does not establish final
 payload membership or recipient-facing notices. The cfb/ICU and simdutf8
 lineages remain open; R2/R4 and release remain HOLD.
+
+## 2026-12-11: bounded simdutf8 current-source notice mapping
+
+The [simdutf8 notice mapping](release-r4-simdutf8-notice-mapping.md) binds the
+current selected 0.1.5 package and its 13 source-file blobs to the pinned
+README/lib license and origin statements, known acknowledgments, package
+metadata, and retained Apache-2.0 text. It preserves the README's dual grant
+and the separately retained MIT text. The historical simd-json/simdjson import
+revision remains unknown and is not claimed; that absence alone does not block
+this bounded current-source mapping under the evidence policy. This does not
+establish final payload membership, recipient-facing notice delivery, or
+overall R4/release clearance. The cfb/ICU lineage and final payload/recipient
+notice mapping remain open; R2/R4 and release remain HOLD.
