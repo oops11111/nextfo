@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod transaction;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Evidence,
@@ -789,7 +791,7 @@ fn target_key(target: &RelationTarget) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct Fixture {
@@ -889,7 +891,7 @@ mod tests {
         }
     }
 
-    fn valid_fixture() -> Manifest {
+    pub(crate) fn valid_fixture() -> Manifest {
         let mut fixture = Fixture::new();
         fixture.record("source", Role::SourceInput, "source-bytes", '1', 11);
         fixture.record("tool", Role::BuildTool, "tool-bytes", '2', 12);
