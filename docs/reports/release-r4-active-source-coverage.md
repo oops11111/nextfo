@@ -101,3 +101,14 @@ import revision. This closes that bounded current source permission/notice mappi
 subject to Root review under the current evidence policy. It does not establish
 final MSI payload membership or recipient-facing notice delivery. The cfb/ICU,
 flate2/Rust, and simdutf8 lineages remain open; R2/R4 and release remain HOLD.
+
+## 2026-12-11: bounded flate2 `BufReader` source notice mapping
+
+The [flate2 notice mapping](release-r4-flate2-notice-mapping.md) records the
+current whole `src/bufreader.rs` file's retained Rust Project 2013 attribution,
+its Apache-2.0 OR MIT header, and the exact Rust MIT text as associated material.
+The Rust MIT text retrieval revision is not claimed as the historical import
+revision. This closes only the bounded current-source permission/notice mapping
+under the evidence policy, subject to Root review; it does not establish final
+payload membership or recipient-facing notices. The cfb/ICU and simdutf8
+lineages remain open; R2/R4 and release remain HOLD.

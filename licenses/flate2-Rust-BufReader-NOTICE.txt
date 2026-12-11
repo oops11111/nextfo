@@ -1,0 +1,11 @@
+Copyright 2013 The Rust Project Developers.
+
+The current flate2-rs `src/bufreader.rs` source header refers to the Rust
+Project `COPYRIGHT` file and states that the file is licensed under Apache
+License 2.0 OR the MIT license. This notice preserves that source attribution
+and statement for this bounded file mapping. The MIT option declared by the
+source header is the permission basis for this current-file mapping only; it
+does not select a license route for the whole product. The adjacent
+`rust-project-MIT.txt` is the exact Rust Project MIT license text retrieved
+from a fixed Rust source revision; that retrieval revision is not asserted to
+be the historical revision from which flate2 imported the file.
