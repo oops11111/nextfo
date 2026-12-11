@@ -11,7 +11,9 @@ WinHTTP and the sidecar through a standalone harness, but not the product's
 `nextfo-service` WinHTTP engine. It remains diagnostic evidence because its
 retained pre-run authorization does not bind the recorded run preparation
 digest. The [private runtime follow-up](../reports/front-quality-p0-1-runtime-followup-2026-12-08.md)
-records the narrow result; P0-1 remains NOT ACCEPTED.
+records the narrow result. Later historical v10-v14 records also remain
+unchanged; the exact v15 synthetic Phase-C case is accepted as recorded in the
+[v15 closeout report](../reports/front-quality-p0-1-phase-c-v15-acceptance.md).
 
 This plan binds the next synthetic test to the production WinHTTP implementation
 without enabling a new product measurement feature. Subscription fetches and
@@ -120,20 +122,22 @@ sources are covered by fixture source identity. A future Job handle is not a
 pre-approval field: only the reviewed tool's sole inherited Job is delivered in
 the private environment, validated by the child and incorporated into same-run
 prepared identity. Owner/source/env mismatch refuses before fixture resources.
-This source/fake/compile stage creates or consumes no authorization and starts
-no launcher, Job, test executable, sidecar, socket or WinHTTP operation. Native
-owner behavior remains unaccepted until a separate exact pre-run review/release.
+At the time, this source/fake/compile stage created or consumed no authorization
+and started no launcher, Job, test executable, sidecar, socket or WinHTTP
+operation. Native owner behavior remained unaccepted until its later exact
+pre-run review and separate release.
 
 
 ## 2026-12-10 test-sidecar pin update
 
 The owner launcher and Phase-C fixture now share one test-only pin for the
 source-bound candidate recorded in the [sidecar build-binding report](../reports/front-quality-p0-1-sidecar-build-binding.md).
-The prior `745eb080…` digest remains historical. The new candidate is not
-reproducible from the current evidence, has not been run or installed, and does
-not change the Phase-C authorization contract. P0-1 remains NOT ACCEPTED;
-R2/R4 remain HOLD. A fresh exact pre-run review and separate authorization are
-still required.
+The prior `745eb080…` digest remains historical. At the time, the new candidate
+was not reproducible from the then-current evidence, had not been run or
+installed, and did not change the Phase-C authorization contract. P0-1 was not
+yet accepted at that stage; its current status is recorded in the v15 closeout
+section below. R2/R4 remain HOLD. A fresh exact pre-run review and separate
+authorization were still required at that stage.
 
 ## Future-only review-window amendment (2026-12-10)
 
@@ -345,3 +349,26 @@ Relay pump behavior, WinHTTP, budgets, owner behavior, and product code are
 unchanged. This source-only change makes no new native-run claim and does not
 retroactively accept v14. See the sanitized
 [v14 relay closure report](../reports/front-quality-p0-1-phase-c-v14-relay-closure.md).
+
+## v15 exact synthetic Phase-C closeout (2026-12-11)
+
+The one reviewed v15 run passed the production-engine synthetic Phase-C gate.
+It is bound to source `63db407a46752983311421791bc22e459eee0622` and sidecar
+SHA-256 `bd90ec88d904dde98f9b9345cb6d8cc9ef56fcb3785e10e52fb9df28f0040772`;
+the test/owner executable identities and one-use preparation/release chain
+also matched the reviewed candidate. See the [sanitized acceptance report](../reports/front-quality-p0-1-phase-c-v15-acceptance.md).
+
+The retained WinHTTP trace completed, the synthetic DER leaf pin and exact
+fixed response gates passed, and all three workers completed exactly one
+request. The owner success path requires the child terminal and Job active
+count zero before returning its verified status. Cleanup joined successful
+workers and confirmed socket terminal state and handle release. The strict
+`sockets_shutdown` result remains `false`: 6 of 10 calls succeeded, 4 returned
+exact `WSAENOTCONN`, and none had another failure. The synthetic config was
+absent and four reserved ports were independently rebindable. A post-kill
+nonzero child exit is recorded only as an observation; no cause is inferred.
+
+This closes P0-1 only for the exact reviewed synthetic case. It does not
+establish real-node or VPS behavior, P0-2, license clearance, installer
+acceptance, signing, or release. Earlier failed attempts remain historical
+evidence and are not rewritten.

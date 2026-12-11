@@ -59,7 +59,7 @@ clash-rs 的上游 LICENSE/NOTICE、补丁修改声明及各独立依赖声明�
 
 | 阶段 | 依赖与唯一范围 | 交付与验证 | 通过/停止 |
 | --- | --- | --- | --- |
-| P0-1 | 另审有界诊断；只验证钉版 HTTP 入站所需 HTTPS CONNECT 路径 | 保留[解析有限通过](../reports/front-quality-p0-1-parser.md)及[单次运行失败](../reports/front-quality-p0-1-runtime-failure.md)；后续方案须补足失败定位与逐资源清理证据 | 当前未验收：`winhttp_send`、两跳/TLS 完成计数零、清理汇总 false；Root 后查进程/配置不存在不补成四端口核验或数据面成功。不得无审查重跑或选择降级。 |
+| P0-1 | 验证钉版 HTTP 入站所需的合成 HTTPS CONNECT 路径 | [v15 Phase-C 报告](../reports/front-quality-p0-1-phase-c-v15-acceptance.md)绑定唯一已接受的生产 WinHTTP 合成环回用例；保留[配置解析子门](../reports/front-quality-p0-1-parser.md)、[早期运行失败](../reports/front-quality-p0-1-runtime-failure.md)及[v14 失败记录](../reports/front-quality-p0-1-phase-c-v14-relay-closure.md) | **该精确合成用例已接受**：固定 DER 叶证书钉扎、固定响应、三段各完成一次、owner/Job 终止及资源收尾均有证据。`sockets_shutdown=false` 保持原始事实；4 次精确 `WSAENOTCONN` 仅计为已知终态，独立句柄释放与四端口复核通过。此状态不覆盖真实节点/VPS、P0-2、签名、安装或发行。 |
 | P0-2 | 另审受控观察与适用环境；只验证路径干扰检测 | [当前状态快照](../reports/front-quality-p0-2-current-state.md)不证明用户代理归属、TUN-mode 样本、检测可靠性或接口绑定需求 | 当前未验收；缺检测方法、受控样本或具体现场许可即停，不擅改其他代理或系统设置。 |
 | N1 | D 已接受，两个 P0 通过并另获释放；服务任务登记/取消与副作用前退出屏障 | 设计规定的 fake 合同及服务接线证据 | 探测退出未知不能继续连接或装阻断。 |
 | N2 | 同上及 N1；Windows 探测宿主、端口、命名代理和路径检测 | 固定候选、定向离线检查和另审实际链路证据 | 来源、owner、路径或安全闭合未知即停。 |
@@ -69,11 +69,11 @@ clash-rs 的上游 LICENSE/NOTICE、补丁修改声明及各独立依赖声明�
 上述表格只安排后继，不授权本轮诊断、联网或 N1–N4。已采纳的工作基线包含完整质量功能；不能借打包或延期将未验收项目改为通过。
 
 2026-12-08 的[私有合成 runtime follow-up](../reports/front-quality-p0-1-runtime-followup-2026-12-08.md)
-通过了 sidecar 两跳/TLS 合成互操作及 harness 自有资源收尾子门；它没有运行生产 `nextfo-service` WinHTTP 路径，故不改变 P0-1 的 NOT ACCEPTED 状态，也不抹除上述历史失败。
+通过了 sidecar 两跳/TLS 合成互操作及 harness 自有资源收尾子门；它没有运行生产 `nextfo-service` WinHTTP 路径。当时不改变 P0-1 验收状态，也不抹除上述历史失败。当前 P0-1 状态以唯一已接受的[v15 合成 Phase-C 报告](../reports/front-quality-p0-1-phase-c-v15-acceptance.md)为准。
 
 2026-12-11 的[v11 sidecar 就绪 follow-up](../reports/front-quality-p0-1-phase-c-v11-sidecar-readiness.md)
 记录：v11 停在 `sidecar_ready`/`fixture`，`winhttp_trace` 为空（WinHTTP 未启动），
-资源收尾独立通过而 `workers_success=false`。它同样不改变 P0-1 的 NOT ACCEPTED 状态；
+资源收尾独立通过而 `workers_success=false`。该历史结果本身不改变当时的 P0-1 验收状态；
 该阶段合流的三个 `Err` 出口仍未区分，后续候选仅增加固定诊断枚举，需另行授权才能取真实数据。
 
 ## R4：包形态、签名与产物方案

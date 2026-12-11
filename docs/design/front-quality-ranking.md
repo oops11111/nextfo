@@ -1,6 +1,6 @@
 # 加速前置节点质量排序 · 设计稿（已拍板）
 
-状态：**设计已拍板（2026-12-01，pidan，全部按推荐），未实施**。决定见第 8.4 节；第 7 节的规格正文改写随第一个实施 PR 提交。实施分两段：先做纯离线部分，原生测量与实机验收排在 D 阶段之后。两项待实测（P0 前置验证，见 2.1）不阻挡离线 PR，但未通过前不得进入原生阶段。
+状态：**设计已拍板（2026-12-01，pidan，全部按推荐），未实施**。决定见第 8.4 节；第 7 节的规格正文改写随第一个实施 PR 提交。实施分两段：先做纯离线部分，原生测量与实机验收排在 D 阶段之后。P0-1 的精确合成 Phase-C 用例已验收；P0-2 仍待实测。该状态不授权任何后继原生阶段。
 基线：main `8fe0a33`（2026-12-01 17:42 Australia/Perth，UTC+8）。
 占位符沿用 `docs/policy/m3-dns-ipv6-udp.md`：`<VPS>`（落地）、`<FRONT>`（前置）、`<EGRESS>`（出口地址）；订阅链接一律写作 `https://•••`。本文及后续 PR、日志、报告不得出现真实节点名、地址、端口、订阅 URL 或检查地址。
 
@@ -73,9 +73,9 @@
 | C. 服务侧另起**探测 sidecar**（同一钉版 clash-rs v0.10.12、同一受保护拷贝），配置为仅 loopback 入站、无 TUN、无 DNS、无 `external-controller`，链为 `<FRONT>` → `<VPS>`；服务用现有 WinHTTP 通过该 loopback 入站 GET `check_url` 计时 | **采用**。复用 `nextfo_session::front` 的选择规则、`clashrs_config` 的两跳渲染（`connect-via`）和 sidecar 钉版校验；测到的就是将来真正会用的那条链。 |
 | D. 服务直接 TCP 连 `<FRONT>` 端口 | 只作为 C 不可用时的降级「可达性」信号，不参与时延分档（测不到落地）。 |
 
-**P0 前置验证（两项待实测；不阻挡离线 PR，未通过前不得开始原生阶段）：**
+**P0 前置验证（P0-2 仍待实测；离线 PR 不受阻挡，后继原生步骤仍须另行授权）：**
 
-1. **v0.10.12 HTTP 入站可用性**：WinHTTP 不支持 SOCKS 代理，只支持 HTTP 代理。探测 sidecar 需要 HTTP/mixed 入站，服务端以 `WINHTTP_ACCESS_TYPE_NAMED_PROXY` 只指向自身随机 loopback 端口。这是对「订阅走 WinHTTP NO_PROXY」惯例的**局部例外**（仅探测、不读系统 / 用户代理），已写入 m5-service 正文改写（7.3）。须分别验证：钉版 sidecar 离线 `-t` 接受入站字段与两跳 `connect-via` 配置；实际数据路径能完成 HTTPS CONNECT。前者已有[配置解析子门有限通过](../reports/front-quality-p0-1-parser.md)，不证明后者，**完整 P0-1 尚未验收**；数据路径须另行计划、审查和授权，不能从解析成功推断。一次已授权的[合成环回运行失败](../reports/front-quality-p0-1-runtime-failure.md)，固定错误为 `winhttp_send`，两跳及 TLS 完成计数均为零，清理汇总未通过；Root 后查进程及配置已不存在，但四端口独立核验缺失。此证据不判定入站不兼容，也不解除后续门禁。若实际不支持，才评估原降级方案：服务自写最小 SOCKS5 CONNECT（std `TcpStream`，不加依赖）到 `check_url` 的 host:port，只测「CONNECT 成功 + 往返」，并说明该指标不含 TLS；本解析子门不触发降级或产品修改。
+1. **v0.10.12 HTTP 入站可用性**：WinHTTP 不支持 SOCKS 代理，只支持 HTTP 代理。探测 sidecar 需要 HTTP/mixed 入站，服务端以 `WINHTTP_ACCESS_TYPE_NAMED_PROXY` 只指向自身 loopback 端口。这是对「订阅走 WinHTTP NO_PROXY」惯例的**局部例外**（仅探测、不读系统 / 用户代理），已写入 m5-service 正文改写（7.3）。配置解析子门已有[有限通过](../reports/front-quality-p0-1-parser.md)；早期[合成环回运行失败](../reports/front-quality-p0-1-runtime-failure.md)记录了 `winhttp_send`、两跳及 TLS 完成计数为零、清理汇总未通过。后续 v10–v14 失败记录也保持历史原貌。实际生产 WinHTTP 路径现已由唯一的[v15 合成 Phase-C 用例](../reports/front-quality-p0-1-phase-c-v15-acceptance.md)验收：精确 DER 叶证书钉扎、固定响应、两跳 worker 完成及资源收尾均通过。此接受只适用于该审查绑定的合成环回候选，不覆盖真实节点/VPS、用户任意配置、P0-2 或发行。若其他候选/配置表现不同，须另行分析和授权，不能从这一用例推断普遍兼容。
 2. **Clash Verge TUN / 系统代理截流检测**：未保护时若用户开着 Clash Verge 的 TUN 或系统级全局代理，探测流量可能被其截走（见 2.2）。须在实机上确认：用现有 netwatch 的物理网卡信息判断默认路由是否指向物理网卡，能否可靠识别这两种情况；识别不了时是否需要给探测 sidecar 绑定物理出口网卡（`interface-name`，v0.10.12 是否支持同样要验证）。检测只读，不读取或修改 Clash Verge 的配置、进程、端口或系统代理设置。
 
    已记录一次[脱敏当前状态快照](../reports/front-quality-p0-2-current-state.md)，仅含接口 / 默认路由索引及代理布尔值。它不能归因用户代理、不含受控 TUN-mode 样本，也不能证明检测可靠或决定接口绑定需求；**P0-2 尚未验收**。当前 netwatch 的适配器枚举 / 通知不等于该检测器，此记录不启动后续现场或 N1–N4。
@@ -379,7 +379,7 @@ pidan 决定直接改写 `sketch.md` / `m6-ui.md` / `m5-service.md` 正文，不
 
 ### 8.1 小 PR 切分（每个 PR 从最新 main 开，Windows + Ubuntu CI 双绿）
 
-**P0 前置验证**（见 2.1，两项待实测）：v0.10.12 HTTP 入站可用性、Clash Verge TUN / 系统代理截流检测。不阻挡离线 PR；未通过前不开始原生阶段。第 1 项的配置解析子门已用显式离线入口有限通过，实际 HTTPS CONNECT 数据路径仍未验收，须另审另授权；第 2 项需实机，排在 D 之后。本报告不启动任一后继原生步骤。
+**P0 前置验证**：P0-1 的钉版 HTTP 入站实际数据路径已按[v15 合成 Phase-C 报告](../reports/front-quality-p0-1-phase-c-v15-acceptance.md)在唯一审查候选上验收；这不代表真实节点/VPS或任意配置。第 2 项 Clash Verge TUN / 系统代理截流检测仍需实机验证，P0-2 未验收。本设计不授权任一后续原生步骤。
 
 **第一段：纯离线（现在可做，可与 D 并行）**
 
@@ -442,4 +442,4 @@ pidan 决定直接改写 `sketch.md` / `m6-ui.md` / `m5-service.md` 正文，不
 | Q5 | 阻断时能否测 | 不能；维持「不新增 WFP 例外」，已阻断无会话回 `blocked_no_session` |
 | Q6 | 结果保留 | 只留在服务内存，服务重启清空，不写盘 |
 
-仍待实测（P0 前置验证，见 2.1）：v0.10.12 HTTP 入站可用性；Clash Verge TUN / 系统代理截流检测。
+仍待实测（P0 前置验证，见 2.1）：Clash Verge TUN / 系统代理截流检测（P0-2）。P0-1 的当前精确接受范围见[v15 报告](../reports/front-quality-p0-1-phase-c-v15-acceptance.md)。
