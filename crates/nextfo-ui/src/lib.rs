@@ -40,5 +40,8 @@ pub mod model;
 #[cfg(test)]
 mod ordered_dither_tests;
 
+#[cfg(all(test, windows))]
+mod ordered_dither_graphics_fixture;
+
 #[cfg(windows)]
 pub mod app;
