@@ -265,3 +265,7 @@ pub fn rotate(
 #[cfg(test)]
 #[path = "front_quality_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "front_quality_cancel_contract_tests.rs"]
+mod cancel_contract_tests;
