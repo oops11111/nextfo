@@ -220,3 +220,26 @@ unchanged.
 This diagnostic leaves worker I/O and protocol bytes, completion counters,
 deadlines, owner behavior and release gates unchanged. Fake tests and source
 review do not validate live phase progress or establish runtime acceptance.
+
+## Future-only sidecar-readiness sub-stages (2026-12-11)
+
+The separately authorized v11 run (source `90aea647`) failed earlier than v10:
+its primary stage was `sidecar_ready` with `winhttp_trace` null, so no WinHTTP
+operation began. That stage previously collapsed three distinct `Err` exits —
+the sidecar had already exited, the readiness window expired while it stayed
+alive, or readiness was reached — into one value. All three workers were still
+blocked in their accept loops with zero completed requests, which is consistent
+with no inbound connection ever arriving but does not by itself prove it.
+
+A future candidate may record `sidecar_exited_early` when `try_wait` observes an
+exited child, and `sidecar_unready` when the 3-second readiness window elapses
+with the child still alive. These are fixed diagnostic enums only. The
+readiness window, poll interval, connect timeout, worker I/O order, protocol
+bytes, completion counters, owner protocol and release chain are unchanged.
+`sidecar_ready` itself remains for a readiness-path failure that is not one of
+the two exits above.
+
+Recording a sub-stage localizes where the fixture stopped; it is not a cause
+classification and does not attribute the failure to the sidecar binary, its
+configuration, the loopback path or any external proxy. The consumed v11 record
+is unchanged, and no live result or acceptance is implied by this source change.

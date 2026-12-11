@@ -71,6 +71,11 @@ clash-rs 的上游 LICENSE/NOTICE、补丁修改声明及各独立依赖声明�
 2026-12-08 的[私有合成 runtime follow-up](../reports/front-quality-p0-1-runtime-followup-2026-12-08.md)
 通过了 sidecar 两跳/TLS 合成互操作及 harness 自有资源收尾子门；它没有运行生产 `nextfo-service` WinHTTP 路径，故不改变 P0-1 的 NOT ACCEPTED 状态，也不抹除上述历史失败。
 
+2026-12-11 的[v11 sidecar 就绪 follow-up](../reports/front-quality-p0-1-phase-c-v11-sidecar-readiness.md)
+记录：v11 停在 `sidecar_ready`/`fixture`，`winhttp_trace` 为空（WinHTTP 未启动），
+资源收尾独立通过而 `workers_success=false`。它同样不改变 P0-1 的 NOT ACCEPTED 状态；
+该阶段合流的三个 `Err` 出口仍未区分，后续候选仅增加固定诊断枚举，需另行授权才能取真实数据。
+
 ## R4：包形态、签名与产物方案
 
 **依赖：** R1 已采纳的条件 MSI 工作首选路线；分发完整 TUN 组件还须 R2 通过。此依赖不是实施或发布释放。
