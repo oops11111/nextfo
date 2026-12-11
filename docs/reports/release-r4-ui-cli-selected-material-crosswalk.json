@@ -51,8 +51,8 @@
     "recipient_payload_status": "NOT_BOUND for every package; final executable/MSI membership and recipient destinations are not established."
   },
   "permission_status_counts": {
-    "BOUNDED_REVIEWED": 31,
-    "PARTIAL": 2,
+    "BOUNDED_REVIEWED": 33,
+    "PARTIAL": 0,
     "OPEN": 1,
     "NOT_REVIEWED": 142
   },
@@ -2545,9 +2545,11 @@
       "root_material_availability_status": "NO_ROOT_NAMED_MATERIALS_RECORDED",
       "root_named_material_count": 0,
       "root_named_materials": [],
-      "permission_review_status": "PARTIAL",
-      "permission_review_note": "Selected generator inputs have partial evidence; complete current source/material and notice scope is not established.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Bounded current package source/notice mapping: 13 reviewed Rust source members match the pinned gl-rs source revision; Apache-2.0 metadata/source headers and the exact full Apache text are available. Selected EGL/WGL generator inputs are separately mapped. No generated output or recipient payload is claimed.",
+      "evidence_reports": [
+        "release-r4-opengl-source-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
       "license_attribution_member_checks": []
     },
@@ -3777,9 +3779,11 @@
       "root_material_availability_status": "NO_ROOT_NAMED_MATERIALS_RECORDED",
       "root_named_material_count": 0,
       "root_named_materials": [],
-      "permission_review_status": "PARTIAL",
-      "permission_review_note": "Selected OpenGL XML/source inputs have partial evidence only; complete current source/material and notice scope is not established.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Bounded current embedded-source/notice mapping: all 44 static and build-script-discovered input members are byte-bound to the locked archive; OpenGL/EGL/ANGLE/WebGL grants and source notices are mapped separately. WebGL extension evidence records 30 exact 2019-tree matches, five same-path byte differences, and one path absent there; current WebGL repository MIT declaration supports the current-source mapping without a retroactive or historical-byte claim. No generated output or recipient payload is claimed.",
+      "evidence_reports": [
+        "release-r4-opengl-source-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
       "license_attribution_member_checks": []
     },

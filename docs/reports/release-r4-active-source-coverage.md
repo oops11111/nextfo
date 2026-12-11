@@ -189,3 +189,19 @@ additional current source attribution for `icu_provider` and the
 1 open, and 142 not reviewed. All recipient payloads remain `NOT_BOUND`; this
 does not establish final NOTICE placement, binary membership, or overall
 R2/R4/release acceptance.
+
+## 2026-12-12: bounded UI/CLI OpenGL generator and XML source mapping
+
+The [OpenGL source/notice mapping](release-r4-opengl-source-notice-mapping.md)
+records bounded current-source mappings for `gl_generator` 0.14.0 and
+`khronos_api` 3.1.0. It distinguishes the selected EGL/WGL generator inputs from
+all 44 static and build-script-discovered `khronos_api` compile inputs, and
+retains the distinct OpenGL Apache, EGL source notice, ANGLE BSD, and WebGL MIT
+materials, plus verbatim source-specific attribution excerpts in
+[the attribution file](../../licenses/opengl-current-source-attributions.txt).
+Thirty of the 36 WebGL extension XML members match the 2019 license-tree
+bytes; five have a same-path byte difference and one path was
+absent from that tree. The current WebGL repository MIT statement supports the
+bounded source mapping without a retroactive-license or historical-byte claim.
+All UI/CLI recipients remain `NOT_BOUND`; no generated binary, final NOTICE,
+or overall R2/R4/release acceptance is established.
