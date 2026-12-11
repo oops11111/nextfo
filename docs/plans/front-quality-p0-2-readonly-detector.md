@@ -72,3 +72,23 @@ Next stages are W-contract review, W-ABI/source/identity/lifecycle feasibility, 
 P0-2 remains **NOT ACCEPTED**. The [W-ABI feasibility report](../reports/front-quality-p0-2-wabi-feasibility.md) records that the Packet Monitor candidate has no documented component-to-`NET_LUID`/interface-GUID mapping or data-callback context-quiescence guarantee in the reviewed references; its exact client OS range and ABI also remain unaccepted. Exclusive wildcard-port reservation is only a conditional socket-ownership mechanism, not proof of source-IP or packet-path identity. NDIS ETW has a documented `CloseTrace` → actual `ProcessTrace` return → worker join lifecycle, but provider-side per-flow filtering and the event's precise interface/direction boundary remain unestablished. W-ABI therefore does not pass, and W-pure and fixture implementation must not start for either candidate yet.
 
 The next action is a bounded source-contract resolution for those specific gaps: pre-collection flow filtering, interface identity and observation boundary, loss semantics, callback/consumer quiescence, OS/ABI availability, and privilege requirements. If authoritative contracts do not establish the needed witness, reject that candidate and retain P0-2 HOLD while preserving the actual-path acceptance requirement. No route-only replacement, broader capture fallback, Unknown-to-pass, live authorization, or product change is implied.
+
+## Current status (2026-12-11): isolated actual-path experiment design
+
+The [isolated experiment plan](front-quality-p0-2-isolated-experiment.md) is a
+design artifact only; P0-2 remains **NOT ACCEPTED**, and the W-ABI finding above
+is not promoted to PASS. E0 reviews the exact candidate ABI, memory/privacy
+contract, and session/stream lifecycle while treating interface mapping as a
+hypothesis. E1 may observe a GUID→LUID→`GetIfTable2`→GUID conversion for a
+recorded profile. It may be called a same-generation witness only when the
+generation source is independently established; a helper nonce or matching
+before/after tables is insufficient. Even a valid round-trip is not a universal
+mapping guarantee. E2 requires an owned socket, non-empty exact-flow filter,
+capture readiness, then parent ready-ack before traffic, plus an independently
+reviewed callback/resource lifetime. Finite
+zero-late-callback observations do not establish a universal barrier. E3
+preserves the existing three-cell, three-observation matrix (maximum nine) and
+requires independent path/endpoint ground truth; a clean physical control is
+not presumed from a VM or default route. Each native-bearing stage needs its own
+fresh release. No API, capture, helper, sidecar, route, proxy, DNS, WFP, or system
+change is authorized here.
