@@ -1,0 +1,38 @@
+Source attributions for selected epaint 0.37.0 code
+
+Lyon geometry
+-------------
+
+The egui 0.37.0 README identifies the cubic and quadratic Bézier flattening
+algorithms as coming from lyon_geom. In epaint/src/shapes/bezier_shape.rs,
+comments identify copied portions from lyon_geom's cubic_bezier.rs,
+flatten_cubic.rs, and quadratic_bezier.rs.
+
+The current lyon_geom 1.0.20 package declares MIT OR Apache-2.0. Its associated
+MIT text is retained in lyon-geom-MIT.txt and names Copyright (c) 2013 Nicolas
+Silva. This attribution is scoped to the identified flattening material; it
+does not assert the historical Lyon revision used for the import or cover the
+wider Lyon project graph.
+
+Cosmic text glyph binning
+------------------------
+
+In epaint/src/text/glyph_atlas.rs, the source comment identifies subpixel
+binning as taken from cosmic-text's glyph_cache.rs at commit
+974ddaed96b334f560b606ebe5d2ca2d2f9f23ef. That pinned package declares
+MIT OR Apache-2.0. Its MIT text is retained in cosmic-text-MIT.txt.
+
+This attribution is limited to the identified binning material. It does not
+assert that the pinned cosmic-text commit is the historical import revision or
+cover the wider cosmic-text dependency graph.
+
+Pinned source and license references
+------------------------------------
+
+Lyon manifest and MIT text:
+https://github.com/nical/lyon/blob/2b484f04b017caaba7a3a6c00f523bc5237330a2/crates/geom/Cargo.toml
+https://github.com/nical/lyon/blob/2b484f04b017caaba7a3a6c00f523bc5237330a2/LICENSE-MIT
+
+Cosmic-text manifest and MIT text:
+https://github.com/pop-os/cosmic-text/blob/974ddaed96b334f560b606ebe5d2ca2d2f9f23ef/Cargo.toml
+https://github.com/pop-os/cosmic-text/blob/974ddaed96b334f560b606ebe5d2ca2d2f9f23ef/LICENSE-MIT
