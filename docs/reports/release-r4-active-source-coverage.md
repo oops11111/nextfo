@@ -59,3 +59,35 @@
 [四链](release-r4-four-lineage-followup.md)的cfb/ICU、Deno、flate2与simdutf8通知/
 实际输入限制，以及encoding_rs等生成数据来源限制均保留。最终tool/stub/payload库存、
 许可证/通知适用性、服务/guard/升级/回滚、签名及clean-VM仍未通过，不自动扩大工具路线。
+
+## 2026-12-11: Exact source-material bundle for the current 41-package authoring graph
+
+The selected current Windows x64 graph has 41 package identities. A projection by exact
+name, version, source and checksum matched all 41 against the reviewed material artifact;
+selected features were taken from the current `active-packages.json`. The resulting
+repository collection contains 83 original named license/copyright materials (403,566
+bytes), copied from the artifact without line-ending or whitespace normalization. The
+originals include 20 CRLF sequences and no trailing ASCII spaces/tabs; these source bytes
+remain unchanged and are individually bound by digest and length. The package-scoped file
+and byte mapping is in [`licenses/msi-authoring/index.json`](../../licenses/msi-authoring/index.json),
+with preservation rules in [`licenses/msi-authoring/.gitattributes`](../../licenses/msi-authoring/.gitattributes).
+
+The material artifact archive is bound by SHA-256
+`065d9cee2e12e39320d66db31794bd7017511f29f83a8138cc6e5d7b680d8c84` (202,409 bytes;
+workflow run 47151407955, artifact 15750515056, producer revision
+`0ae5019b2c2e75b186922f88e4dba47df5225552`). Its audit lock is recorded separately
+from the current tool lock: the artifact audit used
+`5efeafffea3bf242879b3c9eb4237c43d7bdb6e417556fdcf3d387ba5322a71f`, while the current
+`tools/msi-source-audit/Cargo.lock` is
+`df31fc78179a726a3bd49d8fad327f8e66aea4ebf4ab08de41c729a1dc3df1c5`. They are not
+asserted equal; the material join is by the 41 exact package identities. The current
+`active-packages.json` digest is
+`41c5d3323f21bb884c7bd63afba9e6ad17440c09ab2fefd9f82a995ba5469490`.
+
+This closes availability of the selected graph's recorded source materials in the
+repository collection only. Repository paths in the index are not recipient-facing MSI
+destinations. It does not select OR-license branches, decide compatibility,
+resolve historical source lineages, create a final NOTICE, identify recipient-facing MSI
+members, or prove payload inclusion. The cfb/ICU generated table, Deno port, flate2/Rust
+source notice, simdutf8 lineage and other previously listed source/full-package gaps remain
+HOLD. The collection is not the final MSI payload or an approval to build or distribute.
