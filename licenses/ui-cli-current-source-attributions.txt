@@ -1,0 +1,240 @@
+UI/CLI selected source attributions and additional notices
+========================================================
+
+Scope
+-----
+
+This note preserves additional current-source attribution and notice text
+identified in the selected Windows x64 UI/CLI normal/build graph. It is not a
+final recipient NOTICE and does not prove that any listed source bytes are in
+the candidate executables. Package and archive identities, selected features,
+and checked member digests are recorded in
+docs/reports/release-r4-ui-cli-permissive-notice-mapping.md.
+
+W3C material in cursor-icon 1.2.0 and winit 0.30.13
+---------------------------------------------------
+
+cursor-icon/src/lib.rs says its CursorIcon variant names and documentation
+include material from CSS Basic User Interface Module Level 3, section
+#cursor, https://www.w3.org/TR/css-ui-3/#cursor, Copyright © 2018 W3C® (MIT,
+ERCIM, Keio, Beihang). winit/src/keyboard.rs says the Key and KeyCode variant
+names and documentation include material from the 2017 UI Events KeyboardEvent
+key and code Values documents:
+https://www.w3.org/TR/2017/CR-uievents-key-20170601/ and
+https://www.w3.org/TR/2017/CR-uievents-code-20170601/; Copyright © 2017 W3C®
+(MIT, ERCIM, Keio, Beihang). Each source file states that the following full
+W3C license and its own short notice apply to its named scope.
+
+Full W3C license text (retained from both source files; comment markers and
+line wrapping removed):
+
+License
+
+By obtaining and/or copying this work, you (the licensee) agree that you have
+read, understood, and will comply with the following terms and conditions.
+
+Permission to copy, modify, and distribute this work, with or without
+modification, for any purpose and without fee or royalty is hereby granted,
+provided that you include the following on ALL copies of the work or portions
+thereof, including modifications:
+
+- The full text of this NOTICE in a location viewable to users of the
+  redistributed or derivative work.
+- Any pre-existing intellectual property disclaimers, notices, or terms and
+  conditions. If none exist, the W3C Software and Document Short Notice should
+  be included.
+- Notice of any changes or modifications, through a copyright statement on
+  the new code or document such as "This software or document includes material
+  copied from or derived from [title and URI of the W3C document]. Copyright
+  © [YEAR] W3C® (MIT, ERCIM, Keio, Beihang)."
+
+Disclaimers
+
+THIS WORK IS PROVIDED "AS IS," AND COPYRIGHT HOLDERS MAKE NO REPRESENTATIONS
+OR WARRANTIES, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO, WARRANTIES OF
+MERCHANTABILITY OR FITNESS FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF THE
+SOFTWARE OR DOCUMENT WILL NOT INFRINGE ANY THIRD PARTY PATENTS, COPYRIGHTS,
+TRADEMARKS OR OTHER RIGHTS.
+
+COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL OR
+CONSEQUENTIAL DAMAGES ARISING OUT OF ANY USE OF THE SOFTWARE OR DOCUMENT.
+
+The name and trademarks of copyright holders may NOT be used in advertising or
+publicity pertaining to the work without specific, written prior permission.
+Title to copyright in this work will at all times remain with copyright
+holders.
+
+Short notice from cursor-icon/src/lib.rs (preserved as stated there):
+
+winit: https://github.com/rust-windowing/cursor-icon
+
+Copyright © 2023 World Wide Web Consortium, (Massachusetts Institute of
+Technology, European Research Consortium for Informatics and Mathematics,
+Keio University, Beihang). All Rights Reserved. This work is distributed under
+the W3C® Software License [1] in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.
+
+[1] http://www.w3.org/Consortium/Legal/copyright-software
+
+Short notice from winit/src/keyboard.rs (preserved as stated there):
+
+winit: https://github.com/rust-windowing/winit
+
+Copyright © 2021 World Wide Web Consortium, (Massachusetts Institute of
+Technology, European Research Consortium for Informatics and Mathematics,
+Keio University, Beihang). All Rights Reserved. This work is distributed under
+the W3C® Software License [1] in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.
+
+[1] http://www.w3.org/Consortium/Legal/copyright-software
+
+Adobe Glyph List data in read-fonts 0.41.0
+------------------------------------------
+
+The selected read-fonts source archive contains data/glyphlist.txt, which
+identifies the Adobe Glyph List, version 2.0, dated September 20, 2002, and
+provides the following copyright and terms. The corresponding source member is
+bound by length and SHA-256 in the report. Its cited upstream source path is
+https://github.com/adobe-type-tools/agl-aglfn/blob/4036a9ca80a62f64f9de4f7321a9a045ad0ecfd6/glyphlist.txt.
+
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors may be used to
+endorse or promote products derived from this software without specific prior
+written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGE.
+
+Other selected source attributions
+----------------------------------
+
+- unicode-general-category 1.1.0 src/lib.rs and src/tables.rs identify Unicode
+  16.0.0; tables.rs names ucd-generate and UCD 16.0.0. The selected package
+  grant is Apache-2.0. The Unicode data terms are separately available at
+  https://www.unicode.org/license.txt; the version-specific source is
+  identified at https://www.unicode.org/Public/16.0.0/ucd/ReadMe.txt.
+- harfrust 0.12.0 src/hb/ucd_table.rs identifies Unicode 17.0.0, and
+  src/hb/unicode_emoji_table.rs identifies emoji-data.txt dated 2025-07-25,
+  Copyright © 2025 Unicode, Inc. The Unicode data terms are separately
+  available at https://www.unicode.org/license.txt; the version-specific
+  source is identified at
+  https://www.unicode.org/Public/17.0.0/ucd/ReadMe.txt.
+- unicode-segmentation 1.13.3 src/tables.rs retains Copyright 2012-2018 The
+  Rust Project Developers and its MIT OR Apache-2.0 file notice. It identifies
+  generated Unicode 17.0.0 tables. The selected MIT text, Rust COPYRIGHT, and
+  Unicode data text are distinct materials.
+- clap_builder 4.6.10 src/parser/matches/arg_matches.rs identifies code taken
+  and adapted from vec_map under MIT and attributes Copyright 2015 The Rust
+  Project Developers. The package's selected MIT text and Rust COPYRIGHT are
+  retained in the material pool.
+- clap_derive 4.6.9 src/item.rs identifies code derived from StructOpt and
+  retains the source's Copyright 2018 Guillaume Pinot, Kevin Knapp, and Ana
+  Hobden header. Its stated MIT/Apache choice is consistent with the selected
+  package MIT route; both package texts remain available.
+- image 0.25.10 src/traits.rs states that a deprecated stdlib trait was copied
+  under the MIT license. Its source attribution is retained here; the selected
+  package MIT text is available in the material pool.
+- utf8_iter 1.1.0 src/basic.rs retains Copyright Mozilla Foundation and states
+  the Apache-2.0 OR MIT choice. This bounded mapping selects MIT; the full
+  selected package text is available in the material pool.
+- moxcms 0.8.1 and pxfm 0.1.30 source headers identify Copyright (c) Radzivon
+  Bartoshyk and include BSD-3-Clause terms. The selected BSD-3-Clause option
+  and complete package `LICENSE.md` text are retained; individual source
+  headers keep their own file-specific dates.
+- png 0.18.1 src/filter/paeth.rs attributes its stb-derived Paeth function to
+  the public-domain stb_image.h source at the exact URL in that source file.
+  The separate portable SIMD implementation is gated by the package's
+  `unstable` feature, which is absent from this graph. This record does not
+  claim execution or binary membership.
+- vello_common 0.2.0 and vello_cpu 0.2.0 retain source comments identifying
+  kurbo adaptation. The two cited vello_cpu files separately identify blurrr
+  and tiny-skia adaptations; their full source texts and notices are mapped
+  below. These comments do not add either project as a selected dependency.
+- The selected image 0.25.10 feature set is `png`; its `jpeg` module is
+  feature-gated and the IJG-derived JPEG source is outside this profile.
+
+The source member checks and selected license routes are listed in the
+crosswalk report. This note does not claim that each listed member is present
+in either unsigned executable, or that final recipient notice placement has
+been decided.
+
+Vello CPU: adapted source notices
+---------------------------------
+
+`vello_cpu/src/fine/highp/blend.rs` identifies a tiny-skia adaptation. The
+current official tiny-skia license text is retained in
+`licenses/tiny-skia-BSD-3-Clause.txt`, including Copyright (c) 2011 Google
+Inc. and Copyright (c) 2020 Yevhenii Reizner, all BSD-3-Clause conditions,
+and the disclaimer. Source: <https://github.com/linebender/tiny-skia/blob/main/LICENSE>
+(Git blob `d7982d2f083cc77d5380082bac99b9f0e1e87f15`; reviewed 2026-12-12).
+The selected Vello MIT option does not replace this separate adapted-source
+notice.
+
+`vello_cpu/src/fine/common/rounded_blurred_rect.rs` identifies an adaptation
+from blurrr's `src/distfield.rs`. The current official project
+[README](https://github.com/raphlinus/blurrr/blob/main/README.md) (Git blob
+`a5a42a6ae16486e93468ca623bd776157ad547fb`) and
+[Cargo manifest](https://github.com/raphlinus/blurrr/blob/main/Cargo.toml)
+(Git blob `506bb5319745aaf3e597b8e8ef66e282f47054b0`) identify Raph Levien's
+project and offer Apache-2.0 OR MIT. Its official
+[MIT text](https://github.com/raphlinus/blurrr/blob/main/LICENSE-MIT) (Git
+blob `3530c97d9aed9f18472ee66b010dc8686ae2bee0`) is retained in
+`licenses/blurrr-MIT.txt` (Copyright (c) 2020 Raph Levien; 1,055 bytes;
+SHA-256 `536189e9b8d0a7af4fd00a54682f56d41d0dbfc6b6fa55267810a4de6166cb58`).
+This is a current project grant and attribution mapping; exact historical
+imported revision or byte identity is not claimed. The Vello source file keeps
+its own Copyright 2025 Vello Authors and Apache-2.0 OR MIT header. The source
+retains a Sourcehut reference to
+<https://git.sr.ht/~raph/blurrr/tree/master/src/distfield.rs>; that page was
+not readable during this review, so no exact historical-source comparison is
+claimed.
+
+Windows-only `muda` source references
+-------------------------------------
+
+The selected Windows target uses `muda`'s shared `src/icon.rs` and Windows
+`src/platform_impl/windows/icon.rs` and `util.rs`. These files retain the
+Tauri Programme copyright and Apache-2.0 OR MIT SPDX lines. Their winit source
+references are pinned to [`src/icon.rs`](https://github.com/rust-windowing/winit/blob/92fdf5ba85f920262a61cee4590f4a11ad5738d1/src/icon.rs),
+[`platform_impl/windows/icon.rs`](https://github.com/rust-windowing/winit/blob/92fdf5ba85f920262a61cee4590f4a11ad5738d1/src/platform_impl/windows/icon.rs),
+and [`platform_impl/windows/util.rs`](https://github.com/rust-windowing/winit/blob/ee88e38f13fbc86a7aafae1d17ad3cd4a1e761df/src/platform_impl/windows/util.rs).
+The referenced winit `src/icon.rs` has no separate source copyright header,
+and its pinned full Apache-2.0 text has the same Git blob as the retained winit
+license at
+[`licenses/ui-cli-selected/6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a-LICENSE`](../licenses/ui-cli-selected/6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a-LICENSE).
+The pinned license is
+<https://github.com/rust-windowing/winit/blob/92fdf5ba85f920262a61cee4590f4a11ad5738d1/LICENSE>
+(Git blob `ad410e11302107da9aa47ce3d46bd5ad011c4c43`), byte-identical to
+that retained text.
+The Windows utility also retains its `windows-core` copied-shim attribution;
+the selected windows-core Apache-2.0 text is available at
+`licenses/ui-cli-selected/c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b-license-apache-2.0`.
+The bounded `muda` mapping therefore selects its Apache-2.0 option; a
+byte-identical copy of its package Apache text is available at
+[`licenses/msi-authoring/cfg-if-1.0.5/LICENSE-APACHE`](../licenses/msi-authoring/cfg-if-1.0.5/LICENSE-APACHE)
+(Muda archive member: 10,847 bytes; SHA-256
+`a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2`). The
+package's original dual-license metadata remains unchanged. Non-Windows
+platform modules are outside this target mapping.

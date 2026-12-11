@@ -51,10 +51,10 @@
     "recipient_payload_status": "NOT_BOUND for every package; final executable/MSI membership and recipient destinations are not established."
   },
   "permission_status_counts": {
-    "BOUNDED_REVIEWED": 33,
+    "BOUNDED_REVIEWED": 175,
     "PARTIAL": 0,
     "OPEN": 1,
-    "NOT_REVIEWED": 142
+    "NOT_REVIEWED": 0
   },
   "packages": [
     {
@@ -143,11 +143,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "ahash",
@@ -198,11 +201,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/0444c6991eead6822f7b9102e654448d51624431119546492e8b231db42c48bb-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "anstream",
@@ -249,11 +255,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "anstyle-parse",
@@ -299,11 +308,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "anstyle-query",
@@ -346,11 +358,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "anstyle-wincon",
@@ -393,11 +408,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "anstyle",
@@ -443,11 +461,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "arrayvec",
@@ -495,11 +516,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/4da95ec4ecb65b738d470b7d762894ad9c97da93e6cbfb18b570fc2c96f4b871-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "autocfg",
@@ -547,11 +571,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/27995d58ad5c1145c1a8cd86244ce844886958a35eb2b78c6b772748669999ac-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "bitflags",
@@ -599,11 +626,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "block-buffer",
@@ -650,11 +680,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/block-buffer-0.10.4/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "bytemuck_derive",
@@ -708,11 +741,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "bytemuck",
@@ -771,11 +807,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "byteorder-lite",
@@ -810,11 +849,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/byteorder-1.5.1/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "cfg_aliases",
@@ -846,11 +888,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/31b94860253d8ec7b4529f51901044d3b459d6292d996504a36b1bae3a36a812-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "cfg-if",
@@ -898,11 +943,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/cfg-if-1.0.5/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "clap_builder",
@@ -952,11 +1000,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: selected MIT option plus vec_map/Rust Project source attribution. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/parser/matches/arg_matches.rs",
+          "bytes": 66787,
+          "sha256": "d024ce60b6bfeda2da51a0deb8086460bdca42657efadfcbeb35a595725e9176",
+          "archive_member_verified": true,
+          "scope_note": "MIT vec_map adaptation and Rust Project attribution"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "clap_derive",
@@ -1001,11 +1060,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: selected MIT option plus StructOpt-derived source attributions. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/item.rs",
+          "bytes": 56366,
+          "sha256": "e62a263bbfece319b5b844d592b2f362f9b9c3f4c5b04759d4d14edb66aca67f",
+          "archive_member_verified": true,
+          "scope_note": "StructOpt-derived source header and attributions"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "clap_lex",
@@ -1048,11 +1118,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "clap",
@@ -1104,11 +1177,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "color",
@@ -1154,11 +1230,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "colorchoice",
@@ -1201,11 +1280,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "cpufeatures",
@@ -1252,11 +1334,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/cpufeatures-0.2.17/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "crc32fast",
@@ -1302,11 +1387,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/crc32fast-1.5.6/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "crossbeam-channel",
@@ -1368,11 +1456,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/5734ed989dfca1f625b40281ee9f4530f91b2411ec01cb748223e7eb87e201ab-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "crossbeam-utils",
@@ -1422,11 +1513,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/5734ed989dfca1f625b40281ee9f4530f91b2411ec01cb748223e7eb87e201ab-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "crypto-common",
@@ -1475,11 +1569,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/crypto-common-0.1.7/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "ctrlc",
@@ -1530,11 +1627,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "cursor-icon",
@@ -1592,11 +1692,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c138726a726ac37bae09d0f8a48e74e8e3aa8a8952fcd10fae0fb224cc1c05f1-LICENSE-MIT. Bounded current package/source mapping: selected MIT option plus W3C CSS UI attribution and notice recorded in the source attribution file. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 17560,
+          "sha256": "2f649887b91d2ea059fcf64ef8512a16c0bde72e38ff0aeb14df0f119a9885cb",
+          "archive_member_verified": true,
+          "scope_note": "W3C CSS Basic User Interface attribution, full license, and source short notice"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "digest",
@@ -1649,11 +1760,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/digest-0.10.7/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "displaydoc",
@@ -1709,11 +1823,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "document-features",
@@ -1758,11 +1875,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/aa893340d14b9844625be6a50ac644169a01b52f0211cbf81b09e1874c8cd81d-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "dpi",
@@ -2012,11 +2132,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/7576269ea71f767b99297934c0b2367532690f8c4badc695edf8e04ab6a1e545-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "emath",
@@ -2120,11 +2243,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/7365cc8878a1d7ce155a58c4ca09c3d7a6be413efa5334a80ea842912b669349-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "euclid",
@@ -2183,11 +2309,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/62065228e42caebca7e7d7db1204cbb867033de5982ca4009928915e4095f3a3-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "fdeflate",
@@ -2233,11 +2362,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "fearless_simd",
@@ -2282,11 +2414,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "flate2",
@@ -2378,11 +2513,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected Zlib from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/b1181a40b2a7b25cf66fd01481713bc1005df082c53ef73e851e55071b102744-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "Zlib"
     },
     {
       "name": "font-types",
@@ -2428,11 +2566,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/7b4c9a3946dfcea7967582760e963e27799e225dcf20565c8ef55324bb017427-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "form_urlencoded",
@@ -2483,11 +2624,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/20c7855c364d57ea4c97889a5e8d98470a9952dade37bd9248b9a54431670e5e-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "generic-array",
@@ -2521,11 +2665,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/generic-array-0.14.7/LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "gl_generator",
@@ -2605,11 +2752,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/cdbd06e25b8c9c5d6019949d2de8123f56d29cee4166396423d2ba8c81700845-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "glutin_egl_sys",
@@ -2641,11 +2791,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected Apache-2.0 from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/a4445427440043e8ce6fadf7a43fb906cb0d7f6c573a560a9f142cf9f9bf8ff4-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "Apache-2.0"
     },
     {
       "name": "glutin_wgl_sys",
@@ -2677,11 +2830,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected Apache-2.0 from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/a4445427440043e8ce6fadf7a43fb906cb0d7f6c573a560a9f142cf9f9bf8ff4-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "Apache-2.0"
     },
     {
       "name": "glutin-winit",
@@ -2716,11 +2872,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/d35629aec828ca86834f76e4c813bd6a6f0dda9005da898b0f49021f8042c5bd-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "glutin",
@@ -2759,11 +2918,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected Apache-2.0 from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/a4445427440043e8ce6fadf7a43fb906cb0d7f6c573a560a9f142cf9f9bf8ff4-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "Apache-2.0"
     },
     {
       "name": "guillotiere",
@@ -2806,11 +2968,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/cab31b979edfb1d6ff72a9a84e1092a9b68954022fc3f253338e64879961b8d2-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "harfrust",
@@ -2845,11 +3010,29 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2-LICENSE. Bounded current package/source mapping: MIT grant plus Unicode 17 generated-table and emoji-data notices; the existing full Unicode License V3 text is at licenses/ui-cli-selected/e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96-LICENSE-UNICODE. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/hb/unicode_emoji_table.rs",
+          "bytes": 4811,
+          "sha256": "e4fd4ad582d8df3d14d0c7ed34f33ad615865438a8178879954ddfc993d5faea",
+          "archive_member_verified": true,
+          "scope_note": "Unicode 17 emoji-data header, date and copyright"
+        },
+        {
+          "archive_member": "src/hb/ucd_table.rs",
+          "bytes": 215115,
+          "sha256": "74e13963d5565e0683a2447e0075100015fdd452af31e458544fb362c9db6abb",
+          "archive_member_verified": true,
+          "scope_note": "Generated Unicode 17.0.0 table header"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "hashbrown",
@@ -2899,11 +3082,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "heck",
@@ -2951,11 +3137,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "icu_collections",
@@ -3376,11 +3565,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/8b43ce8accd61e9d370b5ca9e9c4f953279b5c239926c62315b40e24df51b726-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "idna",
@@ -3432,11 +3624,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/b38f11f6096706e6de553dabe2a7ed142d59b6fa8c97e290c67496154745cdd5-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "image",
@@ -3484,11 +3679,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3-LICENSE-MIT. Bounded current package/source mapping: selected MIT option plus copied Rust stdlib trait attribution. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/traits.rs",
+          "bytes": 18866,
+          "sha256": "070fbe6aa657a043d56ecbfa129e4f56df58f04ce32cca5cbb4f57c21c0e3d8b",
+          "archive_member_verified": true,
+          "scope_note": "Deprecated stdlib trait copied under MIT"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "indexmap",
@@ -3539,11 +3745,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/ecc269ef87fd38a1d98e30bfac9ba964a9dbd9315c3770fed98d4d7cb5882055-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "is_terminal_polyfill",
@@ -3588,11 +3797,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "itertools",
@@ -3644,11 +3856,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/7576269ea71f767b99297934c0b2367532690f8c4badc695edf8e04ab6a1e545-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "itoa",
@@ -3705,11 +3920,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "keyboard-types",
@@ -3755,11 +3973,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/31dbbab009f1b2e59a1622d5955dfafc38ebe834000215b49d954c6f85fe927c-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "khronos_api",
@@ -3831,11 +4052,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "libloading",
@@ -3867,11 +4091,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected ISC from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/b29f8b01452350c20dd1af16ef83b598fea3053578ccc1c7a0ef40e57be2620f-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "ISC"
     },
     {
       "name": "linebender_resource_handle",
@@ -3916,11 +4143,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "litemap",
@@ -4020,11 +4250,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/7dc1552e88f49132cb358b1b962fc5e79fa42d70bcbb88c526d33e45b8e98036-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "lock_api",
@@ -4075,11 +4308,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/rust-project-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "log",
@@ -4130,11 +4366,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "memchr",
@@ -4180,11 +4419,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/byteorder-1.5.1/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "miniz_oxide",
@@ -4257,11 +4499,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/miniz_oxide-0.9.1/LICENSE-MIT.md. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "miniz_oxide",
@@ -4334,11 +4579,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/miniz_oxide-0.9.1/LICENSE-MIT.md. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "moxcms",
@@ -4396,11 +4644,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected BSD-3-Clause from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/2aa92cada6431e75615e3fe6cb1a9082c98f777d48ae1c087c0da0e37f7b8bff-LICENSE.md. Bounded current package/source mapping: selected BSD-3-Clause option, matching source copyright and complete BSD text. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 4666,
+          "sha256": "1718b0bec3804b289ccaf60423df92a066c22b53b25cf121fe63421ecdbf1a9c",
+          "archive_member_verified": true,
+          "scope_note": "BSD-3-Clause source header and copyright statement"
+        }
+      ],
+      "selected_license_option": "BSD-3-Clause"
     },
     {
       "name": "muda",
@@ -4459,11 +4718,36 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected Apache-2.0 from the exact archived Apache-2.0 OR MIT declaration; the exact Muda Apache text is available at licenses/msi-authoring/cfg-if-1.0.5/LICENSE-APACHE (10,847 bytes; SHA-256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2). Bounded Windows-source mapping retains Tauri headers and explicit winit/windows-core source references; the exact winit pinned Apache text and selected windows-core Apache text are also available in the repository. See the crosswalk report and source attribution note; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/icon.rs",
+          "bytes": 23422,
+          "sha256": "6bc132f32a9ea98c383db39289422ecc7485c6e4d23874c2ca61babd5d9c77f7",
+          "archive_member_verified": true,
+          "scope_note": "Tauri copyright and dual SPDX header; explicit winit pinned-source reference"
+        },
+        {
+          "archive_member": "src/platform_impl/windows/icon.rs",
+          "bytes": 5328,
+          "sha256": "4561db3621f399c4f6ada903ee76c59c22b4772de710552b51d6e9f61f50365d",
+          "archive_member_verified": true,
+          "scope_note": "Selected Windows module; Tauri copyright and dual SPDX header; explicit winit pinned-source reference"
+        },
+        {
+          "archive_member": "src/platform_impl/windows/util.rs",
+          "bytes": 7335,
+          "sha256": "8f32688a9263591591c5b8d0e2cb7d58e15ee996fe50bb748f8a606944d598a0",
+          "archive_member_verified": true,
+          "scope_note": "Selected Windows module; Tauri copyright and dual SPDX header; windows-core copied-shim and winit source references"
+        }
+      ],
+      "selected_license_option": "Apache-2.0"
     },
     {
       "name": "nohash-hasher",
@@ -4510,11 +4794,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/ec353d4fecf7963b4c054384557e5dbc3c7a717997eb4a3815b315721a6aa75a-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "num-traits",
@@ -4565,11 +4852,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "once_cell_polyfill",
@@ -4614,11 +4904,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "once_cell",
@@ -4679,11 +4972,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "parking_lot_core",
@@ -4731,11 +5027,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/rust-project-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "parking_lot",
@@ -4785,11 +5084,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/rust-project-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "peniko",
@@ -4835,11 +5137,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "percent-encoding",
@@ -4890,11 +5195,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/b38f11f6096706e6de553dabe2a7ed142d59b6fa8c97e290c67496154745cdd5-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "pin-project-lite",
@@ -4948,11 +5256,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "png",
@@ -5000,11 +5311,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/eaf40297c75da471f7cda1f3458e8d91b4b2ec866e609527a13acfa93b638652-LICENSE-MIT. Bounded current package/source mapping: selected MIT option plus source-stated public-domain stb attribution; portable SIMD unstable feature is not selected. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/filter/paeth.rs",
+          "bytes": 14963,
+          "sha256": "ffb4bd183b313e15f2be44f247b5bb1596a02d1fc46ca6c9f2e09ce250e59bf5",
+          "archive_member_verified": true,
+          "scope_note": "stb-derived public-domain Paeth attribution"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "polycool",
@@ -5050,11 +5372,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "potential_utf",
@@ -5167,11 +5492,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "profiling",
@@ -5240,11 +5568,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected BSD-3-Clause from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/2aa92cada6431e75615e3fe6cb1a9082c98f777d48ae1c087c0da0e37f7b8bff-LICENSE.md. Bounded current package/source mapping: selected BSD-3-Clause option, matching source copyright and complete BSD text. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 5142,
+          "sha256": "21cbd35f49dc3214d91146c84ff3e06d3e817ce0e7839f3d42ea41a0610f1cb3",
+          "archive_member_verified": true,
+          "scope_note": "BSD-3-Clause source header and copyright statement"
+        }
+      ],
+      "selected_license_option": "BSD-3-Clause"
     },
     {
       "name": "quote",
@@ -5304,11 +5643,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "raw-window-handle",
@@ -5368,11 +5710,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/9c5a80639a57c1c945570e7ebbca0706305849ce3c098021325cca9db2f7acc4-LICENSE-MIT.md. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "read-fonts",
@@ -5418,11 +5763,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/7b4c9a3946dfcea7967582760e963e27799e225dcf20565c8ef55324bb017427-LICENSE-MIT. Bounded current package/source mapping: selected MIT option plus Adobe Glyph List notice recorded in the source attribution file. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "data/glyphlist.txt",
+          "bytes": 78059,
+          "sha256": "7bca3e2431753d85e6c6617707bec21396af7110199e746a3b75e01f0ace2346",
+          "archive_member_verified": true,
+          "scope_note": "Adobe Glyph List attribution and BSD-3-style terms"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "ryu",
@@ -5471,11 +5827,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected Apache-2.0 from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/proc-macro2-1.0.107/LICENSE-APACHE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "Apache-2.0"
     },
     {
       "name": "scopeguard",
@@ -5523,11 +5882,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/scopeguard-1.2.0/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "self_cell",
@@ -5651,11 +6013,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "serde_derive",
@@ -5714,11 +6079,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "serde_json",
@@ -5778,11 +6146,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. The lexical module is gated by float_roundtrip, which is absent from the selected default,std feature union. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "serde_yaml",
@@ -5839,11 +6210,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "serde",
@@ -5905,11 +6279,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "sha2",
@@ -5959,11 +6336,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/sha2-0.10.9/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "simd-adler32",
@@ -5999,11 +6379,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/simd-adler32-0.3.10/LICENSE.md. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "skrifa",
@@ -6049,11 +6432,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/7b4c9a3946dfcea7967582760e963e27799e225dcf20565c8ef55324bb017427-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "smallvec",
@@ -6104,11 +6490,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/0b28172679e0009b655da42797c03fd163a3379d5cfa67ba1f1655e974a2a1a9-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "smol_str",
@@ -6167,11 +6556,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "stable_deref_trait",
@@ -6219,11 +6611,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/5e05b024f653a5ce199e77cbbbd42fb5553562ec714b819421ed0c3e552a75d7-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "static_assertions",
@@ -6267,11 +6662,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/ea084a2373ebc1f0902c09266e7bf25a05ab3814c1805bb017ffa7308f90c061-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "strsim",
@@ -6303,11 +6701,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/1e697ce8d21401fbf1bddd9b5c3fd4c4c79ae1e3bdf51f81761c85e11d5a89cd-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "syn",
@@ -6370,11 +6771,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "syn",
@@ -6442,11 +6846,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "synstructure",
@@ -6481,11 +6888,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/219920e865eee70b7dcfc948a86b099e7f4fe2de01bcca2ca9a20c0a033f2b59-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "thiserror-impl",
@@ -6542,11 +6952,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "thiserror",
@@ -6606,11 +7019,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "tinystr",
@@ -6695,11 +7111,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "tracing",
@@ -6731,11 +7150,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "tray-icon",
@@ -6794,11 +7216,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/2ab5537b8c0cb1d475e2145b6a7994b04e7c71e6e5bd836f7f9c47c221a5ad9a-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "typenum",
@@ -6852,11 +7277,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/typenum-1.20.1/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "unicode-general-category",
@@ -6888,11 +7316,29 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected Apache-2.0 from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1-LICENSE. Bounded current package/source mapping: Apache-2.0 grant plus Unicode 16 data notice; the existing full Unicode License V3 text is at licenses/ui-cli-selected/e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96-LICENSE-UNICODE. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 3030,
+          "sha256": "453b676d79102ac764a4a5115d80702203a4641fed9d2572fe30c82a64d265cc",
+          "archive_member_verified": true,
+          "scope_note": "Declares Unicode 16.0.0 source version"
+        },
+        {
+          "archive_member": "src/tables.rs",
+          "bytes": 210035,
+          "sha256": "9a06bcac89a552d169aec1411438ab948391a218cbfef8c71bf186cd39ec5268",
+          "archive_member_verified": true,
+          "scope_note": "Generated Unicode 16.0.0 tables and generator command"
+        }
+      ],
+      "selected_license_option": "Apache-2.0"
     },
     {
       "name": "unicode-ident",
@@ -7147,11 +7593,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0-LICENSE-MIT. Bounded current package/source mapping: selected MIT option, Rust Project source header, and Unicode 17 data notice and full Unicode License V3 text at licenses/ui-cli-selected/e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96-LICENSE-UNICODE recorded separately. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/tables.rs",
+          "bytes": 293206,
+          "sha256": "089c221918a60e8672ed8eda73d27f195dcc404f91b9e71b57c0b5e348e7aeef",
+          "archive_member_verified": true,
+          "scope_note": "Rust Project source notice and generated Unicode 17.0.0 tables"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "unsafe-libyaml",
@@ -7191,11 +7648,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "url",
@@ -7246,11 +7706,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/b38f11f6096706e6de553dabe2a7ed142d59b6fa8c97e290c67496154745cdd5-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "utf_types",
@@ -7306,11 +7769,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/encoding_rs-0.8.44/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "utf8_iter",
@@ -7366,11 +7832,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/encoding_rs-0.8.44/LICENSE-MIT. Bounded current package/source mapping: selected MIT option with Mozilla Foundation source header retained. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/basic.rs",
+          "bytes": 3466,
+          "sha256": "b4a6755f951b255126892d6a10511a377e510343b009c1c86df36b9d530e63e2",
+          "archive_member_verified": true,
+          "scope_note": "Mozilla Foundation copyright and Apache-2.0 OR MIT notice"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "utf8parse",
@@ -7421,11 +7898,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/e4c9b06fa850cb9b540a5e400e9f6394cf15efcf4098144de477d1d3dae10150-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "uuid",
@@ -7473,11 +7953,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/uuid-1.29.3/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "vello_common",
@@ -7522,11 +8005,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived Apache-2.0 OR MIT declaration; complete package MIT text is retained at licenses/ui-cli-selected/adf157330f722fe7cfd5964a2a6974eff851b718228c6735724a11706e6f4dec-LICENSE-MIT (1,057 bytes; SHA-256 adf157330f722fe7cfd5964a2a6974eff851b718228c6735724a11706e6f4dec). Current source scope includes the explicitly identified tiny-skia and blurrr adaptations: the tiny-skia BSD-3-Clause text and current blurrr MIT text with its 2020 attribution are separately retained. Vello's own Apache-2.0 OR MIT file headers remain recorded; exact historical imported revisions are not claimed. See the crosswalk report and source attribution note; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "vello_cpu",
@@ -7573,11 +8059,29 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived Apache-2.0 OR MIT declaration; complete package MIT text is retained at licenses/ui-cli-selected/adf157330f722fe7cfd5964a2a6974eff851b718228c6735724a11706e6f4dec-LICENSE-MIT (1,057 bytes; SHA-256 adf157330f722fe7cfd5964a2a6974eff851b718228c6735724a11706e6f4dec). Current source scope includes the explicitly identified tiny-skia and blurrr adaptations: the tiny-skia BSD-3-Clause text and current blurrr MIT text with its 2020 attribution are separately retained. Vello's own Apache-2.0 OR MIT file headers remain recorded; exact historical imported revisions are not claimed. See the crosswalk report and source attribution note; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/fine/common/rounded_blurred_rect.rs",
+          "bytes": 9059,
+          "sha256": "bc5890df3a5e4b9144224b5e13258bc8dcd3cda822bfa5ff304a469434671c53",
+          "archive_member_verified": true,
+          "scope_note": "Current Vello header and blurrr adaptation; current project grant/source note and full MIT text are separately mapped"
+        },
+        {
+          "archive_member": "src/fine/highp/blend.rs",
+          "bytes": 9835,
+          "sha256": "fdb20166c542aa271e7052fdf856d8475682b79e635a36656c21e2f5bd6610a4",
+          "archive_member_verified": true,
+          "scope_note": "Current Vello header and tiny-skia adaptation; complete BSD-3-Clause license text and upstream copyright lines are separately retained"
+        }
+      ],
+      "selected_license_option": "MIT"
     },
     {
       "name": "version_check",
@@ -7625,11 +8129,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/version_check-0.9.5/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "web-time",
@@ -7672,11 +8179,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/msi-authoring/web-time-1.1.0/LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "widestring",
@@ -7723,11 +8233,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows_x86_64_msvc",
@@ -7770,11 +8283,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-collections",
@@ -7819,11 +8335,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-core",
@@ -7868,11 +8387,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-future",
@@ -7917,11 +8439,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-implement",
@@ -7964,11 +8489,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-interface",
@@ -8011,11 +8539,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-link",
@@ -8058,11 +8589,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-numerics",
@@ -8107,11 +8641,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-result",
@@ -8156,11 +8693,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-service",
@@ -8203,11 +8743,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/35b228510156c3d7bf94b129c81b7e3cc72d347586e632be15686232b342562a-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-strings",
@@ -8252,11 +8795,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-sys",
@@ -8333,11 +8879,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-sys",
@@ -8424,11 +8973,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-targets",
@@ -8471,11 +9023,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows-threading",
@@ -8518,11 +9073,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "windows",
@@ -8575,11 +9133,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "winit",
@@ -8613,11 +9174,22 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected Apache-2.0 from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a-LICENSE. Bounded current package/source mapping: Apache-2.0 package grant plus W3C UI Events attribution and notice recorded in the source attribution file. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "src/keyboard.rs",
+          "bytes": 67598,
+          "sha256": "fb1400750fb0c6d376415e642c837e0e8ded95f55ba03a8889d336d180620394",
+          "archive_member_verified": true,
+          "scope_note": "W3C UI Events attribution, full license, and distinct source short notice"
+        }
+      ],
+      "selected_license_option": "Apache-2.0"
     },
     {
       "name": "writeable",
@@ -8700,11 +9272,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/0dc18d924dc0a5f41172a393012843a5eaaef338e795b3645da9cc3b6068220b-LICENSE. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "yoke-derive",
@@ -8865,11 +9440,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/ui-cli-selected/1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df-LICENSE-MIT. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     },
     {
       "name": "zerofrom-derive",
@@ -9172,11 +9750,14 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "Selected MIT from the exact archived declaration; complete matching text is retained at licenses/accesskit-MIT.txt. Bounded current package/source mapping: current selected package source scope; exact archived root text is indexed. See the crosswalk report; recipient remains NOT_BOUND.",
+      "evidence_reports": [
+        "release-r4-ui-cli-permissive-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [],
+      "selected_license_option": "MIT"
     }
   ],
   "excluded_scope": [
