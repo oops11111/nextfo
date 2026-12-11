@@ -1,0 +1,39 @@
+Selected-source attribution excerpts (not implementation code)
+
+The excerpts below are kept distinct from the applicable full license texts.
+They document source-scope attributions and do not claim final executable or
+recipient-notice membership.
+
+icu_properties 2.4.0, data/prop_numbers.txt (archive member SHA-256
+54a00eca2bce6790035dba1fa5c6c438c9d537da9faac63a6df4333a7064b357):
+# Copyright (C) 2026 and later: Unicode, Inc. and others.
+# License & terms of use: http://www.unicode.org/copyright.html
+
+Associate this file-level header with the exact Unicode-3.0 LICENSE included
+by icu_properties 2.4.0 and retained at
+licenses/icu4x-Unicode-3.0.txt (2195 bytes, SHA-256
+f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2). The
+license text's 2020-2024 notice and this source file's 2026-and-later header
+are separate and remain unchanged.
+
+icu_provider 2.4.0, src/marker.rs, function fxhash_32 (archive member SHA-256
+aa9a396e0daa9b7bb537ecb30a2f5a2a8dc82c645140fac02f26e04cb64a0e1f):
+    // This code is adapted from https://github.com/rust-lang/rustc-hash,
+    // whose license text is reproduced below.
+    //
+    // Copyright 2015 The Rust Project Developers. See the COPYRIGHT
+    // file at the top-level directory of this distribution and at
+    // http://rust-lang.org/COPYRIGHT.
+    //
+    // Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+    // http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+    // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+    // option. This file may not be copied, modified, or distributed
+    // except according to those terms.
+
+For this bounded segment review, Apache-2.0 is the selected option. The
+associated full Apache-2.0 text is retained at
+licenses/msi-authoring/unicode-ident-1.0.27/LICENSE-APACHE (9723 bytes,
+SHA-256 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a).
+The source header is preserved separately; no Rust COPYRIGHT list or historical
+rustc-hash revision is inferred from its reference.
