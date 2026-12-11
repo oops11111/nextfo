@@ -310,3 +310,38 @@ candidate source copy and the clean sidecar checkout at revision
 the retained v13 evidence contains no target bytes. The v13 run remains NOT
 ACCEPTED. This source fix and its pure tests do not retroactively accept it or
 establish runtime success; another native run requires separate authorization.
+
+## Future-only v14 fixture socket-closure evidence (2026-12-11)
+
+The Root-retained v14 record remains failed: front and landing completion
+counts were zero, origin completed once, and `sockets_shutdown` was false.
+Cleanup also recorded a failed worker aggregate. Independent closure checks
+reported the fixture resources absent and the four reserved loopback ports
+rebindable, but those observations do not convert the worker or shutdown
+failures into acceptance. The record used schema v6 and is not rewritten.
+
+Source review found two bounded fixture issues. The origin server flushed TLS
+`close_notify` and waited for peer closure without explicitly shutting down its
+TCP write half. Separately, cleanup used short-circuiting `Iterator::all`, so a
+first shutdown error prevented later registered sockets from being attempted.
+These are plausible explanations for delayed relay completion and incomplete
+shutdown evidence, not proof of the v14 runtime cause.
+
+Future schema v7 records fixed shutdown attempt/success/exact-disconnected/
+other-failure counts, terminal status, and owned-handle release. Cleanup now
+attempts every registered socket in both the initial and post-join passes. A
+terminal result accepts only syscall success or the documented raw Windows
+`WSAENOTCONN` result; rawless `NotConnected`, reset, and other failures remain
+failures. `sockets_shutdown` remains the strict all-calls-succeeded fact.
+`sockets_terminal` and `socket_handles_released` are separate facts: release is
+true only after workers joined and the registry was cleared and observed empty.
+The fixture success gate uses those explicit facts while retaining all three
+existing per-worker completion-count requirements. This is an explicit
+test-fixture resource-contract correction, not a product-policy change.
+
+The origin worker now requests TCP write shutdown after the TLS close-notify
+flush and before waiting for peer close; any error still fails that worker.
+Relay pump behavior, WinHTTP, budgets, owner behavior, and product code are
+unchanged. This source-only change makes no new native-run claim and does not
+retroactively accept v14. See the sanitized
+[v14 relay closure report](../reports/front-quality-p0-1-phase-c-v14-relay-closure.md).
