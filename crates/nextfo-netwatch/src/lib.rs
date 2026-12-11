@@ -13,6 +13,9 @@
 //!   registration. Default tests never register notifications.
 
 pub mod debounce;
+// Pure P0-2 contract fakes only; never compiled into production consumers.
+#[cfg(test)]
+mod pktmon_contract;
 // D2 is deliberately unreachable from production consumers until later review.
 #[expect(
     dead_code,

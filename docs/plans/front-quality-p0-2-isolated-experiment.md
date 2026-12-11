@@ -83,3 +83,37 @@ stop decision. Source review, pure tests, CI, and one profile's metadata result
 cannot by themselves satisfy actual-path acceptance. Reverting this plan and
 its status note restores the prior design record; no implementation, release
 gate, or product scope is changed by this document.
+
+## API-free fake-contract preparation (2026-12-12)
+
+The `nextfo-netwatch` test-only `pktmon_contract` module exercises a bounded
+synthetic contract before any ABI/helper implementation. It has no FFI, unsafe
+code, native API call, dependency, capture, or production `PathEvidence`
+connection. Its results are named `PathObservation` or
+`CompleteSyntheticWitness`; neither is actual path evidence.
+
+| Vectors | Fake inputs and check | Limit |
+| --- | --- | --- |
+| F1–F6 | Scripted bytes-needed/row/error responses, bounded and filled-byte layout projection to owned source IDs/GUIDs, partial/failed conversion, and buffer overwrite/drop. | Capacity or conversion alone does not validate an OS ABI, interface mapping, generation, or path. |
+| F7 | Event sequence models close return, a callback entering after close, callback leave, simulated wait/reap, job-empty, and separate stream/session completion observations. | The sequence is synthetic; zero callbacks or fake Wait/Job values do not prove native quiescence or cleanup. |
+| F8–F9 | Fake-received channel ID, one complete socket result, nonzero attempt/source/socket/channel identities, successful waited exit, concrete same-family addresses and nonzero ports; malformed/short-filled data is rejected. | A sufficient bytes-needed value does not establish a valid native layout. |
+| F10–F13 | `PathWitness` correlates the same synthetic attempt/socket/tuple, direction-correct packet events at the declared boundary, and a distinct accepted service receipt. Missing or duplicate channel output, reused source identity, mismatched/incomplete socket or receipt, contradictory direction/tuple, nonphysical boundary, or invalid tuple evidence is rejected. Duplicate packet events alone are not rejected. | IPv4/IPv6 and TCP/UDP values are fixture shapes only; this adds no native protocol/family coverage. |
+
+The module is not E0 ABI review, E1 metadata evidence, E2 capture/helper
+implementation, or E3 actual-path testing. Those remain separate reviewed
+stages with their own authorization and stop conditions; P0-2 stays
+**NOT ACCEPTED**.
+
+## Remaining gated work
+
+The stages below link this API-free preparation to existing release plans; they
+do not authorize implementation, installation, or live observation.
+
+| Stage | Dependency and bounded scope | Deliverable and verification | Acceptance / stop |
+| --- | --- | --- | --- |
+| 1. P0-2 controlled witness experiment | Current pure fakes are preparation only. Requires reviewed ABI/helper stages, independent endpoint/path ground truth, and separate authorization for each native experiment. | Complete the existing direct/proxy/TUN matrix with the same-flow socket, packet, and endpoint witnesses; record fixed results and owned cleanup. | All required controls must be independently identified and correctly classified; false-direct, direct-control false-positive, missing ground truth, or unknown cleanup keeps P0-2 HOLD. |
+| 2. ABI and isolated helper | The fake contract does not implement E0–E2. Review one operation profile, then separately implement metadata projection, owned socket/ready-ack, exact non-empty flow filter, and isolated helper lifecycle. | ABI/memory/privacy review, metadata and channel fixtures, helper source/CI review, then separately authorized native profile checks with Wait/Job/stream/session evidence. | No socket I/O before verified readiness. Unresolved ABI, ambiguous mapping, loss, callback lifetime, or resource completion stops before Stage 1. |
+| 3. N1–N4 cancellation and side effects | P0 acceptance and dependency/cancellation boundaries in the [quality plan](front-quality-p0-2-readonly-detector.md). Production N1–N4 work is not implemented here. | Implement each dependent phase with cancellation/late-result behavior and focused regression coverage; preserve current system state on unknown results. | A phase cannot bypass P0 dependencies; unknown or late results must not be promoted to success or trigger unsafe side effects. |
+| 4. Durable transaction and recovery | Existing manifest validator and in-memory synthetic transaction model are inputs, not a journal or installer. Requires approved package identity and service/upgrade/rollback decisions. | Implement real journal persistence, service upgrade, crash recovery, and rollback with fault-injection tests and isolated integration review. | Corrupt/unknown journal, pending side effect, or unconfirmed owner state remains HOLD; do not replay an unknown operation or report a clean recovery. |
+| 5. Selected product graph and payload notices | Actual selected UI/CLI/sidecar/installer graph and candidate bytes; source-permission/notice mappings are bounded inputs, not proof of final recipient delivery. Work can proceed independently where its exact graph is known. | Bind each selected artifact and applicable notice to the final payload inventory using the [manifest contract](../../tools/payload-manifest-contract/README.md); preserve source permissions and recipient notices. | Missing applicable permission/notice, unresolved selected identity, byte mismatch, or incomplete payload mapping blocks that release path. Missing historical pins alone do not automatically block release when applicable permissions and notices are otherwise evidenced. |
+| 6. Signing and clean-VM release acceptance | Stages 1, 3, 4, and 5 accepted; requires the approved signing identity and an isolated clean VM. | Verify the signed package, then record clean-VM install, startup/function, upgrade, uninstall, and rollback results. | Signing, install behavior, notices, or recovery not observed in the required environment remains unaccepted; no source fake or CI result substitutes for this external gate. |
