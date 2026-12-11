@@ -136,3 +136,16 @@ under the evidence policy, subject to Root review. The exact historical ICU
 patch/data and Rust generator inputs remain unknown and are not claimed.
 Final payload membership, recipient-facing notice delivery, other dependency
 reviews, and the broader R2/R4/release gates remain open.
+
+## 2026-12-12: bounded AccessKit and profiling source notice mapping
+
+The [UI dependency notice mapping](release-r4-ui-dependency-notice-mapping.md)
+binds the current selected AccessKit 0.25.2 and profiling 1.0.18 archives to
+their lock checksums, archived source revisions, source-header review and
+retained license texts. The AccessKit mapping keeps its 2021/2023 source
+attributions, Chromium 2018 BSD-style license and kurbo 2018 attribution
+distinct; profiling's selected MIT text is retained with its stated notice.
+This closes only the bounded current-source permission/attribution mapping,
+subject to review. It does not establish historical import events, final
+binary membership, a complete recipient NOTICE, or overall R2/R4/release
+clearance. Other dependency and payload notice work remains open.

@@ -1,0 +1,19 @@
+AccessKit source attribution retained from the selected accesskit 0.25.2
+source archive:
+
+src/lib.rs:
+Copyright 2021 The AccessKit Authors. All rights reserved.
+Derived from Chromium's accessibility abstraction.
+Copyright 2018 The Chromium Authors. All rights reserved.
+
+src/geometry.rs:
+Copyright 2023 The AccessKit Authors. All rights reserved.
+Derived from kurbo.
+Copyright 2018 The kurbo Authors.
+
+The AccessKit and kurbo source headers identify Apache-2.0 or MIT terms.
+The bounded source mapping selects the retained MIT text for those portions.
+The Chromium-derived portion identifies a BSD-style license and is associated
+with the complete retained LICENSE.chromium text. This notice preserves the
+observed source attributions; it is not a final product NOTICE or a claim that
+these source files are present in a delivered binary.
