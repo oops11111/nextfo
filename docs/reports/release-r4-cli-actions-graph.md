@@ -136,3 +136,7 @@ There was no package/feature delta against the earlier MSVC runtime surface; thi
 not perform a new whole-source incompatibility review. No legal clearance follows.
 Next is a separately bounded tool-input/material or actual-output gate, not permission to build,
 distribute or install. Root reviews the exact final diff and current-head required CI before merge.
+
+### Current material availability (2026-12-11): `mlua-sys` root license text
+
+The previously missing local copy of the root license text is now available as [`licenses/mlua-sys-MIT.txt`](../../licenses/mlua-sys-MIT.txt), with its exact source binding and byte hashes recorded in the [R4 `mlua-sys` material report](release-r4-mlua-sys-license-material.md). This closes only text-material availability for the inventoried `mlua-sys@0.13.0` source identity. Preserve the historical source-material inventory observation `materials=[]`: the crate archive is unchanged and still contains no observed package-local material. No source attribution, final NOTICE/payload inclusion, licensing applicability, legal clearance, build-output, installer, R2 or R4 release gate is thereby accepted; all remain HOLD until their own evidence is reviewed.
