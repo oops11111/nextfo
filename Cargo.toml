@@ -15,6 +15,7 @@ members = [
     "crates/nextfo-cli",
     "crates/nextfo-ui",
 ]
+exclude = ["vendor/egui_glow-0.37.0"]
 
 [workspace.package]
 version = "0.1.0"
@@ -29,3 +30,6 @@ serde_yaml = "0.9"
 thiserror = "2"
 url = "2"
 nextfo-core = { path = "crates/nextfo-core" }
+
+[patch.crates-io]
+egui_glow = { path = "vendor/egui_glow-0.37.0" }

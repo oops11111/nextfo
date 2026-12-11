@@ -37,5 +37,8 @@ pub mod icons;
 pub mod meta;
 pub mod model;
 
+#[cfg(test)]
+mod ordered_dither_tests;
+
 #[cfg(windows)]
 pub mod app;
