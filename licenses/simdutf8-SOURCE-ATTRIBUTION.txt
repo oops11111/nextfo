@@ -1,0 +1,21 @@
+Verbatim attribution and license excerpts from the simdutf8 0.1.5 README.md
+at source revision 87ee8d9d20b849eae1974a82b248ee6fe7491bcc:
+https://github.com/rusticstuff/simdutf8/blob/87ee8d9d20b849eae1974a82b248ee6fe7491bcc/README.md
+
+Verbatim origin excerpt from src/lib.rs at the same revision:
+https://github.com/rusticstuff/simdutf8/blob/87ee8d9d20b849eae1974a82b248ee6fe7491bcc/src/lib.rs
+//! Blazingly fast API-compatible UTF-8 validation for Rust using SIMD extensions, based on the implementation from
+//! [simdjson](https://github.com/simdjson/simdjson). Originally ported to Rust by the developers of [simd-json.rs](https://simd-json.rs), but now heavily improved.
+
+## Thanks
+* to the authors of simdjson for coming up with the high-performance SIMD implementation and in particular to Daniel Lemire
+  for his feedback. It was very helpful.
+* to the authors of the simdjson Rust port who did most of the heavy lifting of porting the C++ code to Rust.
+
+## License
+This code is dual-licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0.html) and the [MIT License](https://opensource.org/licenses/MIT).
+
+It is based on code distributed with simd-json.rs, the Rust port of simdjson, which is dual-licensed under
+the MIT license and Apache 2.0 license as well.
+
+simdjson itself is distributed under the Apache License 2.0.
