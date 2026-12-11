@@ -1,0 +1,183 @@
+{
+  "schema": "nextfo-r4-candidate-inputs-v1",
+  "recorded_date": "2026-12-11",
+  "status": "candidate_inputs_only",
+  "purpose": "Bind observed candidate input bytes and their source/build associations. This is not a final payload or release inventory.",
+  "source": {
+    "repository_commit": "5f6ed160484869fc8ed36511e72e2d9b74ecc7dc",
+    "git_tree": "f6d7b3fcab9b26c6af7e23e52a7b50adb1ba60dc",
+    "working_tree_clean_when_recorded": true,
+    "root_manifest": {
+      "repository_path": "Cargo.toml",
+      "bytes": 712,
+      "sha256": "86b7ffdf5be9e949b41ff4a448de7df6eda0bf1fffba319500a1e97dfb39001b"
+    },
+    "workspace_lock": {
+      "repository_path": "Cargo.lock",
+      "bytes": 82753,
+      "sha256": "9ea966396944f8d7e4e1bd75e35d5b115070b4a1eaf8275c2cb6c8c692f12200"
+    },
+    "selected_workspace_manifests": [
+      {
+        "repository_path": "crates/nextfo-ui/Cargo.toml",
+        "bytes": 1848,
+        "sha256": "ec66fbb2cecacf864b37fe3e83ff67e8b6900bdffb002b9c5340ab461f4c86aa"
+      },
+      {
+        "repository_path": "crates/nextfo-cli/Cargo.toml",
+        "bytes": 935,
+        "sha256": "7745cca2d388a4ededf8959e4f2986cdaa9db93e7060e8e2caf524a8d4adc3ed"
+      },
+      {
+        "repository_path": "crates/nextfo-service/Cargo.toml",
+        "bytes": 1722,
+        "sha256": "7d8c39bb823042bbfc4fde7e5b53a1f49133a6874835babf88473250a0690337"
+      },
+      {
+        "repository_path": "crates/nextfo-dataplane/Cargo.toml",
+        "bytes": 1067,
+        "sha256": "4387deddad0e4ba2c0fb41cb0e22f3128c98bf986249e848293b91466c423c05"
+      }
+    ],
+    "build": {
+      "command": "cargo +1.99.1 build --locked --offline --release --target x86_64-pc-windows-msvc --no-default-features -p nextfo-ui -p nextfo-cli --target-dir target/candidate-5f6ed16",
+      "exit_code": 0,
+      "toolchain": {
+        "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)"
+      },
+      "target": "x86_64-pc-windows-msvc",
+      "profile": "release",
+      "selected_roots_default_features_enabled": false,
+      "explicit_root_features": [],
+      "dependency_feature_tree_published": false,
+      "tests_run": "NOT_RUN",
+      "product_executables_run": false
+    }
+  },
+  "candidate_artifacts": [
+    {
+      "role": "ui",
+      "file_name": "nextfo-ui.exe",
+      "bytes": 6618624,
+      "sha256": "70ea158dc8e4af771c013e96da9d424594a0f7f770edcb807ac5a39b50d2014f",
+      "format": "PE/COFF",
+      "architecture": "AMD64",
+      "pe_security_directory": {
+        "offset": 0,
+        "length": 0
+      },
+      "built_from_commit": "5f6ed160484869fc8ed36511e72e2d9b74ecc7dc",
+      "executed_in_this_stage": false,
+      "installed_or_distributed_in_this_stage": false
+    },
+    {
+      "role": "cli",
+      "file_name": "nextfo-cli.exe",
+      "bytes": 3783168,
+      "sha256": "cd2420db3dd4ace0419442fb6d623052b9b402b3a289efaea09b417c7e48fab1",
+      "format": "PE/COFF",
+      "architecture": "AMD64",
+      "pe_security_directory": {
+        "offset": 0,
+        "length": 0
+      },
+      "built_from_commit": "5f6ed160484869fc8ed36511e72e2d9b74ecc7dc",
+      "executed_in_this_stage": false,
+      "installed_or_distributed_in_this_stage": false
+    },
+    {
+      "role": "sidecar",
+      "file_name": "clash-rs.exe",
+      "bytes": 29589504,
+      "sha256": "bd90ec88d904dde98f9b9345cb6d8cc9ef56fcb3785e10e52fb9df28f0040772",
+      "format": "PE/COFF",
+      "architecture": "AMD64",
+      "pe_security_directory": {
+        "offset": 0,
+        "length": 0
+      },
+      "source_binding_repository_path": "docs/reports/front-quality-p0-1-sidecar-build-binding.md",
+      "component": "clash-rs v0.10.12",
+      "upstream_commit": "2f62452678211746348b97e72fee0e78b8dc1b40",
+      "tun_rs_commit": "8b9148b4891c4b4676c7467d1a265b29b2f42527",
+      "reused_existing_candidate": true,
+      "rebuilt_in_this_stage": false,
+      "rehashed_in_this_stage": true,
+      "executed_in_this_stage": false
+    },
+    {
+      "role": "wintun-dll",
+      "file_name": "wintun.dll",
+      "bytes": 427552,
+      "sha256": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+      "format": "PE/COFF",
+      "architecture": "AMD64",
+      "pe_security_directory": {
+        "offset": 415232,
+        "length": 12320
+      },
+      "source_archive": {
+        "url": "https://www.wintun.net/builds/wintun-0.14.1.zip",
+        "sha256": "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+        "selected_entry": "wintun/bin/amd64/wintun.dll"
+      },
+      "signature_validation": "NOT_RUN",
+      "prior_r2_signature_observation": "The prior R2 report records a Valid observation for its then-measured DLL; this stage did not refresh it.",
+      "executed_in_this_stage": false,
+      "installed_or_distributed_in_this_stage": false
+    }
+  ],
+  "materials": {
+    "ui_font": {
+      "ttf": {
+        "repository_path": "crates/nextfo-ui/assets/noto-sans-cjk-sc-subset.ttf",
+        "bytes": 70848,
+        "sha256": "eb06229212c39b89e2fe10051aed7fe54f3f83a5963b3d4abae41aa489ba6834",
+        "raw_bytes_match_ui_exe_at_offset": {
+          "offset": 4984464,
+          "match": true
+        },
+        "runtime_font_use": "NOT_EVALUATED"
+      },
+      "subset_codepoint_map": {
+        "repository_path": "crates/nextfo-ui/assets/subset-unicodes.txt",
+        "bytes": 3038,
+        "sha256": "3371dbdc8297bc9bbbb844958da6b6089a4ac46464e54d01f80e86af954ba2da",
+        "binary_inclusion": "NOT_ESTABLISHED"
+      },
+      "license_material": {
+        "repository_path": "crates/nextfo-ui/assets/OFL-1.1-Noto-Sans-CJK.txt",
+        "bytes": 4301,
+        "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+        "recipient_notice_delivery": "NOT_EVALUATED"
+      }
+    },
+    "wintun_prebuilt_binaries_license": {
+      "archive_entry": "wintun/LICENSE.txt",
+      "archive_entry_bytes": 5431,
+      "archive_entry_sha256": "183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2",
+      "repository_path": "licenses/wintun-prebuilt-binaries-license.txt",
+      "repository_bytes": 5347,
+      "repository_sha256": "9aaf948856ce8845a762121306039ef09d0eeb4d9e4f4c355647d4081e818087",
+      "body_equal_after_crlf_to_lf_normalization": true,
+      "recipient_notice_delivery": "NOT_EVALUATED"
+    }
+  },
+  "reproducibility_claimed": false,
+  "reproducibility_note": "A prior comparison build had a different digest; that observation does not establish general nonreproducibility.",
+  "trust_validation": {
+    "authenticode_or_winverifytrust": "NOT_RUN",
+    "catalog_trust": "NOT_CHECKED",
+    "pe_security_directory_note": "A zero security-directory offset and length mean no embedded PE certificate-table data was observed for UI, CLI, and sidecar; this does not establish absence of catalog trust. Wintun has a nonzero directory, but trust was not validated."
+  },
+  "not_evaluated": [
+    "final payload membership and placement",
+    "final installer or MSI bytes",
+    "final recipient NOTICE delivery",
+    "signature chain validation for these candidate inputs",
+    "installation, upgrade, or uninstall",
+    "overall R2 or R4 acceptance",
+    "complete linked third-party permission and notice coverage (not established by this record)"
+  ]
+}
