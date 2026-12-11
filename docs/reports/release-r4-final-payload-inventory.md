@@ -56,3 +56,11 @@ R4 仍受最终 manifest、全 product/tool/stub/payload 源/材料及 lifecycle
 这些子项不等于完整 TUN/package 或最终 MSI payload manifest 已绑定：实际 DLL/完整许可文本的
 随包字节与目的路径、通知交付、最终签名、安装/升级/卸载和其它现场门仍待审。
 本补记不作法律清权，不接受 R2 overall/R4 或 release，也不改变其它来源、P0/N/VM 门。
+
+## 2026-12-11: candidate input byte binding
+
+A new [candidate input record](release-r4-unsigned-candidate-inputs.json) binds the exact UI and CLI executables built from commit `5f6ed160484869fc8ed36511e72e2d9b74ecc7dc`, the reused sidecar candidate covered by its [existing build binding](front-quality-p0-1-sidecar-build-binding.md), and the amd64 Wintun DLL entry from the fixed official 0.14.1 archive. The build used Cargo 1.99.1, the locked offline release command, the `x86_64-pc-windows-msvc` target, and disabled default features for the selected workspace roots. The UI and CLI build exited successfully; no product executable was run, installed, or distributed in this stage.
+
+The UI executable contains bytes matching the repository Noto CJK subset TTF at the recorded offset. This establishes raw byte presence only; it does not establish runtime font use. The codepoint map is associated as source material, without a claim that its string bytes are present in the executable. The repository Wintun PBL and ZIP license entry have matching bodies after CRLF-to-LF normalization; recipient notice delivery is not evaluated here.
+
+The UI, CLI, and sidecar PE security-directory offsets and lengths are zero. This records no embedded PE certificate-table data; it is not a WinVerifyTrust result and does not rule out catalog trust. The Wintun DLL has a nonzero security directory, but this stage did not revalidate its signature. A prior comparison build produced a different digest; this record makes no general reproducibility claim. No final payload placement, MSI, signature chain, or recipient NOTICE inventory was established. These input bindings do not change the R2 or R4 release gates.
