@@ -275,6 +275,43 @@ fn track(s: &std::net::TcpStream, sockets: &Mutex<Vec<std::net::TcpStream>>) -> 
         .push(s.try_clone().map_err(|_| ())?);
     Ok(())
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SocksAddressType {
+    Ipv4,
+    Domain,
+}
+fn socks_address_type(value: u8) -> Option<SocksAddressType> {
+    match value {
+        1 => Some(SocksAddressType::Ipv4),
+        3 => Some(SocksAddressType::Domain),
+        _ => None,
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SocksHost {
+    Ipv4([u8; 4]),
+    Domain(Vec<u8>),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SocksTarget {
+    host: SocksHost,
+    port: u16,
+}
+fn socks_target_matches(actual: &SocksTarget, expected: &SocksTarget) -> bool {
+    actual == expected
+}
+fn front_expected_target(port: u16) -> SocksTarget {
+    SocksTarget {
+        host: SocksHost::Domain(b"127.0.0.1".to_vec()),
+        port,
+    }
+}
+fn landing_expected_target(port: u16) -> SocksTarget {
+    SocksTarget {
+        host: SocksHost::Domain(HOST.as_bytes().to_vec()),
+        port,
+    }
+}
 struct Pipe {
     buf: [u8; 16384],
     used: usize,
@@ -433,7 +470,7 @@ fn relay(
 }
 fn socks(
     l: Arc<TcpListener>,
-    expected_host: Vec<u8>,
+    expected_target: SocksTarget,
     target: SocketAddrV4,
     stop: Arc<AtomicBool>,
     sockets: Arc<Mutex<Vec<std::net::TcpStream>>>,
@@ -459,13 +496,13 @@ fn socks(
         return Err(());
     }
     observation.progress.stage(WorkerStage::SocksConnectAddress);
-    let host = match header[3] {
-        1 => {
+    let host = match socks_address_type(header[3]) {
+        Some(SocksAddressType::Ipv4) => {
             let mut ip = [0; 4];
             read_exact(&mut s, &mut ip, &stop, end)?;
-            ip.to_vec()
+            SocksHost::Ipv4(ip)
         }
-        3 => {
+        Some(SocksAddressType::Domain) => {
             let mut n = [0];
             read_exact(&mut s, &mut n, &stop, end)?;
             if n[0] == 0 || n[0] > 253 {
@@ -473,14 +510,18 @@ fn socks(
             }
             let mut h = vec![0; n[0] as usize];
             read_exact(&mut s, &mut h, &stop, end)?;
-            h
+            SocksHost::Domain(h)
         }
-        _ => return Err(()),
+        None => return Err(()),
     };
     let mut port = [0; 2];
     read_exact(&mut s, &mut port, &stop, end)?;
     observation.progress.stage(WorkerStage::SocksConnectCheck);
-    if host != expected_host || u16::from_be_bytes(port) != target.port() {
+    let actual_target = SocksTarget {
+        host,
+        port: u16::from_be_bytes(port),
+    };
+    if !socks_target_matches(&actual_target, &expected_target) {
         return Err(());
     }
     observation.progress.stage(WorkerStage::SocksTargetConnect);
@@ -1453,18 +1494,18 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         output.sync_all().map_err(|_| ())?;
         drop(output);
         let end = Instant::now() + RUN_BUDGET;
-        for (slot, l, host, target, count) in [
+        for (slot, l, expected_target, target, count) in [
             (
                 WorkerSlot::Front,
                 front.clone(),
-                Ipv4Addr::LOCALHOST.octets().to_vec(),
+                front_expected_target(lp.port()),
                 lp,
                 fixture.counts[0].clone(),
             ),
             (
                 WorkerSlot::Landing,
                 landing.clone(),
-                HOST.as_bytes().to_vec(),
+                landing_expected_target(op.port()),
                 op,
                 fixture.counts[1].clone(),
             ),
@@ -1480,7 +1521,17 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
             let observation = WorkerObservation { count, progress };
             let thread_observation = observation.clone();
             match thread::Builder::new().spawn(move || {
-                observation.run(|| socks(l, host, target, stop, sockets, thread_observation, end))
+                observation.run(|| {
+                    socks(
+                        l,
+                        expected_target,
+                        target,
+                        stop,
+                        sockets,
+                        thread_observation,
+                        end,
+                    )
+                })
             }) {
                 Ok(handle) => {
                     if let Some(evidence) = worker_evidence_mut(&mut fixture.worker_evidence, slot)
@@ -1713,6 +1764,86 @@ fn production_engine_phase_c_fresh_run() {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn front_target_matches_pinned_proxy_connector_domain_form() {
+        let port = 23_001;
+        let connector_target = SocksTarget {
+            host: SocksHost::Domain(b"127.0.0.1".to_vec()),
+            port,
+        };
+        assert!(socks_target_matches(
+            &connector_target,
+            &front_expected_target(port)
+        ));
+    }
+
+    #[test]
+    fn socks_target_check_rejects_wrong_host_port_and_address_type() {
+        let port = 23_001;
+        let expected_front = front_expected_target(port);
+        assert!(!socks_target_matches(
+            &SocksTarget {
+                host: SocksHost::Domain(b"127.0.0.2".to_vec()),
+                port,
+            },
+            &expected_front
+        ));
+        assert!(!socks_target_matches(
+            &SocksTarget {
+                host: SocksHost::Domain(b"127.0.0.1".to_vec()),
+                port: port + 1,
+            },
+            &expected_front
+        ));
+        assert!(!socks_target_matches(
+            &SocksTarget {
+                host: SocksHost::Ipv4(Ipv4Addr::LOCALHOST.octets()),
+                port,
+            },
+            &expected_front
+        ));
+        assert!(!socks_target_matches(
+            &SocksTarget {
+                host: SocksHost::Domain(Ipv4Addr::LOCALHOST.octets().to_vec()),
+                port,
+            },
+            &SocksTarget {
+                host: SocksHost::Ipv4(Ipv4Addr::LOCALHOST.octets()),
+                port,
+            }
+        ));
+        assert_eq!(socks_address_type(1), Some(SocksAddressType::Ipv4));
+        assert_eq!(socks_address_type(3), Some(SocksAddressType::Domain));
+        assert_eq!(socks_address_type(4), None);
+    }
+
+    #[test]
+    fn landing_target_remains_exact_synthetic_domain_and_port() {
+        let port = 23_003;
+        let expected = SocksTarget {
+            host: SocksHost::Domain(b"p01-origin.invalid".to_vec()),
+            port,
+        };
+        assert!(socks_target_matches(
+            &landing_expected_target(port),
+            &expected
+        ));
+        assert!(!socks_target_matches(
+            &SocksTarget {
+                host: SocksHost::Domain(b"other.synthetic".to_vec()),
+                port: expected.port,
+            },
+            &expected
+        ));
+        assert!(!socks_target_matches(
+            &SocksTarget {
+                host: expected.host.clone(),
+                port: expected.port + 1,
+            },
+            &expected
+        ));
+    }
 
     fn sample_failure_evidence() -> FailureEvidence {
         FailureEvidence {
