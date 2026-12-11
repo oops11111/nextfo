@@ -177,3 +177,15 @@ selected noise function to Shadertoy `llVGzG`; its applicable permission/notice
 remains unresolved, so this cohort mapping is partial. It does not establish
 historical import revisions, final payload membership, recipient-facing
 NOTICE, or overall R2/R4/release acceptance; those gates remain open.
+
+## 2026-12-12: bounded Unicode-conditioned source and notice mapping
+
+The [Unicode source/notice mapping](release-r4-ui-cli-unicode-notice-mapping.md)
+records bounded current-source permission/notice reviews for 20 selected
+UI/CLI package identities. It preserves the two table packages' separate
+MIT-plus-Unicode-3.0 conditions and package-specific Unicode text, and records
+additional current source attribution for `icu_provider` and the
+`icu_properties` data file. Crosswalk counts are now 31 bounded, 2 partial,
+1 open, and 142 not reviewed. All recipient payloads remain `NOT_BOUND`; this
+does not establish final NOTICE placement, binary membership, or overall
+R2/R4/release acceptance.

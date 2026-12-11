@@ -51,10 +51,10 @@
     "recipient_payload_status": "NOT_BOUND for every package; final executable/MSI membership and recipient destinations are not established."
   },
   "permission_status_counts": {
-    "BOUNDED_REVIEWED": 11,
-    "PARTIAL": 4,
+    "BOUNDED_REVIEWED": 31,
+    "PARTIAL": 2,
     "OPEN": 1,
-    "NOT_REVIEWED": 160
+    "NOT_REVIEWED": 142
   },
   "packages": [
     {
@@ -2985,11 +2985,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The selected collection source and README are reviewed with the exact package Unicode-3.0 LICENSE. The README describes CodePointTrie as a view of data exported from ICU4C; this is recorded as data-format context, not as a claim that ICU4C implementation code was copied.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 1598,
+          "sha256": "b1a0b37b61d42026996dda3b7d524d42888181f3e7eaf940c9b2e5f561c449e3",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 2209,
+          "sha256": "841071c7d2a06222c39f3bcf508f23b039b18de49edca2accc13d3e04b2347e9",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "icu_locale_core",
@@ -3023,11 +3038,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 2092,
+          "sha256": "3e30d773b84c9682a0f03fbfae067edca276b16a2ed0f0ab99c31f6a53aa68b2",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 2907,
+          "sha256": "2226541c6f8e591a803b081c28e882dcc58729c2e9b9d08b34e7a8899fab3dc8",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "icu_normalizer_data",
@@ -3059,11 +3089,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The archive README and src/lib.rs identify data generated with CLDR 49.0.0 and Unicode 18.0.0. The exact package Unicode-3.0 LICENSE is associated. This maps current data/source scope and does not assert a generation run or historical generator inputs.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 496,
+          "sha256": "c1918a6c1dd0ea81b817c1e99fa9930b235d0c170f3579c634a4a05520a4ad66",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 850,
+          "sha256": "3cd51f9fa78f9178979b33cbcecc0aa237fa7f5769ff4403a47c48b3e0aea1aa",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "icu_normalizer",
@@ -3097,11 +3142,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 2660,
+          "sha256": "339c9afe82b2a4b6e429edcd27a9d48021e8c920d658b204c9966a12f9b64a6b",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 139068,
+          "sha256": "0c44d2a692cc7d526121f62e86dfdfb14d31471d9155a34e3ff5a4c8aebc1106",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "icu_properties_data",
@@ -3133,11 +3193,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The archive README and src/lib.rs identify data generated with CLDR 49.0.0 and Unicode 18.0.0. The exact package Unicode-3.0 LICENSE is associated. This maps current data/source scope and does not assert a generation run or historical generator inputs.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 496,
+          "sha256": "684fc74e35b43b196d51dd51ebdea1d5406da891100a6617ff81867bfa5c73e9",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 850,
+          "sha256": "6d9409480d29cf7ba0be4563ce5ffded3d6be180d67a9343fe79457e66bc54be",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "icu_properties",
@@ -3171,11 +3246,32 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The selected compiled_data profile includes the package source scope and the archive carries prop_numbers.txt with its own 2026-and-later Unicode copyright/terms header. The exact package Unicode-3.0 license text and that file-level attribution are associated separately; the 2026 header is not substituted for the license text.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 2235,
+          "sha256": "56a1c8cc2beac7c08aa3c9c7053ab27f54d4faaf264e0c61f3f34527ed1cc5aa",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 3845,
+          "sha256": "a014d1f0c17ed55369acf158d0c8c7aeadc9c046773d94c91967ae2bfc1f0a4b",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "data/prop_numbers.txt",
+          "bytes": 57863,
+          "sha256": "54a00eca2bce6790035dba1fa5c6c438c9d537da9faac63a6df4333a7064b357",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "icu_provider",
@@ -3209,11 +3305,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The package declares Unicode-3.0. Its selected marker.rs source also contains fxhash_32 adapted from rustc-hash with a 2015 Rust Project Developers dual Apache-2.0/MIT header. This bounded mapping selects Apache-2.0 for that segment, preserves its source attribution separately, and associates the existing full Apache text; Unicode-3.0 remains applicable to the package scope. Historical import revision and final payload membership are not established.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 4119,
+          "sha256": "ad48d613d1d5e9eb96583dc996b733b7fd270b11a99fea52e45d05d9e64b07c7",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/marker.rs",
+          "bytes": 21728,
+          "sha256": "aa9a396e0daa9b7bb537ecb30a2f5a2a8dc82c645140fac02f26e04cb64a0e1f",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "idna_adapter",
@@ -3837,11 +3948,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 2401,
+          "sha256": "34cd913e9410be17d4f8ada19fb1d3660d8415e2e92b59ad2bd38e30f18b1de3",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 3226,
+          "sha256": "deee2ddbc976fd70bbd0d415f58077139900d293eece5e162d286fc4d3295eda",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "litrs",
@@ -4958,11 +5084,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 390,
+          "sha256": "c077e4d9e1438c188f0f8319b41376784562725e80bac136a3ca82062ac15b45",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 806,
+          "sha256": "afc7aba42182c6f287db27de8607b504d26fc33186dbd14349d6b8a851bb93c5",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "proc-macro2",
@@ -6499,11 +6640,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 1832,
+          "sha256": "b7b7a33a29865bc653a6696b079c1527ba61cd58a815fc792ed6fa5bfc680ad5",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 3145,
+          "sha256": "410f54b6a270964a2da4b1afd82fa41a9d051c971715a3cb06c2b63cc3d110ee",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "tracing-core",
@@ -6800,11 +6956,32 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "PARTIAL",
-      "permission_review_note": "Metadata requires (MIT OR Apache-2.0) AND Unicode-3.0; keep both the grant branch and Unicode notice obligation explicit.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "For this bounded current table scope, the MIT code-license option is selected together with the separate Unicode-3.0 condition. The archive README identifies UCD 18.0.0; its exact MIT and 1991-2023 Unicode texts are retained. No historical generator execution is claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 12773,
+          "sha256": "46d3b1dce1874b2f5dae6bc40d0133bc4e377eb682fffb6cee2a8a605ee93f6f",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 13463,
+          "sha256": "791145588ec0a58595868a0de11df90b31ecdbcd5142e1aaa8cdaad12aaf3783",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/tables.rs",
+          "bytes": 65932,
+          "sha256": "88cc4f427e7335cda9549cf07e3068a78c53f54804ae3057f184295872eb40a4",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "unicode-properties",
@@ -6876,11 +7053,38 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "PARTIAL",
-      "permission_review_note": "Metadata requires (MIT OR Apache-2.0) AND Unicode-3.0; package COPYRIGHT and Unicode notice are indexed separately.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "For the selected emoji feature scope, the MIT code-license option is selected together with the separate Unicode-3.0 condition. The archive-specific COPYRIGHT (Rust Project Developers 2012-2015), MIT text, and 1991-2026 Unicode text remain distinct and retained.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 391,
+          "sha256": "ac1fb7340d99dce9ab7a59051a7bf1239ae83540066b7f209c12ac06e3c2fda6",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 6531,
+          "sha256": "8420eb2f6741246706a3a8bae92b21e8ce7599e8f5d7a66a438ecc0b395927a9",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/tables.rs",
+          "bytes": 272104,
+          "sha256": "1205723bde4a07cbf643795f5123a35d0e6363dd9540d12fc7c60946cfc97dce",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "COPYRIGHT",
+          "bytes": 321,
+          "sha256": "23860c2a7b5d96b21569afedf033469bab9fe14a1b24a35068b8641c578ce24d",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "unicode-segmentation",
@@ -8441,11 +8645,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 2181,
+          "sha256": "e7e1bb1d88602f2f4f3bc7b74be4915a999854dcf9bbc970cc504049edf6b7c1",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 21437,
+          "sha256": "1a4741ae3c58ebe5b54af2e23ccae5efaf205fff6a7aacc5643a7bc87eb8a3e7",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "xml-rs",
@@ -8513,11 +8732,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 379,
+          "sha256": "5004c9b0aa6e1f4d0e5c8919e14e0bad0cc6753cc589d82aa9521e1bc1fd39bf",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 25751,
+          "sha256": "d36389901997bce7c14baf3f4d24452311bda2c05368f592a733dade281767ad",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "yoke",
@@ -8552,11 +8786,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 1879,
+          "sha256": "7caeea392483abdb034071f43cd056c7a69940b77a0e65ad7f37f4657107d4a3",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 2783,
+          "sha256": "deaa6af6faadda15c9635ad869efd04aa6215f84438ed07d042f8e4fbd38a7e5",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "zerocopy",
@@ -8648,11 +8897,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 395,
+          "sha256": "2ef78913a98fb26c912c47c3c96167b9b57524754dc4857fe18a2122fec4985e",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 11966,
+          "sha256": "a8cd6a9c4f7634539660001146ee078887679655844509c0f46ea5b88c5f69f9",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "zerofrom",
@@ -8686,11 +8950,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 457,
+          "sha256": "cd9b9a57dff5012642ee535c46a9f05424eab903f0b9f62de8bf7f815bcd5082",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 1014,
+          "sha256": "b9a524b87596ff7a235e7440f09c34e2368db8b7df48fd7bd3d19bc622413c7f",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "zerotrie",
@@ -8725,11 +9004,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 1667,
+          "sha256": "7d96862b391d021808a07026745d5a95b647063341e22c859dce3c117dac369a",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 2896,
+          "sha256": "593e15104307f22f69a6428efcb23b841d7be9a521c5c8fd2d9fc0ecf91aa37e",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "zerovec-derive",
@@ -8761,11 +9055,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 418,
+          "sha256": "bacbc17b2cb457c169257f5e22c78a45d1c4a399eadae383f7732af909616ebc",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 2131,
+          "sha256": "b583dd33c6a6c18f9f026c2693c260a33a38449ef270573870739e00fcd54923",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "zerovec",
@@ -8800,11 +9109,26 @@
           "profile_note": null
         }
       ],
-      "permission_review_status": "NOT_REVIEWED",
-      "permission_review_note": "No bounded permission/notice review recorded for this exact package identity and selected source scope.",
-      "evidence_reports": [],
+      "permission_review_status": "BOUNDED_REVIEWED",
+      "permission_review_note": "The current selected source/feature scope, archive README, and exact package Unicode-3.0 LICENSE are mapped. No separate current third-party attribution applicable to this selected source scope was identified in the reviewed archive members; unselected tests/benches and historical generation events are not claimed.",
+      "evidence_reports": [
+        "release-r4-ui-cli-unicode-notice-mapping.md"
+      ],
       "recipient_payload_status": "NOT_BOUND",
-      "license_attribution_member_checks": []
+      "license_attribution_member_checks": [
+        {
+          "archive_member": "README.md",
+          "bytes": 8446,
+          "sha256": "4407e22b9541a002713dfe110fe441051d08ccb1812f606e7bde668125d563c4",
+          "archive_member_verified": true
+        },
+        {
+          "archive_member": "src/lib.rs",
+          "bytes": 22839,
+          "sha256": "d5df064e5ad0fcd8494cf1299402ae96063a1480c0ab5dc8b513812fee21be3c",
+          "archive_member_verified": true
+        }
+      ]
     },
     {
       "name": "zmij",
