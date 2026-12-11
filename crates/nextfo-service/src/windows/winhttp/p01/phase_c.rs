@@ -607,6 +607,8 @@ enum FailureStage {
     WorkerStartOrigin,
     SidecarStart,
     SidecarReady,
+    SidecarExitedEarly,
+    SidecarUnready,
     OwnerCheck,
     ListenerCheck,
     OriginSetup,
@@ -1360,6 +1362,9 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
                 .map_err(|_| ())?
                 .is_some()
             {
+                // Distinguishes an early sidecar exit from a live-but-unready
+                // child; both previously reported bare SidecarReady.
+                stage = FailureStage::SidecarExitedEarly;
                 return Err(());
             }
             if let Ok(s) =
@@ -1375,6 +1380,9 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
             thread::sleep(Duration::from_millis(10));
         }
         if !ready {
+            // The child was still alive at every poll; the readiness window
+            // simply elapsed without an inbound accept.
+            stage = FailureStage::SidecarUnready;
             return Err(());
         }
         stage = FailureStage::OwnerCheck;
@@ -1854,6 +1862,64 @@ mod tests {
             .unwrap()
             .iter()
             .all(serde_json::Value::is_boolean));
+    }
+
+    #[test]
+    fn sidecar_ready_substages_serialize_to_distinct_fixed_names() {
+        // The two sub-stages must stay distinguishable from each other and from
+        // the bare SidecarReady marker, or a future failure is again unlocalized.
+        assert_eq!(
+            serde_json::to_value(FailureStage::SidecarReady).unwrap(),
+            serde_json::Value::String("sidecar_ready".into())
+        );
+        assert_eq!(
+            serde_json::to_value(FailureStage::SidecarExitedEarly).unwrap(),
+            serde_json::Value::String("sidecar_exited_early".into())
+        );
+        assert_eq!(
+            serde_json::to_value(FailureStage::SidecarUnready).unwrap(),
+            serde_json::Value::String("sidecar_unready".into())
+        );
+        assert_ne!(
+            FailureStage::SidecarExitedEarly,
+            FailureStage::SidecarUnready
+        );
+    }
+
+    #[test]
+    fn failed_run_preserves_sidecar_substage_as_primary_stage() {
+        // Guards the single implementation risk: finalize must not overwrite the
+        // stage recorded at the Err site when the run itself failed.
+        for stage in [
+            FailureStage::SidecarExitedEarly,
+            FailureStage::SidecarUnready,
+        ] {
+            let (evidence, successful) = finalize_failure_evidence_with_trace(
+                false,
+                stage,
+                None,
+                Cleanup {
+                    child_terminal: true,
+                    workers_joined: true,
+                    workers_success: false,
+                    sockets_shutdown: true,
+                    config_absent: true,
+                    ports_rebound: vec![true; 4],
+                },
+                true,
+                sample_failure_evidence().workers,
+                None,
+            );
+            assert!(!successful);
+            assert_eq!(
+                serde_json::to_value(evidence.primary_stage).unwrap(),
+                serde_json::to_value(stage).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(evidence.primary_category).unwrap(),
+                serde_json::Value::String("fixture".into())
+            );
+        }
     }
 
     #[test]
