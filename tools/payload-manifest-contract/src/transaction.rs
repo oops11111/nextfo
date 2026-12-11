@@ -461,14 +461,10 @@ fn valid_scope(manifest: &Manifest) -> bool {
         return false;
     };
 
-    if !distinct_identity(old_package, new_package)
-        || !distinct_identity(old_image, new_image)
-        || !installs(manifest, OLD_PACKAGE, OLD_IMAGE)
-        || !installs(manifest, NEW_PACKAGE, NEW_IMAGE)
-    {
-        return false;
-    }
-    true
+    distinct_identity(old_package, new_package)
+        && distinct_identity(old_image, new_image)
+        && installs(manifest, OLD_PACKAGE, OLD_IMAGE)
+        && installs(manifest, NEW_PACKAGE, NEW_IMAGE)
 }
 
 fn record<'a>(manifest: &'a Manifest, id: &str, role: Role) -> Option<&'a Record> {
