@@ -110,6 +110,56 @@ $newline = [Array]::IndexOf($changed, [byte]10)
 if ($newline -lt 0) { throw 'fixed PBL fixture has no LF' }
 $changed[$newline] = 13
 Run-PblCase 'Wintun PBL same-length newline mutation' $changed
+# Supplemental notice fixtures mutate only in-memory byte maps. Fixture setup
+# stays outside the validator catch so setup errors cannot count as PASS.
+$noticeBaseline = Read-R4SupplementalNoticeFiles $repository
+$noticePassed = 0
+function Copy-R4SupplementalNoticeFiles($files) {
+    $copy = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($path in $files.Keys) { $copy.Add($path, [byte[]]$files[$path].Clone()) }
+    return ,$copy
+}
+function Run-NoticeCase([string]$name, $files, [bool]$reject = $true) {
+    $failed = $false
+    try { Test-R4SupplementalNoticeBytes $files }
+    catch { $failed = $true }
+    if ($failed -ne $reject) { throw "fixture result mismatch: $name" }
+    $script:passed++
+    $script:noticePassed++
+    Write-Output "PASS $name"
+}
+Run-NoticeCase 'six supplemental notice repository bytes' $noticeBaseline.files $false
+$noticeChanged = Copy-R4SupplementalNoticeFiles $noticeBaseline.files
+$noticePath = 'licenses/deno-MIT.txt'
+$noticeChanged[$noticePath][0] = $noticeChanged[$noticePath][0] -bxor 1
+Run-NoticeCase 'supplemental notice single-byte mutation' $noticeChanged
+$noticeChanged = Copy-R4SupplementalNoticeFiles $noticeBaseline.files
+$noticeBytes = $noticeChanged[$noticePath]
+$noticeChanged[$noticePath] = [byte[]]$noticeBytes[0..($noticeBytes.Length - 2)]
+Run-NoticeCase 'supplemental notice truncation' $noticeChanged
+$noticeChanged = Copy-R4SupplementalNoticeFiles $noticeBaseline.files
+[void]$noticeChanged.Remove($noticePath)
+Run-NoticeCase 'supplemental notice missing path' $noticeChanged
+$noticeChanged = Copy-R4SupplementalNoticeFiles $noticeBaseline.files
+$noticeChanged.Add('licenses/extra-notice.txt', [byte[]]@(1))
+Run-NoticeCase 'supplemental notice unexpected path' $noticeChanged
+$noticeChanged = Copy-R4SupplementalNoticeFiles $noticeBaseline.files
+$noticeBytes = [byte[]]$noticeChanged[$noticePath].Clone()
+[void]$noticeChanged.Remove($noticePath)
+$noticeChanged.Add('licenses/extra-notice.txt', $noticeBytes)
+Run-NoticeCase 'supplemental notice same-count unexpected path' $noticeChanged
+$noticeChanged = Copy-R4SupplementalNoticeFiles $noticeBaseline.files
+$noticeBytes = [byte[]]$noticeChanged[$noticePath].Clone()
+[void]$noticeChanged.Remove($noticePath)
+$noticeChanged.Add('LICENSES/DENO-MIT.TXT', $noticeBytes)
+Run-NoticeCase 'supplemental notice same-count case alias' $noticeChanged
+$noticeChanged = Copy-R4SupplementalNoticeFiles $noticeBaseline.files
+$noticeChanged[$noticePath] = 'not a byte array'
+Run-NoticeCase 'supplemental notice wrong value type' $noticeChanged
+$noticeChanged = Copy-R4SupplementalNoticeFiles $noticeBaseline.files
+$noticeChanged.Add('LICENSES/DENO-MIT.TXT', [byte[]]$noticeChanged[$noticePath].Clone())
+Run-NoticeCase 'supplemental notice case alias' $noticeChanged
+Write-Output "R4 supplemental notice fixtures: $noticePassed passed; repository bytes only."
 # The font/material fixtures mutate byte arrays/keys only; no font parsing or IO writes.
 $fontBaseline = Read-R4EmbeddedFont $repository
 $fontPassed = 0
