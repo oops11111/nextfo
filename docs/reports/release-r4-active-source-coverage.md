@@ -91,3 +91,13 @@ resolve historical source lineages, create a final NOTICE, identify recipient-fa
 members, or prove payload inclusion. The cfb/ICU generated table, Deno port, flate2/Rust
 source notice, simdutf8 lineage and other previously listed source/full-package gaps remain
 HOLD. The collection is not the final MSI payload or an approval to build or distribute.
+
+## 2026-12-11: bounded Deno source notice mapping
+
+The [Deno notice mapping](release-r4-deno-notice-mapping.md) binds the six current
+`embala-msi` library files to their retained Deno authors/MIT headers and the full
+MIT text. The license-text retrieval revision is not claimed as the historical
+import revision. This closes that bounded current source permission/notice mapping
+subject to Root review under the current evidence policy. It does not establish
+final MSI payload membership or recipient-facing notice delivery. The cfb/ICU,
+flate2/Rust, and simdutf8 lineages remain open; R2/R4 and release remain HOLD.
