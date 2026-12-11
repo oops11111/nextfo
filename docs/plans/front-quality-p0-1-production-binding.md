@@ -278,3 +278,35 @@ stderr remain null; no pipe, reader thread, dependency, command argument,
 environment, budget, protocol, owner, or success-gate change is included. Exit
 codes are diagnostic facts only and do not classify a cause or establish
 runtime acceptance. The consumed v12 schema-v5 record remains unchanged.
+
+## v13 front SOCKS target encoding correction (2026-12-11)
+
+Root's retained v13 record showed the front worker failed at
+`SocksConnectCheck`; it did not retain request-address or port bytes. Source
+inspection explains a strict fixture mismatch without asserting a wire capture:
+the fixture config sets both SOCKS proxy server fields to the same loopback
+literal, and the landing proxy uses `connect-via: front`. In the pinned
+sidecar source, the SOCKS converter carries `connect_via`, the outbound manager
+registers a `ProxyConnector`, and that connector constructs
+`SocksAddr::Domain(address, port)` for the next proxy's configured server.
+The SOCKS client handshake serializes that `Domain` variant as domain ATYP and
+the original domain bytes. The fixture previously expected the front request
+host as raw IPv4 octets, so its strict byte comparison rejected the
+source-defined domain form before attempting its fixed landing-listener dial.
+
+The fixture now represents the parsed target as a typed IPv4-or-domain host
+plus port. Its front expectation is the exact configured loopback domain and
+landing listener port; its landing expectation remains the exact synthetic
+origin domain and port. Unsupported address types, a different host, or a
+different port remain failures. The target used for `connect_timeout` stays
+the fixture's original bound loopback socket; the checker does not dial an
+observed address. Pure tests cover the expected front domain form, wrong host,
+wrong port, address-type confusion, unsupported ATYP, and the unchanged landing
+domain target.
+
+The seven relevant sidecar source files were byte-identical between the
+candidate source copy and the clean sidecar checkout at revision
+`2f62452678211746348b97e72fee0e78b8dc1b40`. This is source-derived reasoning;
+the retained v13 evidence contains no target bytes. The v13 run remains NOT
+ACCEPTED. This source fix and its pure tests do not retroactively accept it or
+establish runtime success; another native run requires separate authorization.
