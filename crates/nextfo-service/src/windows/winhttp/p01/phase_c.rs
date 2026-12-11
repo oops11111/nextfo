@@ -354,6 +354,7 @@ enum WorkerStage {
     OriginResponseHeaders,
     OriginResponseBody,
     OriginCloseNotifyFlush,
+    OriginTcpWriteShutdown,
     OriginPeerClose,
     Complete,
 }
@@ -600,6 +601,12 @@ fn origin(
         .stage(WorkerStage::OriginCloseNotifyFlush);
     tls.conn.send_close_notify();
     tls.flush().map_err(|_| ())?;
+    observation
+        .progress
+        .stage(WorkerStage::OriginTcpWriteShutdown);
+    tls.sock
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(|_| ())?;
     observation.progress.stage(WorkerStage::OriginPeerClose);
     loop {
         deadline_ok(&stop, end)?;
@@ -625,6 +632,12 @@ struct Cleanup {
     workers_joined: bool,
     workers_success: bool,
     sockets_shutdown: bool,
+    socket_shutdown_attempts: usize,
+    socket_shutdown_succeeded: usize,
+    socket_shutdown_not_connected: usize,
+    socket_shutdown_failed: usize,
+    sockets_terminal: bool,
+    socket_handles_released: bool,
     config_absent: bool,
     ports_rebound: Vec<bool>,
 }
@@ -633,11 +646,83 @@ impl Cleanup {
         self.child_terminal
             && self.workers_joined
             && self.workers_success
-            && self.sockets_shutdown
+            && self.sockets_terminal
+            && self.socket_handles_released
+            && self.socket_shutdown_attempts
+                == self.socket_shutdown_succeeded
+                    + self.socket_shutdown_not_connected
+                    + self.socket_shutdown_failed
+            && self.socket_shutdown_failed == 0
+            && (if self.sockets_shutdown {
+                self.socket_shutdown_succeeded == self.socket_shutdown_attempts
+                    && self.socket_shutdown_not_connected == 0
+            } else {
+                self.socket_shutdown_not_connected > 0
+                    && self.socket_shutdown_succeeded + self.socket_shutdown_not_connected
+                        == self.socket_shutdown_attempts
+            })
             && self.config_absent
             && self.ports_rebound.len() == 4
             && self.ports_rebound.iter().all(|v| *v)
     }
+}
+
+const WSAENOTCONN: i32 = windows_sys::Win32::Networking::WinSock::WSAENOTCONN;
+
+#[derive(Default)]
+struct SocketShutdownSummary {
+    attempted: usize,
+    succeeded: usize,
+    not_connected: usize,
+    failed: usize,
+}
+
+impl SocketShutdownSummary {
+    fn record(&mut self, result: std::io::Result<()>) -> bool {
+        self.attempted += 1;
+        match result {
+            Ok(()) => {
+                self.succeeded += 1;
+                true
+            }
+            Err(error) if error.raw_os_error() == Some(WSAENOTCONN) => {
+                self.not_connected += 1;
+                false
+            }
+            Err(_) => {
+                self.failed += 1;
+                false
+            }
+        }
+    }
+
+    fn all_terminal(&self, expected_attempts: usize) -> bool {
+        self.attempted == expected_attempts
+            && self.failed == 0
+            && self.attempted == self.succeeded + self.not_connected
+    }
+
+    fn all_succeeded(&self, expected_attempts: usize) -> bool {
+        self.attempted == expected_attempts && self.succeeded == expected_attempts
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.attempted += other.attempted;
+        self.succeeded += other.succeeded;
+        self.not_connected += other.not_connected;
+        self.failed += other.failed;
+    }
+}
+
+fn shutdown_all<T>(
+    items: &[T],
+    mut shutdown: impl FnMut(&T) -> std::io::Result<()>,
+) -> SocketShutdownSummary {
+    let mut summary = SocketShutdownSummary::default();
+    for item in items {
+        let _strict_success = summary.record(shutdown(item));
+    }
+    summary
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -918,7 +1003,7 @@ fn finalize_failure_evidence_with_trace(
     }
     (
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v6",
+            schema: "nextfo-p01-phase-c-failure-evidence-v7",
             outcome: if successful { "succeeded" } else { "failed" },
             primary_stage,
             primary_category,
@@ -1045,12 +1130,18 @@ impl Fixture {
             }
         }
         self.stop.store(true, Ordering::SeqCst);
-        let sockets_shutdown = if let Ok(s) = self.sockets.lock() {
-            s.iter()
-                .all(|s| s.shutdown(std::net::Shutdown::Both).is_ok())
-        } else {
-            false
-        };
+        let mut shutdown_summary = SocketShutdownSummary::default();
+        let mut expected_shutdown_attempts = 0;
+        let mut registry_known = true;
+        match self.sockets.lock() {
+            Ok(sockets) => {
+                expected_shutdown_attempts += sockets.len();
+                shutdown_summary.merge(shutdown_all(&sockets, |socket| {
+                    socket.shutdown(std::net::Shutdown::Both)
+                }));
+            }
+            Err(_) => registry_known = false,
+        }
         self.listeners.clear();
         let end = Instant::now() + IO_BUDGET;
         while self.workers.iter().any(|w| !w.handle.is_finished()) && Instant::now() < end {
@@ -1070,8 +1161,22 @@ impl Fixture {
             let unjoined: Vec<_> = self.workers.iter().map(|worker| worker.slot).collect();
             mark_unjoined_workers_unknown(&mut self.worker_evidence, &unjoined);
         }
-        if let Ok(mut s) = self.sockets.lock() {
-            s.clear();
+        let mut final_registry_terminal = false;
+        let mut registry_released = false;
+        if joined {
+            match self.sockets.lock() {
+                Ok(mut sockets) => {
+                    let expected_attempts = sockets.len();
+                    expected_shutdown_attempts += expected_attempts;
+                    let final_pass =
+                        shutdown_all(&sockets, |socket| socket.shutdown(std::net::Shutdown::Both));
+                    final_registry_terminal = final_pass.all_terminal(expected_attempts);
+                    shutdown_summary.merge(final_pass);
+                    sockets.clear();
+                    registry_released = sockets.is_empty();
+                }
+                Err(_) => registry_known = false,
+            }
         }
         let absent = if terminal && self.config_owned {
             match fs::remove_file(&self.config) {
@@ -1100,7 +1205,18 @@ impl Fixture {
             child_terminal: terminal,
             workers_joined: joined,
             workers_success: worker_success,
-            sockets_shutdown,
+            sockets_shutdown: registry_known
+                && shutdown_summary.all_succeeded(expected_shutdown_attempts),
+            socket_shutdown_attempts: shutdown_summary.attempted,
+            socket_shutdown_succeeded: shutdown_summary.succeeded,
+            socket_shutdown_not_connected: shutdown_summary.not_connected,
+            socket_shutdown_failed: shutdown_summary.failed,
+            sockets_terminal: joined
+                && registry_known
+                && final_registry_terminal
+                && registry_released
+                && shutdown_summary.all_terminal(expected_shutdown_attempts),
+            socket_handles_released: joined && registry_released,
             config_absent: absent,
             ports_rebound: rebound,
         };
@@ -1766,6 +1882,146 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn cleanup_shutdown_attempts_every_registered_socket() {
+        let mut attempted = Vec::new();
+        let summary = shutdown_all(&[0, 1, 2], |item| {
+            attempted.push(*item);
+            if *item == 0 || *item == 2 {
+                Err(std::io::Error::other("synthetic shutdown failure"))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert_eq!(attempted, [0, 1, 2]);
+        assert_eq!(summary.attempted, 3);
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(summary.failed, 2);
+    }
+
+    #[test]
+    fn shutdown_summary_classifies_only_exact_not_connected_as_terminal() {
+        let mut summary = SocketShutdownSummary::default();
+        assert!(summary.record(Ok(())));
+        assert!(!summary.record(Err(std::io::Error::from_raw_os_error(WSAENOTCONN,))));
+        assert!(!summary.record(Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "synthetic rawless error",
+        ))));
+        assert!(!summary.record(Err(std::io::Error::from_raw_os_error(10054))));
+
+        assert_eq!(summary.attempted, 4);
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(summary.not_connected, 1);
+        assert_eq!(summary.failed, 2);
+        assert!(!summary.all_terminal(4));
+        assert!(!summary.all_terminal(5));
+        assert!(!summary.all_succeeded(4));
+
+        let mut known_terminal = SocketShutdownSummary::default();
+        assert!(!known_terminal.record(Err(std::io::Error::from_raw_os_error(WSAENOTCONN,))));
+        assert!(known_terminal.all_terminal(1));
+        assert!(!known_terminal.all_terminal(2));
+        assert!(!known_terminal.all_succeeded(1));
+
+        let first_pass = shutdown_all(&[0], |_| {
+            Err(std::io::Error::other("synthetic first-pass failure"))
+        });
+        let later_pass = shutdown_all(&[1], |_| Ok(()));
+        let mut merged = first_pass;
+        merged.merge(later_pass);
+        assert_eq!(merged.attempted, 2);
+        assert_eq!(merged.succeeded, 1);
+        assert_eq!(merged.failed, 1);
+        assert!(!merged.all_terminal(2));
+    }
+
+    #[test]
+    fn disconnected_terminal_requires_released_joined_registry_and_old_gates() {
+        let sample = sample_failure_evidence();
+        let mut cleanup = sample.cleanup;
+        cleanup.workers_success = true;
+        cleanup.sockets_shutdown = false;
+        cleanup.socket_shutdown_attempts = 1;
+        cleanup.socket_shutdown_succeeded = 0;
+        cleanup.socket_shutdown_not_connected = 1;
+        cleanup.socket_shutdown_failed = 0;
+        cleanup.sockets_terminal = true;
+        cleanup.socket_handles_released = true;
+        let mut workers = sample.workers;
+        for worker in &mut workers {
+            worker.outcome = WorkerOutcome::Ok;
+            worker.request_count = 1;
+        }
+
+        let (_, accepted) = finalize_failure_evidence(
+            true,
+            FailureStage::WorkerCounts,
+            None,
+            cleanup.clone(),
+            true,
+            workers,
+        );
+        assert!(accepted);
+
+        let mut missing_release = cleanup.clone();
+        missing_release.socket_handles_released = false;
+        assert!(
+            !finalize_failure_evidence(
+                true,
+                FailureStage::WorkerCounts,
+                None,
+                missing_release,
+                true,
+                workers,
+            )
+            .1
+        );
+
+        let mut unknown_shutdown = cleanup;
+        unknown_shutdown.socket_shutdown_attempts = 2;
+        unknown_shutdown.socket_shutdown_failed = 1;
+        unknown_shutdown.sockets_terminal = false;
+        assert!(
+            !finalize_failure_evidence(
+                true,
+                FailureStage::WorkerCounts,
+                None,
+                unknown_shutdown,
+                true,
+                workers,
+            )
+            .1
+        );
+
+        workers[0].request_count = 0;
+        let mut count_failure = sample_failure_evidence().cleanup;
+        count_failure.workers_success = true;
+        count_failure.sockets_shutdown = false;
+        count_failure.socket_shutdown_attempts = 1;
+        count_failure.socket_shutdown_succeeded = 0;
+        count_failure.socket_shutdown_not_connected = 1;
+        count_failure.sockets_terminal = true;
+        count_failure.socket_handles_released = true;
+        // The unchanged run gate rejects this zero-count worker before cleanup;
+        // this vector verifies that cleanup evidence cannot replace that cause.
+        let (count_failed_evidence, accepted) = finalize_failure_evidence(
+            false,
+            FailureStage::WorkerCounts,
+            Some(FailureCategory::Fixture),
+            count_failure,
+            true,
+            workers,
+        );
+        assert!(!accepted);
+        assert_eq!(
+            count_failed_evidence.primary_stage,
+            FailureStage::WorkerCounts
+        );
+        assert_eq!(count_failed_evidence.workers[0].request_count, 0);
+    }
+
+    #[test]
     fn front_target_matches_pinned_proxy_connector_domain_form() {
         let port = 23_001;
         let connector_target = SocksTarget {
@@ -1847,7 +2103,7 @@ mod tests {
 
     fn sample_failure_evidence() -> FailureEvidence {
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v6",
+            schema: "nextfo-p01-phase-c-failure-evidence-v7",
             outcome: "failed",
             primary_stage: FailureStage::WinHttpGet,
             primary_category: Some(FailureCategory::Network),
@@ -1899,6 +2155,12 @@ mod tests {
                 workers_joined: true,
                 workers_success: false,
                 sockets_shutdown: true,
+                socket_shutdown_attempts: 2,
+                socket_shutdown_succeeded: 2,
+                socket_shutdown_not_connected: 0,
+                socket_shutdown_failed: 0,
+                sockets_terminal: true,
+                socket_handles_released: true,
                 config_absent: true,
                 ports_rebound: vec![true; 4],
             },
@@ -1991,6 +2253,10 @@ mod tests {
                 WorkerStage::OriginCloseNotifyFlush,
                 "origin_close_notify_flush",
             ),
+            (
+                WorkerStage::OriginTcpWriteShutdown,
+                "origin_tcp_write_shutdown",
+            ),
             (WorkerStage::OriginPeerClose, "origin_peer_close"),
             (WorkerStage::Complete, "complete"),
         ] {
@@ -2022,6 +2288,7 @@ mod tests {
             WorkerStage::OriginResponseHeaders,
             WorkerStage::OriginResponseBody,
             WorkerStage::OriginCloseNotifyFlush,
+            WorkerStage::OriginTcpWriteShutdown,
             WorkerStage::OriginPeerClose,
         ] {
             let count = Arc::new(AtomicUsize::new(0));
@@ -2156,7 +2423,7 @@ mod tests {
             object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
         }
         let value = serde_json::to_value(sample_failure_evidence()).unwrap();
-        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v6");
+        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v7");
         assert!(exact_keys(
             &value,
             &[
@@ -2202,11 +2469,32 @@ mod tests {
                 "workers_joined",
                 "workers_success",
                 "sockets_shutdown",
+                "socket_shutdown_attempts",
+                "socket_shutdown_succeeded",
+                "socket_shutdown_not_connected",
+                "socket_shutdown_failed",
+                "sockets_terminal",
+                "socket_handles_released",
                 "config_absent",
                 "ports_rebound"
             ]
         ));
         assert!(value["cleanup_evidence_written"].is_boolean());
+        for field in [
+            "socket_shutdown_attempts",
+            "socket_shutdown_succeeded",
+            "socket_shutdown_not_connected",
+            "socket_shutdown_failed",
+        ] {
+            assert!(value["cleanup"][field].is_u64());
+        }
+        for field in [
+            "sockets_shutdown",
+            "sockets_terminal",
+            "socket_handles_released",
+        ] {
+            assert!(value["cleanup"][field].is_boolean());
+        }
         assert!(value["workers"].as_array().unwrap().iter().all(|worker| {
             exact_keys(
                 worker,
@@ -2424,6 +2712,12 @@ mod tests {
                     workers_joined: true,
                     workers_success: false,
                     sockets_shutdown: true,
+                    socket_shutdown_attempts: 0,
+                    socket_shutdown_succeeded: 0,
+                    socket_shutdown_not_connected: 0,
+                    socket_shutdown_failed: 0,
+                    sockets_terminal: true,
+                    socket_handles_released: true,
                     config_absent: true,
                     ports_rebound: vec![true; 4],
                 },
