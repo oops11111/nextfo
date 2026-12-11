@@ -272,7 +272,11 @@ pub fn resolution_failed_hint() -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_DIR_SUFFIX: AtomicU64 = AtomicU64::new(0);
+    const TEMP_DIR_CREATE_ATTEMPTS: usize = 32;
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -452,17 +456,51 @@ mod tests {
         assert!(warn.iter().any(|w| w.contains("status broke")), "{warn:?}");
     }
 
+    fn unique_dir_for_stamp(nanos: u128) -> PathBuf {
+        let temp = std::env::temp_dir();
+        for _ in 0..TEMP_DIR_CREATE_ATTEMPTS {
+            let suffix = loop {
+                let current = TEMP_DIR_SUFFIX.load(Ordering::Relaxed);
+                let next = current
+                    .checked_add(1)
+                    .expect("hop-cache test directory suffix exhausted");
+                if TEMP_DIR_SUFFIX
+                    .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    break current;
+                }
+            };
+            let dir = temp.join(format!(
+                "nextfo-hop-cache-test-{}-{nanos}-{suffix}",
+                std::process::id()
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("failed to create hop-cache test directory: {error}"),
+            }
+        }
+        panic!("hop-cache test directory collision retry limit exceeded");
+    }
+
     fn unique_dir() -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "nextfo-hop-cache-test-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        unique_dir_for_stamp(nanos)
+    }
+
+    #[test]
+    fn temp_dir_helper_does_not_alias_repeated_stamp() {
+        let first = unique_dir_for_stamp(123);
+        let second = unique_dir_for_stamp(123);
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        fs::remove_dir(&first).unwrap();
+        fs::remove_dir(&second).unwrap();
     }
 
     #[test]
