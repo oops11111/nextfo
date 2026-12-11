@@ -18,6 +18,45 @@ function Read-R4WintunPbl([string]$repositoryRoot) {
     }
     return ,([IO.File]::ReadAllBytes($file))
 }
+# These six supplemental notice assets are fixed repository evidence bytes.
+# This check asserts only byte identity; it does not decide license clearance.
+function Get-R4SupplementalNoticeBindings {
+    $bindings = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $bindings.Add('licenses/deno-MIT.txt', @(1074, 'f62497fffecc0852960c8d3e6934b9db86d16396e9b604072e923892cae3a588'))
+    $bindings.Add('licenses/rust-project-MIT.txt', @(1071, 'c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5'))
+    $bindings.Add('licenses/flate2-Rust-BufReader-NOTICE.txt', @(711, '1db8ed621410bbc8b597c1984a40989c966709b73eb8f250e9ed26e4e087b0af'))
+    $bindings.Add('licenses/simdutf8-SOURCE-ATTRIBUTION.txt', @(1358, 'aa7f89f0eefedf9f570ac05c8c6902557e4face9eab5729a5ae2afede48df247'))
+    $bindings.Add('licenses/cfb-uppercase-SOURCE-ATTRIBUTION.txt', @(795, '9a1b9f23d3acbca45050c19a9f3e8d1c24e95c22dfa1550463c16aa154b8d93b'))
+    $bindings.Add('licenses/icu4x-Unicode-3.0.txt', @(2195, 'f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2'))
+    return $bindings
+}
+function Read-R4SupplementalNoticeFiles([string]$repositoryRoot) {
+    $root = [IO.Path]::GetFullPath($repositoryRoot)
+    $files = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($relative in (Get-R4SupplementalNoticeBindings).Keys) {
+        $path = $root
+        foreach ($part in @('') + $relative.Split('/')) {
+            if ($part.Length -gt 0) { $path = Join-Path $path $part }
+            Assert-R4 (((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'supplemental notice reparse path rejected'
+        }
+        $files.Add($relative, [IO.File]::ReadAllBytes($path))
+    }
+    return @{ files = $files }
+}
+function Test-R4SupplementalNoticeBytes($files) {
+    $expected = Get-R4SupplementalNoticeBindings
+    Assert-R4 ($files -is [Collections.IDictionary]) 'supplemental notice map required'
+    Assert-R4 ($files.Count -eq $expected.Count) 'supplemental notice map cardinality'
+    foreach ($path in $files.Keys) { Assert-R4 ($expected.ContainsKey([string]$path)) 'unexpected supplemental notice path' }
+    foreach ($path in $expected.Keys) {
+        Assert-R4 ($files.ContainsKey($path)) 'missing supplemental notice path'
+        $bytes = $files[$path]
+        Assert-R4 ($bytes -is [byte[]]) 'supplemental notice byte array required'
+        Assert-R4 ($bytes.Length -eq $expected[$path][0]) 'supplemental notice byte count'
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        Assert-R4 ($hash -ceq $expected[$path][1]) 'supplemental notice SHA-256'
+    }
+}
 # Fixed repository material, not a final payload manifest or upstream provenance.
 function Get-R4FontBindings {
     return @{

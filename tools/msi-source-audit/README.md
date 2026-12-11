@@ -179,3 +179,20 @@ the cmap, establish full attribution/legal applicability, or bind a built EXE/MS
 to recipient-facing material delivery. The existing asset README remains the
 subset/source statement. R2/R4 and final embedded/payload/notice gates remain HOLD;
 no full license/source text is copied into this audit output.
+
+## Supplemental notice-material byte gate (2026-12-11)
+
+The same Windows integrity job also binds six fixed repository files: the Deno
+and Rust Project MIT texts, the flate2 `BufReader` source notice, the simdutf8
+and cfb source-attribution texts, and the Unicode 3.0 text associated with the
+cfb table. The reader opens only those constant paths, rejects reparse
+components, and checks exact byte lengths and SHA-256 values. It does not scan
+the licenses directory or decide whether a notice is legally sufficient. The
+reparse check is path-level and is not an atomic no-follow guarantee against a
+concurrent writer.
+
+The pure fixtures accept the six committed byte arrays and reject an in-memory
+single-byte edit, truncation, missing/extra path, or case alias. They write no
+files. These checks protect reviewed repository evidence from unnoticed edits;
+they do not establish that these materials are in a final MSI or recipient
+NOTICE, or provide license clearance or package acceptance.
