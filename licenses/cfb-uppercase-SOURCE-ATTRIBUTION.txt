@@ -1,0 +1,16 @@
+Current-source attribution for cfb's uppercase table
+
+The pinned cfb 0.16.0 source file `src/internal/path.rs` includes this source
+comment and table load:
+https://github.com/mdsteele/rust-cfb/blob/70992603d1c8fe34098e078ae139f68e6b69d0e9/src/internal/path.rs
+
+        // extracted exceptional uppercase characters from icu_casemap library
+        CaseMapper(include!("uppercase.txt").iter().copied().collect())
+
+This note associates the Unicode-3.0 notice text in
+`icu4x-Unicode-3.0.txt` with the current table's declared ICU case-mapping
+origin. The text is from a fixed ICU4X LICENSE retrieval source; that source
+revision does not identify the historical generator input or data version.
+
+The cfb package's own MIT license remains separately preserved at
+`msi-authoring/cfb-0.16.0/LICENSE`.

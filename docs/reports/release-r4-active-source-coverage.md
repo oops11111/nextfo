@@ -125,3 +125,14 @@ this bounded current-source mapping under the evidence policy. This does not
 establish final payload membership, recipient-facing notice delivery, or
 overall R4/release clearance. The cfb/ICU lineage and final payload/recipient
 notice mapping remain open; R2/R4 and release remain HOLD.
+
+## 2026-12-11: bounded cfb uppercase source notice mapping
+
+The [cfb uppercase notice mapping](release-r4-cfb-uppercase-notice-mapping.md)
+binds the current selected cfb 0.16.0 uppercase table and its `icu_casemap`
+origin declaration to the retained cfb MIT material and full Unicode-3.0
+notice. It closes only this bounded current-source permission/notice mapping
+under the evidence policy, subject to Root review. The exact historical ICU
+patch/data and Rust generator inputs remain unknown and are not claimed.
+Final payload membership, recipient-facing notice delivery, other dependency
+reviews, and the broader R2/R4/release gates remain open.
