@@ -1,0 +1,1406 @@
+//! Optional bounded append-only file journal for payload transaction claims.
+//!
+//! This module performs real file I/O when `fs-journal` is enabled. It records
+//! caller-supplied structured claims and verifies the bytes it writes; it does
+//! not establish owner truth or authorize an installer/service operation.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+
+use crate::{
+    validate, Applicability, ByteClaim, CoverageScope, Manifest, ObligationKind, RelationKind,
+    RelationTarget, Role, RootClaim, Verdict,
+};
+
+const MAGIC: &[u8; 8] = b"NFXJNL01";
+const FORMAT_VERSION: u16 = 1;
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+const RECORD_BYTES: usize = 137;
+const RECORD_PREFIX_BYTES: usize = RECORD_BYTES - 32;
+const ZERO_DIGEST: [u8; 32] = [0; 32];
+const RECORD_DOMAIN: &[u8] = b"nextfo-payload-journal-record-v1\0";
+const MANIFEST_DOMAIN: &[u8] = b"nextfo-payload-journal-manifest-v1\0";
+const SCOPE_DOMAIN: &[u8] = b"nextfo-payload-journal-scope-v1\0";
+
+/// Fixed error categories only; no path, manifest field, or OS error text is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalError {
+    InvalidManifest,
+    InvalidScope,
+    InvalidAttempt,
+    ExistingFile,
+    MissingJournal,
+    EmptyJournal,
+    IoFailure,
+    Oversized,
+    Corrupt,
+    Unsupported,
+    PendingIntent,
+    UnknownOutcome,
+    WrongReceipt,
+    InvalidTransition,
+    SequenceExhausted,
+}
+
+/// Per-attempt identifier supplied by the caller. It is opaque in diagnostics
+/// and provides no authentication or global uniqueness guarantee.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AttemptId([u8; 16]);
+
+impl AttemptId {
+    pub fn new(bytes: [u8; 16]) -> Result<Self, JournalError> {
+        if bytes == [0; 16] {
+            return Err(JournalError::InvalidAttempt);
+        }
+        Ok(Self(bytes))
+    }
+}
+
+/// Manifest record identifiers selecting the old/new package and installed
+/// file claims. The journal retains only their manifest binding digest.
+pub struct JournalScope<'a> {
+    pub old_package: &'a str,
+    pub new_package: &'a str,
+    pub old_installed: &'a str,
+    pub new_installed: &'a str,
+    pub attempt: AttemptId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Operation {
+    StopOldOwner = 1,
+    SwitchImage = 2,
+    CommitImage = 3,
+    RestoreOldImagePreservingData = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OperationResult {
+    Confirmed = 1,
+    Failed = 2,
+    Unknown = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryStatus {
+    RecordedConfirmations,
+    PendingIntent,
+    Held,
+}
+
+/// Redacted summary of parsed journal bytes. It does not restore a live writer
+/// or receipt and is not authorization to perform the represented operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JournalSnapshot {
+    pub record_count: u64,
+    pub manifest_binding: [u8; 32],
+    pub recovery: RecoveryStatus,
+}
+
+struct InstanceToken;
+
+/// A receipt is process-local evidence for exactly one persisted intent.
+/// Fields are private; receipts cannot be reconstructed from journal bytes.
+#[derive(Clone)]
+pub struct IntentReceipt {
+    instance: Arc<InstanceToken>,
+    attempt: AttemptId,
+    sequence: u64,
+    digest: [u8; 32],
+    operation: Operation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Pending {
+    sequence: u64,
+    digest: [u8; 32],
+    operation: Operation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Intent(Operation),
+    Result(Operation, OperationResult),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FaultPoint {
+    AfterWrite,
+    AfterSync,
+    AfterHandleDrop,
+    BeforeReadBack,
+    ChangeReadBack,
+}
+
+/// A live single-writer handle. Reopening is inspection-only; it never creates
+/// a new writer or resumes a prior attempt.
+pub struct Journal {
+    path: PathBuf,
+    attempt: AttemptId,
+    manifest_binding: [u8; 32],
+    instance: Arc<InstanceToken>,
+    next_sequence: u64,
+    previous_digest: [u8; 32],
+    pending: Option<Pending>,
+    held: bool,
+    first_failure: Option<JournalError>,
+    #[cfg(test)]
+    fault: Option<FaultPoint>,
+}
+
+impl Journal {
+    /// Create a new journal file. Existing files are never truncated.
+    pub fn create(
+        path: impl AsRef<Path>,
+        manifest: &Manifest,
+        scope: JournalScope<'_>,
+    ) -> Result<Self, JournalError> {
+        if manifest.records.is_empty() || validate(manifest).verdict != Verdict::ContractConsistent
+        {
+            return Err(JournalError::InvalidManifest);
+        }
+        let manifest_binding = validate_scope(manifest, &scope)?;
+        let path = path.as_ref().to_path_buf();
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => drop(file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(JournalError::ExistingFile);
+            }
+            Err(_) => return Err(JournalError::IoFailure),
+        }
+        Ok(Self {
+            path,
+            attempt: scope.attempt,
+            manifest_binding,
+            instance: Arc::new(InstanceToken),
+            next_sequence: 1,
+            previous_digest: ZERO_DIGEST,
+            pending: None,
+            held: false,
+            first_failure: None,
+            #[cfg(test)]
+            fault: None,
+        })
+    }
+
+    /// Persist an intent before returning its process-local receipt. The caller
+    /// remains responsible for deciding whether any external action is valid.
+    pub fn record_intent(&mut self, operation: Operation) -> Result<IntentReceipt, JournalError> {
+        self.ensure_usable()?;
+        if self.pending.is_some() || self.held {
+            return Err(self.fail(JournalError::InvalidTransition));
+        }
+        let sequence = self.next_sequence;
+        let frame = encode_record(
+            sequence,
+            self.attempt,
+            self.manifest_binding,
+            Event::Intent(operation),
+            self.previous_digest,
+        )?;
+        let pending = Pending {
+            sequence,
+            digest: frame_digest(&frame),
+            operation,
+        };
+        self.persist(frame, Some(pending), false)?;
+        Ok(IntentReceipt {
+            instance: Arc::clone(&self.instance),
+            attempt: self.attempt,
+            sequence,
+            digest: pending.digest,
+            operation,
+        })
+    }
+
+    /// Persist the caller's observation for an intent. Failed or unknown
+    /// outcomes are recorded, then sticky-held; they never authorize retries.
+    pub fn record_result(
+        &mut self,
+        receipt: IntentReceipt,
+        result: OperationResult,
+    ) -> Result<(), JournalError> {
+        self.ensure_usable()?;
+        let Some(pending) = self.pending else {
+            return Err(self.fail(JournalError::WrongReceipt));
+        };
+        if !Arc::ptr_eq(&self.instance, &receipt.instance)
+            || receipt.attempt != self.attempt
+            || receipt.sequence != pending.sequence
+            || receipt.digest != pending.digest
+            || receipt.operation != pending.operation
+        {
+            return Err(self.fail(JournalError::WrongReceipt));
+        }
+
+        let sequence = self.next_sequence;
+        let frame = encode_record(
+            sequence,
+            self.attempt,
+            self.manifest_binding,
+            Event::Result(pending.operation, result),
+            self.previous_digest,
+        )?;
+        self.persist(frame, None, result != OperationResult::Confirmed)?;
+        if result != OperationResult::Confirmed {
+            return Err(self.fail(JournalError::UnknownOutcome));
+        }
+        Ok(())
+    }
+
+    /// Parse an existing journal without resuming it or restoring any receipt.
+    pub fn inspect(path: impl AsRef<Path>) -> Result<JournalSnapshot, JournalError> {
+        let bytes = read_bounded(path.as_ref())?;
+        if bytes.is_empty() {
+            return Err(JournalError::EmptyJournal);
+        }
+        let parsed = parse_log(&bytes)?;
+        let recovery = if parsed.blocked {
+            RecoveryStatus::Held
+        } else if parsed.pending.is_some() {
+            RecoveryStatus::PendingIntent
+        } else {
+            RecoveryStatus::RecordedConfirmations
+        };
+        Ok(JournalSnapshot {
+            record_count: parsed.record_count,
+            manifest_binding: parsed.manifest_binding.ok_or(JournalError::EmptyJournal)?,
+            recovery,
+        })
+    }
+
+    fn ensure_usable(&mut self) -> Result<(), JournalError> {
+        match self.first_failure {
+            Some(error) => Err(error),
+            None if self.held => Err(self.fail(JournalError::UnknownOutcome)),
+            None => Ok(()),
+        }
+    }
+
+    fn fail(&mut self, error: JournalError) -> JournalError {
+        *self.first_failure.get_or_insert(error)
+    }
+
+    fn persist(
+        &mut self,
+        frame: Vec<u8>,
+        expected_pending: Option<Pending>,
+        expected_held: bool,
+    ) -> Result<(), JournalError> {
+        let next_sequence = match self.next_sequence.checked_add(1) {
+            Some(sequence) => sequence,
+            None => return Err(self.fail(JournalError::SequenceExhausted)),
+        };
+        if let Err(error) = self.persist_inner(&frame, expected_pending, expected_held) {
+            return Err(self.fail(error));
+        }
+        self.next_sequence = next_sequence;
+        self.previous_digest = frame_digest(&frame);
+        self.pending = expected_pending;
+        self.held = expected_held;
+        Ok(())
+    }
+
+    fn persist_inner(
+        &mut self,
+        frame: &[u8],
+        expected_pending: Option<Pending>,
+        expected_held: bool,
+    ) -> Result<(), JournalError> {
+        let before = read_bounded(&self.path)?;
+        let parsed_before = parse_log_allow_empty(&before)?;
+        let proposed_len = before
+            .len()
+            .checked_add(frame.len())
+            .ok_or(JournalError::Oversized)?;
+        if proposed_len > MAX_FILE_BYTES {
+            return Err(JournalError::Oversized);
+        }
+        if parsed_before.record_count != self.next_sequence - 1
+            || parsed_before.last_digest != self.previous_digest
+            || parsed_before.pending != self.pending
+            || parsed_before.blocked != self.held
+            || parsed_before
+                .manifest_binding
+                .is_some_and(|value| value != self.manifest_binding)
+            || parsed_before
+                .attempt
+                .is_some_and(|value| value != self.attempt)
+        {
+            return Err(JournalError::Corrupt);
+        }
+
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .map_err(|_| JournalError::IoFailure)?;
+        file.write_all(frame).map_err(|_| JournalError::IoFailure)?;
+        #[cfg(test)]
+        self.inject(FaultPoint::AfterWrite)?;
+        file.sync_all().map_err(|_| JournalError::IoFailure)?;
+        #[cfg(test)]
+        self.inject(FaultPoint::AfterSync)?;
+        drop(file);
+        #[cfg(test)]
+        self.inject(FaultPoint::AfterHandleDrop)?;
+        #[cfg(test)]
+        self.inject(FaultPoint::BeforeReadBack)?;
+        #[cfg(test)]
+        self.change_readback()?;
+
+        let after = read_bounded(&self.path)?;
+        let parsed_after = parse_log(&after)?;
+        let expected_digest = frame_digest(frame);
+        if parsed_after.record_count != self.next_sequence
+            || parsed_after.last_digest != expected_digest
+            || parsed_after.pending != expected_pending
+            || parsed_after.blocked != expected_held
+            || parsed_after.manifest_binding != Some(self.manifest_binding)
+            || parsed_after.attempt != Some(self.attempt)
+        {
+            return Err(JournalError::Corrupt);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn inject(&mut self, point: FaultPoint) -> Result<(), JournalError> {
+        if self.fault == Some(point) {
+            self.fault = None;
+            return Err(JournalError::IoFailure);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn change_readback(&mut self) -> Result<(), JournalError> {
+        if self.fault != Some(FaultPoint::ChangeReadBack) {
+            return Ok(());
+        }
+        self.fault = None;
+        let mut bytes = std::fs::read(&self.path).map_err(|_| JournalError::IoFailure)?;
+        if bytes.len() < RECORD_BYTES {
+            return Err(JournalError::Corrupt);
+        }
+        let start = bytes.len() - RECORD_BYTES;
+        let operation_index = start + 71;
+        bytes[operation_index] = if bytes[operation_index] == Operation::StopOldOwner as u8 {
+            Operation::SwitchImage as u8
+        } else {
+            Operation::StopOldOwner as u8
+        };
+        let digest = hash_record_prefix(&bytes[start..start + RECORD_PREFIX_BYTES]);
+        bytes[start + RECORD_PREFIX_BYTES..].copy_from_slice(&digest);
+        std::fs::write(&self.path, bytes).map_err(|_| JournalError::IoFailure)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParsedLog {
+    record_count: u64,
+    last_digest: [u8; 32],
+    manifest_binding: Option<[u8; 32]>,
+    attempt: Option<AttemptId>,
+    pending: Option<Pending>,
+    blocked: bool,
+}
+
+fn parse_log(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
+    if bytes.is_empty() {
+        return Err(JournalError::EmptyJournal);
+    }
+    parse_log_allow_empty(bytes)
+}
+
+fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(JournalError::Oversized);
+    }
+    let (chunks, remainder) = bytes.as_chunks::<RECORD_BYTES>();
+    if !remainder.is_empty() {
+        return Err(JournalError::Corrupt);
+    }
+    let mut parsed = ParsedLog {
+        record_count: 0,
+        last_digest: ZERO_DIGEST,
+        manifest_binding: None,
+        attempt: None,
+        pending: None,
+        blocked: false,
+    };
+    for chunk in chunks {
+        let record = decode_record(chunk)?;
+        let expected_sequence = parsed
+            .record_count
+            .checked_add(1)
+            .ok_or(JournalError::SequenceExhausted)?;
+        if record.sequence != expected_sequence
+            || record.previous_digest != parsed.last_digest
+            || parsed
+                .manifest_binding
+                .is_some_and(|value| value != record.manifest_binding)
+            || parsed.attempt.is_some_and(|value| value != record.attempt)
+        {
+            return Err(JournalError::Corrupt);
+        }
+        match record.event {
+            Event::Intent(operation) => {
+                if parsed.pending.is_some() || parsed.blocked {
+                    return Err(JournalError::Corrupt);
+                }
+                parsed.pending = Some(Pending {
+                    sequence: record.sequence,
+                    digest: record.digest,
+                    operation,
+                });
+            }
+            Event::Result(operation, result) => {
+                let Some(pending) = parsed.pending else {
+                    return Err(JournalError::Corrupt);
+                };
+                if pending.operation != operation {
+                    return Err(JournalError::Corrupt);
+                }
+                parsed.pending = None;
+                if result != OperationResult::Confirmed {
+                    parsed.blocked = true;
+                }
+            }
+        }
+        parsed.record_count = record.sequence;
+        parsed.last_digest = record.digest;
+        parsed.manifest_binding = Some(record.manifest_binding);
+        parsed.attempt = Some(record.attempt);
+    }
+    Ok(parsed)
+}
+
+struct DecodedRecord {
+    sequence: u64,
+    attempt: AttemptId,
+    manifest_binding: [u8; 32],
+    event: Event,
+    previous_digest: [u8; 32],
+    digest: [u8; 32],
+}
+
+fn encode_record(
+    sequence: u64,
+    attempt: AttemptId,
+    manifest_binding: [u8; 32],
+    event: Event,
+    previous_digest: [u8; 32],
+) -> Result<Vec<u8>, JournalError> {
+    let mut bytes = Vec::with_capacity(RECORD_BYTES);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&(RECORD_BYTES as u32).to_le_bytes());
+    bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    bytes.extend_from_slice(&attempt.0);
+    bytes.extend_from_slice(&manifest_binding);
+    match event {
+        Event::Intent(operation) => {
+            bytes.push(1);
+            bytes.push(operation as u8);
+            bytes.push(0);
+        }
+        Event::Result(operation, result) => {
+            bytes.push(2);
+            bytes.push(operation as u8);
+            bytes.push(result as u8);
+        }
+    }
+    bytes.extend_from_slice(&previous_digest);
+    if bytes.len() != RECORD_PREFIX_BYTES {
+        return Err(JournalError::Corrupt);
+    }
+    let digest = hash_record_prefix(&bytes);
+    bytes.extend_from_slice(&digest);
+    Ok(bytes)
+}
+
+fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, JournalError> {
+    if bytes.len() != RECORD_BYTES || &bytes[..8] != MAGIC {
+        return Err(JournalError::Corrupt);
+    }
+    let declared_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let version = u16::from_le_bytes(bytes[12..14].try_into().unwrap());
+    if declared_len != RECORD_BYTES {
+        return Err(JournalError::Corrupt);
+    }
+    if version != FORMAT_VERSION {
+        return Err(JournalError::Unsupported);
+    }
+    let sequence = u64::from_le_bytes(bytes[14..22].try_into().unwrap());
+    let attempt = AttemptId(bytes[22..38].try_into().unwrap());
+    if attempt.0 == [0; 16] {
+        return Err(JournalError::Corrupt);
+    }
+    let manifest_binding = bytes[38..70].try_into().unwrap();
+    let event_tag = bytes[70];
+    let operation = decode_operation(bytes[71]).ok_or(JournalError::Unsupported)?;
+    let result_tag = bytes[72];
+    let previous_digest = bytes[73..105].try_into().unwrap();
+    let digest: [u8; 32] = bytes[105..137].try_into().unwrap();
+    if hash_record_prefix(&bytes[..RECORD_PREFIX_BYTES]) != digest {
+        return Err(JournalError::Corrupt);
+    }
+    let event = match event_tag {
+        1 if result_tag == 0 => Event::Intent(operation),
+        2 => Event::Result(
+            operation,
+            decode_result(result_tag).ok_or(JournalError::Unsupported)?,
+        ),
+        _ => return Err(JournalError::Unsupported),
+    };
+    Ok(DecodedRecord {
+        sequence,
+        attempt,
+        manifest_binding,
+        event,
+        previous_digest,
+        digest,
+    })
+}
+
+fn decode_operation(value: u8) -> Option<Operation> {
+    match value {
+        1 => Some(Operation::StopOldOwner),
+        2 => Some(Operation::SwitchImage),
+        3 => Some(Operation::CommitImage),
+        4 => Some(Operation::RestoreOldImagePreservingData),
+        _ => None,
+    }
+}
+
+fn decode_result(value: u8) -> Option<OperationResult> {
+    match value {
+        1 => Some(OperationResult::Confirmed),
+        2 => Some(OperationResult::Failed),
+        3 => Some(OperationResult::Unknown),
+        _ => None,
+    }
+}
+
+fn frame_digest(frame: &[u8]) -> [u8; 32] {
+    frame[RECORD_PREFIX_BYTES..RECORD_BYTES]
+        .try_into()
+        .expect("fixed record digest range")
+}
+
+fn hash_record_prefix(prefix: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(RECORD_DOMAIN);
+    hasher.update(prefix);
+    hasher.finalize().into()
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, JournalError> {
+    let file = File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            JournalError::MissingJournal
+        } else {
+            JournalError::IoFailure
+        }
+    })?;
+    let metadata_len = file.metadata().map_err(|_| JournalError::IoFailure)?.len();
+    if metadata_len > MAX_FILE_BYTES as u64 {
+        return Err(JournalError::Oversized);
+    }
+    let mut bytes = Vec::with_capacity(metadata_len as usize);
+    file.take((MAX_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| JournalError::IoFailure)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(JournalError::Oversized);
+    }
+    Ok(bytes)
+}
+
+fn validate_scope(manifest: &Manifest, scope: &JournalScope<'_>) -> Result<[u8; 32], JournalError> {
+    let old_package = observed_record(manifest, scope.old_package, Role::PackageMember)?;
+    let new_package = observed_record(manifest, scope.new_package, Role::PackageMember)?;
+    let old_installed = observed_record(manifest, scope.old_installed, Role::InstalledFile)?;
+    let new_installed = observed_record(manifest, scope.new_installed, Role::InstalledFile)?;
+    if scope.old_package == scope.new_package
+        || scope.old_installed == scope.new_installed
+        || scope.attempt.0 == [0; 16]
+        || !distinct_content(old_package, new_package)
+        || !distinct_content(old_installed, new_installed)
+        || !has_install_relation(manifest, scope.old_package, scope.old_installed)
+        || !has_install_relation(manifest, scope.new_package, scope.new_installed)
+    {
+        return Err(JournalError::InvalidScope);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(SCOPE_DOMAIN);
+    hasher.update(manifest_digest(manifest));
+    for id in [
+        scope.old_package,
+        scope.new_package,
+        scope.old_installed,
+        scope.new_installed,
+    ] {
+        hash_bytes(&mut hasher, id.as_bytes());
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn observed_record<'a>(
+    manifest: &'a Manifest,
+    id: &str,
+    role: Role,
+) -> Result<&'a crate::Record, JournalError> {
+    manifest
+        .records
+        .iter()
+        .find(|record| record.id == id && record.role == role)
+        .filter(|record| matches!(record.bytes, ByteClaim::Observed(_)))
+        .ok_or(JournalError::InvalidScope)
+}
+
+fn distinct_content(left: &crate::Record, right: &crate::Record) -> bool {
+    match (&left.bytes, &right.bytes) {
+        (ByteClaim::Observed(left), ByteClaim::Observed(right)) => {
+            left.length != 0
+                && right.length != 0
+                && (left.length != right.length || left.sha256 != right.sha256)
+        }
+        _ => false,
+    }
+}
+
+fn has_install_relation(manifest: &Manifest, package: &str, installed: &str) -> bool {
+    manifest.relations.iter().any(|relation| {
+        relation.kind == RelationKind::Installs
+            && relation.from == package
+            && matches!(&relation.to, RelationTarget::Record(target) if target == installed)
+    })
+}
+
+fn manifest_digest(manifest: &Manifest) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(MANIFEST_DOMAIN);
+    hasher.update(manifest.schema_version.to_le_bytes());
+    hasher.update((manifest.records.len() as u64).to_le_bytes());
+    for record in &manifest.records {
+        hash_bytes(&mut hasher, record.id.as_bytes());
+        hasher.update([role_tag(record.role)]);
+        match &record.bytes {
+            ByteClaim::Observed(identity) => {
+                hasher.update([1]);
+                hash_bytes(&mut hasher, identity.object_id.as_bytes());
+                hash_bytes(&mut hasher, identity.sha256.as_bytes());
+                hasher.update(identity.length.to_le_bytes());
+            }
+            ByteClaim::Unknown => hasher.update([2]),
+            ByteClaim::NotApplicable {
+                scope,
+                evidence_ref,
+            } => {
+                hasher.update([3, role_tag(*scope)]);
+                hash_bytes(&mut hasher, evidence_ref.as_bytes());
+            }
+        }
+        match &record.destination {
+            Some(destination) => {
+                hasher.update([1]);
+                match &destination.root {
+                    RootClaim::ApprovedSymbol(symbol) => {
+                        hasher.update([1]);
+                        hash_bytes(&mut hasher, symbol.as_bytes());
+                    }
+                    RootClaim::Unknown => hasher.update([2]),
+                    RootClaim::Unsupported => hasher.update([3]),
+                }
+                hash_bytes(&mut hasher, destination.path.as_bytes());
+                hash_bytes(&mut hasher, destination.evidence_ref.as_bytes());
+            }
+            None => hasher.update([0]),
+        }
+        hash_optional_string(&mut hasher, record.byte_evidence_ref.as_deref());
+    }
+    hasher.update((manifest.relations.len() as u64).to_le_bytes());
+    for relation in &manifest.relations {
+        hasher.update([relation_tag(relation.kind)]);
+        hash_bytes(&mut hasher, relation.from.as_bytes());
+        match &relation.to {
+            RelationTarget::Record(id) => {
+                hasher.update([1]);
+                hash_bytes(&mut hasher, id.as_bytes());
+            }
+            RelationTarget::Unknown => hasher.update([2]),
+            RelationTarget::NotApplicable {
+                scope,
+                evidence_ref,
+            } => {
+                hasher.update([3, role_tag(*scope)]);
+                hash_bytes(&mut hasher, evidence_ref.as_bytes());
+            }
+        }
+        hash_optional_string(&mut hasher, relation.evidence_ref.as_deref());
+        hasher.update([match relation.coverage_scope {
+            None => 0,
+            Some(CoverageScope::SpecificComponent) => 1,
+            Some(CoverageScope::BroadProduct) => 2,
+        }]);
+    }
+    hasher.update((manifest.obligations.len() as u64).to_le_bytes());
+    for obligation in &manifest.obligations {
+        hash_bytes(&mut hasher, obligation.subject.as_bytes());
+        hasher.update([obligation_tag(obligation.kind)]);
+        match &obligation.applicability {
+            Applicability::Required => hasher.update([1]),
+            Applicability::Unknown => hasher.update([2]),
+            Applicability::NotApplicable {
+                scope,
+                evidence_ref,
+            } => {
+                hasher.update([3, role_tag(*scope)]);
+                hash_bytes(&mut hasher, evidence_ref.as_bytes());
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn hash_optional_string(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update([1]);
+            hash_bytes(hasher, value.as_bytes());
+        }
+        None => hasher.update([0]),
+    }
+}
+
+fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn role_tag(role: Role) -> u8 {
+    match role {
+        Role::Evidence => 1,
+        Role::SourceInput => 2,
+        Role::BuildTool => 3,
+        Role::GeneratedOutput => 4,
+        Role::UnsignedOutput => 5,
+        Role::SignedOutput => 6,
+        Role::PackageMember => 7,
+        Role::InstalledFile => 8,
+        Role::EmbeddedContent => 9,
+        Role::SourceMaterial => 10,
+        Role::RecipientMaterial => 11,
+    }
+}
+
+fn relation_tag(kind: RelationKind) -> u8 {
+    match kind {
+        RelationKind::BuildsFrom => 1,
+        RelationKind::Produces => 2,
+        RelationKind::Signs => 3,
+        RelationKind::Packages => 4,
+        RelationKind::Installs => 5,
+        RelationKind::Contains => 6,
+        RelationKind::Covers => 7,
+        RelationKind::DeliversMaterial => 8,
+    }
+}
+
+fn obligation_tag(kind: ObligationKind) -> u8 {
+    match kind {
+        ObligationKind::SourceIdentity => 1,
+        ObligationKind::SignatureBinding => 2,
+        ObligationKind::MaterialCoverage => 3,
+        ObligationKind::PackageObservation => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::{tests::valid_fixture, Record};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            for _ in 0..128 {
+                let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
+                let temp_root = std::env::temp_dir();
+                assert!(temp_root.is_absolute(), "system temp root must be absolute");
+                let path = temp_root.join(format!(
+                    "nextfo-payload-journal-{}-{suffix}",
+                    std::process::id()
+                ));
+                assert!(path.is_absolute(), "test-owned directory must be absolute");
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("test temp directory creation failed: {error}"),
+                }
+            }
+            panic!("test temp directory collision limit reached")
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("journal.bin")
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let file = self.file();
+            if file.exists() {
+                fs::remove_file(file).expect("remove test-owned journal file");
+            }
+            fs::remove_dir(&self.0).expect("remove test-owned directory");
+        }
+    }
+
+    fn attempt(last: u8) -> AttemptId {
+        let mut bytes = [0; 16];
+        bytes[15] = last;
+        AttemptId::new(bytes).unwrap()
+    }
+
+    fn scoped_manifest() -> Manifest {
+        let mut manifest = valid_fixture();
+        rename_record(&mut manifest, "package", "old-package");
+        rename_record(&mut manifest, "installed", "old-installed");
+        for relation in &mut manifest.relations {
+            if relation.from == "package" {
+                relation.from = "old-package".into();
+            }
+            if let RelationTarget::Record(target) = &mut relation.to {
+                if target == "package" {
+                    *target = "old-package".into();
+                } else if target == "installed" {
+                    *target = "old-installed".into();
+                }
+            }
+        }
+        for obligation in &mut manifest.obligations {
+            if obligation.subject == "package" {
+                obligation.subject = "old-package".into();
+            } else if obligation.subject == "installed" {
+                obligation.subject = "old-installed".into();
+            }
+        }
+        let old_package = manifest
+            .records
+            .iter()
+            .find(|record| record.id == "old-package")
+            .unwrap()
+            .clone();
+        let mut new_package = old_package;
+        new_package.id = "new-package".into();
+        set_identity(&mut new_package, "new-package-bytes", 'a', 26);
+        manifest.records.push(new_package);
+        let old_installed = manifest
+            .records
+            .iter()
+            .find(|record| record.id == "old-installed")
+            .unwrap()
+            .clone();
+        let mut new_installed = old_installed;
+        new_installed.id = "new-installed".into();
+        set_identity(&mut new_installed, "new-installed-bytes", 'b', 27);
+        if let Some(destination) = &mut new_installed.destination {
+            destination.path = "bin/new-nextfo.dll".into();
+        }
+        manifest.records.push(new_installed);
+        let mut new_package_relation = manifest
+            .relations
+            .iter()
+            .find(|relation| {
+                relation.kind == RelationKind::Packages
+                    && relation.to == RelationTarget::Record("old-package".into())
+            })
+            .unwrap()
+            .clone();
+        new_package_relation.to = RelationTarget::Record("new-package".into());
+        manifest.relations.push(new_package_relation);
+        let mut new_install = manifest
+            .relations
+            .iter()
+            .find(|relation| {
+                relation.kind == RelationKind::Installs && relation.from == "old-package"
+            })
+            .unwrap()
+            .clone();
+        new_install.from = "new-package".into();
+        new_install.to = RelationTarget::Record("new-installed".into());
+        manifest.relations.push(new_install);
+        let mut new_cover = manifest
+            .relations
+            .iter()
+            .find(|relation| {
+                relation.kind == RelationKind::Covers
+                    && relation.to == RelationTarget::Record("old-installed".into())
+            })
+            .unwrap()
+            .clone();
+        new_cover.to = RelationTarget::Record("new-installed".into());
+        manifest.relations.push(new_cover);
+        manifest.obligations.push(crate::Obligation {
+            subject: "new-package".into(),
+            kind: ObligationKind::PackageObservation,
+            applicability: Applicability::Required,
+        });
+        manifest.obligations.push(crate::Obligation {
+            subject: "new-installed".into(),
+            kind: ObligationKind::MaterialCoverage,
+            applicability: Applicability::Required,
+        });
+        assert_eq!(validate(&manifest).verdict, Verdict::ContractConsistent);
+        manifest
+    }
+
+    fn rename_record(manifest: &mut Manifest, from: &str, to: &str) {
+        manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == from)
+            .unwrap()
+            .id = to.into();
+    }
+
+    fn set_identity(record: &mut Record, object_id: &str, digit: char, length: u64) {
+        if let ByteClaim::Observed(identity) = &mut record.bytes {
+            identity.object_id = object_id.into();
+            identity.sha256 = digit.to_string().repeat(64);
+            identity.length = length;
+        }
+    }
+
+    fn scope(attempt: AttemptId) -> JournalScope<'static> {
+        JournalScope {
+            old_package: "old-package",
+            new_package: "new-package",
+            old_installed: "old-installed",
+            new_installed: "new-installed",
+            attempt,
+        }
+    }
+
+    fn create(dir: &TestDir, attempt: AttemptId) -> Journal {
+        Journal::create(dir.file(), &scoped_manifest(), scope(attempt)).unwrap()
+    }
+
+    #[test]
+    fn j1_persists_intent_and_verifies_readback_before_receipt() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(1));
+        let receipt = journal.record_intent(Operation::StopOldOwner).unwrap();
+        assert_eq!(receipt.sequence, 1);
+        assert_eq!(fs::metadata(dir.file()).unwrap().len(), RECORD_BYTES as u64);
+        let snapshot = Journal::inspect(dir.file()).unwrap();
+        assert_eq!(snapshot.record_count, 1);
+        assert_eq!(snapshot.recovery, RecoveryStatus::PendingIntent);
+    }
+
+    #[test]
+    fn j2_confirmed_record_reopens_for_inspection_without_live_receipt() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(2));
+        let receipt = journal.record_intent(Operation::SwitchImage).unwrap();
+        journal
+            .record_result(receipt, OperationResult::Confirmed)
+            .unwrap();
+        let snapshot = Journal::inspect(dir.file()).unwrap();
+        assert_eq!(snapshot.record_count, 2);
+        assert_eq!(snapshot.recovery, RecoveryStatus::RecordedConfirmations);
+    }
+
+    #[test]
+    fn j3_truncation_bad_digest_version_and_size_fail_closed() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(3));
+        journal.record_intent(Operation::StopOldOwner).unwrap();
+        let original = fs::read(dir.file()).unwrap();
+        for (bytes, expected) in [
+            (original[..RECORD_BYTES - 1].to_vec(), JournalError::Corrupt),
+            (
+                {
+                    let mut bytes = original.clone();
+                    bytes[RECORD_BYTES - 1] ^= 1;
+                    bytes
+                },
+                JournalError::Corrupt,
+            ),
+            (
+                {
+                    let mut bytes = original.clone();
+                    bytes[12] = 99;
+                    bytes
+                },
+                JournalError::Unsupported,
+            ),
+            (vec![0; MAX_FILE_BYTES + 1], JournalError::Oversized),
+        ] {
+            fs::write(dir.file(), bytes).unwrap();
+            assert_eq!(Journal::inspect(dir.file()).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn j4_injected_io_failures_are_sticky_and_leave_bytes_for_review() {
+        for point in [
+            FaultPoint::AfterWrite,
+            FaultPoint::AfterSync,
+            FaultPoint::AfterHandleDrop,
+            FaultPoint::BeforeReadBack,
+            FaultPoint::ChangeReadBack,
+        ] {
+            let dir = TestDir::new();
+            let mut journal = create(&dir, attempt(4));
+            journal.fault = Some(point);
+            let expected = if point == FaultPoint::ChangeReadBack {
+                JournalError::Corrupt
+            } else {
+                JournalError::IoFailure
+            };
+            assert_eq!(
+                journal.record_intent(Operation::StopOldOwner).err(),
+                Some(expected)
+            );
+            let preserved = fs::read(dir.file()).unwrap();
+            assert!(!preserved.is_empty());
+            assert_eq!(
+                journal.record_intent(Operation::SwitchImage).err(),
+                Some(expected)
+            );
+            assert_eq!(fs::read(dir.file()).unwrap(), preserved);
+        }
+    }
+
+    #[test]
+    fn j5_pending_failed_unknown_and_missing_recovery_never_replay() {
+        let dir = TestDir::new();
+        let mut pending = create(&dir, attempt(5));
+        pending.record_intent(Operation::StopOldOwner).unwrap();
+        assert_eq!(
+            Journal::inspect(dir.file()).unwrap().recovery,
+            RecoveryStatus::PendingIntent
+        );
+        assert_eq!(
+            Journal::inspect(dir.0.join("missing.bin")),
+            Err(JournalError::MissingJournal)
+        );
+
+        let failed_dir = TestDir::new();
+        let mut failed = create(&failed_dir, attempt(6));
+        let receipt = failed.record_intent(Operation::SwitchImage).unwrap();
+        assert_eq!(
+            failed.record_result(receipt, OperationResult::Failed),
+            Err(JournalError::UnknownOutcome)
+        );
+        assert_eq!(
+            Journal::inspect(failed_dir.file()).unwrap().recovery,
+            RecoveryStatus::Held
+        );
+
+        let unknown_dir = TestDir::new();
+        let mut unknown = create(&unknown_dir, attempt(7));
+        let receipt = unknown.record_intent(Operation::CommitImage).unwrap();
+        assert_eq!(
+            unknown.record_result(receipt, OperationResult::Unknown),
+            Err(JournalError::UnknownOutcome)
+        );
+        assert_eq!(
+            Journal::inspect(unknown_dir.file()).unwrap().recovery,
+            RecoveryStatus::Held
+        );
+    }
+
+    #[test]
+    fn j6_receipts_are_bound_to_instance_attempt_and_single_transition() {
+        let first_dir = TestDir::new();
+        let second_dir = TestDir::new();
+        let mut first = create(&first_dir, attempt(8));
+        let mut second = create(&second_dir, attempt(8));
+        let first_receipt = first.record_intent(Operation::StopOldOwner).unwrap();
+        let second_receipt = second.record_intent(Operation::StopOldOwner).unwrap();
+        assert_eq!(
+            second.record_result(first_receipt, OperationResult::Confirmed),
+            Err(JournalError::WrongReceipt)
+        );
+        assert_eq!(
+            second.record_result(second_receipt, OperationResult::Confirmed),
+            Err(JournalError::WrongReceipt)
+        );
+
+        let duplicate_dir = TestDir::new();
+        let mut duplicate = create(&duplicate_dir, attempt(9));
+        let receipt = duplicate.record_intent(Operation::SwitchImage).unwrap();
+        let stale = receipt.clone();
+        duplicate
+            .record_result(receipt, OperationResult::Confirmed)
+            .unwrap();
+        let confirmed_bytes = fs::read(duplicate_dir.file()).unwrap();
+        let confirmed_snapshot = Journal::inspect(duplicate_dir.file()).unwrap();
+        assert_eq!(
+            confirmed_snapshot.recovery,
+            RecoveryStatus::RecordedConfirmations
+        );
+        assert_eq!(
+            duplicate.record_result(stale, OperationResult::Confirmed),
+            Err(JournalError::WrongReceipt)
+        );
+        assert_eq!(fs::read(duplicate_dir.file()).unwrap(), confirmed_bytes);
+        assert_eq!(
+            Journal::inspect(duplicate_dir.file()).unwrap(),
+            confirmed_snapshot
+        );
+        assert_eq!(
+            duplicate.record_intent(Operation::CommitImage).err(),
+            Some(JournalError::WrongReceipt)
+        );
+        assert_eq!(fs::read(duplicate_dir.file()).unwrap(), confirmed_bytes);
+
+        let wrong_attempt_dir = TestDir::new();
+        let mut wrong_attempt = create(&wrong_attempt_dir, attempt(10));
+        let mut receipt = wrong_attempt.record_intent(Operation::CommitImage).unwrap();
+        receipt.attempt = attempt(11);
+        assert_eq!(
+            wrong_attempt.record_result(receipt, OperationResult::Confirmed),
+            Err(JournalError::WrongReceipt)
+        );
+    }
+
+    #[test]
+    fn j7_external_change_and_chain_corruption_never_become_clean() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(12));
+        let receipt = journal.record_intent(Operation::StopOldOwner).unwrap();
+        let mut bytes = fs::read(dir.file()).unwrap();
+        bytes[38] ^= 1;
+        fs::write(dir.file(), &bytes).unwrap();
+        assert_eq!(
+            journal.record_result(receipt, OperationResult::Confirmed),
+            Err(JournalError::Corrupt)
+        );
+        assert_eq!(
+            journal.record_intent(Operation::SwitchImage).err(),
+            Some(JournalError::Corrupt)
+        );
+
+        let corrupt_dir = TestDir::new();
+        let mut writer = create(&corrupt_dir, attempt(13));
+        let receipt = writer.record_intent(Operation::StopOldOwner).unwrap();
+        writer
+            .record_result(receipt, OperationResult::Confirmed)
+            .unwrap();
+        let mut bytes = fs::read(corrupt_dir.file()).unwrap();
+        bytes[RECORD_BYTES + 14] = 1;
+        fs::write(corrupt_dir.file(), bytes).unwrap();
+        assert_eq!(
+            Journal::inspect(corrupt_dir.file()).unwrap_err(),
+            JournalError::Corrupt
+        );
+    }
+
+    #[test]
+    fn j7_checksum_valid_sequence_chain_and_tag_errors_are_rejected() {
+        let attempt = attempt(20);
+        let manifest = scoped_manifest();
+        let binding = validate_scope(&manifest, &scope(attempt)).unwrap();
+        let first = encode_record(
+            1,
+            attempt,
+            binding,
+            Event::Intent(Operation::StopOldOwner),
+            ZERO_DIGEST,
+        )
+        .unwrap();
+        let second = encode_record(
+            2,
+            attempt,
+            binding,
+            Event::Result(Operation::StopOldOwner, OperationResult::Confirmed),
+            frame_digest(&first),
+        )
+        .unwrap();
+        let valid = [first, second].concat();
+        assert_eq!(parse_log(&valid).unwrap().record_count, 2);
+
+        for (offset, value, expected) in [
+            (14usize, 3u8, JournalError::Corrupt),      // gap
+            (14usize, 1u8, JournalError::Corrupt),      // repeated sequence
+            (70usize, 99u8, JournalError::Unsupported), // unknown event tag
+        ] {
+            let mut bytes = valid.clone();
+            let second_start = RECORD_BYTES;
+            bytes[second_start + offset] = value;
+            rehash_record(&mut bytes, second_start);
+            assert_eq!(parse_log(&bytes).err(), Some(expected));
+        }
+
+        let mut broken_link = valid;
+        let second_start = RECORD_BYTES;
+        broken_link[second_start + 73] ^= 1;
+        rehash_record(&mut broken_link, second_start);
+        assert_eq!(parse_log(&broken_link).err(), Some(JournalError::Corrupt));
+    }
+
+    fn rehash_record(bytes: &mut [u8], start: usize) {
+        let digest = hash_record_prefix(&bytes[start..start + RECORD_PREFIX_BYTES]);
+        bytes[start + RECORD_PREFIX_BYTES..start + RECORD_BYTES].copy_from_slice(&digest);
+    }
+
+    #[test]
+    fn capacity_and_sequence_overflow_are_rejected_before_append() {
+        let capacity_dir = TestDir::new();
+        let mut journal = create(&capacity_dir, attempt(21));
+        let mut bytes = Vec::with_capacity(MAX_FILE_BYTES);
+        let mut previous = ZERO_DIGEST;
+        let complete_pairs = (MAX_FILE_BYTES / RECORD_BYTES - 1) / 2;
+        for pair in 0..complete_pairs {
+            let intent_sequence = pair as u64 * 2 + 1;
+            let intent = encode_record(
+                intent_sequence,
+                journal.attempt,
+                journal.manifest_binding,
+                Event::Intent(Operation::StopOldOwner),
+                previous,
+            )
+            .unwrap();
+            previous = frame_digest(&intent);
+            bytes.extend_from_slice(&intent);
+            let result = encode_record(
+                intent_sequence + 1,
+                journal.attempt,
+                journal.manifest_binding,
+                Event::Result(Operation::StopOldOwner, OperationResult::Confirmed),
+                previous,
+            )
+            .unwrap();
+            previous = frame_digest(&result);
+            bytes.extend_from_slice(&result);
+        }
+        let final_sequence = bytes.len() as u64 / RECORD_BYTES as u64 + 1;
+        let final_intent = encode_record(
+            final_sequence,
+            journal.attempt,
+            journal.manifest_binding,
+            Event::Intent(Operation::StopOldOwner),
+            previous,
+        )
+        .unwrap();
+        let final_digest = frame_digest(&final_intent);
+        bytes.extend_from_slice(&final_intent);
+        assert!(bytes.len() <= MAX_FILE_BYTES);
+        fs::write(capacity_dir.file(), &bytes).unwrap();
+        journal.next_sequence = final_sequence + 1;
+        journal.previous_digest = final_digest;
+        journal.pending = Some(Pending {
+            sequence: final_sequence,
+            digest: final_digest,
+            operation: Operation::StopOldOwner,
+        });
+        let receipt = IntentReceipt {
+            instance: Arc::clone(&journal.instance),
+            attempt: journal.attempt,
+            sequence: final_sequence,
+            digest: final_digest,
+            operation: Operation::StopOldOwner,
+        };
+        let before = fs::read(capacity_dir.file()).unwrap();
+        assert_eq!(
+            journal.record_result(receipt, OperationResult::Confirmed),
+            Err(JournalError::Oversized)
+        );
+        assert_eq!(fs::read(capacity_dir.file()).unwrap(), before);
+
+        let sequence_dir = TestDir::new();
+        let mut overflow = create(&sequence_dir, attempt(22));
+        overflow.next_sequence = u64::MAX;
+        let before = fs::read(sequence_dir.file()).unwrap();
+        assert_eq!(
+            overflow.record_intent(Operation::StopOldOwner).err(),
+            Some(JournalError::SequenceExhausted)
+        );
+        assert_eq!(fs::read(sequence_dir.file()).unwrap(), before);
+    }
+
+    #[test]
+    fn invalid_or_empty_manifest_scope_never_creates_a_file() {
+        let dir = TestDir::new();
+        assert_eq!(
+            Journal::create(
+                dir.file(),
+                &Manifest {
+                    schema_version: 1,
+                    records: vec![],
+                    relations: vec![],
+                    obligations: vec![]
+                },
+                scope(attempt(14))
+            )
+            .err(),
+            Some(JournalError::InvalidManifest)
+        );
+        assert!(!dir.file().exists());
+
+        let mut same_bytes = scoped_manifest();
+        let old = same_bytes
+            .records
+            .iter()
+            .find(|record| record.id == "old-package")
+            .unwrap()
+            .clone();
+        let new = same_bytes
+            .records
+            .iter_mut()
+            .find(|record| record.id == "new-package")
+            .unwrap();
+        new.bytes = old.bytes;
+        assert_eq!(
+            Journal::create(dir.file(), &same_bytes, scope(attempt(15))).err(),
+            Some(JournalError::InvalidScope)
+        );
+        assert!(!dir.file().exists());
+    }
+
+    #[test]
+    fn existing_file_is_never_truncated_and_digest_binds_manifest_scope() {
+        let dir = TestDir::new();
+        let path = dir.file();
+        fs::write(&path, b"sentinel").unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            Journal::create(&path, &scoped_manifest(), scope(attempt(16))).err(),
+            Some(JournalError::ExistingFile)
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+
+        let first_dir = TestDir::new();
+        let mut first = create(&first_dir, attempt(17));
+        first.record_intent(Operation::StopOldOwner).unwrap();
+        let first_digest = Journal::inspect(first_dir.file()).unwrap().manifest_binding;
+        let second_dir = TestDir::new();
+        let mut changed_manifest = scoped_manifest();
+        changed_manifest.obligations.reverse();
+        let mut second =
+            Journal::create(second_dir.file(), &changed_manifest, scope(attempt(18))).unwrap();
+        second.record_intent(Operation::StopOldOwner).unwrap();
+        let second_digest = Journal::inspect(second_dir.file())
+            .unwrap()
+            .manifest_binding;
+        assert_ne!(first_digest, ZERO_DIGEST);
+        assert_ne!(first_digest, second_digest);
+    }
+}

@@ -70,11 +70,17 @@ jobs:
       - name: R4 payload contract clippy
         run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets -- -D warnings
 
+      - name: R4 file journal clippy
+        run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features fs-journal -- -D warnings
+
       - name: test
         run: cargo test --workspace --all-targets
 
       - name: R4 payload contract tests
         run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets
+
+      - name: R4 file journal tests
+        run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features fs-journal
 
       - name: build
         run: cargo build --workspace
@@ -138,6 +144,9 @@ jobs:
       - name: R4 payload contract clippy
         run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets -- -D warnings
 
+      - name: R4 file journal clippy
+        run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features fs-journal -- -D warnings
+
       - name: test (platform-independent)
         run: >
           cargo test
@@ -156,6 +165,9 @@ jobs:
 
       - name: R4 payload contract tests
         run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets
+
+      - name: R4 file journal tests
+        run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features fs-journal
 
 
       - name: private native timing feature clippy

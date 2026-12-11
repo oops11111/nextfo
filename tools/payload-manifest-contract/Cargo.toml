@@ -4,5 +4,13 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# Keep this pure contract checker outside the product and MSI audit workspaces.
+# Keep this contract tool outside the product and MSI audit workspaces.
+
+[features]
+default = []
+fs-journal = ["dep:sha2"]
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false, features = ["std"], optional = true }
+
 [workspace]

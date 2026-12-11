@@ -1,13 +1,19 @@
-//! Pure, in-memory contract checks for synthetic R4 payload-manifest records.
+//! Default profile: pure, in-memory contract checks for R4 payload-manifest records.
 //!
-//! This module does not inspect files, package metadata, signatures, or a real
-//! product layout. A consistent result means only that supplied records and
-//! references agree with this structural contract; it is never release
-//! acceptance or legal clearance.
+//! The default profile does not inspect files, package metadata, signatures,
+//! or a real product layout. With the optional `fs-journal` feature, the
+//! separate [`journal`] module performs bounded file I/O for an append-only
+//! journal; it still does not perform installer or service operations. A
+//! consistent result means only that supplied records and references agree
+//! with this structural contract; it is never release acceptance or legal
+//! clearance.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod transaction;
+
+#[cfg(feature = "fs-journal")]
+pub mod journal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
