@@ -630,6 +630,130 @@ enum FailureCategory {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+enum SidecarObservationPhase {
+    Readiness,
+    ListenerOwnershipCheck,
+    CleanupBeforeKill,
+    CleanupAfterKillAttempt,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SidecarSpawnState {
+    #[default]
+    NotAttempted,
+    SpawnFailedUnknown,
+    Spawned,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SidecarReadinessState {
+    #[default]
+    NotStarted,
+    LastPollNoExitObserved,
+    WindowEndedWithoutPoll,
+    WindowEndedAfterLastPollNoExit,
+    TerminationObserved,
+    PollError,
+    ReadyObserved,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SidecarPollOutcome {
+    #[default]
+    NotObserved,
+    NoExitObserved,
+    PollError,
+    TerminationObserved,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidecarPollResult {
+    NoExit,
+    Error,
+    Terminated(Option<i32>),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SidecarExitCodeClass {
+    Zero,
+    Nonzero,
+    Unavailable,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct SidecarExitObservation {
+    observed_at: SidecarObservationPhase,
+    exit_code: Option<i32>,
+    exit_code_class: SidecarExitCodeClass,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+struct SidecarLastPoll {
+    phase: Option<SidecarObservationPhase>,
+    outcome: SidecarPollOutcome,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+struct SidecarProcessEvidence {
+    spawn: SidecarSpawnState,
+    readiness: SidecarReadinessState,
+    last_poll: SidecarLastPoll,
+    first_recorded_termination: Option<SidecarExitObservation>,
+    kill_attempted: bool,
+}
+impl SidecarProcessEvidence {
+    fn mark_spawned(&mut self) {
+        self.spawn = SidecarSpawnState::Spawned;
+    }
+
+    fn mark_spawn_failed_unknown(&mut self) {
+        self.spawn = SidecarSpawnState::SpawnFailedUnknown;
+    }
+
+    fn observe_poll(&mut self, phase: SidecarObservationPhase, result: SidecarPollResult) {
+        let outcome = match result {
+            SidecarPollResult::NoExit => SidecarPollOutcome::NoExitObserved,
+            SidecarPollResult::Error => SidecarPollOutcome::PollError,
+            SidecarPollResult::Terminated(_) => SidecarPollOutcome::TerminationObserved,
+        };
+        self.last_poll = SidecarLastPoll {
+            phase: Some(phase),
+            outcome,
+        };
+        if phase == SidecarObservationPhase::Readiness {
+            self.readiness = match result {
+                SidecarPollResult::NoExit => SidecarReadinessState::LastPollNoExitObserved,
+                SidecarPollResult::Error => SidecarReadinessState::PollError,
+                SidecarPollResult::Terminated(_) => SidecarReadinessState::TerminationObserved,
+            };
+        }
+        if let SidecarPollResult::Terminated(exit_code) = result {
+            if self.first_recorded_termination.is_none() {
+                self.first_recorded_termination = Some(SidecarExitObservation {
+                    observed_at: phase,
+                    exit_code,
+                    exit_code_class: match exit_code {
+                        Some(0) => SidecarExitCodeClass::Zero,
+                        Some(_) => SidecarExitCodeClass::Nonzero,
+                        None => SidecarExitCodeClass::Unavailable,
+                    },
+                });
+            }
+        }
+    }
+
+    fn mark_readiness_window_ended(&mut self) {
+        self.readiness = match self.readiness {
+            SidecarReadinessState::NotStarted => SidecarReadinessState::WindowEndedWithoutPoll,
+            SidecarReadinessState::LastPollNoExitObserved => {
+                SidecarReadinessState::WindowEndedAfterLastPollNoExit
+            }
+            state => state,
+        };
+    }
+
+    fn mark_ready(&mut self) {
+        self.readiness = SidecarReadinessState::ReadyObserved;
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum WorkerSlot {
     Front,
     Landing,
@@ -671,6 +795,7 @@ struct FailureEvidence {
     primary_category: Option<FailureCategory>,
     workers: [WorkerEvidence; 3],
     winhttp_trace: Option<super::machine::TraceSnapshot>,
+    sidecar_process: SidecarProcessEvidence,
     cleanup: Cleanup,
     cleanup_evidence_written: bool,
 }
@@ -752,12 +877,13 @@ fn finalize_failure_evidence_with_trace(
     }
     (
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v5",
+            schema: "nextfo-p01-phase-c-failure-evidence-v6",
             outcome: if successful { "succeeded" } else { "failed" },
             primary_stage,
             primary_category,
             workers,
             winhttp_trace,
+            sidecar_process: SidecarProcessEvidence::default(),
             cleanup,
             cleanup_evidence_written: cleanup_written,
         },
@@ -801,6 +927,7 @@ struct Fixture {
     child: Option<Child>,
     spawn_unknown: bool,
     kill_attempted: bool,
+    sidecar_process: SidecarProcessEvidence,
     workers: Vec<WorkerThread>,
     worker_evidence: [WorkerEvidence; 3],
     counts: [Arc<AtomicUsize>; 3],
@@ -818,14 +945,59 @@ impl Fixture {
         }
         let mut terminal = !self.spawn_unknown;
         if let Some(c) = self.child.as_mut() {
-            terminal = matches!(c.try_wait(), Ok(Some(_)));
+            terminal = match c.try_wait() {
+                Ok(Some(status)) => {
+                    self.sidecar_process.observe_poll(
+                        SidecarObservationPhase::CleanupBeforeKill,
+                        SidecarPollResult::Terminated(status.code()),
+                    );
+                    true
+                }
+                Ok(None) => {
+                    self.sidecar_process.observe_poll(
+                        SidecarObservationPhase::CleanupBeforeKill,
+                        SidecarPollResult::NoExit,
+                    );
+                    false
+                }
+                Err(_) => {
+                    self.sidecar_process.observe_poll(
+                        SidecarObservationPhase::CleanupBeforeKill,
+                        SidecarPollResult::Error,
+                    );
+                    false
+                }
+            };
             if !terminal && !self.kill_attempted {
                 self.kill_attempted = true;
+                self.sidecar_process.kill_attempted = true;
                 let _ = c.kill();
             }
             let end = Instant::now() + IO_BUDGET;
             while !terminal && Instant::now() < end {
-                terminal = matches!(c.try_wait(), Ok(Some(_)));
+                terminal = match c.try_wait() {
+                    Ok(Some(status)) => {
+                        self.sidecar_process.observe_poll(
+                            SidecarObservationPhase::CleanupAfterKillAttempt,
+                            SidecarPollResult::Terminated(status.code()),
+                        );
+                        true
+                    }
+                    Ok(None) => {
+                        self.sidecar_process.observe_poll(
+                            SidecarObservationPhase::CleanupAfterKillAttempt,
+                            SidecarPollResult::NoExit,
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        self.sidecar_process.observe_poll(
+                            SidecarObservationPhase::CleanupAfterKillAttempt,
+                            SidecarPollResult::Error,
+                        );
+                        false
+                    }
+                };
                 if !terminal {
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -980,7 +1152,11 @@ fn matching_listener(
         _ => Err(()),
     }
 }
-fn owned_listener(child: &mut Child, expected: SocketAddrV4) -> Result<SocketAddrV4, ()> {
+fn owned_listener(
+    child: &mut Child,
+    expected: SocketAddrV4,
+    sidecar_process: &mut SidecarProcessEvidence,
+) -> Result<SocketAddrV4, ()> {
     use windows_sys::Win32::{
         Foundation::ERROR_INSUFFICIENT_BUFFER,
         NetworkManagement::IpHelper::{
@@ -989,8 +1165,25 @@ fn owned_listener(child: &mut Child, expected: SocketAddrV4) -> Result<SocketAdd
         },
         Networking::WinSock::AF_INET,
     };
-    if child.try_wait().map_err(|_| ())?.is_some() {
-        return Err(());
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            sidecar_process.observe_poll(
+                SidecarObservationPhase::ListenerOwnershipCheck,
+                SidecarPollResult::Terminated(status.code()),
+            );
+            return Err(());
+        }
+        Ok(None) => sidecar_process.observe_poll(
+            SidecarObservationPhase::ListenerOwnershipCheck,
+            SidecarPollResult::NoExit,
+        ),
+        Err(_) => {
+            sidecar_process.observe_poll(
+                SidecarObservationPhase::ListenerOwnershipCheck,
+                SidecarPollResult::Error,
+            );
+            return Err(());
+        }
     }
     let mut length = 0;
     let first = unsafe {
@@ -1054,8 +1247,25 @@ fn owned_listener(child: &mut Child, expected: SocketAddrV4) -> Result<SocketAdd
             });
         }
     }
-    if child.try_wait().map_err(|_| ())?.is_some() {
-        return Err(());
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            sidecar_process.observe_poll(
+                SidecarObservationPhase::ListenerOwnershipCheck,
+                SidecarPollResult::Terminated(status.code()),
+            );
+            return Err(());
+        }
+        Ok(None) => sidecar_process.observe_poll(
+            SidecarObservationPhase::ListenerOwnershipCheck,
+            SidecarPollResult::NoExit,
+        ),
+        Err(_) => {
+            sidecar_process.observe_poll(
+                SidecarObservationPhase::ListenerOwnershipCheck,
+                SidecarPollResult::Error,
+            );
+            return Err(());
+        }
     }
     matching_listener(child.id(), expected.port(), relevant)
 }
@@ -1196,6 +1406,7 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         child: None,
         spawn_unknown: false,
         kill_attempted: false,
+        sidecar_process: SidecarProcessEvidence::default(),
         workers: Vec::new(),
         worker_evidence: [
             WorkerEvidence {
@@ -1347,25 +1558,36 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
             Ok(c) => Some(c),
             Err(_) => {
                 fixture.spawn_unknown = true;
+                fixture.sidecar_process.mark_spawn_failed_unknown();
                 return Err(());
             }
         };
+        fixture.sidecar_process.mark_spawned();
         stage = FailureStage::SidecarReady;
         let ready_end = Instant::now() + Duration::from_secs(3);
         let mut ready = false;
         while Instant::now() < ready_end {
-            if fixture
-                .child
-                .as_mut()
-                .ok_or(())?
-                .try_wait()
-                .map_err(|_| ())?
-                .is_some()
-            {
-                // Distinguishes an early sidecar exit from a live-but-unready
-                // child; both previously reported bare SidecarReady.
-                stage = FailureStage::SidecarExitedEarly;
-                return Err(());
+            match fixture.child.as_mut().ok_or(())?.try_wait() {
+                Ok(Some(status)) => {
+                    fixture.sidecar_process.observe_poll(
+                        SidecarObservationPhase::Readiness,
+                        SidecarPollResult::Terminated(status.code()),
+                    );
+                    // This is an observation point, not a cause or a claim
+                    // about who terminated the child.
+                    stage = FailureStage::SidecarExitedEarly;
+                    return Err(());
+                }
+                Ok(None) => fixture.sidecar_process.observe_poll(
+                    SidecarObservationPhase::Readiness,
+                    SidecarPollResult::NoExit,
+                ),
+                Err(_) => {
+                    fixture
+                        .sidecar_process
+                        .observe_poll(SidecarObservationPhase::Readiness, SidecarPollResult::Error);
+                    return Err(());
+                }
             }
             if let Ok(s) =
                 std::net::TcpStream::connect_timeout(&proxy.into(), Duration::from_millis(20))
@@ -1380,17 +1602,23 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
             thread::sleep(Duration::from_millis(10));
         }
         if !ready {
-            // The child was still alive at every poll; the readiness window
-            // simply elapsed without an inbound accept.
+            // The window ended after a prior poll observed no termination;
+            // this does not establish the child's state at the deadline.
+            fixture.sidecar_process.mark_readiness_window_ended();
             stage = FailureStage::SidecarUnready;
             return Err(());
         }
+        fixture.sidecar_process.mark_ready();
         stage = FailureStage::OwnerCheck;
         if !actual_parent.still_running() {
             return Err(());
         }
         stage = FailureStage::ListenerCheck;
-        let observed = owned_listener(fixture.child.as_mut().ok_or(())?, proxy)?;
+        let observed = owned_listener(
+            fixture.child.as_mut().ok_or(())?,
+            proxy,
+            &mut fixture.sidecar_process,
+        )?;
         let checked = CheckedProxyPort::from_config_and_readiness(proxy.into(), observed.into())
             .map_err(|_| ())?;
         stage = FailureStage::OriginSetup;
@@ -1444,7 +1672,7 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         .map_err(|_| ())
         .and_then(|bytes| create(&root.join("cleanup.json"), &bytes))
         .is_ok();
-    let (failure_evidence, successful) = finalize_failure_evidence_with_trace(
+    let (mut failure_evidence, successful) = finalize_failure_evidence_with_trace(
         result.is_ok(),
         stage,
         category,
@@ -1453,6 +1681,9 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         fixture.worker_evidence,
         winhttp_trace,
     );
+    let mut sidecar_process = fixture.sidecar_process;
+    sidecar_process.kill_attempted = fixture.kill_attempted;
+    failure_evidence.sidecar_process = sidecar_process;
     if persist_failure_evidence(
         &root.join("failure-evidence.json"),
         failure_evidence,
@@ -1485,7 +1716,7 @@ mod tests {
 
     fn sample_failure_evidence() -> FailureEvidence {
         FailureEvidence {
-            schema: "nextfo-p01-phase-c-failure-evidence-v5",
+            schema: "nextfo-p01-phase-c-failure-evidence-v6",
             outcome: "failed",
             primary_stage: FailureStage::WinHttpGet,
             primary_category: Some(FailureCategory::Network),
@@ -1531,6 +1762,7 @@ mod tests {
                 },
             ],
             winhttp_trace: None,
+            sidecar_process: SidecarProcessEvidence::default(),
             cleanup: Cleanup {
                 child_terminal: true,
                 workers_joined: true,
@@ -1793,7 +2025,7 @@ mod tests {
             object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
         }
         let value = serde_json::to_value(sample_failure_evidence()).unwrap();
-        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v5");
+        assert_eq!(value["schema"], "nextfo-p01-phase-c-failure-evidence-v6");
         assert!(exact_keys(
             &value,
             &[
@@ -1803,6 +2035,7 @@ mod tests {
                 "primary_category",
                 "workers",
                 "winhttp_trace",
+                "sidecar_process",
                 "cleanup",
                 "cleanup_evidence_written"
             ]
@@ -1812,6 +2045,24 @@ mod tests {
         assert!(value["primary_stage"].is_string());
         assert!(value["primary_category"].is_string());
         assert!(value["workers"].is_array());
+        assert!(exact_keys(
+            &value["sidecar_process"],
+            &[
+                "spawn",
+                "readiness",
+                "last_poll",
+                "first_recorded_termination",
+                "kill_attempted"
+            ]
+        ));
+        assert!(exact_keys(
+            &value["sidecar_process"]["last_poll"],
+            &["phase", "outcome"]
+        ));
+        assert!(value["sidecar_process"]["first_recorded_termination"].is_null());
+        assert_eq!(value["sidecar_process"]["spawn"], "not_attempted");
+        assert_eq!(value["sidecar_process"]["readiness"], "not_started");
+        assert!(value["sidecar_process"]["kill_attempted"].is_boolean());
         assert!(value["cleanup"].is_object());
         assert!(exact_keys(
             &value["cleanup"],
@@ -1862,6 +2113,145 @@ mod tests {
             .unwrap()
             .iter()
             .all(serde_json::Value::is_boolean));
+    }
+
+    #[test]
+    fn sidecar_exit_observation_keeps_phase_code_and_first_recorded_exit() {
+        let phases = [
+            (SidecarObservationPhase::Readiness, "readiness"),
+            (
+                SidecarObservationPhase::ListenerOwnershipCheck,
+                "listener_ownership_check",
+            ),
+            (
+                SidecarObservationPhase::CleanupBeforeKill,
+                "cleanup_before_kill",
+            ),
+            (
+                SidecarObservationPhase::CleanupAfterKillAttempt,
+                "cleanup_after_kill_attempt",
+            ),
+        ];
+        for (phase, serialized_phase) in phases {
+            for (code, class) in [
+                (Some(0), SidecarExitCodeClass::Zero),
+                (Some(17), SidecarExitCodeClass::Nonzero),
+                (Some(i32::MIN), SidecarExitCodeClass::Nonzero),
+                (Some(i32::MAX), SidecarExitCodeClass::Nonzero),
+                (None, SidecarExitCodeClass::Unavailable),
+            ] {
+                let mut facts = SidecarProcessEvidence::default();
+                facts.mark_spawned();
+                facts.observe_poll(phase, SidecarPollResult::Terminated(code));
+                assert_eq!(
+                    facts.first_recorded_termination,
+                    Some(SidecarExitObservation {
+                        observed_at: phase,
+                        exit_code: code,
+                        exit_code_class: class,
+                    })
+                );
+                assert_eq!(
+                    serde_json::to_value(facts).unwrap()["first_recorded_termination"]
+                        ["observed_at"],
+                    serialized_phase
+                );
+                let termination =
+                    serde_json::to_value(facts).unwrap()["first_recorded_termination"].clone();
+                assert_eq!(
+                    termination
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    ["exit_code", "exit_code_class", "observed_at"]
+                );
+                assert!(termination["exit_code"].is_null() || termination["exit_code"].is_i64());
+                assert!(termination["exit_code_class"].is_string());
+                assert!(termination["observed_at"].is_string());
+            }
+        }
+
+        let mut no_poll = SidecarProcessEvidence::default();
+        no_poll.mark_readiness_window_ended();
+        assert_eq!(
+            no_poll.readiness,
+            SidecarReadinessState::WindowEndedWithoutPoll
+        );
+        assert_eq!(no_poll.last_poll.outcome, SidecarPollOutcome::NotObserved);
+        assert_eq!(no_poll.first_recorded_termination, None);
+
+        let mut facts = SidecarProcessEvidence::default();
+        facts.observe_poll(
+            SidecarObservationPhase::Readiness,
+            SidecarPollResult::NoExit,
+        );
+        assert_eq!(
+            facts.readiness,
+            SidecarReadinessState::LastPollNoExitObserved
+        );
+        facts.mark_readiness_window_ended();
+        assert_eq!(
+            facts.readiness,
+            SidecarReadinessState::WindowEndedAfterLastPollNoExit
+        );
+        assert_eq!(facts.first_recorded_termination, None);
+
+        facts.observe_poll(
+            SidecarObservationPhase::ListenerOwnershipCheck,
+            SidecarPollResult::Terminated(Some(17)),
+        );
+        facts.observe_poll(
+            SidecarObservationPhase::CleanupAfterKillAttempt,
+            SidecarPollResult::Terminated(Some(0)),
+        );
+        facts.kill_attempted = true;
+        assert_eq!(
+            facts.first_recorded_termination,
+            Some(SidecarExitObservation {
+                observed_at: SidecarObservationPhase::ListenerOwnershipCheck,
+                exit_code: Some(17),
+                exit_code_class: SidecarExitCodeClass::Nonzero,
+            })
+        );
+        assert_eq!(
+            facts.last_poll,
+            SidecarLastPoll {
+                phase: Some(SidecarObservationPhase::CleanupAfterKillAttempt),
+                outcome: SidecarPollOutcome::TerminationObserved,
+            }
+        );
+        assert!(facts.kill_attempted);
+        let serialized = serde_json::to_value(facts).unwrap();
+        let termination = &serialized["first_recorded_termination"];
+        assert_eq!(
+            termination
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["exit_code", "exit_code_class", "observed_at"]
+        );
+        assert_eq!(termination["exit_code"], 17);
+        assert_eq!(termination["exit_code_class"], "nonzero");
+        assert_eq!(termination["observed_at"], "listener_ownership_check");
+        assert!(serialized["kill_attempted"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn sidecar_spawn_and_poll_errors_remain_distinct_from_exit() {
+        let mut facts = SidecarProcessEvidence::default();
+        assert_eq!(facts.spawn, SidecarSpawnState::NotAttempted);
+        facts.mark_spawn_failed_unknown();
+        assert_eq!(facts.spawn, SidecarSpawnState::SpawnFailedUnknown);
+        assert_eq!(facts.first_recorded_termination, None);
+
+        facts.observe_poll(SidecarObservationPhase::Readiness, SidecarPollResult::Error);
+        assert_eq!(facts.readiness, SidecarReadinessState::PollError);
+        assert_eq!(facts.last_poll.outcome, SidecarPollOutcome::PollError);
+        assert_eq!(facts.first_recorded_termination, None);
     }
 
     #[test]

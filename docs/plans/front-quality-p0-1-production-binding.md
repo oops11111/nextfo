@@ -243,3 +243,38 @@ Recording a sub-stage localizes where the fixture stopped; it is not a cause
 classification and does not attribute the failure to the sidecar binary, its
 configuration, the loopback path or any external proxy. The consumed v11 record
 is unchanged, and no live result or acceptance is implied by this source change.
+
+## Future-only sidecar exit observations (2026-12-11)
+
+The WorkBuddy-reported 2026-12-11 Australia/Perth v12 record used source
+`4a78ce1c75edff552f25b00216646df6754dcbf8`; Root reviewed its retained receipts
+without rerunning it. The recorded stage was `sidecar_exited_early` before a
+WinHTTP operation and the trace was null. The readiness poll observed a
+terminal child, but the prior evidence did not retain `ExitStatus::code()`. This
+differs from
+the v10 Send/deadline failure recorded in
+[the v10 worker-progress report](../reports/front-quality-p0-1-phase-c-v10-worker-progress.md).
+The v12 outcome remains NOT ACCEPTED and is summarized in
+[the v12 exit-observation report](../reports/front-quality-p0-1-phase-c-v12-exit-observation.md).
+
+A future-only failure-evidence schema v6 may record spawn state, fixed poll
+phase/outcome, the first terminal observation retained by this recorder, its
+optional numeric exit code and fixed zero/nonzero/unavailable class, and the
+actual `kill_attempted` fact. The observation phases are readiness, listener
+ownership checks, cleanup before a kill attempt, and cleanup after a kill
+attempt. “First” means first captured by this recorder's existing call sites;
+it does not claim the earliest system-wide termination observation.
+`try_wait -> Ok(None)` means only that poll returned no terminal status; a
+readiness window ending after that poll does not establish the child state at
+the deadline, and a window ending before any poll is recorded distinctly. A
+null `first_recorded_termination` means this recorder did not retain a terminal
+observation; a null `exit_code` inside a non-null termination means a terminal
+status was observed but the numeric code was unavailable. A code observed after
+a kill attempt is not evidence the kill caused that exit.
+
+All five existing `try_wait` call sites in `phase_c.rs` are wrapped in place,
+without adding polls or changing their order. The existing stdin, stdout, and
+stderr remain null; no pipe, reader thread, dependency, command argument,
+environment, budget, protocol, owner, or success-gate change is included. Exit
+codes are diagnostic facts only and do not classify a cause or establish
+runtime acceptance. The consumed v12 schema-v5 record remains unchanged.
