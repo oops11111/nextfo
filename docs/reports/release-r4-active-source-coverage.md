@@ -205,3 +205,24 @@ absent from that tree. The current WebGL repository MIT statement supports the
 bounded source mapping without a retroactive-license or historical-byte claim.
 All UI/CLI recipients remain `NOT_BOUND`; no generated binary, final NOTICE,
 or overall R2/R4/release acceptance is established.
+
+## 2026-12-12: bounded remaining UI/CLI source and notice mapping
+
+The [permissive source/notice mapping](release-r4-ui-cli-permissive-notice-mapping.md)
+records a selected license route and current source/notice scope for the 142
+remaining UI/CLI package identities. It includes reusable W3C and Adobe
+notices, distinct Unicode data attributions, and current Rust/source-derived
+attributions. Crosswalk counts are now 175 bounded, 0 partial, 1 open, and 0
+not reviewed; the selected `egui_glow` shader remains open. All 176 recipient
+payload rows remain `NOT_BOUND`. This is not a final NOTICE, binary membership
+record, or overall R2/R4/release acceptance.
+
+### 2026-12-12: selected UI/CLI adaptation and feature-gate notes
+
+The current UI/CLI source/notice report now maps the Vello CPU tiny-skia
+BSD-3-Clause and blurrr MIT source notices, records `serde_json`'s unselected
+`float_roundtrip` lexical module, and records the selected Windows `muda`
+Apache-2.0 route with its retained winit/windows-core references. The selected
+package metadata expressions and all recipient `NOT_BOUND` states remain
+unchanged. This does not establish final recipient NOTICE placement or release
+acceptance.
