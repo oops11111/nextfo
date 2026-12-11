@@ -149,3 +149,16 @@ This closes only the bounded current-source permission/attribution mapping,
 subject to review. It does not establish historical import events, final
 binary membership, a complete recipient NOTICE, or overall R2/R4/release
 clearance. Other dependency and payload notice work remains open.
+
+## 2026-12-12: bounded ecolor/emath current-source notice mapping
+
+The [ecolor/emath notice mapping](release-r4-ecolor-emath-notice-mapping.md)
+binds the selected 0.37.0 archives and all 25 Rust source entries to their lock
+checksums and archived VCS metadata. It records the current package MIT OR
+Apache-2.0 declarations, the MIT text from the egui 0.37.0 release commit, and
+the explicit emath easing reference to AHEasing with its current Unlicense
+text source. The AHEasing reference is not asserted to identify the historical
+import revision. This closes only the bounded current-source permission and
+attribution mapping, subject to review; it does not establish final binary
+membership, recipient-facing notice delivery, or overall R2/R4/release
+acceptance. Other dependency and payload notice work remains open.

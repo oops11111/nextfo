@@ -1,0 +1,21 @@
+Current package metadata (not a copyright assertion):
+
+ecolor 0.37.0 lists Emil Ernerfeldt and Andreas Reich as package authors.
+emath 0.37.0 lists Emil Ernerfeldt as a package author. Both package manifests
+declare MIT OR Apache-2.0. The bounded source mapping selects the MIT option;
+the exact MIT text is retained separately in egui-0.37.0-MIT.txt.
+
+emath 0.37.0 src/easing.rs states:
+Derived from <https://github.com/warrenm/AHEasing/blob/master/AHEasing/easing.c>.
+
+The current referenced AHEasing source identifies a public-domain dedication
+and Unlicense disclaimer. Its complete UNLICENSE text is retained separately
+in AHEasing-UNLICENSE.txt. The inspected current AHEasing revision is a source
+reference only; it does not identify the historical revision used by emath.
+No copyright holder or year is inferred for AHEasing or the egui package
+authors from this statement.
+
+This attribution note preserves observed package metadata and the explicit
+derived-source reference. It does not assert exclusive authorship, a line-level
+copy boundary, final binary membership, recipient notice delivery, or complete
+product license clearance.
