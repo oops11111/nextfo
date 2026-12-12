@@ -5,8 +5,10 @@
 //! not establish owner truth or authorize an installer/service operation.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -33,6 +35,7 @@ pub enum JournalError {
     InvalidScope,
     InvalidAttempt,
     ExistingFile,
+    Busy,
     MissingJournal,
     EmptyJournal,
     IoFailure,
@@ -134,15 +137,15 @@ enum Event {
 enum FaultPoint {
     AfterWrite,
     AfterSync,
-    AfterHandleDrop,
     BeforeReadBack,
     ChangeReadBack,
 }
 
-/// A live single-writer handle. Reopening is inspection-only; it never creates
-/// a new writer or resumes a prior attempt.
+/// A live single-writer handle holding a cooperative per-file lock.
+/// Reopening is inspection-only; it never creates a new writer or resumes a
+/// prior attempt.
 pub struct Journal {
-    path: PathBuf,
+    file: File,
     attempt: AttemptId,
     manifest_binding: [u8; 32],
     instance: Arc<InstanceToken>,
@@ -156,7 +159,8 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Create a new journal file. Existing files are never truncated.
+    /// Create a new journal file and retain its locked read/write handle.
+    /// Existing files are never truncated.
     pub fn create(
         path: impl AsRef<Path>,
         manifest: &Manifest,
@@ -167,16 +171,21 @@ impl Journal {
             return Err(JournalError::InvalidManifest);
         }
         let manifest_binding = validate_scope(manifest, &scope)?;
-        let path = path.as_ref().to_path_buf();
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => drop(file),
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path.as_ref())
+        {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(JournalError::ExistingFile);
             }
             Err(_) => return Err(JournalError::IoFailure),
-        }
+        };
+        acquire_lease(&file)?;
         Ok(Self {
-            path,
+            file,
             attempt: scope.attempt,
             manifest_binding,
             instance: Arc::new(InstanceToken),
@@ -256,8 +265,15 @@ impl Journal {
     }
 
     /// Parse an existing journal without resuming it or restoring any receipt.
+    /// Returns `Busy` without parsing when a live writer holds the file lock.
     pub fn inspect(path: impl AsRef<Path>) -> Result<JournalSnapshot, JournalError> {
-        let bytes = read_bounded(path.as_ref())?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.as_ref())
+            .map_err(map_inspect_open_error)?;
+        acquire_lease(&file)?;
+        let bytes = read_bounded(&mut file)?;
         if bytes.is_empty() {
             return Err(JournalError::EmptyJournal);
         }
@@ -314,7 +330,7 @@ impl Journal {
         expected_pending: Option<Pending>,
         expected_held: bool,
     ) -> Result<(), JournalError> {
-        let before = read_bounded(&self.path)?;
+        let before = read_bounded(&mut self.file)?;
         let parsed_before = parse_log_allow_empty(&before)?;
         let proposed_len = before
             .len()
@@ -337,25 +353,23 @@ impl Journal {
             return Err(JournalError::Corrupt);
         }
 
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
+        self.file
+            .seek(SeekFrom::End(0))
             .map_err(|_| JournalError::IoFailure)?;
-        file.write_all(frame).map_err(|_| JournalError::IoFailure)?;
+        self.file
+            .write_all(frame)
+            .map_err(|_| JournalError::IoFailure)?;
         #[cfg(test)]
         self.inject(FaultPoint::AfterWrite)?;
-        file.sync_all().map_err(|_| JournalError::IoFailure)?;
+        self.file.sync_all().map_err(|_| JournalError::IoFailure)?;
         #[cfg(test)]
         self.inject(FaultPoint::AfterSync)?;
-        drop(file);
-        #[cfg(test)]
-        self.inject(FaultPoint::AfterHandleDrop)?;
         #[cfg(test)]
         self.inject(FaultPoint::BeforeReadBack)?;
         #[cfg(test)]
         self.change_readback()?;
 
-        let after = read_bounded(&self.path)?;
+        let after = read_bounded(&mut self.file)?;
         let parsed_after = parse_log(&after)?;
         let expected_digest = frame_digest(frame);
         if parsed_after.record_count != self.next_sequence
@@ -385,7 +399,7 @@ impl Journal {
             return Ok(());
         }
         self.fault = None;
-        let mut bytes = std::fs::read(&self.path).map_err(|_| JournalError::IoFailure)?;
+        let mut bytes = read_bounded(&mut self.file)?;
         if bytes.len() < RECORD_BYTES {
             return Err(JournalError::Corrupt);
         }
@@ -398,7 +412,14 @@ impl Journal {
         };
         let digest = hash_record_prefix(&bytes[start..start + RECORD_PREFIX_BYTES]);
         bytes[start + RECORD_PREFIX_BYTES..].copy_from_slice(&digest);
-        std::fs::write(&self.path, bytes).map_err(|_| JournalError::IoFailure)
+        self.file.set_len(0).map_err(|_| JournalError::IoFailure)?;
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| JournalError::IoFailure)?;
+        self.file
+            .write_all(&bytes)
+            .map_err(|_| JournalError::IoFailure)?;
+        self.file.sync_all().map_err(|_| JournalError::IoFailure)
     }
 }
 
@@ -602,20 +623,34 @@ fn hash_record_prefix(prefix: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, JournalError> {
-    let file = File::open(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            JournalError::MissingJournal
-        } else {
-            JournalError::IoFailure
-        }
-    })?;
+fn acquire_lease(file: &File) -> Result<(), JournalError> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Busy),
+        Err(std::fs::TryLockError::Error(_)) => Err(JournalError::IoFailure),
+    }
+}
+
+fn map_inspect_open_error(error: std::io::Error) -> JournalError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        JournalError::MissingJournal
+    } else if error.kind() == std::io::ErrorKind::WouldBlock {
+        JournalError::Busy
+    } else {
+        JournalError::IoFailure
+    }
+}
+
+fn read_bounded(file: &mut File) -> Result<Vec<u8>, JournalError> {
     let metadata_len = file.metadata().map_err(|_| JournalError::IoFailure)?.len();
     if metadata_len > MAX_FILE_BYTES as u64 {
         return Err(JournalError::Oversized);
     }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| JournalError::IoFailure)?;
     let mut bytes = Vec::with_capacity(metadata_len as usize);
-    file.take((MAX_FILE_BYTES + 1) as u64)
+    (&mut *file)
+        .take((MAX_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| JournalError::IoFailure)?;
     if bytes.len() > MAX_FILE_BYTES {
@@ -1000,16 +1035,62 @@ mod tests {
         Journal::create(dir.file(), &scoped_manifest(), scope(attempt)).unwrap()
     }
 
+    fn bytes_from_handle(journal: &mut Journal) -> Vec<u8> {
+        read_bounded(&mut journal.file).unwrap()
+    }
+
+    fn replace_bytes_on_handle(journal: &mut Journal, bytes: &[u8]) {
+        journal.file.set_len(0).unwrap();
+        journal.file.seek(SeekFrom::Start(0)).unwrap();
+        journal.file.write_all(bytes).unwrap();
+        journal.file.sync_all().unwrap();
+    }
+
     #[test]
     fn j1_persists_intent_and_verifies_readback_before_receipt() {
         let dir = TestDir::new();
         let mut journal = create(&dir, attempt(1));
         let receipt = journal.record_intent(Operation::StopOldOwner).unwrap();
         assert_eq!(receipt.sequence, 1);
-        assert_eq!(fs::metadata(dir.file()).unwrap().len(), RECORD_BYTES as u64);
+        assert_eq!(Journal::inspect(dir.file()), Err(JournalError::Busy));
+        assert_eq!(bytes_from_handle(&mut journal).len(), RECORD_BYTES);
+        drop(journal);
         let snapshot = Journal::inspect(dir.file()).unwrap();
         assert_eq!(snapshot.record_count, 1);
         assert_eq!(snapshot.recovery, RecoveryStatus::PendingIntent);
+    }
+
+    #[test]
+    fn jh_live_writer_blocks_path_inspection_until_drop() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(23));
+        journal.record_intent(Operation::StopOldOwner).unwrap();
+
+        assert_eq!(Journal::inspect(dir.file()), Err(JournalError::Busy));
+
+        drop(journal);
+        let snapshot = Journal::inspect(dir.file()).unwrap();
+        assert_eq!(snapshot.record_count, 1);
+        assert_eq!(snapshot.recovery, RecoveryStatus::PendingIntent);
+    }
+
+    #[test]
+    fn jh_writer_uses_retained_handle_after_path_rename() {
+        let dir = TestDir::new();
+        let original = dir.file();
+        let renamed = dir.0.join("journal-moved.bin");
+        let mut journal = create(&dir, attempt(24));
+        fs::rename(&original, &renamed).unwrap();
+
+        let record_result = journal
+            .record_intent(Operation::StopOldOwner)
+            .map(|receipt| receipt.sequence);
+        drop(journal);
+        let snapshot =
+            Journal::inspect(&renamed).map(|snapshot| (snapshot.record_count, snapshot.recovery));
+        fs::remove_file(&renamed).unwrap();
+        assert_eq!(record_result, Ok(1));
+        assert_eq!(snapshot, Ok((1, RecoveryStatus::PendingIntent)));
     }
 
     #[test]
@@ -1020,6 +1101,8 @@ mod tests {
         journal
             .record_result(receipt, OperationResult::Confirmed)
             .unwrap();
+        assert_eq!(Journal::inspect(dir.file()), Err(JournalError::Busy));
+        drop(journal);
         let snapshot = Journal::inspect(dir.file()).unwrap();
         assert_eq!(snapshot.record_count, 2);
         assert_eq!(snapshot.recovery, RecoveryStatus::RecordedConfirmations);
@@ -1030,6 +1113,7 @@ mod tests {
         let dir = TestDir::new();
         let mut journal = create(&dir, attempt(3));
         journal.record_intent(Operation::StopOldOwner).unwrap();
+        drop(journal);
         let original = fs::read(dir.file()).unwrap();
         for (bytes, expected) in [
             (original[..RECORD_BYTES - 1].to_vec(), JournalError::Corrupt),
@@ -1061,7 +1145,6 @@ mod tests {
         for point in [
             FaultPoint::AfterWrite,
             FaultPoint::AfterSync,
-            FaultPoint::AfterHandleDrop,
             FaultPoint::BeforeReadBack,
             FaultPoint::ChangeReadBack,
         ] {
@@ -1077,13 +1160,13 @@ mod tests {
                 journal.record_intent(Operation::StopOldOwner).err(),
                 Some(expected)
             );
-            let preserved = fs::read(dir.file()).unwrap();
+            let preserved = bytes_from_handle(&mut journal);
             assert!(!preserved.is_empty());
             assert_eq!(
                 journal.record_intent(Operation::SwitchImage).err(),
                 Some(expected)
             );
-            assert_eq!(fs::read(dir.file()).unwrap(), preserved);
+            assert_eq!(bytes_from_handle(&mut journal), preserved);
         }
     }
 
@@ -1092,6 +1175,11 @@ mod tests {
         let dir = TestDir::new();
         let mut pending = create(&dir, attempt(5));
         pending.record_intent(Operation::StopOldOwner).unwrap();
+        assert_eq!(
+            Journal::inspect(dir.file()).unwrap_err(),
+            JournalError::Busy
+        );
+        drop(pending);
         assert_eq!(
             Journal::inspect(dir.file()).unwrap().recovery,
             RecoveryStatus::PendingIntent
@@ -1109,6 +1197,11 @@ mod tests {
             Err(JournalError::UnknownOutcome)
         );
         assert_eq!(
+            Journal::inspect(failed_dir.file()).unwrap_err(),
+            JournalError::Busy
+        );
+        drop(failed);
+        assert_eq!(
             Journal::inspect(failed_dir.file()).unwrap().recovery,
             RecoveryStatus::Held
         );
@@ -1120,6 +1213,11 @@ mod tests {
             unknown.record_result(receipt, OperationResult::Unknown),
             Err(JournalError::UnknownOutcome)
         );
+        assert_eq!(
+            Journal::inspect(unknown_dir.file()).unwrap_err(),
+            JournalError::Busy
+        );
+        drop(unknown);
         assert_eq!(
             Journal::inspect(unknown_dir.file()).unwrap().recovery,
             RecoveryStatus::Held
@@ -1150,26 +1248,31 @@ mod tests {
         duplicate
             .record_result(receipt, OperationResult::Confirmed)
             .unwrap();
-        let confirmed_bytes = fs::read(duplicate_dir.file()).unwrap();
-        let confirmed_snapshot = Journal::inspect(duplicate_dir.file()).unwrap();
+        let confirmed_bytes = bytes_from_handle(&mut duplicate);
         assert_eq!(
-            confirmed_snapshot.recovery,
-            RecoveryStatus::RecordedConfirmations
+            Journal::inspect(duplicate_dir.file()).unwrap_err(),
+            JournalError::Busy
         );
         assert_eq!(
             duplicate.record_result(stale, OperationResult::Confirmed),
             Err(JournalError::WrongReceipt)
         );
-        assert_eq!(fs::read(duplicate_dir.file()).unwrap(), confirmed_bytes);
+        assert_eq!(bytes_from_handle(&mut duplicate), confirmed_bytes);
         assert_eq!(
-            Journal::inspect(duplicate_dir.file()).unwrap(),
-            confirmed_snapshot
+            Journal::inspect(duplicate_dir.file()).unwrap_err(),
+            JournalError::Busy
         );
         assert_eq!(
             duplicate.record_intent(Operation::CommitImage).err(),
             Some(JournalError::WrongReceipt)
         );
-        assert_eq!(fs::read(duplicate_dir.file()).unwrap(), confirmed_bytes);
+        assert_eq!(bytes_from_handle(&mut duplicate), confirmed_bytes);
+        drop(duplicate);
+        let confirmed_snapshot = Journal::inspect(duplicate_dir.file()).unwrap();
+        assert_eq!(
+            confirmed_snapshot.recovery,
+            RecoveryStatus::RecordedConfirmations
+        );
 
         let wrong_attempt_dir = TestDir::new();
         let mut wrong_attempt = create(&wrong_attempt_dir, attempt(10));
@@ -1186,9 +1289,9 @@ mod tests {
         let dir = TestDir::new();
         let mut journal = create(&dir, attempt(12));
         let receipt = journal.record_intent(Operation::StopOldOwner).unwrap();
-        let mut bytes = fs::read(dir.file()).unwrap();
+        let mut bytes = bytes_from_handle(&mut journal);
         bytes[38] ^= 1;
-        fs::write(dir.file(), &bytes).unwrap();
+        replace_bytes_on_handle(&mut journal, &bytes);
         assert_eq!(
             journal.record_result(receipt, OperationResult::Confirmed),
             Err(JournalError::Corrupt)
@@ -1204,6 +1307,7 @@ mod tests {
         writer
             .record_result(receipt, OperationResult::Confirmed)
             .unwrap();
+        drop(writer);
         let mut bytes = fs::read(corrupt_dir.file()).unwrap();
         bytes[RECORD_BYTES + 14] = 1;
         fs::write(corrupt_dir.file(), bytes).unwrap();
@@ -1303,7 +1407,7 @@ mod tests {
         let final_digest = frame_digest(&final_intent);
         bytes.extend_from_slice(&final_intent);
         assert!(bytes.len() <= MAX_FILE_BYTES);
-        fs::write(capacity_dir.file(), &bytes).unwrap();
+        replace_bytes_on_handle(&mut journal, &bytes);
         journal.next_sequence = final_sequence + 1;
         journal.previous_digest = final_digest;
         journal.pending = Some(Pending {
@@ -1318,22 +1422,22 @@ mod tests {
             digest: final_digest,
             operation: Operation::StopOldOwner,
         };
-        let before = fs::read(capacity_dir.file()).unwrap();
+        let before = bytes_from_handle(&mut journal);
         assert_eq!(
             journal.record_result(receipt, OperationResult::Confirmed),
             Err(JournalError::Oversized)
         );
-        assert_eq!(fs::read(capacity_dir.file()).unwrap(), before);
+        assert_eq!(bytes_from_handle(&mut journal), before);
 
         let sequence_dir = TestDir::new();
         let mut overflow = create(&sequence_dir, attempt(22));
         overflow.next_sequence = u64::MAX;
-        let before = fs::read(sequence_dir.file()).unwrap();
+        let before = bytes_from_handle(&mut overflow);
         assert_eq!(
             overflow.record_intent(Operation::StopOldOwner).err(),
             Some(JournalError::SequenceExhausted)
         );
-        assert_eq!(fs::read(sequence_dir.file()).unwrap(), before);
+        assert_eq!(bytes_from_handle(&mut overflow), before);
     }
 
     #[test]
@@ -1390,6 +1494,7 @@ mod tests {
         let first_dir = TestDir::new();
         let mut first = create(&first_dir, attempt(17));
         first.record_intent(Operation::StopOldOwner).unwrap();
+        drop(first);
         let first_digest = Journal::inspect(first_dir.file()).unwrap().manifest_binding;
         let second_dir = TestDir::new();
         let mut changed_manifest = scoped_manifest();
@@ -1397,6 +1502,7 @@ mod tests {
         let mut second =
             Journal::create(second_dir.file(), &changed_manifest, scope(attempt(18))).unwrap();
         second.record_intent(Operation::StopOldOwner).unwrap();
+        drop(second);
         let second_digest = Journal::inspect(second_dir.file())
             .unwrap()
             .manifest_binding;

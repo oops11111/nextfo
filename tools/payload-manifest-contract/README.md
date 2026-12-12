@@ -51,12 +51,14 @@ The default feature set remains filesystem-free. The optional `fs-journal`
 feature enables a separate append-only journal component. It validates a
 caller-supplied manifest internally, binds records to its canonical digest and
 the selected old/new package and installed-file identities, then performs
-bounded create/write/`sync_all`/handle-drop/reopen/read-back checks. The feature
-does not change the in-memory `transaction` model or provide installer, MSI,
-service, or filesystem replacement operations. A journal receipt is evidence
-that the component observed the specified bytes on read-back; it grants no
-permission to execute an operation and does not prove a real owner or system
-state.
+bounded create/write/`sync_all`/read-back checks through one retained read/write
+file handle. A nonblocking per-file lock is held for the writer lifetime;
+inspection takes its own short lock after the writer is dropped and returns the
+fixed `Busy` result while a writer holds the file. The feature does not change
+the in-memory `transaction` model or provide installer, MSI, service, or
+filesystem replacement operations. A journal receipt is evidence that the
+component observed the specified bytes on read-back; it grants no permission
+to execute an operation and does not prove a real owner or system state.
 
 Journal format v1 is a bounded sequence of fixed-size frames. Each frame
 contains a magic/version, frame length, monotonically increasing sequence,
@@ -70,20 +72,24 @@ Pending and unknown outcomes are returned only as non-success recovery statuses;
 they never create a live writer or receipt. Readers never truncate, replay, or
 treat missing or corrupt state as fresh. Receipts are in-memory values bound to
 one journal instance and attempt; they cannot be reconstructed after restart.
+An inspection attempt during a live writer returns `Busy` without parsing a
+partial snapshot; after the writer handle is dropped, cold inspection may parse
+the stored claims.
 `RecordedConfirmations` means only that every parsed result tag was
 `Confirmed`; it does not assert that an external action actually completed or
 that the transaction is complete.
 A valid observed prefix cannot prove that no complete trailing frame was
 removed; there is no external anchor or authentication claim.
 
-The component uses a single-writer assumption and a caller-owned trusted
-directory. It does not validate reparse points or provide race-free path
-resolution. The test suite creates and cleans only its own uniquely created
-temporary directories. This is not an ACL/reparse-point hardening claim or a
-multi-process lease. `sync_all` and read-back do not establish directory-entry
-durability, power-loss survival, or crash-safe installation. Standard `File`
-drop has no close-error result; tests can inject a failure at that boundary,
-but this does not verify an OS close error.
+The component uses a cooperative per-file lock and a caller-owned trusted
+directory. The lock does not provide global single-install or cross-attempt
+exclusion and does not protect against an uncooperating writer. It does not
+validate reparse points or provide race-free path resolution. The test suite
+creates and cleans only its own uniquely created temporary directories. This
+is not an ACL/reparse-point hardening claim. `sync_all` and read-back do not
+establish directory-entry durability, power-loss survival, or crash-safe
+installation. Standard `File` drop has no close-error result; tests do not
+verify an OS close error.
 
 Feature-enabled checks:
 
@@ -93,9 +99,10 @@ cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml -
 ```
 
 J1–J7 acceptance vectors cover: (J1) real temporary-file intent persistence
-before receipt; (J2) handle-drop/reopen inspection without restoring a live receipt;
+and same-handle verification before receipt; (J2) cold inspection after the
+writer drops without restoring a live receipt;
 (J3) truncated, corrupt, unsupported, and oversized records; (J4) injected
-write/sync/handle-drop/read-back failures with sticky first failure and
+write/sync/read-back failures with sticky first failure and
 preserved bytes; (J5) pending/missing/corrupt recovery holds without replay;
 (J6) cross-instance, cross-attempt, stale, duplicate, and late receipt
 rejection; (J7) changed read-back, broken digest chain, repeated/gapped or
