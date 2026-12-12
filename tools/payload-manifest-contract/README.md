@@ -185,3 +185,50 @@ cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml
 cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features windows-relative-child
 cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --doc --features windows-relative-child
 ```
+
+## Optional Windows handle security facts
+
+The independent `windows-handle-security-facts` feature observes the owner and
+bounded DACL representation through a caller-owned `File` handle that must
+already permit `READ_CONTROL`. It does not change ACLs, evaluate whether a
+caller is authorized, or establish path provenance, a protected root, or
+installer authority. The returned owner and ordered basic allow/deny ACE facts
+are observations, not a security decision. Absent, null, empty, and populated
+DACLs remain distinct. Unsupported or complex ACEs fail closed as
+`UnsupportedAce`; they are not silently omitted. SID bytes have no formatting
+or account-name lookup API.
+
+The Windows query requests one security descriptor with owner and DACL
+components; only a nonnull descriptor returned on API success establishes the
+single allocation owner. Failure outputs are untrusted and are not dereferenced
+or freed. Component pointers are borrowed from the descriptor and are never
+separately freed. The descriptor is validated, required to be self-relative,
+bounded to 65,536 bytes, copied to owned storage, and then released before
+parsing. A release failure is retained as unconfirmed, the allocation owner is
+kept until process teardown, and it is not retried. A best-effort Drop fallback
+does not produce a cleanup receipt. Fake tests exercise this one-shot ownership
+rule. Native query and `LocalFree` failure paths were not forced (`NOT_RUN`).
+Separate Windows queries do not make an atomic snapshot with identity, type, or
+reparse observations. Filesystem/provider support may vary; only the tested
+host profile is observed.
+
+The feature is off by default and is independent of both `fs-journal` and
+`windows-relative-child`. It forwards the already-present `windows-sys`
+0.61.2 Security and Security Authorization SDK features; it adds no package or
+lockfile entry. The selected MIT terms are already retained in the
+content-addressed [license material](../../licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit);
+this is not final-payload clearance.
+
+Windows native tests observe only uniquely created ordinary files in their
+owned temporary directory and check that an owner was returned, the DACL state
+matches the reported ACE count, and bytes and cursor position are unchanged.
+Cleanup removes only tracked files and the exact directory. These tests do not
+mutate ACLs or exercise protected paths, services, installers, networks,
+elevation, or product operations. The component itself does not claim that a
+caller-supplied file handle refers to a local filesystem.
+
+```text
+cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features windows-handle-security-facts -- -D warnings
+cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features windows-handle-security-facts
+cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --doc --features windows-handle-security-facts
+```

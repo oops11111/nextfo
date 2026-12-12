@@ -18,6 +18,9 @@ pub mod journal;
 #[cfg(all(windows, feature = "windows-handle-facts"))]
 pub mod windows_handle_facts;
 
+#[cfg(all(windows, feature = "windows-handle-security-facts"))]
+pub mod windows_handle_security_facts;
+
 #[cfg(all(windows, feature = "windows-relative-child"))]
 pub mod windows_relative_child;
 

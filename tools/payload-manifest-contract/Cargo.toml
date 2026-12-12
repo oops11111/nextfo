@@ -10,6 +10,11 @@ publish = false
 default = []
 fs-journal = ["dep:sha2"]
 windows-handle-facts = ["dep:windows-sys"]
+windows-handle-security-facts = [
+    "windows-handle-facts",
+    "windows-sys/Win32_Security",
+    "windows-sys/Win32_Security_Authorization",
+]
 windows-relative-child = [
     "windows-handle-facts",
     "windows-sys/Wdk_Foundation",
