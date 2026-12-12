@@ -4,6 +4,16 @@ Date: 2026-12-11 (Perth). Base: main `bd24e6a3daec6ee7d67771ac6ef2c903697543e9`.
 
 **Design only. P0-2 remains NOT ACCEPTED.** This contract defines a candidate for a future isolated validation fixture. It does not add a production detector, privilege, runtime dependency, OS call, sidecar behavior, or live-test authorization. It preserves the full actual-path objective and all fail-closed measurement gates. An absent, ambiguous, stale, incomplete, or lossy witness is `Unknown`; it never counts as a direct result or measurement permission.
 
+**Current direction (2026-12-12):** the primary fake contract is
+provider-independent: an exclusive owned-socket reservation and matching
+post-I/O tuple, independent endpoint receipt, and a qualifying same-flow
+boundary observation. The Packet Monitor steps below describe an optional
+provider path only. Missing Packet Monitor capability blocks that provider,
+not the provider-independent core or a separately evaluated boundary source.
+Privacy, attempt identity, readiness-before-I/O, independent evidence,
+loss/failure handling, owned cleanup, and separate authorization for any native
+experiment remain required. P0-2's full actual-path goal is unchanged.
+
 ## Bounded claim
 
 For one test-owned measurement socket and one attempt, the fixture may claim only that: (a) before first connect/send, the reviewed child announced its process instance, socket identity, family, transport, exclusively reserved local source port and intended remote tuple over a private inherited control channel, explicitly leaving the local source IP unspecified; (b) the parent prepared a non-empty matching Packet Monitor constraint and same-generation component map before acknowledging that attempt; and (c) after connect/first I/O, the child resolved the actual source IP from that same socket, a matching packet header was validated against the resulting exact tuple at a named component boundary, and the independent controlled endpoint recorded the same test attempt. No path claim is made before that post-I/O validation. The report may summarize the observed boundary as a fixed enum such as `physical_nic_tx`, `virtual_adapter`, `other_component`, or `unknown`, plus counts. It does not claim universal absence of interception, an end-to-end route beyond the observation points, or the onward route from a front proxy to a nested landing/VPS.
@@ -65,4 +75,42 @@ Rollback: remove the isolated test-only fixture and keep the accepted P0-2 plan 
 
 ## Status
 
-Contract candidate only. No implementation, API binding, test execution, native operation or live authorization is included. P0-2 actual-path objective and no-leak/no-detach/real-cleanup/no-early-Stopped requirements remain unchanged; Unknown never passes.
+Contract candidate only. It does not itself establish API binding, native operation or live authorization. P0-2 actual-path objective and no-leak/no-detach/real-cleanup/no-early-Stopped requirements remain unchanged; Unknown never passes.
+
+## Provider-independent fake contract checkpoint (2026-12-12)
+
+The test-only `provider_witness_contract` is a synthetic model layered beside
+the earlier Packet Monitor-oriented fixtures. It has no production wiring,
+native API, socket, ETW, or `PathEvidence` conversion. The separate PC1 fake
+checks only exact-name lookup of `PacketMonitorInitialize`; a missing export
+fails the Packet Monitor provider without falling back to `PktmonStart` or
+`PktmonStop`. `GetProcAddress` integration remains NOT IMPLEMENTED / NOT RUN.
+
+The provider-independent fake accepts only one externally supplied active
+attempt/challenge/epoch context and a trace retaining the same exclusive
+reservation, complete ready acknowledgement, and terminal state. Reservation,
+announcement, matching readiness/filter acknowledgement, then first IO are
+ordered; wrong ACKs do not increment the fake IO count. Cancel, timeout, or a
+failed transition is retained and cannot be repaired into success. The final
+candidate must match that trace, so a self-consistent old trace cannot be
+replayed against another socket or a newer context.
+
+The remaining legs are a post-IO observation on that same socket and concrete
+tuple; an independent challenge-bound service receipt for the intended
+transport/target (its observed peer may differ under NAT); and a separate
+same-attempt/socket/epoch boundary fixture with both direction-correct positive
+counter intervals and no loss. Each synthetic counter interval has an explicit
+continuity input; only `SameGenerationNoReset` is accepted, and subtraction is
+checked. Explicit `Reset`, `Wrap`, `Unknown`, missing, or zero-delta intervals
+reject even if the numeric value rises. This fixture cannot detect an
+unreported reset. Interface totals, ETW-only, route, GUID, and unknown
+observations cannot replace the correlated-flow leg.
+
+`CorrelatedFlowBoundary` is only a synthetic fixture assumption. No qualifying
+real same-flow physical-boundary counter API has been identified, implemented,
+or verified. Interface row counters are aggregate; TCP connection statistics
+describe connection transfer/path metrics and do not establish physical NIC
+crossing. Combining those observations does not create same-flow proof. ETW
+remains auxiliary and does not prove a physical boundary. All protocol, tuple,
+receipt, boundary, and lifecycle values in this module are fake inputs, not
+measured Windows behavior. P0-2 remains **NOT ACCEPTED**.

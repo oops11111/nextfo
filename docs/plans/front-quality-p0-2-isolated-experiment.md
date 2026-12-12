@@ -5,6 +5,16 @@ This plan preserves the full actual-path quality objective. It is not a
 production-detector design, an API implementation release, or authorization to
 query an operating system, capture packets, start a sidecar, or run a live test.
 
+**Current direction (2026-12-12):** the primary fake contract is
+provider-independent: exclusive owned-socket reservation and same-socket tuple,
+independent endpoint receipt, and a qualifying same-flow boundary observation.
+The Packet Monitor and C1/C2-specific steps below apply only to that optional
+provider. Missing or unavailable Packet Monitor blocks that provider, not the
+core or another independently reviewed provider. Privacy, identity,
+readiness-before-I/O, independent evidence, loss handling, owned cleanup, and
+separate authorization for any native experiment remain required. The actual-
+path objective is unchanged.
+
 ## Objective and evidence boundary
 
 The [same-flow witness contract](../design/front-quality-p0-2-test-witness-contract.md)
@@ -117,3 +127,39 @@ do not authorize implementation, installation, or live observation.
 | 4. Durable transaction and recovery | Existing manifest validator and in-memory synthetic transaction model are inputs, not a journal or installer. Requires approved package identity and service/upgrade/rollback decisions. | Implement real journal persistence, service upgrade, crash recovery, and rollback with fault-injection tests and isolated integration review. | Corrupt/unknown journal, pending side effect, or unconfirmed owner state remains HOLD; do not replay an unknown operation or report a clean recovery. |
 | 5. Selected product graph and payload notices | Actual selected UI/CLI/sidecar/installer graph and candidate bytes; source-permission/notice mappings are bounded inputs, not proof of final recipient delivery. Work can proceed independently where its exact graph is known. | Bind each selected artifact and applicable notice to the final payload inventory using the [manifest contract](../../tools/payload-manifest-contract/README.md); preserve source permissions and recipient notices. | Missing applicable permission/notice, unresolved selected identity, byte mismatch, or incomplete payload mapping blocks that release path. Missing historical pins alone do not automatically block release when applicable permissions and notices are otherwise evidenced. |
 | 6. Signing and clean-VM release acceptance | Stages 1, 3, 4, and 5 accepted; requires the approved signing identity and an isolated clean VM. | Verify the signed package, then record clean-VM install, startup/function, upgrade, uninstall, and rollback results. | Signing, install behavior, notices, or recovery not observed in the required environment remains unaccepted; no source fake or CI result substitutes for this external gate. |
+
+## Current synthetic witness implementation (2026-12-12)
+
+The `nextfo-netwatch` test-only modules now include the earlier F1–F13
+Packet-Monitor-shaped fixtures and a separate provider-independent witness
+model. PC1 simulates exact-name `PacketMonitorInitialize` lookup only; missing
+initialization does not fall back to legacy exports. Actual
+`GetProcAddress`/DLL integration is NOT IMPLEMENTED / NOT RUN. PC2 does not
+depend on Packet Monitor and is still synthetic only.
+
+The PC2 gate stores the fake exclusive reservation and full ready ACK, checks
+attempt/socket/epoch/filter/stream before allowing first IO, and records
+cancel/timeout/failure terminal state. The witness receives the current
+attempt/challenge/epoch independently of the candidate records and binds the
+trace, reservation, post-IO socket tuple, independent challenge-bound endpoint
+receipt, and correlated boundary fixture. NAT may change the receipt's observed
+peer; copying the client's socket tuple into the receipt is not required or
+accepted as independent observation. Interface aggregates, ETW, route, and
+GUID observations remain auxiliary. The synthetic boundary requires positive,
+checked counter intervals in both directions. Each interval has a declared
+continuity input; only `SameGenerationNoReset` is accepted. Explicit reset,
+wrap, unknown, missing, or zero-delta intervals reject even when the numeric
+value rises. The model cannot detect an unreported reset.
+
+No actual same-flow physical-boundary counter API is identified or connected.
+[`GetIfTable2`](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getiftable2)
+returns interface rows such as
+[`MIB_IF_ROW2`](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_if_row2),
+while
+[`GetPerTcpConnectionEStats`](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getpertcpconnectionestats)
+describes connection measurements; neither, alone or combined, establishes
+that packets crossed a physical boundary. ETW tuple events remain auxiliary.
+The fake does not prove provider availability, ABI, readiness, interception
+absence, cleanup, or a real path. The full P0-2 objective and all E0–E3/native
+gates remain unchanged and **NOT ACCEPTED**. These source/test additions do not
+authorize native Packet Monitor, ETW, capture, sidecar, or live-network work.
