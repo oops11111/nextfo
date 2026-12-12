@@ -634,6 +634,25 @@ pub struct StagedServiceImage<'journal> {
     journal: &'journal ProtectedJournal,
 }
 
+/// Retained observation of the manifest-bound previously installed service
+/// executable. The same live journal writer is held through the candidate
+/// image and this old-image observation.
+#[cfg(feature = "protected-image-staging")]
+pub struct BoundOldServiceImage<'journal> {
+    sha256: [u8; 32],
+    length: u64,
+    destination_path: String,
+    _file: File,
+    _generation: Option<File>,
+    _images: Option<File>,
+    _nextfo: File,
+    _program_files: File,
+    _volume_root: File,
+    _lease: File,
+    _program_files_path: PathBuf,
+    _journal: &'journal ProtectedJournal,
+}
+
 #[cfg(feature = "protected-image-staging")]
 struct StagedImageFiles {
     generation: String,
@@ -646,6 +665,8 @@ struct StagedImageFiles {
     _program_files: File,
     _volume_root: File,
     _lease: File,
+    _security: ImageStageSecurity,
+    _program_files_path: PathBuf,
 }
 
 #[cfg(feature = "protected-image-staging")]
@@ -661,6 +682,65 @@ impl StagedServiceImage<'_> {
     pub fn length(&self) -> u64 {
         self.files.length
     }
+
+    pub fn cancellation_requested(&self) -> bool {
+        self.journal.cancellation.is_cancelled()
+    }
+}
+
+#[cfg(feature = "protected-image-staging")]
+impl BoundOldServiceImage<'_> {
+    /// Observed old installed-file identity, derived from the same journal
+    /// writer as the candidate image. This is not a process-mapped-image or
+    /// signer observation.
+    pub fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    pub fn destination_path(&self) -> &str {
+        &self.destination_path
+    }
+
+    /// Pure byte comparison against the pinned `windows-service` producer
+    /// form. The input is not SCM evidence by itself; the installer-support
+    /// adapter only calls this with a private snapshot from its retained
+    /// service handle.
+    pub fn matches_registered_service_command(&self, observed: &[u16]) -> bool {
+        let relative = self.destination_path.replace('/', "\\");
+        let executable = self._program_files_path.join("Nextfo").join(relative);
+        let Some(expected) = serialize_service_command(executable.as_os_str()) else {
+            return false;
+        };
+        observed == expected
+    }
+}
+
+#[cfg(feature = "protected-image-staging")]
+fn serialize_service_command(executable: &std::ffi::OsStr) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let path: Vec<u16> = executable.encode_wide().collect();
+    if path.is_empty() || path.iter().any(|unit| *unit == 0 || *unit == b'"' as u16) {
+        return None;
+    }
+    let quoted = path
+        .iter()
+        .any(|unit| matches!(*unit, 0x20 | 0x09 | 0x0a | 0x0b));
+    let mut command = Vec::with_capacity(path.len() + 20);
+    if quoted {
+        command.push(b'"' as u16);
+    }
+    command.extend(path);
+    if quoted {
+        command.push(b'"' as u16);
+    }
+    command.extend(" service run".encode_utf16());
+    command.push(0);
+    Some(command)
 }
 
 /// Redacted stage failure. `MayRemain` means an image namespace/file may have
@@ -1138,6 +1218,7 @@ impl ProtectedJournal {
 struct ImageStageRoots {
     volume_root: File,
     program_files: File,
+    program_files_path: PathBuf,
     nextfo: File,
     images: Option<File>,
     lease: File,
@@ -1367,6 +1448,7 @@ fn prepare_image_stage(
         ImageStageRoots {
             volume_root,
             program_files,
+            program_files_path: path,
             nextfo,
             images,
             lease,
@@ -1644,6 +1726,263 @@ pub fn verify_staged_service_image(
     Ok(())
 }
 
+/// Open and verify the previously installed service image below the retained
+/// application-root handles. The candidate image and old image are both
+/// checked against this same live writer, attempt and manifest scope.
+///
+/// The result retains the old file and its namespace handles. It does not
+/// prove that SCM points to it or that a running process mapped these bytes.
+#[cfg(feature = "protected-image-staging")]
+pub fn bind_old_service_image<'journal>(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    candidate: &StagedServiceImage<'journal>,
+) -> Result<BoundOldServiceImage<'journal>, StageImageFailure> {
+    let journal = candidate.journal;
+    verify_staged_service_image(journal, manifest, clone_scope(&scope), candidate)?;
+    journal.cancellation.check().map_err(|error| {
+        stage_failure(
+            error,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        )
+    })?;
+    let binding = {
+        let state = journal.state.try_lock().map_err(|_| {
+            stage_failure_kind(
+                StageImageFailureKind::Busy,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })?;
+        state
+            .journal
+            .old_service_image_binding(manifest, &scope)
+            .map_err(|_| {
+                stage_failure_kind(
+                    StageImageFailureKind::InvalidBinding,
+                    StageImageEffect::NoImageMutation,
+                    StageImageJournalStatus::NotStarted,
+                )
+            })?
+    };
+    let (file, generation) =
+        open_and_verify_old_image_file(&binding, &candidate.files, &journal.cancellation)?;
+    journal.cancellation.check().map_err(|error| {
+        stage_failure(
+            error,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        )
+    })?;
+
+    Ok(BoundOldServiceImage {
+        sha256: binding.sha256,
+        length: binding.length,
+        destination_path: binding.destination_path,
+        _file: file,
+        _generation: generation,
+        _images: Some(candidate.files._images.try_clone())
+            .transpose()
+            .map_err(|_| {
+                stage_failure_kind(
+                    StageImageFailureKind::IoFailure,
+                    StageImageEffect::NoImageMutation,
+                    StageImageJournalStatus::NotStarted,
+                )
+            })?,
+        _nextfo: candidate.files._nextfo.try_clone().map_err(|_| {
+            stage_failure_kind(
+                StageImageFailureKind::IoFailure,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })?,
+        _program_files: candidate.files._program_files.try_clone().map_err(|_| {
+            stage_failure_kind(
+                StageImageFailureKind::IoFailure,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })?,
+        _volume_root: candidate.files._volume_root.try_clone().map_err(|_| {
+            stage_failure_kind(
+                StageImageFailureKind::IoFailure,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })?,
+        _lease: candidate.files._lease.try_clone().map_err(|_| {
+            stage_failure_kind(
+                StageImageFailureKind::IoFailure,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })?,
+        _program_files_path: candidate.files._program_files_path.clone(),
+        _journal: journal,
+    })
+}
+
+#[cfg(feature = "protected-image-staging")]
+fn open_and_verify_old_image_file(
+    binding: &crate::journal::OldServiceImageBinding,
+    files: &StagedImageFiles,
+    cancellation: &CancellationToken,
+) -> Result<(File, Option<File>), StageImageFailure> {
+    use std::ffi::OsStr;
+
+    cancellation.check().map_err(|error| {
+        stage_failure(
+            error,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        )
+    })?;
+    let (parent, component, generation_name) = if binding.destination_path == "nextfo-cli.exe" {
+        (&files._nextfo, "nextfo-cli.exe", None)
+    } else if let Some(generation) = binding
+        .destination_path
+        .strip_prefix("images/")
+        .and_then(|rest| rest.strip_suffix("/nextfo-cli.exe"))
+    {
+        (&files._images, "nextfo-cli.exe", Some(generation))
+    } else {
+        return Err(stage_failure_kind(
+            StageImageFailureKind::InvalidBinding,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        ));
+    };
+
+    let mut retained = vec![
+        files._volume_root.try_clone(),
+        files._program_files.try_clone(),
+        files._nextfo.try_clone(),
+        files._lease.try_clone(),
+    ]
+    .into_iter()
+    .map(|handle| {
+        handle.map_err(|_| {
+            stage_failure_kind(
+                StageImageFailureKind::IoFailure,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+    retained.push(files._images.try_clone().map_err(|_| {
+        stage_failure_kind(
+            StageImageFailureKind::IoFailure,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        )
+    })?);
+
+    let generation = if let Some(generation_name) = generation_name {
+        let images = &files._images;
+        let directory = open_existing_file_with_access(
+            images,
+            OsStr::new(generation_name),
+            ExpectedChildKind::Directory,
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &retained,
+        )
+        .map_err(|_| {
+            stage_failure_kind(
+                StageImageFailureKind::UnsupportedObservation,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })?;
+        files
+            ._security
+            .verify_child(&directory, &files._volume_root, true)
+            .map_err(|error| {
+                stage_failure(
+                    error,
+                    StageImageEffect::NoImageMutation,
+                    StageImageJournalStatus::NotStarted,
+                )
+            })?;
+        retained.push(directory.try_clone().map_err(|_| {
+            stage_failure_kind(
+                StageImageFailureKind::IoFailure,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })?);
+        Some(directory)
+    } else {
+        None
+    };
+    let actual_parent = generation.as_ref().unwrap_or(parent);
+    let file = open_existing_file_with_access(
+        actual_parent,
+        OsStr::new(component),
+        ExpectedChildKind::File,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ,
+        &retained,
+    )
+    .map_err(|_| {
+        stage_failure_kind(
+            StageImageFailureKind::UnsupportedObservation,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        )
+    })?;
+    files
+        ._security
+        .verify_child(&file, &files._volume_root, false)
+        .map_err(|error| {
+            stage_failure(
+                error,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })?;
+    let length = file
+        .metadata()
+        .map_err(|_| {
+            stage_failure_kind(
+                StageImageFailureKind::IoFailure,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })?
+        .len();
+    if length != binding.length
+        || hash_file_at_offsets(&file, binding.length, cancellation).map_err(|kind| {
+            stage_failure_kind(
+                kind,
+                StageImageEffect::NoImageMutation,
+                StageImageJournalStatus::NotStarted,
+            )
+        })? != binding.sha256
+    {
+        return Err(stage_failure_kind(
+            StageImageFailureKind::SourceMismatch,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        ));
+    }
+    Ok((file, generation))
+}
+
+#[cfg(feature = "protected-image-staging")]
+fn clone_scope<'scope>(scope: &JournalScope<'scope>) -> JournalScope<'scope> {
+    JournalScope {
+        old_package: scope.old_package,
+        new_package: scope.new_package,
+        old_installed: scope.old_installed,
+        new_installed: scope.new_installed,
+        attempt: scope.attempt,
+    }
+}
+
 #[cfg(feature = "protected-image-staging")]
 fn stage_image_files(
     binding: &crate::journal::ServiceImageBinding,
@@ -1790,10 +2129,11 @@ fn stage_image_files(
     let ImageStageRoots {
         volume_root,
         program_files,
+        program_files_path,
         nextfo,
         images,
         lease: _lease,
-        security: _security,
+        security,
     } = roots;
     let images = images.expect("images directory remains owned");
     Ok(StagedImageFiles {
@@ -1807,6 +2147,8 @@ fn stage_image_files(
         _program_files: program_files,
         _volume_root: volume_root,
         _lease,
+        _security: security,
+        _program_files_path: program_files_path,
     })
 }
 
@@ -2828,6 +3170,170 @@ mod tests {
 
     #[cfg(feature = "protected-image-staging")]
     #[test]
+    fn old_image_open_checks_installed_bytes_and_single_link_identity() {
+        use crate::journal::tests::{scope, scoped_manifest};
+        use crate::journal::AttemptId;
+
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        let mut sandbox = OwnedSandbox::new();
+        let app = sandbox.create_dir("Nextfo");
+        let images = app.join("images");
+        sandbox.remember_dir(images.clone());
+        fs::create_dir(&images).unwrap();
+        let generation_name = "c".repeat(64);
+        let generation_path = images.join(&generation_name);
+        sandbox.remember_dir(generation_path.clone());
+        fs::create_dir(&generation_path).unwrap();
+        let member_path = generation_path.join("nextfo-cli.exe");
+        sandbox.remember_file(member_path.clone());
+        let data = b"previous expanded service image";
+        fs::write(&member_path, data).unwrap();
+
+        let mut manifest = scoped_manifest();
+        for record in &mut manifest.records {
+            if record.id == "old-package" || record.id == "old-installed" {
+                let crate::ByteClaim::Observed(identity) = &mut record.bytes else {
+                    panic!("expected observed old service image")
+                };
+                identity.object_id = "old-expanded-exe".into();
+                identity.sha256 = format!("{:x}", Sha256::digest(data));
+                identity.length = data.len() as u64;
+            }
+            if record.id == "old-installed" {
+                let destination = record.destination.as_mut().unwrap();
+                destination.root = crate::RootClaim::ApprovedSymbol("ProgramFilesNextfo".into());
+                destination.path = format!("images/{generation_name}/nextfo-cli.exe");
+            }
+        }
+        assert_eq!(
+            crate::validate(&manifest).verdict,
+            crate::Verdict::ContractConsistent
+        );
+        let mut attempt_bytes = [0; 16];
+        attempt_bytes[15] = 78;
+        let attempt = AttemptId::new(attempt_bytes).unwrap();
+        let log = sandbox.path("old-image-journal");
+        sandbox.remember_file(log.clone());
+        let journal = Journal::create(&log, &manifest, scope(attempt)).unwrap();
+        let binding = journal
+            .old_service_image_binding(&manifest, &scope(attempt))
+            .unwrap();
+
+        let file = File::open(&member_path).unwrap();
+        let owner = observe_handle_security(&file)
+            .unwrap()
+            .owner()
+            .unwrap()
+            .clone();
+        let lease_path = sandbox.path("lease");
+        sandbox.remember_file(lease_path.clone());
+        fs::write(&lease_path, []).unwrap();
+        let files = StagedImageFiles {
+            generation: "candidate-generation".into(),
+            sha256: [0xe; 32],
+            length: 1,
+            _file: file,
+            _generation: open_owned_directory(&generation_path),
+            _images: open_owned_directory(&images),
+            _nextfo: open_owned_directory(&app),
+            _program_files: open_owned_directory(&sandbox.root),
+            _volume_root: open_owned_directory(&sandbox.root),
+            _lease: File::open(&lease_path).unwrap(),
+            _security: ImageStageSecurity::TemporaryOwner(owner),
+            _program_files_path: sandbox.root.clone(),
+        };
+        let cancellation = CancellationToken::default();
+        let (observed, generation) =
+            open_and_verify_old_image_file(&binding, &files, &cancellation).unwrap();
+        assert_eq!(observed.metadata().unwrap().len(), data.len() as u64);
+        assert!(generation.is_some());
+        drop(observed);
+
+        // Equal-length content substitution is independently rejected.
+        let mut wrong_bytes = data.to_vec();
+        wrong_bytes[0] ^= 1;
+        fs::write(&member_path, &wrong_bytes).unwrap();
+        let error = open_and_verify_old_image_file(&binding, &files, &cancellation).unwrap_err();
+        assert_eq!(error.kind, StageImageFailureKind::SourceMismatch);
+        fs::write(&member_path, data).unwrap();
+
+        // A second name for the same object changes its link-count facts;
+        // the old-image binding refuses that observed two-link file.
+        let linked_path = sandbox.path("old-image-hardlink");
+        sandbox.remember_file(linked_path.clone());
+        fs::hard_link(&member_path, &linked_path).unwrap();
+        let error = open_and_verify_old_image_file(&binding, &files, &cancellation).unwrap_err();
+        assert_eq!(error.kind, StageImageFailureKind::UnsafeNamespace);
+        fs::remove_file(&linked_path).unwrap();
+        drop(journal);
+        assert_eq!(fs::metadata(log).unwrap().len(), 0);
+
+        // The legacy top-level location is separately accepted when that is
+        // the current manifest destination and the retained bytes match.
+        let legacy_path = app.join("nextfo-cli.exe");
+        sandbox.remember_file(legacy_path.clone());
+        fs::write(&legacy_path, data).unwrap();
+        let legacy_destination = manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == "old-installed")
+            .unwrap()
+            .destination
+            .as_mut()
+            .unwrap();
+        legacy_destination.path = "nextfo-cli.exe".into();
+        let legacy_log = sandbox.path("legacy-image-journal");
+        sandbox.remember_file(legacy_log.clone());
+        let legacy_journal = Journal::create(&legacy_log, &manifest, scope(attempt)).unwrap();
+        let legacy_binding = legacy_journal
+            .old_service_image_binding(&manifest, &scope(attempt))
+            .unwrap();
+        let (legacy, generation) =
+            open_and_verify_old_image_file(&legacy_binding, &files, &cancellation).unwrap();
+        assert_eq!(legacy.metadata().unwrap().len(), data.len() as u64);
+        assert!(generation.is_none());
+        drop(legacy);
+        drop(legacy_journal);
+        assert_eq!(fs::metadata(legacy_log).unwrap().len(), 0);
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn service_command_serialization_matches_pinned_service_info_vectors() {
+        use std::ffi::OsStr;
+
+        for (executable, expected) in [
+            (
+                r"C:\Program Files\Nextfo\nextfo-cli.exe",
+                r#""C:\Program Files\Nextfo\nextfo-cli.exe" service run"#,
+            ),
+            (
+                r"C:\Apps\Nextfo\nextfo-cli.exe",
+                r"C:\Apps\Nextfo\nextfo-cli.exe service run",
+            ),
+            (
+                r"C:\Program Files\应用 Nextfo\nextfo-cli.exe",
+                r#""C:\Program Files\应用 Nextfo\nextfo-cli.exe" service run"#,
+            ),
+        ] {
+            let actual: Vec<u16> = expected.encode_utf16().chain(std::iter::once(0)).collect();
+            assert_eq!(
+                serialize_service_command(OsStr::new(executable)),
+                Some(actual.clone())
+            );
+            let mut with_extra_argument = actual.clone();
+            with_extra_argument.pop();
+            with_extra_argument.extend(" extra".encode_utf16());
+            with_extra_argument.push(0);
+            assert_ne!(
+                serialize_service_command(OsStr::new(executable)),
+                Some(with_extra_argument)
+            );
+        }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
     fn two_staged_generations_survive_a_create_only_collision() {
         use crate::journal::tests::{scope, scoped_manifest};
         use crate::journal::{AttemptId, RecoveryStatus};
@@ -2892,6 +3398,7 @@ mod tests {
             let roots = ImageStageRoots {
                 volume_root: open_owned_directory(&sandbox.root),
                 program_files: open_owned_directory(&sandbox.root),
+                program_files_path: sandbox.root.clone(),
                 nextfo,
                 images: (index != 0).then(|| open_owned_directory(&images)),
                 lease: File::open(&lease).unwrap(),

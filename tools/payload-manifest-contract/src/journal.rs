@@ -214,6 +214,17 @@ pub(crate) struct ServiceImageBinding {
     pub generation: String,
 }
 
+/// A fixed old service image binding derived from the live journal scope.
+/// It identifies the expanded package member and installed bytes, but does
+/// not establish that SCM currently points to that file or that a process
+/// mapped those bytes.
+#[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+pub(crate) struct OldServiceImageBinding {
+    pub sha256: [u8; 32],
+    pub length: u64,
+    pub destination_path: String,
+}
+
 impl Journal {
     /// Create a new journal file and retain its locked read/write handle.
     /// Existing files are never truncated.
@@ -319,6 +330,48 @@ impl Journal {
             sha256: installed_sha,
             length: installed_len,
             generation,
+        })
+    }
+
+    #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+    pub(crate) fn old_service_image_binding(
+        &self,
+        manifest: &Manifest,
+        scope: &JournalScope<'_>,
+    ) -> Result<OldServiceImageBinding, JournalError> {
+        if manifest.records.is_empty()
+            || validate(manifest).verdict != Verdict::ContractConsistent
+            || scope.attempt != self.attempt
+            || validate_scope(manifest, scope)? != self.manifest_binding
+        {
+            return Err(JournalError::InvalidScope);
+        }
+
+        // The selected old package member is the already-expanded service
+        // executable for this copy-as-is binding. The general journal model
+        // remains broader; this dedicated operation requires matching bytes.
+        let package = observed_record(manifest, scope.old_package, Role::PackageMember)?;
+        let installed = observed_record(manifest, scope.old_installed, Role::InstalledFile)?;
+        let (package_sha, package_len) = observed_identity(package)?;
+        let (installed_sha, installed_len) = observed_identity(installed)?;
+        if package_sha != installed_sha || package_len != installed_len {
+            return Err(JournalError::InvalidScope);
+        }
+
+        let destination = installed
+            .destination
+            .as_ref()
+            .ok_or(JournalError::InvalidScope)?;
+        if destination.root != RootClaim::ApprovedSymbol("ProgramFilesNextfo".to_owned())
+            || !is_canonical_service_image_path(&destination.path)
+        {
+            return Err(JournalError::InvalidScope);
+        }
+
+        Ok(OldServiceImageBinding {
+            sha256: installed_sha,
+            length: installed_len,
+            destination_path: destination.path.clone(),
         })
     }
 
@@ -951,6 +1004,23 @@ fn observed_identity(record: &crate::Record) -> Result<([u8; 32], u64), JournalE
     Ok((decoded, identity.length))
 }
 
+#[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+fn is_canonical_service_image_path(path: &str) -> bool {
+    if path == "nextfo-cli.exe" {
+        return true;
+    }
+    let Some(generation) = path
+        .strip_prefix("images/")
+        .and_then(|rest| rest.strip_suffix("/nextfo-cli.exe"))
+    else {
+        return false;
+    };
+    generation.len() == 64
+        && generation
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn distinct_content(left: &crate::Record, right: &crate::Record) -> bool {
     match (&left.bytes, &right.bytes) {
         (ByteClaim::Observed(left), ByteClaim::Observed(right)) => {
@@ -1387,6 +1457,91 @@ pub(crate) mod tests {
                 Err(JournalError::InvalidScope)
             ));
             assert!(bytes_from_handle(&mut identity_journal).is_empty());
+        }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn old_service_image_binding_requires_expanded_member_to_match_installed_bytes() {
+        let id = attempt(95);
+        let canonical_generation = format!("images/{}/nextfo-cli.exe", "c".repeat(64));
+        let accepted_paths = ["nextfo-cli.exe".to_owned(), canonical_generation];
+
+        for destination_path in accepted_paths {
+            let dir = TestDir::new();
+            let mut manifest = scoped_manifest();
+            let installed = manifest
+                .records
+                .iter()
+                .find(|record| record.id == "old-installed")
+                .unwrap()
+                .clone();
+            let package = manifest
+                .records
+                .iter_mut()
+                .find(|record| record.id == "old-package")
+                .unwrap();
+            package.bytes = installed.bytes.clone();
+            let destination = manifest
+                .records
+                .iter_mut()
+                .find(|record| record.id == "old-installed")
+                .unwrap()
+                .destination
+                .as_mut()
+                .unwrap();
+            destination.root = RootClaim::ApprovedSymbol("ProgramFilesNextfo".into());
+            destination.path = destination_path.clone();
+            assert_eq!(validate(&manifest).verdict, Verdict::ContractConsistent);
+
+            let mut journal = Journal::create(dir.file(), &manifest, scope(id)).unwrap();
+            let binding = journal
+                .old_service_image_binding(&manifest, &scope(id))
+                .unwrap();
+            let crate::ByteClaim::Observed(identity) = &installed.bytes else {
+                unreachable!();
+            };
+            assert_eq!(binding.sha256, observed_identity(&installed).unwrap().0);
+            assert_eq!(binding.length, identity.length);
+            assert_eq!(binding.destination_path, destination_path);
+            assert!(bytes_from_handle(&mut journal).is_empty());
+        }
+
+        // The general manifest and Journal::create intentionally remain
+        // compatible with valid package/install relationships whose expanded
+        // member differs from installed bytes. The dedicated old-image
+        // operation rejects both SHA-only and length-only discrepancies.
+        for (package_digit, package_length) in [('d', 17), ('7', 18)] {
+            let dir = TestDir::new();
+            let mut manifest = scoped_manifest();
+            let destination = manifest
+                .records
+                .iter_mut()
+                .find(|record| record.id == "old-installed")
+                .unwrap()
+                .destination
+                .as_mut()
+                .unwrap();
+            destination.root = RootClaim::ApprovedSymbol("ProgramFilesNextfo".into());
+            destination.path = "nextfo-cli.exe".into();
+            let package = manifest
+                .records
+                .iter_mut()
+                .find(|record| record.id == "old-package")
+                .unwrap();
+            set_identity(
+                package,
+                "old-expanded-service-member",
+                package_digit,
+                package_length,
+            );
+            assert_eq!(validate(&manifest).verdict, Verdict::ContractConsistent);
+            let mut journal = Journal::create(dir.file(), &manifest, scope(id)).unwrap();
+            assert!(matches!(
+                journal.old_service_image_binding(&manifest, &scope(id)),
+                Err(JournalError::InvalidScope)
+            ));
+            assert!(bytes_from_handle(&mut journal).is_empty());
         }
     }
 
