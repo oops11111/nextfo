@@ -13,6 +13,8 @@
 //!   registration. Default tests never register notifications.
 
 pub mod debounce;
+#[cfg(any(test, all(windows, feature = "pktmon-native-diagnostic")))]
+mod pktmon_capability;
 // Pure P0-2 contract fakes only; never compiled into production consumers.
 #[cfg(test)]
 mod pktmon_contract;
@@ -27,6 +29,10 @@ mod provider_witness_contract;
 pub(crate) mod fact_collector;
 pub mod lan;
 pub mod reapply;
+
+// Explicit opt-in source adapter. It is not connected to production detection.
+#[cfg(all(windows, feature = "pktmon-native-diagnostic"))]
+pub mod pktmon_native_capability;
 
 #[cfg(windows)]
 pub mod windows;

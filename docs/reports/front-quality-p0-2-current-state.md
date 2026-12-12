@@ -65,9 +65,9 @@ report](front-quality-p0-1-phase-c-v15-acceptance.md). P0-2 remains
 
 `nextfo-netwatch` now has a provider-independent synthetic witness model beside
 the earlier optional Packet Monitor-shaped fakes. PC1 checks exact-name lookup
-of `PacketMonitorInitialize`; it does not load a DLL or call
-`GetProcAddress`, and that native integration remains NOT IMPLEMENTED / NOT
-RUN. Missing initialization rejects the Packet Monitor provider without
+of `PacketMonitorInitialize`; its fake does not load a DLL or call
+`GetProcAddress`. PC1b adds an optional adapter source, but native integration
+remains NOT RUN. Missing initialization rejects the Packet Monitor provider without
 legacy fallback; the provider-independent witness does not depend on Packet
 Monitor.
 
@@ -86,7 +86,41 @@ rejected by the synthetic model.
 
 No qualifying real same-flow physical-boundary counter API has been identified
 or implemented. Interface totals and per-TCP connection statistics cannot be
-combined into same-flow physical-egress proof; ETW is auxiliary. The current
-local test run covered 68 `nextfo-netwatch --lib` tests. These tests establish
-only the stated fake contract. No native API, DLL, network, sidecar, product,
-installer, or live-path operation was run; N1–N4 remain gated.
+combined into same-flow physical-egress proof; ETW is auxiliary. The earlier
+PC2 checkpoint's local test run covered 68 `nextfo-netwatch --lib` tests. Those
+tests establish only the stated fake contract. No native API, DLL, network,
+sidecar, product, installer, or live-path operation was run; N1–N4 remain
+gated.
+
+## PC1b optional capability adapter source (2026-12-12)
+
+The non-default Windows `pktmon-native-diagnostic` feature adds source for
+requesting the fixed `Pktmonapi.dll` and observing the exact
+`PacketMonitorInitialize` export. It obtains the system directory with
+`GetSystemDirectoryW`, constructs a full UTF-16 path, and uses `LoadLibraryExW`
+with System32 dependency search. The full path and search flag do not verify
+the loaded image's signature or identity; loader redirection and process
+loader state remain outside this source observation.
+
+The adapter shares the fixed capability decision and module-reference
+lifecycle with fake resolver tests. Its opaque owner and borrow do not expose
+HMODULE or a function pointer. Missing module/export maps to unavailable;
+presence maps only to `ExportObservedOnly`. An explicit failed `FreeLibrary`
+attempt retains pending ownership and is not retried by Drop. An unclosed
+owner gets one best-effort Drop release, which provides no cleanup receipt.
+
+The local Rust 1.99.1 checks passed: feature `cargo check`, all-target feature
+Clippy, 23 selected `pktmon` fake/path tests (52 filtered), and one compile-fail
+borrow doctest. These checks and the doctest do not execute
+`GetSystemDirectoryW`, load a DLL, call `GetProcAddress` or `FreeLibrary`, or
+invoke Packet Monitor. A real load can run DLL initialization, so native loader
+behavior remains NOT RUN. No CLI, UI, collector, `PathEvidence`, capture or
+live path is connected. Export presence does not establish ABI readiness, API
+initialization, or path evidence; P0-2 remains NOT ACCEPTED and N1–N4 remain
+gated.
+
+Package-local `cargo tree -p nextfo-netwatch -e features -i windows-sys` shows
+the two forwarded loader/system-information features only with the diagnostic
+feature enabled. The full Windows workspace already selects those bindings
+through other crates, so this is a netwatch source-module gate, not a claim that
+the workspace otherwise lacks those SDK bindings.
