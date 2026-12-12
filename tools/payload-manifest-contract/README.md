@@ -355,3 +355,12 @@ owned temporary files/directories and fake ordering seams; they do not call the
 production Program Files/ProgramData factories. The LocalSystem actor probe,
 Known Folder lookup, production namespace validation, and production image
 staging path remain `NOT_RUN`. A staged hash is not signer or release evidence.
+
+The same `protected-image-staging` feature also provides an old-image binding
+for the expanded executable member: the old package-member and installed-file
+records must have identical digest and length, and the selected old path must
+be a supported canonical service-executable path. It opens that file through
+the retained namespace handles, checks its bytes, EOF, and single-link
+identity, and keeps the file and ancestry handles alive. This specialized
+check does not narrow the general manifest or journal model. It performs no
+SCM query and does not establish which bytes a running process mapped.

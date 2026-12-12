@@ -30,6 +30,9 @@ pub use windows_maintenance::{
 };
 
 #[cfg(all(windows, feature = "i2-image-stage"))]
+pub use windows_preflight::{observe_old_service_image_command, RetainedOldServiceImageCommand};
+
+#[cfg(all(windows, feature = "i2-image-stage"))]
 pub use nextfo_payload_manifest_contract::protected_storage::{
     stage_nextfo_service_image, verify_staged_service_image, StageImageEffect, StageImageFailure,
     StageImageFailureKind, StageImageJournalStatus, StagedServiceImage,
@@ -44,6 +47,19 @@ pub enum PreflightRefusal {
     Unavailable,
     MalformedConfiguration,
     ConfigurationMismatch,
+}
+
+/// Fixed refusal classes for the read-only old-image/SCM-command observation.
+#[cfg(feature = "i2-image-stage")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OldImageCommandRefusal {
+    Cancelled,
+    Busy,
+    ServiceUnavailable,
+    MalformedConfiguration,
+    ConfigurationMismatch,
+    OldImageMismatch,
+    CommandMismatch,
 }
 
 /// Fixed service profile matched by the read-only preflight.

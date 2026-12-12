@@ -57,6 +57,35 @@ pub(crate) fn equals_multi_sz(
     equals_terminated(payload, base, address, expected, 2)
 }
 
+/// Copy one bounded NUL-terminated UTF-16 string from the owned query payload.
+/// The returned vector includes its terminating NUL for exact command checks.
+pub(crate) fn copy_wide_z(
+    payload: &[u8],
+    base: usize,
+    address: usize,
+    max_units: usize,
+) -> Result<Vec<u16>, PreflightRefusal> {
+    let offset = checked_offset(payload, base, address)?;
+    let available_units = (payload.len() - offset) / 2;
+    let limit = available_units.min(max_units);
+    let mut result = Vec::with_capacity(limit.min(256));
+    for index in 0..limit {
+        let start = offset + index * 2;
+        let unit = u16::from_le_bytes([payload[start], payload[start + 1]]);
+        result.push(unit);
+        if unit == 0 {
+            if result.len() == 1 {
+                return Err(PreflightRefusal::MalformedConfiguration);
+            }
+            if String::from_utf16(&result[..result.len() - 1]).is_err() {
+                return Err(PreflightRefusal::MalformedConfiguration);
+            }
+            return Ok(result);
+        }
+    }
+    Err(PreflightRefusal::MalformedConfiguration)
+}
+
 fn equals_terminated(
     payload: &[u8],
     base: usize,
@@ -216,6 +245,28 @@ mod tests {
         assert_eq!(
             equals_multi_sz(&missing_second_nul, 0x1000, 0x1000, EXPECTED_DEPENDENCIES),
             Ok(false)
+        );
+    }
+
+    #[test]
+    fn binary_path_copy_is_bounded_valid_utf16_and_includes_one_nul() {
+        let payload = [b'C', 0, b':', 0, b'\\', 0, 0, 0, 0xa5, 0xa5];
+        assert_eq!(
+            copy_wide_z(&payload, 0x1000, 0x1000, 8),
+            Ok(vec![b'C' as u16, b':' as u16, b'\\' as u16, 0])
+        );
+        assert_eq!(
+            copy_wide_z(&payload[..6], 0x1000, 0x1000, 8),
+            Err(PreflightRefusal::MalformedConfiguration)
+        );
+        let unpaired_surrogate = [0x00, 0xd8, 0, 0, 0xa5, 0xa5];
+        assert_eq!(
+            copy_wide_z(&unpaired_surrogate, 0x1000, 0x1000, 8),
+            Err(PreflightRefusal::MalformedConfiguration)
+        );
+        assert_eq!(
+            copy_wide_z(&payload, 0x1000, 0x1000, 2),
+            Err(PreflightRefusal::MalformedConfiguration)
         );
     }
 }
