@@ -67,6 +67,11 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: I2 start-barrier feature clippy (fake contract only)
+        run: >
+          cargo clippy --locked -p nextfo-installer-support --all-targets
+          --features i2-start-barrier -- -D warnings
+
       - name: P0-2 Packet Monitor adapter feature clippy (no loader calls)
         run: >
           cargo clippy --locked -p nextfo-netwatch --all-targets
@@ -80,6 +85,11 @@ jobs:
 
       - name: test
         run: cargo test --workspace --all-targets
+
+      - name: I2 start-barrier feature tests (fake contract only)
+        run: >
+          cargo test --locked -p nextfo-installer-support --all-targets
+          --features i2-start-barrier
 
       - name: P0-2 Packet Monitor fake contract and pure path tests
         run: >
@@ -166,6 +176,11 @@ jobs:
           --all-targets
           -- -D warnings
 
+      - name: I2 start-barrier feature clippy (platform-independent fake)
+        run: >
+          cargo clippy --locked -p nextfo-installer-support --all-targets
+          --features i2-start-barrier -- -D warnings
+
       - name: R4 payload contract clippy
         run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets -- -D warnings
 
@@ -188,6 +203,11 @@ jobs:
           -p nextfo-ui
           -p nextfo-installer-support
           --all-targets
+
+      - name: I2 start-barrier feature tests (platform-independent fake)
+        run: >
+          cargo test --locked -p nextfo-installer-support --all-targets
+          --features i2-start-barrier
 
       - name: R4 payload contract tests
         run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets

@@ -1,6 +1,6 @@
 use std::mem::{align_of, size_of};
 
-use windows_service::service::ServiceAccess;
+use windows_service::service::{Service, ServiceAccess};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::System::Services::{QueryServiceConfigW, QUERY_SERVICE_CONFIGW};
 
@@ -19,6 +19,13 @@ pub(super) fn stored_config_matches() -> Result<StoredServiceConfigMatches, Pref
         .open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG)
         .map_err(|_| PreflightRefusal::Unavailable)?;
 
+    let fields = read_profile_fields(&service)?;
+    matches_fixed_profile(fields)?;
+
+    Ok(StoredServiceConfigMatches { _sealed: () })
+}
+
+pub(super) fn read_profile_fields(service: &Service) -> Result<ProfileFields, PreflightRefusal> {
     let mut buffer = vec![SENTINEL; QUERY_BUFFER_BYTES / size_of::<u64>()];
     let raw = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
     let mut needed = 0u32;
@@ -49,7 +56,7 @@ pub(super) fn stored_config_matches() -> Result<StoredServiceConfigMatches, Pref
         .get(size_of::<QUERY_SERVICE_CONFIGW>()..)
         .ok_or(PreflightRefusal::MalformedConfiguration)?;
     let base = payload.as_ptr() as usize;
-    matches_fixed_profile(ProfileFields {
+    Ok(ProfileFields {
         service_type: config.dwServiceType,
         start_type: config.dwStartType,
         error_control: config.dwErrorControl,
@@ -65,7 +72,5 @@ pub(super) fn stored_config_matches() -> Result<StoredServiceConfigMatches, Pref
             config.lpDependencies as usize,
             EXPECTED_DEPENDENCIES,
         )?,
-    })?;
-
-    Ok(StoredServiceConfigMatches { _sealed: () })
+    })
 }
