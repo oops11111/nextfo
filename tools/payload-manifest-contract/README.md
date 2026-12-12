@@ -112,3 +112,36 @@ These checks establish only the bounded component behavior. They do not prove
 ACL/security policy, directory durability, power-loss or process-kill recovery,
 multi-process concurrency, service/installer integration, clean-VM behavior,
 signing, or release acceptance.
+
+## Optional Windows handle observations
+
+The opt-in `windows-handle-facts` feature adds Windows-only observations for a
+borrowed `File`: handle-reported file kind, reparse-point attribute, link
+count, and a filesystem-provided identity that can compare two handles while
+both remain open. `FILE_TYPE_DISK` is an API classification; it does not prove
+a local physical disk or path. The observation borrows the same handle; it
+does not read file contents, change the cursor, close or reopen the file, or
+resolve a pathname. The two metadata queries are separate and are not an
+atomic snapshot. Fixed errors reject unsupported identity or handle types
+without exposing OS error text, paths, or identifiers.
+
+These facts do not establish how the caller opened the handle, whether an
+initial path lookup followed a reparse point, a protected root or ACL, stable
+identity across time, or authority to perform an operation. Filesystem support
+can vary; only the tested host profile is observed. This optional feature is
+independent of `fs-journal` and is not enabled by default. The standalone tool
+lock adds `windows-sys` 0.61.2 and `windows-link` 0.2.1. Their selected MIT
+license text is the same byte-identical text already retained in the
+repository's content-addressed [MIT material](../../licenses/ui-cli-selected/c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383-license-mit);
+this is not final-payload clearance.
+
+On Windows, the feature tests use only uniquely created temporary files,
+hard links, and a rename in their owned temporary directory. Cleanup removes
+only tracked files and that directory. A native query-error case is not
+fabricated or tested.
+
+```text
+cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features windows-handle-facts -- -D warnings
+cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features windows-handle-facts
+cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --doc --features windows-handle-facts
+```
