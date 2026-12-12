@@ -84,3 +84,20 @@ The [candidate input record](release-r4-candidate-inputs-cdb6b12.json) binds fre
 Static PE inspection found both outputs to be AMD64 PE32+ files. Both import `VCRUNTIME140.dll`. The UI bytes contain the reviewed 70,848-byte Noto CJK subset font at the recorded offset and the current 1,838-byte fragment shader at its recorded offset. These matches establish raw byte presence only; they do not establish runtime use, complete notices, or final recipient delivery. The zero PE security-directory fields are not trust-validation results and do not rule out catalog trust.
 
 No product executable was run, installed, packaged, signed, uploaded or distributed. This record does not re-bind the existing sidecar or Wintun inputs, does not establish complete linked third-party permission/notice coverage, and does not resolve CRT deployment, final payload/MSI, signing, clean-VM, R2/R4 or release gates.
+
+## 2026-12-12: Rust standard-library source and notice inputs
+
+The [Rust standard-library materials report](release-r4-rust-std-materials.md)
+and [source/material record](release-r4-rust-std-current-materials.json) map
+current Rust 1.99.1 x64 MSVC source notices, exact pinned text bodies, and a
+separately observed 45-file installed rust-std component inventory. The broad
+`COPYRIGHT-library.html` inventory is not the component manifest or an exact
+executable link set. Reused terms are byte-identical repository materials;
+selected source expressions and specific Unicode/Crossbeam/libm/backtrace
+attributions remain distinct in the report.
+
+This is source/material evidence only. The selected rust-std distribution
+archive was not downloaded or independently verified; no product executable
+or installer was built/run. Final recipient NOTICE/payload, exact linked set,
+CRT deployment, signing, clean-VM, P0/N, R2/R4 and release acceptance remain
+unbound or untested.
