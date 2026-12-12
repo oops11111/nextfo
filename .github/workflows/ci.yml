@@ -162,6 +162,7 @@ jobs:
           -p nextfo-session
           -p nextfo-cli
           -p nextfo-ui
+          -p nextfo-installer-support
           --all-targets
           -- -D warnings
 
@@ -185,6 +186,7 @@ jobs:
           -p nextfo-session
           -p nextfo-cli
           -p nextfo-ui
+          -p nextfo-installer-support
           --all-targets
 
       - name: R4 payload contract tests

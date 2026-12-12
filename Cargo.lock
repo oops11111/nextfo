@@ -1478,6 +1478,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextfo-installer-support"
+version = "0.1.0"
+dependencies = [
+ "windows-service",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "nextfo-ipc"
 version = "0.1.0"
 dependencies = [

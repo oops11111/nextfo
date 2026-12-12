@@ -1,0 +1,20 @@
+[package]
+name = "nextfo-installer-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fixed preflight support for the Nextfo installer action"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "nextfo-install-action"
+path = "src/main.rs"
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "=0.8.1"
+windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_System_Services"] }
