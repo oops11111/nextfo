@@ -263,7 +263,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Event {
         Read(u8),
-        WriterCreated,
+        FactoryEntered,
         Intent(Operation),
         Change(u8),
         Result(OperationResult),
@@ -366,7 +366,7 @@ mod tests {
         fail_result: bool,
     ) -> impl FnOnce() -> Result<FakeJournal, JournalFailureKind> {
         move || {
-            events.borrow_mut().push(Event::WriterCreated);
+            events.borrow_mut().push(Event::FactoryEntered);
             Ok(FakeJournal {
                 events,
                 cancellation,
@@ -393,7 +393,7 @@ mod tests {
             *events.borrow(),
             [
                 Event::Read(7),
-                Event::WriterCreated,
+                Event::FactoryEntered,
                 Event::Read(7),
                 Event::Intent(Operation::AcquireStartBarrier),
                 Event::Read(7),
@@ -419,6 +419,58 @@ mod tests {
     }
 
     #[test]
+    fn b2_malformed_initial_profile_does_not_create_writer_or_change_service() {
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut service = fake_service(events.clone(), [Err(ServiceReadFailure::Malformed)]);
+        let result = execute_start_barrier::<FakeJournal, _, _, _>(
+            &mut service,
+            || panic!("malformed initial profile must not create a writer"),
+            || false,
+        );
+
+        assert_eq!(result, Err(StartBarrierFailure::MalformedConfiguration));
+        assert_eq!(*events.borrow(), [Event::Read(7)]);
+    }
+
+    #[test]
+    fn b2_every_writer_factory_refusal_preserves_raw_error_without_mutation() {
+        let refusals = [
+            JournalFailureKind::ActorUnavailable,
+            JournalFailureKind::ActorRejected,
+            JournalFailureKind::Busy,
+            JournalFailureKind::Cancelled,
+            JournalFailureKind::ExistingStateRequiresReview,
+            JournalFailureKind::CreationMayRemain,
+            JournalFailureKind::PendingUnknown,
+            JournalFailureKind::InvalidManifestOrScope,
+            JournalFailureKind::Other,
+        ];
+
+        for refusal in refusals {
+            let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut service = fake_service(events.clone(), [Ok(profile(SERVICE_AUTO_START))]);
+            let result = execute_start_barrier::<FakeJournal, _, _, _>(
+                &mut service,
+                {
+                    let events = events.clone();
+                    move || {
+                        events.borrow_mut().push(Event::FactoryEntered);
+                        Err(refusal)
+                    }
+                },
+                || false,
+            );
+
+            assert_eq!(result, Err(StartBarrierFailure::StorageRefused(refusal)));
+            assert_eq!(
+                *events.borrow(),
+                [Event::Read(7), Event::FactoryEntered],
+                "factory refusal {refusal:?} must stop before intent or service mutation"
+            );
+        }
+    }
+
+    #[test]
     fn b2_profile_drift_after_writer_creation_refuses_before_intent() {
         let events = Rc::new(std::cell::RefCell::new(Vec::new()));
         let cancellation = Rc::new(Cell::new(false));
@@ -431,7 +483,7 @@ mod tests {
         assert_eq!(result, Err(StartBarrierFailure::ConfigurationMismatch));
         assert_eq!(
             *events.borrow(),
-            [Event::Read(7), Event::WriterCreated, Event::Read(7)]
+            [Event::Read(7), Event::FactoryEntered, Event::Read(7)]
         );
     }
 
@@ -529,7 +581,7 @@ mod tests {
                 let events = events.clone();
                 let cancellation = cancellation.clone();
                 move || {
-                    events.borrow_mut().push(Event::WriterCreated);
+                    events.borrow_mut().push(Event::FactoryEntered);
                     Ok(FakeJournal {
                         events,
                         cancellation,
@@ -550,7 +602,7 @@ mod tests {
             *events.borrow(),
             [
                 Event::Read(7),
-                Event::WriterCreated,
+                Event::FactoryEntered,
                 Event::Read(7),
                 Event::Intent(Operation::AcquireStartBarrier),
             ]
