@@ -93,3 +93,32 @@ does not claim the service remains stopped, has started, or is healthy. Startup,
 health checks, recovery, rollback and release acceptance remain separate and
 `NOT_RUN`. Tests for this step use fake service and journal ports; no real SCM
 configuration change was run.
+
+## Opt-in service start request
+
+The same `i2-image-stop` transaction can use
+`disable_and_stop_staged_old_owner_for_service_start` to acquire
+`SERVICE_START` before the earlier mutation steps. The existing stop-only entry
+keeps its narrower rights. After the same retained service handle reads back
+the restored automatic-start profile and manifest-derived image command,
+`request_staged_service_start` records `RequestServiceStart` before calling
+StartService once.
+
+The request is issued only when the service is observed stopped immediately
+before the call. If the handle already reports `RUNNING` or `START_PENDING`, the
+action returns that observation without issuing StartService or recording this
+call as a confirmed request. After a successful StartService return, the action
+reads the same handle and retains a separate `RUNNING` or `START_PENDING`
+observation. The journal confirmation means only that SCM accepted the request;
+it does not establish process identity, successful initialization, health, or
+release readiness. A failed or already-running API result, profile/command
+drift, unknown status, cancellation, journal uncertainty, or late return stays
+held and cannot be retried through the consumed owner.
+
+The request has a 30-second observation budget. Synchronous SCM calls cannot be
+interrupted; if one returns after the budget, the action still reads back the
+same handle and returns an unknown result without claiming completion. Tests
+exercise the shared fake service/journal ordering and deadlines only. The new
+entry, StartService, SCM status observations, installer host, Windows VM,
+startup identity/health, rollback, signing and release checks remain
+`NOT_RUN`.

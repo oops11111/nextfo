@@ -656,6 +656,7 @@ enum StagedImageTransitionPhase {
     StopConfirmed,
     SwitchConfirmed,
     StartModeRestored,
+    StartRequestConfirmed,
     Held,
 }
 
@@ -770,7 +771,8 @@ impl<'journal> StagedServiceImage<'journal> {
 #[cfg(feature = "protected-image-staging")]
 impl StagedImageTransitionJournal<'_> {
     /// Permits disabling the service, stopping its old owner, switching its
-    /// image, then restoring its startup mode. Each step requires a confirmed predecessor.
+    /// image, restoring its startup mode, then requesting startup. Each step
+    /// requires a confirmed predecessor.
     pub fn record_intent(
         &mut self,
         operation: Operation,
@@ -789,6 +791,9 @@ impl StagedImageTransitionJournal<'_> {
             ) | (
                 StagedImageTransitionPhase::SwitchConfirmed,
                 Operation::RestoreStartMode
+            ) | (
+                StagedImageTransitionPhase::StartModeRestored,
+                Operation::RequestServiceStart
             )
         );
         if !permitted {
@@ -839,6 +844,9 @@ impl StagedImageTransitionJournal<'_> {
                     Operation::StopOldOwner => StagedImageTransitionPhase::StopConfirmed,
                     Operation::SwitchImage => StagedImageTransitionPhase::SwitchConfirmed,
                     Operation::RestoreStartMode => StagedImageTransitionPhase::StartModeRestored,
+                    Operation::RequestServiceStart => {
+                        StagedImageTransitionPhase::StartRequestConfirmed
+                    }
                     _ => StagedImageTransitionPhase::Held,
                 };
                 if self.phase == StagedImageTransitionPhase::Held {
@@ -3574,6 +3582,76 @@ mod tests {
                 (snapshot.record_count, snapshot.recovery),
                 (records, recovery)
             );
+        }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn start_request_is_admitted_only_after_restore_confirmation() {
+        use crate::journal::tests::{scope, scoped_manifest};
+        use crate::journal::{AttemptId, RecoveryStatus};
+
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        let steps = [
+            Operation::AcquireStartBarrier,
+            Operation::StopOldOwner,
+            Operation::SwitchImage,
+            Operation::RestoreStartMode,
+            Operation::RequestServiceStart,
+        ];
+        // Each cut is a durable prefix, including a pending intent for every step.
+        for cut in 0..=steps.len() * 2 {
+            let mut sandbox = OwnedSandbox::new();
+            let writer = protected_writer_for_test(
+                &mut sandbox,
+                "start",
+                &scoped_manifest(),
+                scope(AttemptId::new([87; 16]).unwrap()),
+            );
+            let stage = writer.record_intent(Operation::StageImage).unwrap();
+            writer
+                .record_result(stage, OperationResult::Confirmed)
+                .unwrap();
+            let mut records = 2 + cut;
+            {
+                let mut transition = writer.claim_image_transition_journal().unwrap();
+                for (index, &operation) in steps.iter().enumerate() {
+                    if index * 2 == cut {
+                        break;
+                    }
+                    let receipt = transition.record_intent(operation).unwrap();
+                    if index * 2 + 1 == cut {
+                        break;
+                    }
+                    transition
+                        .record_result(receipt, OperationResult::Confirmed)
+                        .unwrap();
+                }
+                let request = transition.record_intent(Operation::RequestServiceStart);
+                if cut == (steps.len() - 1) * 2 {
+                    transition
+                        .record_result(request.unwrap(), OperationResult::Confirmed)
+                        .unwrap();
+                    records += 2;
+                } else {
+                    assert_eq!(
+                        request.err(),
+                        Some(ProtectedStorageError::Journal(
+                            JournalError::InvalidTransition
+                        )),
+                        "cut {cut}"
+                    );
+                }
+            }
+            drop(writer);
+            let snapshot = Journal::inspect(sandbox.path("start.journal")).unwrap();
+            assert_eq!(snapshot.record_count, records as u64);
+            let expected = if cut % 2 == 0 {
+                RecoveryStatus::RecordedConfirmations
+            } else {
+                RecoveryStatus::PendingIntent
+            };
+            assert_eq!(snapshot.recovery, expected);
         }
     }
 

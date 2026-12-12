@@ -40,7 +40,9 @@ use crate::maintenance::{
 };
 #[cfg(feature = "i2-image-stop")]
 use crate::maintenance::{
-    execute_staged_start_mode_restore, StartModeRestoreFailureKind, StartModeRestoreServicePort,
+    execute_staged_service_start, execute_staged_start_mode_restore, ServiceStartDisposition,
+    ServiceStartRequestFailureKind, ServiceStartRequestPort, ServiceStartState,
+    StartModeRestoreFailureKind, StartModeRestoreServicePort, StartServiceCall,
 };
 use crate::maintenance::{
     execute_start_barrier, JournalFailureKind, JournalPort, ServiceConfigPort, ServiceReadFailure,
@@ -116,6 +118,7 @@ pub struct StoppedStagedImageOwner<'journal> {
     _service: Service,
     _peer: nextfo_service::windows::pipe_client::OwnerStopPipe,
     _journal: StagedImageTransitionJournal<'journal>,
+    start_capable: bool,
 }
 
 #[cfg(feature = "i2-image-stop")]
@@ -150,6 +153,7 @@ pub struct SwitchedStagedImageOwner<'journal> {
     _service: Service,
     _peer: nextfo_service::windows::pipe_client::OwnerStopPipe,
     _journal: StagedImageTransitionJournal<'journal>,
+    start_capable: bool,
 }
 
 #[cfg(feature = "i2-image-stop")]
@@ -177,6 +181,50 @@ pub struct RestoredStartModeImageOwner<'journal> {
     _switched: SwitchedStagedImageOwner<'journal>,
 }
 
+/// Start-request observation retained with the transaction owners. `Running`
+/// or `StartPending` is only a same-handle SCM snapshot, not proof of the
+/// process identity or health of the newly selected image.
+#[cfg(feature = "i2-image-stop")]
+pub struct ServiceStartObservedImageOwner<'journal> {
+    _restored: RestoredStartModeImageOwner<'journal>,
+    disposition: ServiceStartDisposition,
+    state: ServiceStartState,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ServiceStartObservedImageOwner<'_> {
+    pub fn disposition(&self) -> ServiceStartDisposition {
+        self.disposition
+    }
+
+    pub fn state(&self) -> ServiceStartState {
+        self.state
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub struct ServiceStartRequestFailure<'journal> {
+    kind: ServiceStartRequestFailureKind,
+    journal_error: Option<JournalFailureKind>,
+    observed_state: Option<ServiceStartState>,
+    _owner: Box<RestoredStartModeImageOwner<'journal>>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ServiceStartRequestFailure<'_> {
+    pub fn kind(&self) -> ServiceStartRequestFailureKind {
+        self.kind
+    }
+
+    pub fn journal_error(&self) -> Option<JournalFailureKind> {
+        self.journal_error
+    }
+
+    pub fn observed_state(&self) -> Option<ServiceStartState> {
+        self.observed_state
+    }
+}
+
 #[cfg(feature = "i2-image-stop")]
 struct StagedImageOwners<'journal> {
     candidate: StagedServiceImage<'journal>,
@@ -185,6 +233,7 @@ struct StagedImageOwners<'journal> {
     service: Option<Service>,
     peer: Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
     journal: Option<StagedImageTransitionJournal<'journal>>,
+    start_capable: bool,
 }
 
 #[cfg(feature = "i2-image-stop")]
@@ -212,6 +261,28 @@ pub fn disable_and_stop_staged_old_owner<'journal>(
     scope: JournalScope<'_>,
     candidate: StagedServiceImage<'journal>,
 ) -> Result<StoppedStagedImageOwner<'journal>, ImageStopFailure<'journal>> {
+    disable_and_stop_staged_old_owner_with_start_rights(manifest, scope, candidate, false)
+}
+
+/// Full-upgrade variant which obtains SERVICE_START together with the existing
+/// stop/configuration rights before any transaction mutation. The ordinary
+/// stop-only entry retains its narrower access mask.
+#[cfg(feature = "i2-image-stop")]
+pub fn disable_and_stop_staged_old_owner_for_service_start<'journal>(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    candidate: StagedServiceImage<'journal>,
+) -> Result<StoppedStagedImageOwner<'journal>, ImageStopFailure<'journal>> {
+    disable_and_stop_staged_old_owner_with_start_rights(manifest, scope, candidate, true)
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn disable_and_stop_staged_old_owner_with_start_rights<'journal>(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    candidate: StagedServiceImage<'journal>,
+    start_capable: bool,
+) -> Result<StoppedStagedImageOwner<'journal>, ImageStopFailure<'journal>> {
     let mut owners = StagedImageOwners {
         candidate,
         old_image: None,
@@ -219,6 +290,7 @@ pub fn disable_and_stop_staged_old_owner<'journal>(
         service: None,
         peer: None,
         journal: None,
+        start_capable,
     };
     if owners.candidate.cancellation_requested() {
         return Err(owners.failure(
@@ -247,15 +319,11 @@ pub fn disable_and_stop_staged_old_owner<'journal>(
                 ));
             }
         };
-    let access = ServiceAccess::QUERY_CONFIG
-        | ServiceAccess::CHANGE_CONFIG
-        | ServiceAccess::QUERY_STATUS
-        | ServiceAccess::STOP;
     owners.service = match owners
         .manager
         .as_ref()
         .expect("manager assigned above")
-        .open_service(SERVICE_NAME, access)
+        .open_service(SERVICE_NAME, staged_service_access(start_capable))
     {
         Ok(service) => Some(service),
         Err(_) => {
@@ -319,6 +387,7 @@ pub fn disable_and_stop_staged_old_owner<'journal>(
         service: Some(service),
         peer: Some(peer),
         journal: Some(journal),
+        start_capable,
     } = owners
     else {
         unreachable!("all image-stop owners are present after success")
@@ -330,6 +399,7 @@ pub fn disable_and_stop_staged_old_owner<'journal>(
         _service: service,
         _peer: peer,
         _journal: journal,
+        start_capable,
     })
 }
 
@@ -393,6 +463,7 @@ pub fn switch_staged_service_image<'journal>(
         _service,
         _peer,
         _journal,
+        start_capable,
     } = owner;
     Ok(SwitchedStagedImageOwner {
         _candidate,
@@ -401,6 +472,7 @@ pub fn switch_staged_service_image<'journal>(
         _service,
         _peer,
         _journal,
+        start_capable,
     })
 }
 
@@ -447,6 +519,69 @@ pub fn restore_staged_service_auto_start<'journal>(
         });
     }
     Ok(RestoredStartModeImageOwner { _switched: owner })
+}
+
+/// Issue at most one RequestServiceStart after confirmed start-mode
+/// restoration. This requires the upgrade entry that opened SERVICE_START
+/// before earlier effects; the stop-only owner is rejected without mutation.
+/// Already active/transitional services are returned as observations without
+/// recording this invocation as a confirmed start request.
+#[cfg(feature = "i2-image-stop")]
+pub fn request_staged_service_start<'journal>(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    mut owner: RestoredStartModeImageOwner<'journal>,
+) -> Result<ServiceStartObservedImageOwner<'journal>, ServiceStartRequestFailure<'journal>> {
+    if !owner._switched.start_capable {
+        return Err(ServiceStartRequestFailure {
+            kind: ServiceStartRequestFailureKind::StartAccessUnavailable,
+            journal_error: None,
+            observed_state: None,
+            _owner: Box::new(owner),
+        });
+    }
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(crate::maintenance::SERVICE_START_REQUEST_WAIT_MS);
+    let result = {
+        let mut service = NativeServiceStartRequest {
+            service: &owner._switched._service,
+            candidate: &owner._switched._candidate,
+            pending_binary_path: None,
+        };
+        let candidate = &owner._switched._candidate;
+        execute_staged_service_start(
+            &mut owner._switched._journal,
+            &mut service,
+            || {
+                reverify_staged_service_image(manifest, clone_scope_for_switch(&scope), candidate)
+                    .map_err(|error| match error.kind {
+                        crate::StageImageFailureKind::Cancelled => {
+                            ServiceStartRequestFailureKind::Cancelled
+                        }
+                        crate::StageImageFailureKind::Busy => {
+                            ServiceStartRequestFailureKind::Journal(JournalFailureKind::Busy)
+                        }
+                        _ => ServiceStartRequestFailureKind::CandidateMismatch,
+                    })
+            },
+            || candidate.cancellation_requested(),
+            deadline,
+            std::time::Instant::now,
+        )
+    };
+    match result {
+        Ok((disposition, state)) => Ok(ServiceStartObservedImageOwner {
+            _restored: owner,
+            disposition,
+            state,
+        }),
+        Err(error) => Err(ServiceStartRequestFailure {
+            kind: error.kind,
+            journal_error: error.journal_error,
+            observed_state: error.observed_state,
+            _owner: Box::new(owner),
+        }),
+    }
 }
 
 #[cfg(feature = "i2-image-stop")]
@@ -568,6 +703,82 @@ impl StartModeRestoreServicePort for NativeStartModeRestoreService<'_, '_> {
             )
         };
         (ok != 0).then_some(()).ok_or(())
+    }
+
+    fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure> {
+        let command = self
+            .pending_binary_path
+            .take()
+            .ok_or(ServiceReadFailure::Malformed)?;
+        Ok(self.candidate.matches_registered_service_command(&command))
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+struct NativeServiceStartRequest<'a, 'journal> {
+    service: &'a Service,
+    candidate: &'a StagedServiceImage<'journal>,
+    pending_binary_path: Option<Vec<u16>>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ServiceConfigPort for NativeServiceStartRequest<'_, '_> {
+    fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+        self.pending_binary_path = None;
+        let snapshot = read_service_config_snapshot(self.service).map_err(map_service_read)?;
+        self.pending_binary_path = Some(snapshot.binary_path);
+        Ok(snapshot.profile)
+    }
+
+    fn disable_start_mode(&mut self) -> Result<(), ()> {
+        Err(())
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ServiceStartRequestPort for NativeServiceStartRequest<'_, '_> {
+    fn query_start_state(&mut self) -> Result<ServiceStartState, ()> {
+        use windows_sys::Win32::System::Services::{
+            QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_RUNNING, SERVICE_START_PENDING,
+            SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
+        };
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        let mut needed = 0u32;
+        // SAFETY: the retained service handle was opened with QUERY_STATUS;
+        // output points to a complete writable SDK structure for this call.
+        let ok = unsafe {
+            QueryServiceStatusEx(
+                self.service.raw_handle(),
+                SC_STATUS_PROCESS_INFO,
+                (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(());
+        }
+        Ok(match status.dwCurrentState {
+            SERVICE_STOPPED => ServiceStartState::Stopped,
+            SERVICE_START_PENDING => ServiceStartState::StartPending,
+            SERVICE_RUNNING => ServiceStartState::Running,
+            _ => ServiceStartState::Other,
+        })
+    }
+
+    fn request_service_start(&mut self) -> StartServiceCall {
+        match self.service.start::<&str>(&[]) {
+            Ok(()) => StartServiceCall::Accepted,
+            Err(windows_service::Error::Winapi(error))
+                if error.raw_os_error()
+                    == Some(
+                        windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING as i32,
+                    ) =>
+            {
+                StartServiceCall::AlreadyRunning
+            }
+            Err(_) => StartServiceCall::Failed,
+        }
     }
 
     fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure> {
@@ -998,4 +1209,28 @@ fn map_storage_failure(error: ProtectedStorageError) -> JournalFailureKind {
         | ProtectedStorageError::UnsafeNamespace
         | ProtectedStorageError::Journal(_) => JournalFailureKind::Other,
     }
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn staged_service_access(start_capable: bool) -> ServiceAccess {
+    let stop_access = ServiceAccess::QUERY_CONFIG
+        | ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::QUERY_STATUS
+        | ServiceAccess::STOP;
+    if start_capable {
+        stop_access | ServiceAccess::START
+    } else {
+        stop_access
+    }
+}
+
+#[cfg(all(test, feature = "i2-image-stop"))]
+#[test]
+fn only_the_full_upgrade_requests_start_access() {
+    let old_mask = ServiceAccess::QUERY_CONFIG
+        | ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::QUERY_STATUS
+        | ServiceAccess::STOP;
+    assert_eq!(staged_service_access(false), old_mask);
+    assert_eq!(staged_service_access(true), old_mask | ServiceAccess::START);
 }

@@ -588,6 +588,306 @@ pub enum StartModeRestoreFailureKind {
 
 #[cfg(feature = "i2-image-stop")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceStartState {
+    Stopped,
+    StartPending,
+    Running,
+    Other,
+    Unknown,
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceStartDisposition {
+    /// The same service handle already observed a non-stopped state, so this
+    /// call did not issue StartService and did not confirm a request.
+    NotIssuedAlreadyActive,
+    /// StartService returned success. This records request acceptance only;
+    /// the observed state is not a health result.
+    AcceptedByScm,
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub(crate) trait ServiceStartRequestPort: ServiceConfigPort {
+    fn query_start_state(&mut self) -> Result<ServiceStartState, ()>;
+    fn request_service_start(&mut self) -> StartServiceCall;
+    fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure>;
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartServiceCall {
+    Accepted,
+    AlreadyRunning,
+    Failed,
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceStartRequestFailureKind {
+    Cancelled,
+    StartAccessUnavailable,
+    DeadlineBeforeIntent,
+    DeadlineBeforeCall,
+    RequestReturnedAfterDeadline,
+    ProfileMismatch,
+    CommandMismatch,
+    CandidateMismatch,
+    ServiceStateUnknown,
+    ServiceAlreadyRunning,
+    Journal(JournalFailureKind),
+    RequestOutcomeUnknown,
+    ReadbackUnavailable,
+    ReadbackMismatch,
+    ResultUnknown,
+}
+
+#[cfg(all(feature = "i2-image-stop", windows))]
+pub(crate) const SERVICE_START_REQUEST_WAIT_MS: u64 = 30_000;
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ServiceStartRequestFailure {
+    pub kind: ServiceStartRequestFailureKind,
+    pub journal_error: Option<JournalFailureKind>,
+    pub observed_state: Option<ServiceStartState>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn service_start_request_result<J: JournalPort>(
+    journal: &mut J,
+    receipt: J::Receipt,
+    result: OperationResult,
+    kind: ServiceStartRequestFailureKind,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> ServiceStartRequestFailure {
+    let journal_error = if result == OperationResult::Failed {
+        journal.record_result(receipt, result).err()
+    } else {
+        journal
+            .record_result_with_check(receipt, result, cancelled)
+            .err()
+    };
+    ServiceStartRequestFailure {
+        kind,
+        journal_error,
+        observed_state: None,
+    }
+}
+
+/// Request startup only from the restored, stopped state. The journal records
+/// acceptance of the synchronous SCM request, not service health. A service
+/// already running or transitioning is returned as an observation without a
+/// new request or a confirmed RequestServiceStart record.
+#[cfg(feature = "i2-image-stop")]
+pub(crate) fn execute_staged_service_start<J, S, V, C>(
+    journal: &mut J,
+    service: &mut S,
+    mut verify_candidate: V,
+    mut cancelled: C,
+    deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
+) -> Result<(ServiceStartDisposition, ServiceStartState), ServiceStartRequestFailure>
+where
+    J: JournalPort,
+    S: ServiceStartRequestPort,
+    V: FnMut() -> Result<(), ServiceStartRequestFailureKind>,
+    C: FnMut() -> bool,
+{
+    let mut check_restored_image = |service: &mut S| -> Result<(), ServiceStartRequestFailureKind> {
+        match_start_type(
+            service
+                .read_profile()
+                .map_err(|_| ServiceStartRequestFailureKind::ProfileMismatch)?,
+            SERVICE_AUTO_START,
+        )
+        .map_err(|_| ServiceStartRequestFailureKind::ProfileMismatch)?;
+        match service.verify_bound_candidate_command() {
+            Ok(true) => {}
+            Ok(false) => return Err(ServiceStartRequestFailureKind::CommandMismatch),
+            Err(_) => return Err(ServiceStartRequestFailureKind::ProfileMismatch),
+        }
+        verify_candidate()
+    };
+
+    let refusal = |kind, observed_state| ServiceStartRequestFailure {
+        kind,
+        journal_error: None,
+        observed_state,
+    };
+    if cancelled() {
+        return Err(refusal(ServiceStartRequestFailureKind::Cancelled, None));
+    }
+    check_restored_image(service).map_err(|kind| refusal(kind, None))?;
+    let initial_state = service
+        .query_start_state()
+        .map_err(|_| refusal(ServiceStartRequestFailureKind::ServiceStateUnknown, None))?;
+    if now() >= deadline {
+        return Err(refusal(
+            ServiceStartRequestFailureKind::DeadlineBeforeIntent,
+            Some(initial_state),
+        ));
+    }
+    if matches!(
+        initial_state,
+        ServiceStartState::Running | ServiceStartState::StartPending
+    ) {
+        if cancelled() {
+            return Err(refusal(
+                ServiceStartRequestFailureKind::Cancelled,
+                Some(initial_state),
+            ));
+        }
+        return Ok((
+            ServiceStartDisposition::NotIssuedAlreadyActive,
+            initial_state,
+        ));
+    }
+    if initial_state != ServiceStartState::Stopped {
+        return Err(refusal(
+            ServiceStartRequestFailureKind::ServiceStateUnknown,
+            Some(initial_state),
+        ));
+    }
+    if now() >= deadline {
+        return Err(refusal(
+            ServiceStartRequestFailureKind::DeadlineBeforeIntent,
+            None,
+        ));
+    }
+    if cancelled() {
+        return Err(refusal(ServiceStartRequestFailureKind::Cancelled, None));
+    }
+    let receipt = journal
+        .record_intent(Operation::RequestServiceStart)
+        .map_err(|error| ServiceStartRequestFailure {
+            kind: ServiceStartRequestFailureKind::Journal(error),
+            journal_error: Some(error),
+            observed_state: None,
+        })?;
+    let pre_call_check = if cancelled() {
+        Err(ServiceStartRequestFailureKind::Cancelled)
+    } else {
+        check_restored_image(service)
+    }
+    .and_then(|()| match service.query_start_state() {
+        Ok(ServiceStartState::Stopped) => Ok(()),
+        Ok(ServiceStartState::Running | ServiceStartState::StartPending) => {
+            Err(ServiceStartRequestFailureKind::ServiceAlreadyRunning)
+        }
+        Ok(_) | Err(_) => Err(ServiceStartRequestFailureKind::ServiceStateUnknown),
+    })
+    .and_then(|()| {
+        if cancelled() {
+            Err(ServiceStartRequestFailureKind::Cancelled)
+        } else if now() >= deadline {
+            Err(ServiceStartRequestFailureKind::DeadlineBeforeCall)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(kind) = pre_call_check {
+        let result = if kind == ServiceStartRequestFailureKind::ServiceAlreadyRunning {
+            OperationResult::Unknown
+        } else {
+            OperationResult::Failed
+        };
+        return Err(service_start_request_result(
+            journal,
+            receipt,
+            result,
+            kind,
+            &mut cancelled,
+        ));
+    }
+
+    // This synchronous request cannot be interrupted. Always read back the
+    // retained handle after it returns, even when the API reports failure.
+    let request_outcome = service.request_service_start();
+    let returned_late = now() >= deadline;
+    let readback = check_restored_image(service);
+    let observed_state = service.query_start_state();
+    if returned_late {
+        let mut failure = service_start_request_result(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            ServiceStartRequestFailureKind::RequestReturnedAfterDeadline,
+            &mut cancelled,
+        );
+        failure.observed_state = observed_state.ok();
+        return Err(failure);
+    }
+    if request_outcome != StartServiceCall::Accepted {
+        let kind = match request_outcome {
+            StartServiceCall::AlreadyRunning => {
+                ServiceStartRequestFailureKind::ServiceAlreadyRunning
+            }
+            StartServiceCall::Failed => ServiceStartRequestFailureKind::RequestOutcomeUnknown,
+            StartServiceCall::Accepted => unreachable!(),
+        };
+        let mut failure = service_start_request_result(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            kind,
+            &mut cancelled,
+        );
+        failure.observed_state = observed_state.ok();
+        return Err(failure);
+    }
+    if let Err(kind) = readback {
+        let mut failure = service_start_request_result(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            kind,
+            &mut cancelled,
+        );
+        failure.observed_state = observed_state.ok();
+        return Err(failure);
+    }
+    let observed_state = match observed_state {
+        Ok(state @ (ServiceStartState::Running | ServiceStartState::StartPending)) => state,
+        observation => {
+            let kind = if observation.is_err() {
+                ServiceStartRequestFailureKind::ReadbackUnavailable
+            } else {
+                ServiceStartRequestFailureKind::ReadbackMismatch
+            };
+            let mut failure = service_start_request_result(
+                journal,
+                receipt,
+                OperationResult::Unknown,
+                kind,
+                &mut cancelled,
+            );
+            failure.observed_state = observation.ok();
+            return Err(failure);
+        }
+    };
+    let mut abort = || cancelled() || now() >= deadline;
+    if let Err(error) =
+        journal.record_result_with_check(receipt, OperationResult::Confirmed, &mut abort)
+    {
+        return Err(ServiceStartRequestFailure {
+            kind: ServiceStartRequestFailureKind::ResultUnknown,
+            journal_error: Some(error),
+            observed_state: Some(observed_state),
+        });
+    }
+    if cancelled() || now() >= deadline {
+        return Err(ServiceStartRequestFailure {
+            kind: ServiceStartRequestFailureKind::ResultUnknown,
+            journal_error: None,
+            observed_state: Some(observed_state),
+        });
+    }
+    Ok((ServiceStartDisposition::AcceptedByScm, observed_state))
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StartModeRestoreFailure {
     pub kind: StartModeRestoreFailureKind,
     pub journal_error: Option<JournalFailureKind>,
@@ -3188,5 +3488,669 @@ mod staged_start_mode_restore_tests {
         assert!(!events
             .borrow()
             .contains(&Event::ResultPersisted(OperationResult::Confirmed)));
+    }
+}
+
+#[cfg(all(test, feature = "i2-image-stop"))]
+mod staged_service_start_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Profile(u32),
+        Command(bool),
+        State(ServiceStartState),
+        StateError,
+        Intent(Operation),
+        Start(StartServiceCall),
+        Result(OperationResult),
+        Persisted(OperationResult),
+    }
+
+    struct FakeJournal {
+        events: Rc<RefCell<Vec<Event>>>,
+        intent_error: Option<JournalFailureKind>,
+        result_error: Option<JournalFailureKind>,
+        cancelled: Rc<Cell<bool>>,
+    }
+
+    impl JournalPort for FakeJournal {
+        type Receipt = ();
+
+        fn record_intent(&mut self, operation: Operation) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Intent(operation));
+            if operation != Operation::RequestServiceStart {
+                return Err(JournalFailureKind::ExistingStateRequiresReview);
+            }
+            self.intent_error.map_or(Ok(()), Err)
+        }
+
+        fn record_result(
+            &mut self,
+            _: (),
+            result: OperationResult,
+        ) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Result(result));
+            if self.cancelled.get() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            if let Some(error) = self.result_error {
+                return Err(error);
+            }
+            self.events.borrow_mut().push(Event::Persisted(result));
+            Ok(())
+        }
+
+        fn record_result_with_check(
+            &mut self,
+            receipt: (),
+            result: OperationResult,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Result<(), JournalFailureKind> {
+            if should_abort() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            self.record_result(receipt, result)
+        }
+    }
+
+    struct FakeService {
+        events: Rc<RefCell<Vec<Event>>>,
+        profiles: VecDeque<Result<ProfileFields, ServiceReadFailure>>,
+        commands: VecDeque<Result<bool, ServiceReadFailure>>,
+        states: VecDeque<Result<ServiceStartState, ()>>,
+        call: StartServiceCall,
+        cancelled_on_call: Option<Rc<Cell<bool>>>,
+        late_on_call: Option<Rc<Cell<bool>>>,
+    }
+
+    impl ServiceConfigPort for FakeService {
+        fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+            let result = self
+                .profiles
+                .pop_front()
+                .unwrap_or(Err(ServiceReadFailure::Unavailable));
+            self.events.borrow_mut().push(Event::Profile(
+                result.map(|profile| profile.start_type).unwrap_or(u32::MAX),
+            ));
+            result
+        }
+
+        fn disable_start_mode(&mut self) -> Result<(), ()> {
+            Err(())
+        }
+    }
+
+    impl ServiceStartRequestPort for FakeService {
+        fn query_start_state(&mut self) -> Result<ServiceStartState, ()> {
+            let state = self.states.pop_front().unwrap_or(Err(()));
+            match state {
+                Ok(value) => self.events.borrow_mut().push(Event::State(value)),
+                Err(()) => self.events.borrow_mut().push(Event::StateError),
+            }
+            state
+        }
+
+        fn request_service_start(&mut self) -> StartServiceCall {
+            self.events.borrow_mut().push(Event::Start(self.call));
+            if let Some(cancelled) = &self.cancelled_on_call {
+                cancelled.set(true);
+            }
+            if let Some(late) = &self.late_on_call {
+                late.set(true);
+            }
+            self.call
+        }
+
+        fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure> {
+            let result = self
+                .commands
+                .pop_front()
+                .unwrap_or(Err(ServiceReadFailure::Unavailable));
+            if let Ok(matches) = result {
+                self.events.borrow_mut().push(Event::Command(matches));
+            }
+            result
+        }
+    }
+
+    fn profile(start_type: u32) -> ProfileFields {
+        ProfileFields {
+            service_type: 0x10,
+            start_type,
+            error_control: 1,
+            account_matches: true,
+            dependencies_match: true,
+        }
+    }
+
+    fn fixture(
+        states: impl IntoIterator<Item = Result<ServiceStartState, ()>>,
+        call: StartServiceCall,
+    ) -> (FakeJournal, FakeService, Rc<RefCell<Vec<Event>>>) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let cancelled = Rc::new(Cell::new(false));
+        let journal = FakeJournal {
+            events: events.clone(),
+            intent_error: None,
+            result_error: None,
+            cancelled,
+        };
+        let service = FakeService {
+            events: events.clone(),
+            profiles: [
+                Ok(profile(SERVICE_AUTO_START)),
+                Ok(profile(SERVICE_AUTO_START)),
+                Ok(profile(SERVICE_AUTO_START)),
+            ]
+            .into_iter()
+            .collect(),
+            commands: [Ok(true), Ok(true), Ok(true)].into_iter().collect(),
+            states: states.into_iter().collect(),
+            call,
+            cancelled_on_call: None,
+            late_on_call: None,
+        };
+        (journal, service, events)
+    }
+
+    fn run(
+        journal: &mut FakeJournal,
+        service: &mut FakeService,
+        verify: impl FnMut() -> Result<(), ServiceStartRequestFailureKind>,
+        cancelled: impl FnMut() -> bool,
+        now: impl FnMut() -> std::time::Instant,
+    ) -> Result<(ServiceStartDisposition, ServiceStartState), ServiceStartRequestFailure> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        execute_staged_service_start(journal, service, verify, cancelled, deadline, now)
+    }
+
+    fn fixed_now() -> impl FnMut() -> std::time::Instant {
+        let instant = std::time::Instant::now();
+        move || instant
+    }
+
+    fn verify_ok() -> impl FnMut() -> Result<(), ServiceStartRequestFailureKind> {
+        || Ok(())
+    }
+
+    #[test]
+    fn stopped_service_records_one_request_and_returns_only_scm_observation() {
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::StartPending),
+            ],
+            StartServiceCall::Accepted,
+        );
+        let (disposition, observed) = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            fixed_now(),
+        )
+        .unwrap();
+        assert_eq!(disposition, ServiceStartDisposition::AcceptedByScm);
+        assert_eq!(observed, ServiceStartState::StartPending);
+        let trace = events.borrow();
+        let intent = trace
+            .iter()
+            .position(|event| *event == Event::Intent(Operation::RequestServiceStart))
+            .unwrap();
+        let call = trace
+            .iter()
+            .position(|event| *event == Event::Start(StartServiceCall::Accepted))
+            .unwrap();
+        let confirm = trace
+            .iter()
+            .position(|event| *event == Event::Persisted(OperationResult::Confirmed))
+            .unwrap();
+        assert!(intent < call && call < confirm);
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|event| matches!(event, Event::Start(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn preexisting_running_or_start_pending_is_observed_without_intent_or_request() {
+        for state in [ServiceStartState::Running, ServiceStartState::StartPending] {
+            let (mut journal, mut service, events) =
+                fixture([Ok(state)], StartServiceCall::Accepted);
+            let (disposition, observed) = run(
+                &mut journal,
+                &mut service,
+                verify_ok(),
+                || false,
+                fixed_now(),
+            )
+            .unwrap();
+            assert_eq!(disposition, ServiceStartDisposition::NotIssuedAlreadyActive);
+            assert_eq!(observed, state);
+            assert!(!events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, Event::Intent(_) | Event::Start(_))));
+        }
+    }
+
+    #[test]
+    fn cancellation_during_active_state_observation_refuses_without_intent() {
+        let (mut journal, mut service, events) = fixture(
+            [Ok(ServiceStartState::StartPending)],
+            StartServiceCall::Accepted,
+        );
+        let checks = Cell::new(0usize);
+        let error = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || {
+                let next = checks.get() + 1;
+                checks.set(next);
+                next == 2
+            },
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceStartRequestFailureKind::Cancelled);
+        assert_eq!(error.observed_state, Some(ServiceStartState::StartPending));
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Intent(_) | Event::Start(_))));
+    }
+
+    #[test]
+    fn unknown_other_or_late_active_state_never_requests_start() {
+        let (mut journal, mut service, events) =
+            fixture([Ok(ServiceStartState::Other)], StartServiceCall::Accepted);
+        let error = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            ServiceStartRequestFailureKind::ServiceStateUnknown
+        );
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Intent(_) | Event::Start(_))));
+
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Running),
+            ],
+            StartServiceCall::Accepted,
+        );
+        let error = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            ServiceStartRequestFailureKind::ServiceAlreadyRunning
+        );
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Start(_))));
+        assert!(events
+            .borrow()
+            .contains(&Event::Result(OperationResult::Unknown)));
+    }
+
+    #[test]
+    fn api_already_running_and_other_errors_are_unknown_and_never_retry() {
+        for outcome in [StartServiceCall::AlreadyRunning, StartServiceCall::Failed] {
+            let (mut journal, mut service, events) = fixture(
+                [
+                    Ok(ServiceStartState::Stopped),
+                    Ok(ServiceStartState::Stopped),
+                    Ok(ServiceStartState::Running),
+                ],
+                outcome,
+            );
+            let error = run(
+                &mut journal,
+                &mut service,
+                verify_ok(),
+                || false,
+                fixed_now(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.kind,
+                if outcome == StartServiceCall::AlreadyRunning {
+                    ServiceStartRequestFailureKind::ServiceAlreadyRunning
+                } else {
+                    ServiceStartRequestFailureKind::RequestOutcomeUnknown
+                }
+            );
+            assert_eq!(error.observed_state, Some(ServiceStartState::Running));
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|event| matches!(event, Event::Start(_)))
+                    .count(),
+                1
+            );
+            assert!(!events
+                .borrow()
+                .contains(&Event::Persisted(OperationResult::Confirmed)));
+        }
+    }
+
+    #[test]
+    fn failed_profile_or_post_start_readback_never_confirms() {
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Running),
+            ],
+            StartServiceCall::Accepted,
+        );
+        service.profiles = [
+            Ok(profile(SERVICE_AUTO_START)),
+            Ok(profile(SERVICE_AUTO_START)),
+            Err(ServiceReadFailure::Unavailable),
+        ]
+        .into_iter()
+        .collect();
+        let error = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceStartRequestFailureKind::ProfileMismatch);
+        assert_eq!(error.observed_state, Some(ServiceStartState::Running));
+        assert!(!events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Confirmed)));
+
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Other),
+            ],
+            StartServiceCall::Accepted,
+        );
+        let error = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceStartRequestFailureKind::ReadbackMismatch);
+        assert_eq!(error.observed_state, Some(ServiceStartState::Other));
+        assert!(!events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Confirmed)));
+    }
+
+    #[test]
+    fn journal_refusal_and_late_cancellation_never_retry_or_confirm() {
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Stopped),
+            ],
+            StartServiceCall::Accepted,
+        );
+        journal.intent_error = Some(JournalFailureKind::PendingUnknown);
+        let error = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            ServiceStartRequestFailureKind::Journal(JournalFailureKind::PendingUnknown)
+        );
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Start(_))));
+
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Running),
+            ],
+            StartServiceCall::Accepted,
+        );
+        service.cancelled_on_call = Some(journal.cancelled.clone());
+        let cancelled = journal.cancelled.clone();
+        let error = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || cancelled.get(),
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceStartRequestFailureKind::ResultUnknown);
+        assert_eq!(error.journal_error, Some(JournalFailureKind::Cancelled));
+        assert_eq!(error.observed_state, Some(ServiceStartState::Running));
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .filter(|event| matches!(event, Event::Start(_)))
+                .count(),
+            1
+        );
+        assert!(!events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Confirmed)));
+    }
+
+    #[test]
+    fn post_start_unknown_state_is_not_a_successful_owner() {
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Stopped),
+                Err(()),
+            ],
+            StartServiceCall::Accepted,
+        );
+        let error = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            ServiceStartRequestFailureKind::ReadbackUnavailable
+        );
+        assert_eq!(error.observed_state, None);
+        assert!(!events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Confirmed)));
+    }
+
+    #[test]
+    fn drift_and_cancellation_before_call_do_not_invoke_service_start() {
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Stopped),
+            ],
+            StartServiceCall::Accepted,
+        );
+        service.commands = [Ok(true), Ok(false)].into_iter().collect();
+        let error = run(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceStartRequestFailureKind::CommandMismatch);
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Start(_))));
+
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Stopped),
+            ],
+            StartServiceCall::Accepted,
+        );
+        let cancel = journal.cancelled.clone();
+        let error = run(
+            &mut journal,
+            &mut service,
+            || {
+                cancel.set(true);
+                Ok(())
+            },
+            || cancel.get(),
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceStartRequestFailureKind::Cancelled);
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Start(_))));
+    }
+
+    #[test]
+    fn cancellation_or_expiry_after_confirmation_keeps_start_outcome_unknown() {
+        for cancellation in [false, true] {
+            let (mut journal, mut service, events) = fixture(
+                [
+                    Ok(ServiceStartState::Stopped),
+                    Ok(ServiceStartState::Stopped),
+                    Ok(ServiceStartState::Running),
+                ],
+                StartServiceCall::Accepted,
+            );
+            let base = std::time::Instant::now();
+            let deadline = base + std::time::Duration::from_secs(3);
+            let persisted = || {
+                events
+                    .borrow()
+                    .contains(&Event::Persisted(OperationResult::Confirmed))
+            };
+            let error = execute_staged_service_start(
+                &mut journal,
+                &mut service,
+                verify_ok(),
+                || cancellation && persisted(),
+                deadline,
+                || {
+                    if !cancellation && persisted() {
+                        deadline
+                    } else {
+                        base
+                    }
+                },
+            )
+            .unwrap_err();
+            assert!(persisted());
+            assert_eq!(error.kind, ServiceStartRequestFailureKind::ResultUnknown);
+            assert_eq!(error.observed_state, Some(ServiceStartState::Running));
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|e| matches!(e, Event::Start(_)))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn deadline_before_intent_or_late_start_return_never_confirms() {
+        let (mut journal, mut service, events) =
+            fixture([Ok(ServiceStartState::Stopped)], StartServiceCall::Accepted);
+        let expired = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let error = execute_staged_service_start(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            std::time::Instant::now() + std::time::Duration::from_secs(3),
+            || expired,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            ServiceStartRequestFailureKind::DeadlineBeforeIntent
+        );
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Intent(_) | Event::Start(_))));
+
+        let (mut journal, mut service, events) = fixture(
+            [
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Stopped),
+                Ok(ServiceStartState::Running),
+            ],
+            StartServiceCall::Accepted,
+        );
+        let late = Rc::new(Cell::new(false));
+        service.late_on_call = Some(late.clone());
+        let base = std::time::Instant::now();
+        let deadline = base + std::time::Duration::from_secs(3);
+        let error = execute_staged_service_start(
+            &mut journal,
+            &mut service,
+            verify_ok(),
+            || false,
+            deadline,
+            || if late.get() { deadline } else { base },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            ServiceStartRequestFailureKind::RequestReturnedAfterDeadline
+        );
+        assert_eq!(error.observed_state, Some(ServiceStartState::Running));
+        assert!(!events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Confirmed)));
     }
 }
