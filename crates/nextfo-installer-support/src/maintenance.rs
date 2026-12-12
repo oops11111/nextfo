@@ -642,7 +642,7 @@ pub enum ServiceStartRequestFailureKind {
     ResultUnknown,
 }
 
-#[cfg(feature = "i2-image-stop")]
+#[cfg(all(feature = "i2-image-stop", windows))]
 pub(crate) const SERVICE_START_REQUEST_WAIT_MS: u64 = 30_000;
 
 #[cfg(feature = "i2-image-stop")]
