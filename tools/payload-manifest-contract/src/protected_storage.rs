@@ -666,6 +666,7 @@ enum StagedImageTransitionPhase {
     StartModeRestored,
     StartRequestConfirmed,
     HealthConfirmed,
+    Committed,
     Held,
 }
 
@@ -789,9 +790,9 @@ impl<'journal> StagedServiceImage<'journal> {
 
 #[cfg(feature = "protected-image-staging")]
 impl StagedImageTransitionJournal<'_> {
-    /// Orders the steps from disabling the old service through checking
-    /// health. After startup mode is restored, a service that has already
-    /// started can be checked without recording a startup request.
+    /// Orders the steps from disabling the old service through committing a
+    /// healthy image. A service that starts automatically can be checked
+    /// without recording a startup request.
     pub fn record_intent(
         &mut self,
         operation: Operation,
@@ -817,6 +818,9 @@ impl StagedImageTransitionJournal<'_> {
                 StagedImageTransitionPhase::StartModeRestored
                     | StagedImageTransitionPhase::StartRequestConfirmed,
                 Operation::CheckServiceHealth
+            ) | (
+                StagedImageTransitionPhase::HealthConfirmed,
+                Operation::CommitImage
             )
         );
         if !permitted {
@@ -871,6 +875,7 @@ impl StagedImageTransitionJournal<'_> {
                         StagedImageTransitionPhase::StartRequestConfirmed
                     }
                     Operation::CheckServiceHealth => StagedImageTransitionPhase::HealthConfirmed,
+                    Operation::CommitImage => StagedImageTransitionPhase::Committed,
                     _ => StagedImageTransitionPhase::Held,
                 };
                 if self.phase == StagedImageTransitionPhase::Held {
@@ -3662,6 +3667,27 @@ mod tests {
             }
             steps.push(Operation::CheckServiceHealth);
             check_transition_prefixes(&steps, Operation::CheckServiceHealth, &allowed);
+        }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn commit_is_allowed_once_after_health_on_either_start_path() {
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        for with_request in [false, true] {
+            let mut steps = vec![
+                Operation::AcquireStartBarrier,
+                Operation::StopOldOwner,
+                Operation::SwitchImage,
+                Operation::RestoreStartMode,
+            ];
+            if with_request {
+                steps.push(Operation::RequestServiceStart);
+            }
+            steps.push(Operation::CheckServiceHealth);
+            let health_confirmed = steps.len() * 2;
+            steps.push(Operation::CommitImage);
+            check_transition_prefixes(&steps, Operation::CommitImage, &[health_confirmed]);
         }
     }
 
