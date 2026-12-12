@@ -46,6 +46,12 @@ pub struct HandleFacts<'file> {
 }
 
 impl HandleFacts<'_> {
+    /// Whether two observations report the same filesystem volume.
+    #[cfg(all(windows, feature = "protected-transaction-storage"))]
+    pub(crate) fn same_volume_as(&self, other: &Self) -> bool {
+        self.identity.volume_serial == other.identity.volume_serial
+    }
+
     /// Whether two observations identify the same volume/file pair.
     pub fn same_open_object_as(&self, other: &Self) -> bool {
         self.identity == other.identity

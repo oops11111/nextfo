@@ -170,7 +170,7 @@ gate. Native query failures are fixed errors without paths or OS text.
 
 Windows tests use uniquely created, owned temporary directories and children.
 They check relative opening, missing/type-mismatched children, a held root
-across rename and same-name replacement, and a temporary symlink with
+across rename and same-name replacement, and temporary file/directory symlinks with
 `ALLOW_UNPRIVILEGED_CREATE` requested, without requesting elevation or changing
 privileges. If that symlink cannot be created, the test fails as blocked rather
 than silently skipping it. Cleanup removes only tracked files and directories
@@ -232,3 +232,49 @@ cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml
 cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features windows-handle-security-facts
 cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --doc --features windows-handle-security-facts
 ```
+
+## Experimental protected transaction storage
+
+The non-default `protected-transaction-storage` feature adds an experimental
+bootstrap path in this standalone contract tool. Its constructor is restricted
+to a process observed as LocalSystem with no thread impersonation token. It
+checks the fixed `FOLDERID_ProgramData` profile and then walks a volume-root
+handle to `ProgramData\Nextfo\installer\transactions`; the implemented
+profile is deliberately narrow and rejects unsupported drive/path/filesystem
+observations. This is not wired into the product, service, installer, or a
+System worker.
+
+New `Nextfo` and `installer` directories use an explicit protected DACL so
+ordinary inherited ProgramData child-creation ACEs do not make the dedicated
+application namespace inconsistent. Shared volume-root and ProgramData
+handles are validated but are not ACL-modified and do not deny delete sharing.
+Only the dedicated app namespace denies delete sharing; an exclusive sharing
+lease is held on `transaction.lock`. The `transactions` leaf must be created
+by this call. A collision or any pre-existing leaf is inspection-only/HOLD;
+existing lease or journal files are never created, repaired, truncated, or
+replayed. Every successfully parsed existing journal summary is marked
+`ReconciliationRequired`, including apparently complete records. Missing,
+empty, corrupt, or unavailable state remains HOLD through a fixed error result
+and is never repaired here. Journal records are not external-effect receipts
+or operation authority.
+
+Cancellation is cooperative at effect boundaries and cannot interrupt a
+synchronous filesystem call already in flight. If a namespace object may have
+been created before a later failure, the returned fixed error preserves both
+the first failure category and the possibility of residual state. No cleanup
+by pathname is attempted. A pending relative NT request retains its stable
+request, ancestry and any lease; it makes the shared process-local request
+gate sticky and reports no completion or cleanup receipt. Existing journal
+bytes and path-based journal behavior remain unchanged.
+
+The protected feature reuses the already locked SDK dependencies and adds no
+package or lockfile entry. The SDK feature forwarding is opt-in and does not
+change default or prior helper profiles. This implementation stage has not
+run the protected factory, LocalSystem/thread-token probe, Known Folder API,
+ProgramData walk, ACL creation, or protected lease/journal path (`NOT_RUN`).
+An owned-temp low-level test checks same-process exclusive file sharing and
+release; it is not a cross-process or protected-root lease test.
+Pure policy and lifecycle tests do not establish that the production
+ProgramData profile is accepted. It does not implement I2 external
+reconciliation, installer/service integration, crash recovery, or release
+acceptance.

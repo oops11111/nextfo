@@ -44,6 +44,7 @@ pub enum JournalError {
     Unsupported,
     PendingIntent,
     UnknownOutcome,
+    Cancelled,
     WrongReceipt,
     InvalidTransition,
     SequenceExhausted,
@@ -95,6 +96,14 @@ pub enum RecoveryStatus {
     RecordedConfirmations,
     PendingIntent,
     Held,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteStage {
+    BeforeAppend,
+    AfterAppend,
+    BeforeSync,
+    AfterSync,
 }
 
 /// Redacted summary of parsed journal bytes. It does not restore a live writer
@@ -154,6 +163,7 @@ pub struct Journal {
     pending: Option<Pending>,
     held: bool,
     first_failure: Option<JournalError>,
+    protected_mode: bool,
     #[cfg(test)]
     fault: Option<FaultPoint>,
 }
@@ -183,10 +193,52 @@ impl Journal {
             }
             Err(_) => return Err(JournalError::IoFailure),
         };
+        Self::from_empty_file(file, scope.attempt, manifest_binding, false)
+    }
+
+    /// Initialize writer state from a create-only file already opened by the
+    /// protected-storage owner. This is crate-private and does not authorize
+    /// the handle; the caller must hold the private fresh-leaf receipt and
+    /// validated lease.
+    #[cfg(all(windows, feature = "protected-transaction-storage"))]
+    pub(crate) fn from_created_file(
+        file: File,
+        manifest: &Manifest,
+        scope: JournalScope<'_>,
+    ) -> Result<Self, JournalError> {
+        if manifest.records.is_empty() || validate(manifest).verdict != Verdict::ContractConsistent
+        {
+            return Err(JournalError::InvalidManifest);
+        }
+        let manifest_binding = validate_scope(manifest, &scope)?;
+        Self::from_empty_file(file, scope.attempt, manifest_binding, true)
+    }
+
+    #[cfg(all(windows, feature = "protected-transaction-storage"))]
+    pub(crate) fn validate_protected_scope(
+        manifest: &Manifest,
+        scope: &JournalScope<'_>,
+    ) -> Result<(), JournalError> {
+        if manifest.records.is_empty() || validate(manifest).verdict != Verdict::ContractConsistent
+        {
+            return Err(JournalError::InvalidManifest);
+        }
+        validate_scope(manifest, scope).map(|_| ())
+    }
+
+    fn from_empty_file(
+        file: File,
+        attempt: AttemptId,
+        manifest_binding: [u8; 32],
+        protected_mode: bool,
+    ) -> Result<Self, JournalError> {
+        if file.metadata().map_err(|_| JournalError::IoFailure)?.len() != 0 {
+            return Err(JournalError::ExistingFile);
+        }
         acquire_lease(&file)?;
         Ok(Self {
             file,
-            attempt: scope.attempt,
+            attempt,
             manifest_binding,
             instance: Arc::new(InstanceToken),
             next_sequence: 1,
@@ -194,6 +246,7 @@ impl Journal {
             pending: None,
             held: false,
             first_failure: None,
+            protected_mode,
             #[cfg(test)]
             fault: None,
         })
@@ -202,6 +255,14 @@ impl Journal {
     /// Persist an intent before returning its process-local receipt. The caller
     /// remains responsible for deciding whether any external action is valid.
     pub fn record_intent(&mut self, operation: Operation) -> Result<IntentReceipt, JournalError> {
+        self.record_intent_checked(operation, |_| Ok(()))
+    }
+
+    pub(crate) fn record_intent_checked(
+        &mut self,
+        operation: Operation,
+        mut checkpoint: impl FnMut(WriteStage) -> Result<(), JournalError>,
+    ) -> Result<IntentReceipt, JournalError> {
         self.ensure_usable()?;
         if self.pending.is_some() || self.held {
             return Err(self.fail(JournalError::InvalidTransition));
@@ -219,7 +280,7 @@ impl Journal {
             digest: frame_digest(&frame),
             operation,
         };
-        self.persist(frame, Some(pending), false)?;
+        self.persist(frame, Some(pending), false, &mut checkpoint)?;
         Ok(IntentReceipt {
             instance: Arc::clone(&self.instance),
             attempt: self.attempt,
@@ -235,6 +296,15 @@ impl Journal {
         &mut self,
         receipt: IntentReceipt,
         result: OperationResult,
+    ) -> Result<(), JournalError> {
+        self.record_result_checked(receipt, result, |_| Ok(()))
+    }
+
+    pub(crate) fn record_result_checked(
+        &mut self,
+        receipt: IntentReceipt,
+        result: OperationResult,
+        mut checkpoint: impl FnMut(WriteStage) -> Result<(), JournalError>,
     ) -> Result<(), JournalError> {
         self.ensure_usable()?;
         let Some(pending) = self.pending else {
@@ -257,7 +327,12 @@ impl Journal {
             Event::Result(pending.operation, result),
             self.previous_digest,
         )?;
-        self.persist(frame, None, result != OperationResult::Confirmed)?;
+        self.persist(
+            frame,
+            None,
+            result != OperationResult::Confirmed,
+            &mut checkpoint,
+        )?;
         if result != OperationResult::Confirmed {
             return Err(self.fail(JournalError::UnknownOutcome));
         }
@@ -273,23 +348,14 @@ impl Journal {
             .open(path.as_ref())
             .map_err(map_inspect_open_error)?;
         acquire_lease(&file)?;
-        let bytes = read_bounded(&mut file)?;
-        if bytes.is_empty() {
-            return Err(JournalError::EmptyJournal);
-        }
-        let parsed = parse_log(&bytes)?;
-        let recovery = if parsed.blocked {
-            RecoveryStatus::Held
-        } else if parsed.pending.is_some() {
-            RecoveryStatus::PendingIntent
-        } else {
-            RecoveryStatus::RecordedConfirmations
-        };
-        Ok(JournalSnapshot {
-            record_count: parsed.record_count,
-            manifest_binding: parsed.manifest_binding.ok_or(JournalError::EmptyJournal)?,
-            recovery,
-        })
+        snapshot_from_file(&mut file)
+    }
+
+    /// Inspect an already-open file while the protected-storage owner holds
+    /// the separate root lease. It cannot create a writer or restore receipts.
+    #[cfg(all(windows, feature = "protected-transaction-storage"))]
+    pub(crate) fn inspect_readonly_file(mut file: File) -> Result<JournalSnapshot, JournalError> {
+        snapshot_from_file(&mut file)
     }
 
     fn ensure_usable(&mut self) -> Result<(), JournalError> {
@@ -309,12 +375,14 @@ impl Journal {
         frame: Vec<u8>,
         expected_pending: Option<Pending>,
         expected_held: bool,
+        checkpoint: &mut impl FnMut(WriteStage) -> Result<(), JournalError>,
     ) -> Result<(), JournalError> {
         let next_sequence = match self.next_sequence.checked_add(1) {
             Some(sequence) => sequence,
             None => return Err(self.fail(JournalError::SequenceExhausted)),
         };
-        if let Err(error) = self.persist_inner(&frame, expected_pending, expected_held) {
+        if let Err(error) = self.persist_inner(&frame, expected_pending, expected_held, checkpoint)
+        {
             return Err(self.fail(error));
         }
         self.next_sequence = next_sequence;
@@ -329,6 +397,7 @@ impl Journal {
         frame: &[u8],
         expected_pending: Option<Pending>,
         expected_held: bool,
+        checkpoint: &mut impl FnMut(WriteStage) -> Result<(), JournalError>,
     ) -> Result<(), JournalError> {
         let before = read_bounded(&mut self.file)?;
         let parsed_before = parse_log_allow_empty(&before)?;
@@ -356,21 +425,31 @@ impl Journal {
         self.file
             .seek(SeekFrom::End(0))
             .map_err(|_| JournalError::IoFailure)?;
-        self.file
-            .write_all(frame)
-            .map_err(|_| JournalError::IoFailure)?;
+        checkpoint(WriteStage::BeforeAppend)?;
+        if self.file.write_all(frame).is_err() {
+            return Err(self.uncertain_error(JournalError::IoFailure));
+        }
+        checkpoint(WriteStage::AfterAppend).map_err(|error| self.uncertain_error(error))?;
         #[cfg(test)]
-        self.inject(FaultPoint::AfterWrite)?;
-        self.file.sync_all().map_err(|_| JournalError::IoFailure)?;
+        self.inject(FaultPoint::AfterWrite)
+            .map_err(|error| self.uncertain_error(error))?;
+        checkpoint(WriteStage::BeforeSync).map_err(|error| self.uncertain_error(error))?;
+        if self.file.sync_all().is_err() {
+            return Err(self.uncertain_error(JournalError::IoFailure));
+        }
+        checkpoint(WriteStage::AfterSync).map_err(|error| self.uncertain_error(error))?;
         #[cfg(test)]
-        self.inject(FaultPoint::AfterSync)?;
+        self.inject(FaultPoint::AfterSync)
+            .map_err(|error| self.uncertain_error(error))?;
         #[cfg(test)]
-        self.inject(FaultPoint::BeforeReadBack)?;
+        self.inject(FaultPoint::BeforeReadBack)
+            .map_err(|error| self.uncertain_error(error))?;
         #[cfg(test)]
-        self.change_readback()?;
+        self.change_readback()
+            .map_err(|error| self.uncertain_error(error))?;
 
-        let after = read_bounded(&mut self.file)?;
-        let parsed_after = parse_log(&after)?;
+        let after = read_bounded(&mut self.file).map_err(|error| self.uncertain_error(error))?;
+        let parsed_after = parse_log(&after).map_err(|error| self.uncertain_error(error))?;
         let expected_digest = frame_digest(frame);
         if parsed_after.record_count != self.next_sequence
             || parsed_after.last_digest != expected_digest
@@ -379,9 +458,17 @@ impl Journal {
             || parsed_after.manifest_binding != Some(self.manifest_binding)
             || parsed_after.attempt != Some(self.attempt)
         {
-            return Err(JournalError::Corrupt);
+            return Err(self.uncertain_error(JournalError::Corrupt));
         }
         Ok(())
+    }
+
+    fn uncertain_error(&self, original: JournalError) -> JournalError {
+        if self.protected_mode {
+            JournalError::UnknownOutcome
+        } else {
+            original
+        }
     }
 
     #[cfg(test)]
@@ -421,6 +508,26 @@ impl Journal {
             .map_err(|_| JournalError::IoFailure)?;
         self.file.sync_all().map_err(|_| JournalError::IoFailure)
     }
+}
+
+fn snapshot_from_file(file: &mut File) -> Result<JournalSnapshot, JournalError> {
+    let bytes = read_bounded(file)?;
+    if bytes.is_empty() {
+        return Err(JournalError::EmptyJournal);
+    }
+    let parsed = parse_log(&bytes)?;
+    let recovery = if parsed.blocked {
+        RecoveryStatus::Held
+    } else if parsed.pending.is_some() {
+        RecoveryStatus::PendingIntent
+    } else {
+        RecoveryStatus::RecordedConfirmations
+    };
+    Ok(JournalSnapshot {
+        record_count: parsed.record_count,
+        manifest_binding: parsed.manifest_binding.ok_or(JournalError::EmptyJournal)?,
+        recovery,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1168,6 +1275,84 @@ mod tests {
             );
             assert_eq!(bytes_from_handle(&mut journal), preserved);
         }
+    }
+
+    #[cfg(feature = "protected-transaction-storage")]
+    #[test]
+    fn protected_post_append_checkpoint_is_unknown_but_legacy_error_is_preserved() {
+        for (protected_mode, expected) in [
+            (false, JournalError::Corrupt),
+            (true, JournalError::UnknownOutcome),
+        ] {
+            let dir = TestDir::new();
+            let mut journal = create(&dir, attempt(40));
+            journal.protected_mode = protected_mode;
+            let result =
+                journal.record_intent_checked(Operation::StopOldOwner, |stage| match stage {
+                    WriteStage::BeforeAppend => Ok(()),
+                    WriteStage::AfterAppend => Err(JournalError::Corrupt),
+                    WriteStage::BeforeSync => Ok(()),
+                    WriteStage::AfterSync => Ok(()),
+                });
+            assert_eq!(result.err(), Some(expected));
+            let bytes_after_failure = bytes_from_handle(&mut journal);
+            assert!(!bytes_after_failure.is_empty());
+            assert_eq!(
+                journal.record_intent(Operation::SwitchImage).err(),
+                Some(expected)
+            );
+            assert_eq!(bytes_from_handle(&mut journal), bytes_after_failure);
+        }
+    }
+
+    #[cfg(feature = "protected-transaction-storage")]
+    #[test]
+    fn protected_cancellation_before_sync_preserves_append_as_unknown() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(42));
+        journal.protected_mode = true;
+        let mut observed = Vec::new();
+        let result = journal.record_intent_checked(Operation::StopOldOwner, |stage| {
+            observed.push(stage);
+            if stage == WriteStage::BeforeSync {
+                Err(JournalError::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.err(), Some(JournalError::UnknownOutcome));
+        assert_eq!(
+            observed,
+            vec![
+                WriteStage::BeforeAppend,
+                WriteStage::AfterAppend,
+                WriteStage::BeforeSync,
+            ]
+        );
+        let bytes_after_failure = bytes_from_handle(&mut journal);
+        assert!(!bytes_after_failure.is_empty());
+        assert_eq!(
+            journal.record_intent(Operation::StopOldOwner).err(),
+            Some(JournalError::UnknownOutcome)
+        );
+        assert_eq!(bytes_from_handle(&mut journal), bytes_after_failure);
+    }
+
+    #[cfg(feature = "protected-transaction-storage")]
+    #[test]
+    fn protected_cancellation_before_append_keeps_file_empty() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(43));
+        journal.protected_mode = true;
+        let result = journal.record_intent_checked(Operation::StopOldOwner, |stage| {
+            if stage == WriteStage::BeforeAppend {
+                Err(JournalError::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.err(), Some(JournalError::Cancelled));
+        assert!(bytes_from_handle(&mut journal).is_empty());
     }
 
     #[test]
