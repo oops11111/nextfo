@@ -80,6 +80,9 @@ jobs:
       - name: Installer image staging clippy
         run: cargo clippy --locked -p nextfo-installer-support --all-targets --features i2-image-stage -- -D warnings
 
+      - name: Same-transaction service stop clippy
+        run: cargo clippy --locked -p nextfo-installer-support --all-targets --features i2-image-stop -- -D warnings
+
       - name: P0-2 Packet Monitor adapter feature clippy (no loader calls)
         run: >
           cargo clippy --locked -p nextfo-netwatch --all-targets
@@ -106,6 +109,9 @@ jobs:
 
       - name: Installer image staging tests
         run: cargo test --locked -p nextfo-installer-support --all-targets --features i2-image-stage
+
+      - name: Same-transaction service stop tests
+        run: cargo test --locked -p nextfo-installer-support --all-targets --features i2-image-stop
 
       - name: I2 owner-stop service client tests (fake contract only)
         run: >
@@ -210,6 +216,9 @@ jobs:
       - name: Installer image staging clippy
         run: cargo clippy --locked -p nextfo-installer-support --all-targets --features i2-image-stage -- -D warnings
 
+      - name: Same-transaction service stop clippy
+        run: cargo clippy --locked -p nextfo-installer-support --all-targets --features i2-image-stop -- -D warnings
+
       - name: Image staging contract clippy
         run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features protected-image-staging -- -D warnings
 
@@ -248,6 +257,9 @@ jobs:
 
       - name: Installer image staging tests
         run: cargo test --locked -p nextfo-installer-support --all-targets --features i2-image-stage
+
+      - name: Same-transaction service stop tests
+        run: cargo test --locked -p nextfo-installer-support --all-targets --features i2-image-stop
 
       - name: Image staging contract tests
         run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features protected-image-staging

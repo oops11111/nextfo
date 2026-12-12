@@ -17,6 +17,7 @@ i2-image-stage = [
     "dep:nextfo-payload-manifest-contract",
     "nextfo-payload-manifest-contract/protected-image-staging",
 ]
+i2-image-stop = ["i2-image-stage", "i2-owner-stop"]
 
 [lib]
 path = "src/lib.rs"

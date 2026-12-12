@@ -38,6 +38,12 @@ pub use nextfo_payload_manifest_contract::protected_storage::{
     StageImageFailureKind, StageImageJournalStatus, StagedServiceImage,
 };
 
+#[cfg(all(windows, feature = "i2-image-stop"))]
+pub use windows_maintenance::{
+    disable_and_stop_staged_old_owner, ImageStopFailure, ImageStopFailureStage,
+    StoppedStagedImageOwner,
+};
+
 use std::ffi::OsString;
 
 /// Fixed refusal categories. Native error text and service data are not retained.

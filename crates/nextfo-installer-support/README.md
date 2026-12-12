@@ -31,3 +31,27 @@ authorization, or upgrade eligibility. Tests use fake SCM snapshots and owned
 temporary files; they do not call the production SCM or Program Files path.
 Actual SCM observation, production Program Files access, stop/switch/start,
 installer integration, signing, VM, and release checks remain `NOT_RUN`.
+
+## Same-transaction disable and stop source
+
+The default-off `i2-image-stop` feature composes staged-image verification,
+the disabled-start barrier, and old-owner stop over the candidate's existing
+journal writer and one retained `NextfoGuard` service handle. It is a
+single-use library action: it checks the old image and stored command/profile,
+records the barrier intent before disabling, opens the owner pipe within the
+same bounded deadline, then records the stop intent before issuing one STOP.
+It confirms only after the retained peer process signals and the same service
+handle reports normal STOPPED while the service remains disabled and its
+stored command still matches.
+
+Failures and uncertain outcomes preserve the candidate and acquired owners
+inside fixed, private error fields; the journal phase stays held and cannot be
+retried through a new claim. The successful owner retains the completed
+transition capability for a later reviewed switch stage, but exposes no
+switch, start, health, or restoration operation. This feature adds no CLI
+verb. It assumes a trusted non-impersonating installer host; it does not
+authenticate an MSI origin or itself prove that a caller is such a host.
+Tests use fake service/journal/peer ports only for this composite flow. The
+new action has not been run against SCM, the production Program Files root,
+an installer, or a VM; switching, restoration, restart reconciliation,
+signing, and release checks remain `NOT_RUN`.
