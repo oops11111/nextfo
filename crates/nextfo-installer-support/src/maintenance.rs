@@ -1959,6 +1959,28 @@ mod staged_image_stop_tests {
     }
 
     #[test]
+    fn initial_command_mismatch_preserves_barrier_refusal_without_effects() {
+        let (_, mut service, events, clock) = fixture();
+        service.commands = [Ok(false)].into_iter().collect();
+        let result = execute_staged_image_stop(
+            &mut service,
+            || -> Result<FakeJournal, _> { panic!("unexpected journal claim") },
+            || -> Result<FakePeer, _> { panic!("unexpected pipe open") },
+            || false,
+            || clock.now(),
+        );
+        let Err(failure) = result else {
+            panic!("initial command mismatch accepted");
+        };
+        assert_eq!(
+            failure.kind,
+            StagedImageStopFailureKind::Barrier(StartBarrierFailure::CommandMismatch)
+        );
+        assert!(failure.journal.is_none() && failure.peer.is_none());
+        assert!(!events.borrow().contains(&Event::Stop));
+    }
+
+    #[test]
     fn slow_pipe_open_keeps_owners_and_never_records_stop_or_stops() {
         let (journal, mut service, events, clock) = fixture();
         let peer_events = events.clone();

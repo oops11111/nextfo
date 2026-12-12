@@ -471,7 +471,6 @@ impl Journal {
         let Some(pending) = self.pending else {
             return Err(self.fail(JournalError::WrongReceipt));
         };
-        let operation = pending.operation;
         if !Arc::ptr_eq(&self.instance, &receipt.instance)
             || receipt.attempt != self.attempt
             || receipt.sequence != pending.sequence
@@ -496,7 +495,7 @@ impl Journal {
             &mut checkpoint,
         )?;
         #[cfg(feature = "protected-image-staging")]
-        if result == OperationResult::Confirmed && operation == Operation::StageImage {
+        if result == OperationResult::Confirmed && pending.operation == Operation::StageImage {
             self.image_stage_confirmed = true;
         }
         if result != OperationResult::Confirmed {
