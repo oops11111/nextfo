@@ -101,3 +101,7 @@ archive was not downloaded or independently verified; no product executable
 or installer was built/run. Final recipient NOTICE/payload, exact linked set,
 CRT deployment, signing, clean-VM, P0/N, R2/R4 and release acceptance remain
 unbound or untested.
+
+## 2026-12-12: MSI authoring source and notice evidence checkpoint
+
+The [MSI authoring current-source mapping](release-r4-msi-authoring-current-notice-mapping.md) records 41 selected package rows, 83 existing root-material references, and bounded current source/notice decisions. It preserves exact license expressions and source-level grants. This is not final MSI payload membership or recipient-facing NOTICE delivery; all recipient states remain `NOT_BOUND`.

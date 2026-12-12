@@ -1,0 +1,24 @@
+MSI authoring source-scope attributions
+
+sha1_smol 1.0.1 — AUTHORS and SIMD source notice
+
+The exact source file `AUTHORS` (32 bytes, SHA-256
+613ce6df827bdbab4f498700a141548396b6ff26488f263654159ada4b04f78e) lists:
+
+- Armin Ronacher
+- Koka El Kiwi
+
+The package `LICENSE` (2,719 bytes, SHA-256
+282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51) contains
+the package's BSD-3-Clause terms and a separate complete MIT permission block
+with Copyright (c) 2006-2009 Graydon Hoare and Copyright (c) 2009-2013 Mozilla
+Foundation. The source member `src/simd.rs` retains that MIT notice; its SHA-256
+is a4c27a48c8c327bc686c27e7df447ca9a04248597d0e5727da07e8367ac5a87f. Preserve
+the file-level MIT scope alongside the package-level BSD-3-Clause declaration.
+The exact package LICENSE is retained at
+`licenses/msi-authoring/sha1_smol-1.0.1/LICENSE`.
+
+Source identity is sha1_smol 1.0.1, archive SHA-256
+bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d. This note
+preserves the source-named AUTHORS list; it does not assert that the crate is in
+a final MSI payload.

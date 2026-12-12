@@ -226,3 +226,7 @@ Apache-2.0 route with its retained winit/windows-core references. The selected
 package metadata expressions and all recipient `NOT_BOUND` states remain
 unchanged. This does not establish final recipient NOTICE placement or release
 acceptance.
+
+## 2026-12-12: MSI authoring current source and notice mapping
+
+The [MSI authoring mapping](release-r4-msi-authoring-current-notice-mapping.md) and [crosswalk](release-r4-msi-authoring-current-notice-mapping.json) record the exact 41-package Windows x64 normal/build identity and feature union, current package/source grants, and required source notices. Bounded current-source mappings are recorded for all 41 rows; this does not bind final payload or recipient notices.
