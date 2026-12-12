@@ -654,6 +654,7 @@ enum StagedImageTransitionPhase {
     Pending(Operation),
     BarrierConfirmed,
     StopConfirmed,
+    SwitchConfirmed,
     Held,
 }
 
@@ -681,7 +682,7 @@ struct StagedImageFiles {
     generation: String,
     sha256: [u8; 32],
     length: u64,
-    _file: File,
+    file_state: StagedImageFileState,
     _generation: File,
     _images: File,
     _nextfo: File,
@@ -690,6 +691,22 @@ struct StagedImageFiles {
     _lease: File,
     _security: ImageStageSecurity,
     _program_files_path: PathBuf,
+}
+
+#[cfg(feature = "protected-image-staging")]
+enum StagedImageFileState {
+    Writer(File),
+    Bridge(File),
+    Strict(File),
+}
+
+#[cfg(feature = "protected-image-staging")]
+impl StagedImageFileState {
+    fn file(&self) -> &File {
+        match self {
+            Self::Writer(file) | Self::Bridge(file) | Self::Strict(file) => file,
+        }
+    }
 }
 
 #[cfg(feature = "protected-image-staging")]
@@ -710,6 +727,35 @@ impl<'journal> StagedServiceImage<'journal> {
         self.journal.cancellation.is_cancelled()
     }
 
+    /// Compare an SCM command snapshot to this manifest-derived candidate
+    /// path. This only compares stored command text; it does not prove the
+    /// bytes mapped by a future process.
+    pub fn matches_registered_service_command(&self, observed: &[u16]) -> bool {
+        let executable = self
+            .files
+            ._program_files_path
+            .join("images")
+            .join(&self.files.generation)
+            .join("nextfo-cli.exe");
+        let Some(expected) = serialize_service_command(executable.as_os_str()) else {
+            return false;
+        };
+        expected == observed
+    }
+
+    /// Manifest-derived UTF-16 command for the fixed registered service.
+    /// Callers must keep it private and use it only for same-handle SCM
+    /// mutation/readback; it is not release or process-image evidence.
+    pub fn registered_service_command(&self) -> Option<Vec<u16>> {
+        let executable = self
+            .files
+            ._program_files_path
+            .join("images")
+            .join(&self.files.generation)
+            .join("nextfo-cli.exe");
+        serialize_service_command(executable.as_os_str())
+    }
+
     /// Claims the writer's one-shot disable/stop phase. Repeated or competing
     /// staged candidates on this writer cannot mint another transaction. The
     /// claim remains consumed on every outcome, including refusal and unknown.
@@ -722,8 +768,8 @@ impl<'journal> StagedServiceImage<'journal> {
 
 #[cfg(feature = "protected-image-staging")]
 impl StagedImageTransitionJournal<'_> {
-    /// Records only the two ordered intents supported by this bounded
-    /// transaction. Any error makes this capability sticky and non-reusable.
+    /// Permits disabling the service, stopping its old owner, then switching
+    /// its image. Each prior operation must be confirmed. Any error prevents reuse.
     pub fn record_intent(
         &mut self,
         operation: Operation,
@@ -736,6 +782,9 @@ impl StagedImageTransitionJournal<'_> {
             ) | (
                 StagedImageTransitionPhase::BarrierConfirmed,
                 Operation::StopOldOwner
+            ) | (
+                StagedImageTransitionPhase::StopConfirmed,
+                Operation::SwitchImage
             )
         );
         if !permitted {
@@ -784,6 +833,7 @@ impl StagedImageTransitionJournal<'_> {
                 self.phase = match operation {
                     Operation::AcquireStartBarrier => StagedImageTransitionPhase::BarrierConfirmed,
                     Operation::StopOldOwner => StagedImageTransitionPhase::StopConfirmed,
+                    Operation::SwitchImage => StagedImageTransitionPhase::SwitchConfirmed,
                     _ => StagedImageTransitionPhase::Held,
                 };
                 if self.phase == StagedImageTransitionPhase::Held {
@@ -1862,7 +1912,7 @@ pub fn verify_staged_service_image(
             NamespaceRole::ApplicationDirectory,
             true,
         ),
-        (&image._file, NamespaceRole::RegularFile, false),
+        (image.file_state.file(), NamespaceRole::RegularFile, false),
     ] {
         let facts = observe_handle(file)
             .map_err(|_| refusal(StageImageFailureKind::UnsupportedObservation))?;
@@ -1878,18 +1928,175 @@ pub fn verify_staged_service_image(
         validate_namespace_security(&security, role)
             .map_err(|error| refusal(stage_storage_kind(error)))?;
     }
-    if image
-        ._file
+    let file = image.file_state.file();
+    if file
         .metadata()
         .map_err(|_| refusal(StageImageFailureKind::IoFailure))?
         .len()
         != binding.length
-        || hash_file_at_offsets(&image._file, binding.length, &journal.cancellation)
-            .map_err(refusal)?
+        || hash_file_at_offsets(file, binding.length, &journal.cancellation).map_err(refusal)?
             != binding.sha256
     {
         return Err(refusal(StageImageFailureKind::SourceMismatch));
     }
+    Ok(())
+}
+
+/// Recheck a staged image using only the writer already retained by that
+/// image. This intentionally does not expose the journal handle itself.
+#[cfg(feature = "protected-image-staging")]
+pub fn reverify_staged_service_image(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    image: &StagedServiceImage<'_>,
+) -> Result<(), StageImageFailure> {
+    verify_staged_service_image(image.journal, manifest, scope, image)
+}
+
+/// Convert the staging writer to a strict retained reader using overlapping
+/// handles. Link count is rechecked at each observation boundary because
+/// share mode does not prevent a new hard link from being added.
+#[cfg(feature = "protected-image-staging")]
+pub fn seal_staged_service_image_for_switch(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    image: &mut StagedServiceImage<'_>,
+) -> Result<(), StageImageFailure> {
+    let journal = image.journal;
+    verify_staged_service_image(journal, manifest, clone_scope(&scope), image)?;
+    handoff_staged_file_to_strict(&mut image.files, &journal.cancellation)?;
+    verify_staged_service_image(journal, manifest, scope, image)
+}
+
+#[cfg(feature = "protected-image-staging")]
+fn handoff_staged_file_to_strict(
+    files: &mut StagedImageFiles,
+    cancellation: &CancellationToken,
+) -> Result<(), StageImageFailure> {
+    let refusal = |kind| {
+        stage_failure_kind(
+            kind,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        )
+    };
+    let state = &mut files.file_state;
+    let generation = &files._generation;
+    let volume_root = &files._volume_root;
+    let security = &files._security;
+    let length = files.length;
+    let sha256 = files.sha256;
+    let program_files = &files._program_files;
+    let nextfo = &files._nextfo;
+    let images = &files._images;
+    let lease = &files._lease;
+    if matches!(state, StagedImageFileState::Strict(_)) {
+        return Ok(());
+    }
+    cancellation.check().map_err(|error| {
+        stage_failure(
+            error,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        )
+    })?;
+    let StagedImageFileState::Writer(writer) = state else {
+        return Err(refusal(StageImageFailureKind::UnsupportedObservation));
+    };
+    let writer_facts = observe_handle(writer)
+        .map_err(|_| refusal(StageImageFailureKind::UnsupportedObservation))?;
+    validate_handle_facts(&writer_facts, volume_root, false, Some(1))
+        .map_err(|error| refusal(stage_storage_kind(error)))?;
+    let retained = [
+        volume_root.try_clone(),
+        program_files.try_clone(),
+        nextfo.try_clone(),
+        images.try_clone(),
+        generation.try_clone(),
+        lease.try_clone(),
+    ]
+    .into_iter()
+    .map(|result| result.map_err(|_| refusal(StageImageFailureKind::IoFailure)))
+    .collect::<Result<Vec<_>, _>>()?;
+    let bridge = open_existing_file_with_access(
+        generation,
+        std::ffi::OsStr::new("nextfo-cli.exe"),
+        ExpectedChildKind::File,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &retained,
+    )
+    .map_err(|_| refusal(StageImageFailureKind::UnsupportedObservation))?;
+    security
+        .verify_child(&bridge, volume_root, false)
+        .map_err(|error| refusal(stage_storage_kind(error)))?;
+    let bridge_facts = observe_handle(&bridge)
+        .map_err(|_| refusal(StageImageFailureKind::UnsupportedObservation))?;
+    validate_handle_facts(&bridge_facts, volume_root, false, Some(1))
+        .map_err(|error| refusal(stage_storage_kind(error)))?;
+    if !writer_facts.same_open_object_as(&bridge_facts) {
+        return Err(refusal(StageImageFailureKind::InvalidBinding));
+    }
+    if bridge
+        .metadata()
+        .map_err(|_| refusal(StageImageFailureKind::IoFailure))?
+        .len()
+        != length
+        || hash_file_at_offsets(&bridge, length, cancellation).map_err(refusal)? != sha256
+    {
+        return Err(refusal(StageImageFailureKind::SourceMismatch));
+    }
+    let previous = std::mem::replace(state, StagedImageFileState::Bridge(bridge));
+    drop(previous);
+    cancellation.check().map_err(|error| {
+        stage_failure(
+            error,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        )
+    })?;
+    let StagedImageFileState::Bridge(bridge) = state else {
+        return Err(refusal(StageImageFailureKind::UnsupportedObservation));
+    };
+    let bridge_facts = observe_handle(bridge)
+        .map_err(|_| refusal(StageImageFailureKind::UnsupportedObservation))?;
+    validate_handle_facts(&bridge_facts, volume_root, false, Some(1))
+        .map_err(|error| refusal(stage_storage_kind(error)))?;
+    let strict = open_existing_file_with_access(
+        generation,
+        std::ffi::OsStr::new("nextfo-cli.exe"),
+        ExpectedChildKind::File,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ,
+        &retained,
+    )
+    .map_err(|_| refusal(StageImageFailureKind::UnsupportedObservation))?;
+    security
+        .verify_child(&strict, volume_root, false)
+        .map_err(|error| refusal(stage_storage_kind(error)))?;
+    let strict_facts = observe_handle(&strict)
+        .map_err(|_| refusal(StageImageFailureKind::UnsupportedObservation))?;
+    validate_handle_facts(&strict_facts, volume_root, false, Some(1))
+        .map_err(|error| refusal(stage_storage_kind(error)))?;
+    if !bridge_facts.same_open_object_as(&strict_facts) {
+        return Err(refusal(StageImageFailureKind::InvalidBinding));
+    }
+    if strict
+        .metadata()
+        .map_err(|_| refusal(StageImageFailureKind::IoFailure))?
+        .len()
+        != length
+        || hash_file_at_offsets(&strict, length, cancellation).map_err(refusal)? != sha256
+    {
+        return Err(refusal(StageImageFailureKind::SourceMismatch));
+    }
+    let previous = std::mem::replace(state, StagedImageFileState::Strict(strict));
+    drop(previous);
+    let strict = state.file();
+    let facts = observe_handle(strict)
+        .map_err(|_| refusal(StageImageFailureKind::UnsupportedObservation))?;
+    validate_handle_facts(&facts, volume_root, false, Some(1))
+        .map_err(|error| refusal(stage_storage_kind(error)))?;
     Ok(())
 }
 
@@ -2307,7 +2514,7 @@ fn stage_image_files(
         generation: binding.generation.clone(),
         sha256: binding.sha256,
         length: binding.length,
-        _file: file,
+        file_state: StagedImageFileState::Writer(file),
         _generation: generation,
         _images: images,
         _nextfo: nextfo,
@@ -3247,6 +3454,62 @@ mod tests {
 
     #[cfg(feature = "protected-image-staging")]
     #[test]
+    fn switch_intent_requires_a_confirmed_stop_and_cannot_be_repeated() {
+        use crate::journal::tests::{scope, scoped_manifest};
+        use crate::journal::{AttemptId, RecoveryStatus};
+
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        for (stop_result, expected) in [
+            (None, (4, RecoveryStatus::RecordedConfirmations)),
+            (Some(false), (5, RecoveryStatus::PendingIntent)),
+            (Some(true), (8, RecoveryStatus::RecordedConfirmations)),
+        ] {
+            let mut sandbox = OwnedSandbox::new();
+            let writer = protected_writer_for_test(
+                &mut sandbox,
+                "switch",
+                &scoped_manifest(),
+                scope(AttemptId::new([85; 16]).unwrap()),
+            );
+            let stage = writer.record_intent(Operation::StageImage).unwrap();
+            writer
+                .record_result(stage, OperationResult::Confirmed)
+                .unwrap();
+            {
+                let mut transition = writer.claim_image_transition_journal().unwrap();
+                let barrier = transition
+                    .record_intent(Operation::AcquireStartBarrier)
+                    .unwrap();
+                transition
+                    .record_result(barrier, OperationResult::Confirmed)
+                    .unwrap();
+                if let Some(confirmed) = stop_result {
+                    let stop = transition.record_intent(Operation::StopOldOwner).unwrap();
+                    if confirmed {
+                        transition
+                            .record_result(stop, OperationResult::Confirmed)
+                            .unwrap();
+                        let switch = transition.record_intent(Operation::SwitchImage).unwrap();
+                        transition
+                            .record_result(switch, OperationResult::Confirmed)
+                            .unwrap();
+                    }
+                }
+                assert_eq!(
+                    transition.record_intent(Operation::SwitchImage).err(),
+                    Some(ProtectedStorageError::Journal(
+                        JournalError::InvalidTransition
+                    ))
+                );
+            }
+            drop(writer);
+            let snapshot = Journal::inspect(sandbox.path("switch.journal")).unwrap();
+            assert_eq!((snapshot.record_count, snapshot.recovery), expected);
+        }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
     fn image_transition_claim_is_stage_scoped_ordered_and_one_shot() {
         use crate::journal::tests::{scope, scoped_manifest};
         use crate::journal::{AttemptId, RecoveryStatus};
@@ -3506,7 +3769,7 @@ mod tests {
             generation: "candidate-generation".into(),
             sha256: [0xe; 32],
             length: 1,
-            _file: file,
+            file_state: StagedImageFileState::Writer(file),
             _generation: open_owned_directory(&generation_path),
             _images: open_owned_directory(&images),
             _nextfo: open_owned_directory(&app),
@@ -3925,6 +4188,117 @@ mod tests {
         // SAFETY: CreateFileW returned one uniquely owned handle for this
         // test-owned directory and the handle is immediately wrapped.
         unsafe { File::from_raw_handle(raw as RawHandle) }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn staged_file_handoff_checks_overlapping_identity_and_mutable_link_count() {
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        check_staged_file_handoff(true);
+        check_staged_file_handoff(false);
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    fn check_staged_file_handoff(keep_writer_open: bool) {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let mut sandbox = OwnedSandbox::new();
+        let images_path = sandbox.create_dir("images");
+        let generation_path = images_path.join("generation-a");
+        fs::create_dir(&generation_path).unwrap();
+        sandbox.remember_dir(generation_path.clone());
+        let member_path = generation_path.join("nextfo-cli.exe");
+        let bytes = b"strict staged image bytes";
+        fs::write(&member_path, bytes).unwrap();
+        sandbox.remember_file(member_path.clone());
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&member_path)
+            .unwrap();
+        let competing_writer = keep_writer_open.then(|| writer.try_clone().unwrap());
+        let owner = observe_handle_security(&writer)
+            .unwrap()
+            .owner()
+            .unwrap()
+            .clone();
+        let lease_path = sandbox.path("lease");
+        fs::write(&lease_path, []).unwrap();
+        sandbox.remember_file(lease_path.clone());
+        let root = open_owned_directory(&sandbox.root);
+        let images = open_owned_directory(&images_path);
+        let generation = open_owned_directory(&generation_path);
+        let mut files = StagedImageFiles {
+            generation: "generation-a".into(),
+            sha256: Sha256::digest(bytes).into(),
+            length: bytes.len() as u64,
+            file_state: StagedImageFileState::Writer(writer),
+            _generation: generation,
+            _images: images,
+            _nextfo: open_owned_directory(&sandbox.root),
+            _program_files: open_owned_directory(&sandbox.root),
+            _volume_root: root,
+            _lease: File::open(lease_path).unwrap(),
+            _security: ImageStageSecurity::TemporaryOwner(owner),
+            _program_files_path: sandbox.root.clone(),
+        };
+        let handoff = handoff_staged_file_to_strict(&mut files, &CancellationToken::default());
+        if let Some(competing_writer) = competing_writer {
+            assert_eq!(
+                handoff.unwrap_err().kind,
+                StageImageFailureKind::UnsupportedObservation
+            );
+            let StagedImageFileState::Bridge(bridge) = &files.file_state else {
+                panic!("failed strict open must retain the bridge reader");
+            };
+            assert!(observe_handle(&competing_writer)
+                .unwrap()
+                .same_open_object_as(&observe_handle(bridge).unwrap()));
+            drop(competing_writer);
+            assert!(
+                handoff_staged_file_to_strict(&mut files, &CancellationToken::default()).is_err()
+            );
+            assert!(matches!(files.file_state, StagedImageFileState::Bridge(_)));
+            return;
+        }
+        handoff.unwrap();
+        let StagedImageFileState::Strict(strict) = &files.file_state else {
+            panic!("successful handoff must retain strict reader");
+        };
+        assert_eq!(fs::read(&member_path).unwrap(), bytes);
+
+        let write_error = fs::OpenOptions::new()
+            .write(true)
+            .open(&member_path)
+            .unwrap_err();
+        assert_eq!(write_error.raw_os_error(), Some(32));
+        let delete_error = fs::remove_file(&member_path).unwrap_err();
+        assert_eq!(delete_error.raw_os_error(), Some(32));
+
+        let equal_copy_path = sandbox.path("equal-copy.exe");
+        fs::write(&equal_copy_path, bytes).unwrap();
+        sandbox.remember_file(equal_copy_path.clone());
+        let equal_copy = File::open(&equal_copy_path).unwrap();
+        let strict_facts = observe_handle(strict).unwrap();
+        let equal_facts = observe_handle(&equal_copy).unwrap();
+        assert!(!strict_facts.same_open_object_as(&equal_facts));
+        let replace_error = fs::rename(&equal_copy_path, &member_path).unwrap_err();
+        assert!(matches!(replace_error.raw_os_error(), Some(5 | 32)));
+        let current = File::open(&member_path).unwrap();
+        assert!(strict_facts.same_open_object_as(&observe_handle(&current).unwrap()));
+
+        let alias_path = sandbox.path("strict-alias.exe");
+        fs::hard_link(&member_path, &alias_path).expect("owned temp volume supports hard links");
+        sandbox.remember_file(alias_path);
+        let linked_facts = observe_handle(strict).unwrap();
+        assert_eq!(linked_facts.link_count(), 2);
+        assert_eq!(
+            validate_handle_facts(&linked_facts, &files._volume_root, false, Some(1)),
+            Err(ProtectedStorageError::UnsafeNamespace)
+        );
+        drop(equal_copy);
+        drop(files);
     }
 
     #[test]

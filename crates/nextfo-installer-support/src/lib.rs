@@ -24,6 +24,9 @@ pub use windows_maintenance::{acquire_start_barrier, StartBarrier};
 #[cfg(all(feature = "i2-owner-stop", any(windows, test)))]
 pub use maintenance::OwnerStopFailureKind;
 
+#[cfg(all(feature = "i2-image-stop", any(windows, test)))]
+pub use maintenance::ImageSwitchFailureKind;
+
 #[cfg(all(windows, feature = "i2-owner-stop"))]
 pub use windows_maintenance::{
     acquire_owner_stop_barrier, OwnerStopBarrier, OwnerStopFailure, StoppedOwnerBarrier,
@@ -40,8 +43,9 @@ pub use nextfo_payload_manifest_contract::protected_storage::{
 
 #[cfg(all(windows, feature = "i2-image-stop"))]
 pub use windows_maintenance::{
-    disable_and_stop_staged_old_owner, ImageStopFailure, ImageStopFailureStage,
-    StoppedStagedImageOwner,
+    disable_and_stop_staged_old_owner, switch_staged_service_image, ImageStopFailure,
+    ImageStopFailureStage, ImageSwitchFailure, ImageSwitchFailureStage, StoppedStagedImageOwner,
+    SwitchedStagedImageOwner,
 };
 
 use std::ffi::OsString;

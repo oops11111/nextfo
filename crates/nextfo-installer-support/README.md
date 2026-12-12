@@ -55,3 +55,24 @@ Tests use fake service/journal/peer ports only for this composite flow. The
 new action has not been run against SCM, the production Program Files root,
 an installer, or a VM; switching, restoration, restart reconciliation,
 signing, and release checks remain `NOT_RUN`.
+
+## Opt-in same-transaction image switch source
+
+The `i2-image-stop` feature now exposes a consuming switch step for the opaque
+owner returned after the recorded start barrier and old-owner stop. It first
+converts the staged writer through an overlapping read bridge into a strict
+share-read-only handle, checks that both handle transitions identify the same
+file, and rechecks the complete digest, length, EOF, ancestry and link count.
+The retained file identity and link count are checked again before the
+`SwitchImage` intent, immediately before the SCM change, and after readback;
+share mode alone does not prevent a hard link from being added.
+
+The switch records one `SwitchImage` intent, changes only the fixed service's
+stored binary path through the same retained SCM handle, and confirms only
+after a full disabled-profile and exact manifest-derived command readback.
+Any mutation error, mismatch, cancellation, late journal outcome or candidate
+revalidation failure remains unknown/held and keeps the owners. The API does
+not start the service, restore start mode, perform health checks, roll back,
+delete images or grant release/signature authorization. Tests use fake SCM and
+journal ports plus owned temporary files; actual SCM, Program Files, MSI/VM,
+service loading, restart, rollback and release checks remain `NOT_RUN`.
