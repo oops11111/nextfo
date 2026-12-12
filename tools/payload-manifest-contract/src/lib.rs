@@ -27,6 +27,9 @@ pub mod windows_relative_child;
 #[cfg(all(windows, feature = "protected-transaction-storage"))]
 pub mod protected_storage;
 
+#[cfg(all(windows, feature = "windows-service-owner-observation"))]
+pub mod windows_service_owner_observation;
+
 #[cfg(all(windows, feature = "windows-relative-child"))]
 mod windows_nt_request;
 

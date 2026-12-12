@@ -278,3 +278,28 @@ Pure policy and lifecycle tests do not establish that the production
 ProgramData profile is accepted. It does not implement I2 external
 reconciliation, installer/service integration, crash recovery, or release
 acceptance.
+
+## Optional Windows service-owner observation
+
+The default-off `windows-service-owner-observation` feature exposes a read-only
+observation for the fixed `NextfoGuard` SCM entry. It requests only SCM connect
+and service query access, and opens the reported process with limited-query and
+synchronize rights. It retains the service and process handles and records a
+private process creation-time observation; it provides no caller-supplied PID
+constructor, raw-handle access, stop/delete operation, image-path check, or
+positive transaction receipt.
+
+SCM state is a potentially lagging snapshot. PID and creation time, even with a
+retained handle, do not prove that a service generation or loaded image is
+authorized for replacement. Polling observes only the same process handle;
+unknown and exited outcomes are sticky. Native handles receive one best-effort
+close attempt on drop; the fake ownership tests do not claim that an OS close
+succeeded.
+
+The production observation entry point is not called by tests. This stage has
+not queried the real SCM, opened a real service process, stopped/deleted a
+service, read an image path, or established installer, journal, P0, VM, or
+release acceptance (`NOT_RUN`).
+Although this code does not modify service state, retaining its service handle
+can delay completion of a deletion already requested by another actor; callers
+must drop the observation promptly. This stage does not test `DeleteService`.
