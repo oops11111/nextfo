@@ -76,3 +76,7 @@ inventories and rustls link mapping, then applicable notices/source lineage and
 actual payload binding. Existing TUN/Wintun/lineage and release gates remain.
 Root must review this candidate before any commit/PR; this document records no
 runtime, installation, product change or final NOTICE.
+
+## Current sidecar source/notice crosswalk (2026-12-12)
+
+The current selected Windows x64 sidecar normal/build graph now has a separate 505-identity source and notice crosswalk: [machine-readable record](../../patches/clash-rs/audit/windows-x64-tun-git-material-crosswalk.json) and [bounded-scope report](release-r4-sidecar-current-notice-mapping.md). This additive record keeps recipient payload binding `NOT_BOUND`; it does not alter this historical availability inventory or the MSI authoring index. Exact source materials and selected license texts are retained in the sidecar pool, but final NOTICE placement, payload membership, signing, installation and release acceptance remain open gates.
