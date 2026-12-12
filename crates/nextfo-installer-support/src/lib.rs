@@ -29,6 +29,12 @@ pub use windows_maintenance::{
     acquire_owner_stop_barrier, OwnerStopBarrier, OwnerStopFailure, StoppedOwnerBarrier,
 };
 
+#[cfg(all(windows, feature = "i2-image-stage"))]
+pub use nextfo_payload_manifest_contract::protected_storage::{
+    stage_nextfo_service_image, verify_staged_service_image, StageImageEffect, StageImageFailure,
+    StageImageFailureKind, StageImageJournalStatus, StagedServiceImage,
+};
+
 use std::ffi::OsString;
 
 /// Fixed refusal categories. Native error text and service data are not retained.

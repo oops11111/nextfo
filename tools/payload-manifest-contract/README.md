@@ -325,3 +325,33 @@ release acceptance (`NOT_RUN`).
 Although this code does not modify service state, retaining its service handle
 can delay completion of a deletion already requested by another actor; callers
 must drop the observation promptly. This stage does not test `DeleteService`.
+
+## Optional service-image staging
+
+The default-off `protected-image-staging` feature builds on
+`protected-transaction-storage`. `stage_nextfo_service_image` accepts the same
+live `ProtectedJournal`, its manifest/scope, and an already-open source file. It
+rechecks the writer attempt and manifest binding, requires the source bytes,
+selected package member, and installed-file record to have the same SHA-256 and
+length, and requires the manifest destination to name the computed
+`images/<generation>/nextfo-cli.exe` below the validated Program Files
+`Nextfo` root. The input package record in this slice represents the expanded
+executable member, not an MSI/ZIP container.
+
+`StageImage` intent is written before creating a missing `images` container,
+generation directory, or executable. New generation/file creation is
+create-only. The returned opaque `StagedServiceImage` retains the target file
+and ancestry handles; `verify_staged_service_image` rechecks those same handles
+and current bytes. Its integrity result does not prove signer, source
+authorization, final payload status, or permission to select the image for
+execution. Windows positional reads/writes move the source and destination
+handle cursors. If an error follows a possible namespace or byte effect, the
+component records/retains an unknown outcome and does not delete or retry the
+partial generation.
+
+This feature performs no SCM query or mutation, service stop/start, image
+switch, installer action, signature check, or release operation. Tests use
+owned temporary files/directories and fake ordering seams; they do not call the
+production Program Files/ProgramData factories. The LocalSystem actor probe,
+Known Folder lookup, production namespace validation, and production image
+staging path remain `NOT_RUN`. A staged hash is not signer or release evidence.

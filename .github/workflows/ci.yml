@@ -77,6 +77,9 @@ jobs:
           cargo clippy --locked -p nextfo-installer-support --all-targets
           --features i2-owner-stop -- -D warnings
 
+      - name: Installer image staging clippy
+        run: cargo clippy --locked -p nextfo-installer-support --all-targets --features i2-image-stage -- -D warnings
+
       - name: P0-2 Packet Monitor adapter feature clippy (no loader calls)
         run: >
           cargo clippy --locked -p nextfo-netwatch --all-targets
@@ -100,6 +103,9 @@ jobs:
         run: >
           cargo test --locked -p nextfo-installer-support --all-targets
           --features i2-owner-stop
+
+      - name: Installer image staging tests
+        run: cargo test --locked -p nextfo-installer-support --all-targets --features i2-image-stage
 
       - name: I2 owner-stop service client tests (fake contract only)
         run: >
@@ -201,6 +207,12 @@ jobs:
           cargo clippy --locked -p nextfo-installer-support --all-targets
           --features i2-owner-stop -- -D warnings
 
+      - name: Installer image staging clippy
+        run: cargo clippy --locked -p nextfo-installer-support --all-targets --features i2-image-stage -- -D warnings
+
+      - name: Image staging contract clippy
+        run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features protected-image-staging -- -D warnings
+
       - name: R4 payload contract clippy
         run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets -- -D warnings
 
@@ -233,6 +245,12 @@ jobs:
         run: >
           cargo test --locked -p nextfo-installer-support --all-targets
           --features i2-owner-stop
+
+      - name: Installer image staging tests
+        run: cargo test --locked -p nextfo-installer-support --all-targets --features i2-image-stage
+
+      - name: Image staging contract tests
+        run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features protected-image-staging
 
       - name: R4 payload contract tests
         run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets

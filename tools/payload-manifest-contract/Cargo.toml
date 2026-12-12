@@ -31,6 +31,7 @@ protected-transaction-storage = [
     "windows-sys/Win32_System_SystemServices",
     "windows-sys/Win32_System_Threading",
 ]
+protected-image-staging = ["protected-transaction-storage"]
 windows-service-owner-observation = [
     "dep:windows-sys",
     "windows-sys/Win32_System_Services",
