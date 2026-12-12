@@ -1,0 +1,551 @@
+{
+  "schema_version": 1,
+  "status": "SOURCE_AND_MATERIAL_INPUTS_RECORDED",
+  "scope": "Current Rust standard-library source and installed-component observations for x86_64-pc-windows-msvc; not executable linker membership or final recipient delivery.",
+  "source_identity": {
+    "repository": "https://github.com/rust-lang/rust",
+    "commit": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+    "tree": "b07b71aa0397b82d3e501541c6d1eb2b18efd16f",
+    "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "target": "x86_64-pc-windows-msvc"
+  },
+  "local_channel_manifest": {
+    "date": "2026-10-15",
+    "bytes": 1086673,
+    "sha256": "48419307eb32e389a25ac360b6bccd4d196f3c4f35ce9d67a223319eff017c6c",
+    "selected_rust_std_version": "1.99.1 (58cf8f9c3 2026-10-13)",
+    "selected_rust_std_target": "x86_64-pc-windows-msvc",
+    "declared_archive_url": "https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-x86_64-pc-windows-msvc.tar.xz",
+    "declared_archive_sha256": "4fe09430ded40b8b3092b49f0a651178eb1f8154ef4d1f1a73f2a3595b2d956f",
+    "archive_cached": false,
+    "remote_archive_hash_independently_verified": false,
+    "note": "Hash and availability are observations from the local rustup channel manifest; the selected archive was not downloaded or independently verified."
+  },
+  "installed_component_manifest": {
+    "sysroot_relative_path": "lib/rustlib/manifest-rust-std-x86_64-pc-windows-msvc",
+    "bytes": 3666,
+    "sha256": "05d2056a86bdaa2cf64527ef18415b67ff58b858343d33ab9934a23ee989e79c",
+    "manifest_member_rows": 45,
+    "observed_members": 45,
+    "member_set_matches_manifest": true,
+    "all_listed_files_hash_match": true,
+    "all_resolved_paths_contained": true,
+    "reparse_points_in_listed_paths": 0,
+    "total_member_bytes": 123116800,
+    "files": [
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/liballoc-f9fd422e5eb593ae.rlib",
+        "bytes": 746784,
+        "sha256": "ef5df2b944db14679cc916d06ce7cb81968d741a5c10f5f5cf8f5b247c764d7a"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/liballoc-f9fd422e5eb593ae.rmeta",
+        "bytes": 8804901,
+        "sha256": "65f0fe6e92c90207843f5090807bb1bb768688cb0dbc2734262c46d3a79cbf65"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcfg_if-97d004989aec13fd.rlib",
+        "bytes": 4718,
+        "sha256": "d411f7dd715c7ad0b4b657c059d180009f702a3e8283511a595a9723002ebed2"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcfg_if-97d004989aec13fd.rmeta",
+        "bytes": 5528,
+        "sha256": "2409ea23ed8f75a88033d74e261e19e9d02e970d73eeb7558bde5e7d8d839fe5"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcompiler_builtins-9968a040cbc4bba8.rlib",
+        "bytes": 3214472,
+        "sha256": "e613f49c6b4af902435d0ed839a425d59ddb2be752fe218bee3b10ee25a303ce"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcompiler_builtins-9968a040cbc4bba8.rmeta",
+        "bytes": 2035548,
+        "sha256": "a93af0021bbf37bf7850e7505635ee2e27f944498efd76d8094dc8caf1cd7897"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcore-f9527ed7f1165c0a.rlib",
+        "bytes": 2489578,
+        "sha256": "9936159bb26e5ae403e680329382207b7f911bc8ebeeec41f6f68f2d43ed3f08"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcore-f9527ed7f1165c0a.rmeta",
+        "bytes": 68110929,
+        "sha256": "f158e4ab4a7aee40dffaeca23c7caaeb1b25a2254027d2db8bef56a603a630a7"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libgetopts-0ec7d49ae3c5d792.rlib",
+        "bytes": 531808,
+        "sha256": "0645eb5389d27b016ecfa7698fd17c8739768f03893711805f6c01ed3014c8fa"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libgetopts-0ec7d49ae3c5d792.rmeta",
+        "bytes": 219549,
+        "sha256": "44deabac9b3ef7ed8997cee173ebe2d83b7b324e6d9a36ded6c36e661f43e9cb"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libhashbrown-92982299f960c902.rlib",
+        "bytes": 36378,
+        "sha256": "d272fffad210e8e2407a93c531d3336366d4d38ba7a59a1c1727b7bcb4a5f8bf"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libhashbrown-92982299f960c902.rmeta",
+        "bytes": 1733013,
+        "sha256": "10c4392e60a8e694cde2dcbd35e3a54dd61eed78d40cf8f6fff01a530654bb75"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_abort-98de92c372dfe6a9.rlib",
+        "bytes": 9740,
+        "sha256": "628f82003eaf53a991e81c3405bbea3c07e21a9a9ed80e0dc55878e6677771d8"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_abort-98de92c372dfe6a9.rmeta",
+        "bytes": 2743,
+        "sha256": "4a7e5f829c791db51a9dfecd40a82d2f4f95a42dc684e5b763db9b1f9e3bdb60"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_unwind-4531eec6307bead5.rlib",
+        "bytes": 32250,
+        "sha256": "611f10423aa7c9ed6f22ed26bf0d374eb5566d990cae052b8cd0dbe444f7396c"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_unwind-4531eec6307bead5.rmeta",
+        "bytes": 19941,
+        "sha256": "711a8474b84be846ee0d319ec81ef29bf84e6c6011094737ad016d6ce29215e7"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libproc_macro-fbe3501e59ff8859.rlib",
+        "bytes": 3392130,
+        "sha256": "4c68665f564326531bd9f30c283cbaadc139ead0340d5243657c1ef60bbbc500"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libproc_macro-fbe3501e59ff8859.rmeta",
+        "bytes": 1167634,
+        "sha256": "862f9f28467cea8faf473e2395a8ac62129952ae4c1616b78b273758be61c0f1"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libprofiler_builtins-963747873c0bb9a5.rlib",
+        "bytes": 378988,
+        "sha256": "325cfbbe014cfa0c06462e41dc07bb84b6e0cd43d9b55be46ae68e151df2374a"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libprofiler_builtins-963747873c0bb9a5.rmeta",
+        "bytes": 1352,
+        "sha256": "49176ca2875a743f49c5edd0af8ec9dc70b8d4ddb9bf22f49e5e3473c5905d41"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_demangle-16b50824155ae42c.rlib",
+        "bytes": 229716,
+        "sha256": "37084bbbea3abc816df31f32a23fe7dd0f9b9e19289441275560164a97f9fa98"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_demangle-16b50824155ae42c.rmeta",
+        "bytes": 92743,
+        "sha256": "23071c164fc9fcb8579468708205e8aa4e0f9aab2d513a058a5198d97f8d20e1"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_literal_escaper-7487c91e095c3dfa.rlib",
+        "bytes": 4972,
+        "sha256": "843197d8c7e8f235552df6bf1f6e83a0f556a63a290f0a3851079442b3d15c9e"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_literal_escaper-7487c91e095c3dfa.rmeta",
+        "bytes": 124046,
+        "sha256": "b4ef409f2c8e009053050db67454d8a48e3c6f29a6644c524341f44627ac0a5e"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_alloc-4642d7f571dd1227.rlib",
+        "bytes": 5112,
+        "sha256": "4646949b8caf14f9dbb9f9b743019fa16dfd6280d331c0ca8c7bd2f7b3f59473"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_alloc-4642d7f571dd1227.rmeta",
+        "bytes": 2211,
+        "sha256": "161beac62a32be2c96a2ec9fc88e75389408452c4f60985dfe7d312496218b4e"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_core-25529966d788a0e5.rlib",
+        "bytes": 5102,
+        "sha256": "da9703b0df9b1f411c6078dab2dc15525e14824790190bae1cc0e5413915542a"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_core-25529966d788a0e5.rmeta",
+        "bytes": 6111,
+        "sha256": "b4cdc00f7a988f3cda47421d442eaffde945d461c02681ba1bc4d4c439112f11"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_std-8e7244f1eb1ad41f.rlib",
+        "bytes": 5086,
+        "sha256": "70edddf4921efabf007af8c0cffcbff7892298b19ab35e03c85fcfa024d674f8"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_std-8e7244f1eb1ad41f.rmeta",
+        "bytes": 6907,
+        "sha256": "0b50551e68bfae93afb9715151d237e31daa88c1136463f47774da2b52e00f92"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd-3854312d46c17a37.rlib",
+        "bytes": 6010266,
+        "sha256": "b16900f6d673b96b07e11f583aa13e176d66b922a15cddf5f3bea8c51d4d7537"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd-3854312d46c17a37.rmeta",
+        "bytes": 8755055,
+        "sha256": "557624024c1ea7358db90cef295c6058f329257208fe55a3c9453fea8b69a012"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd_detect-b1b36538f7570106.rlib",
+        "bytes": 60464,
+        "sha256": "2121ec6cf3179dd88b0ab0a0cbad4031b355abc3758ebfc3f8e76d55a3b2223f"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd_detect-b1b36538f7570106.rmeta",
+        "bytes": 581978,
+        "sha256": "01854f6447871ce7bf6c77804004965c064eae1e5bf8edb4f03d54d65f5e0987"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libsysroot-5fef3bc966bcbd22.rlib",
+        "bytes": 4852,
+        "sha256": "c55601adf19e27f5e0f021d5c84bf656d38ff7ef29fd2725c5d3af40ca227d88"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libsysroot-5fef3bc966bcbd22.rmeta",
+        "bytes": 1971,
+        "sha256": "c3eed0ddae8418df877dd81723bc057f30d0779d28f7298d8580446ba28674af"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libtest-decd298ecf5515ea.rlib",
+        "bytes": 5517280,
+        "sha256": "8357ea6f12ad85cf2e0fdffc41d2a84a879babcca966923c150c84e60efbe6a0"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libtest-decd298ecf5515ea.rmeta",
+        "bytes": 1050043,
+        "sha256": "1013fefa96e50172b923a7d0fb718464a445d9f8e7c25771296b659ae6c91331"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libunwind-f9eef3aa409d158d.rlib",
+        "bytes": 4840,
+        "sha256": "4001ee840c432029b923394883662f769e81ec1cfee65e7a4868c26581a57d33"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libunwind-f9eef3aa409d158d.rmeta",
+        "bytes": 1798,
+        "sha256": "fb6d658bbcf87f37fa82874d730235570548139f7feb2c59f1b557aa696c0e64"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libwindows_link-4ad69d4d6222ffae.rlib",
+        "bytes": 4928,
+        "sha256": "20f8b3a74b60e6eabb0079be2fd3059bf6e4c7583faec9602207fe44c8f4a156"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libwindows_link-4ad69d4d6222ffae.rmeta",
+        "bytes": 3757,
+        "sha256": "9f01b6390036cd34bde120e5e97c562d0f6240f0c718b4aa92fc9df765af2412"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/std-3854312d46c17a37.dll",
+        "bytes": 864256,
+        "sha256": "b2bf29c515a24c7a2cbd3435edc8882226f75cc926289c684d833f072b421495"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/std-3854312d46c17a37.dll.lib",
+        "bytes": 818298,
+        "sha256": "840f503708b262bebd3733dd5fa676e8e2751616b19ab8894afe52df6852b483"
+      },
+      {
+        "relative_path": "lib/rustlib/x86_64-pc-windows-msvc/lib/std-3854312d46c17a37.pdb",
+        "bytes": 6017024,
+        "sha256": "e52f3d5010acc7427a3a262310c6537740540afdde3f788c40648aa31f82fe46"
+      }
+    ]
+  },
+  "installed_auxiliary_inventory": {
+    "id": "rust-copyright-library-installed",
+    "source_kind": "installed_toolchain_auxiliary",
+    "sysroot_relative_path": "share/doc/rust/COPYRIGHT-library.html",
+    "part_of_rust_std_component_manifest": false,
+    "bytes": 1499465,
+    "sha256": "5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27",
+    "retained_path": "licenses/rust-std-current/5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27-COPYRIGHT-library.html",
+    "html_scan": {
+      "script_elements": 0,
+      "iframe_elements": 0,
+      "object_elements": 0,
+      "embed_elements": 0,
+      "form_elements": 0,
+      "javascript_urls": 0,
+      "source_attributes": 0,
+      "link_elements": 0,
+      "image_elements": 0,
+      "css_url_expressions": 0,
+      "css_imports": 0,
+      "event_attributes": 0,
+      "data_urls": 0,
+      "http_url_strings": 527,
+      "href_attributes": 148
+    },
+    "scope_note": "Broad standard-library source/dependency inventory only; static hyperlinks are present. Not the whole toolchain, the 45-member component manifest, selected link inputs, or a recipient notice."
+  },
+  "source_materials": [
+    {
+      "id": "rust-root-mit",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/LICENSE-MIT",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "LICENSE-MIT",
+      "raw_bytes": 1068,
+      "raw_sha256": "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1",
+      "source_git_blob_sha1": "a2070c4be7acd5316f8d0357ca3c12419a2f3c62",
+      "retention_mode": "retained_new",
+      "retained_or_reused_path": "licenses/rust-std-current/b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1-LICENSE-MIT.txt",
+      "retention_note": "Unique raw body for this repository."
+    },
+    {
+      "id": "rust-root-apache",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/LICENSE-APACHE",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "LICENSE-APACHE",
+      "raw_bytes": 9723,
+      "raw_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "source_git_blob_sha1": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+      "retention_mode": "reused_exact_body",
+      "retained_or_reused_path": "licenses/msi-authoring/syn-3.0.10/LICENSE-APACHE",
+      "retention_note": "Existing file SHA-256 and length match the pinned Rust body."
+    },
+    {
+      "id": "rust-copyright",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/COPYRIGHT",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "COPYRIGHT",
+      "raw_bytes": 1571,
+      "raw_sha256": "172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af",
+      "source_git_blob_sha1": "4dad74f234eaaaa3c311ca031216e16fc9c4e940",
+      "retention_mode": "retained_new",
+      "retained_or_reused_path": "licenses/rust-std-current/172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af-COPYRIGHT.txt",
+      "retention_note": "Pinned source copyright notice."
+    },
+    {
+      "id": "rust-reuse",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/REUSE.toml",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "REUSE.toml",
+      "raw_bytes": 6253,
+      "raw_sha256": "9b4c672ff5029c0e075d1ff32e1d4d1e45af4164beaee0018c122961613599e0",
+      "source_git_blob_sha1": "7d72caa6d5c45de02d4115134329d6195c757e5b",
+      "retention_mode": "retained_new",
+      "retained_or_reused_path": "licenses/rust-std-current/9b4c672ff5029c0e075d1ff32e1d4d1e45af4164beaee0018c122961613599e0-REUSE.toml",
+      "retention_note": "Pinned source-to-notice annotations and third-party attributions."
+    },
+    {
+      "id": "compiler-builtins-combined",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/compiler-builtins/LICENSE.txt",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "library/compiler-builtins/LICENSE.txt",
+      "raw_bytes": 15078,
+      "raw_sha256": "ab6eec6caf0fa5775e411c7a8bc6a45c4ef2956b0980b157ab74fc5cd62a928b",
+      "source_git_blob_sha1": "00ae6140bd54e1b538d833f60438e11ed8be12cf",
+      "retention_mode": "retained_new",
+      "retained_or_reused_path": "licenses/rust-std-current/ab6eec6caf0fa5775e411c7a8bc6a45c4ef2956b0980b157ab74fc5cd62a928b-compiler-builtins-LICENSE.txt",
+      "retention_note": "Combined terms and embedded third-party notices."
+    },
+    {
+      "id": "compiler-builtins-manifest",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/compiler-builtins/compiler-builtins/Cargo.toml",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "library/compiler-builtins/compiler-builtins/Cargo.toml",
+      "raw_bytes": 2005,
+      "raw_sha256": "d89e31fed70f2cad9c6e91b787bf4c0fb680c631196b2a7215c81745aaf7fb7e",
+      "source_git_blob_sha1": "b2f1443f2eb09d297b62c7b44fce9e31d71b10a2",
+      "retention_mode": "source_reference_only",
+      "retained_or_reused_path": null,
+      "retention_note": "Pinned Cargo manifest provides the exact compiler-builtins package version and license expression; referenced as metadata evidence, not copied."
+    },
+    {
+      "id": "libm-combined",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/compiler-builtins/libm/LICENSE.txt",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "library/compiler-builtins/libm/LICENSE.txt",
+      "raw_bytes": 14088,
+      "raw_sha256": "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7",
+      "source_git_blob_sha1": "2f8e41f147472510b05e0adeadf350df6f5a6b96",
+      "retention_mode": "reused_exact_body",
+      "retained_or_reused_path": "licenses/sidecar-selected/3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7-LICENSE.txt",
+      "retention_note": "Existing body SHA-256 and length match; all source attributions are retained."
+    },
+    {
+      "id": "backtrace-mit",
+      "source_url": "https://github.com/rust-lang/backtrace-rs/blob/d902726a1dcdc1e1c66f73d1162181b5423c645b/LICENSE-MIT",
+      "source_revision": "d902726a1dcdc1e1c66f73d1162181b5423c645b",
+      "source_path": "LICENSE-MIT",
+      "raw_bytes": 1057,
+      "raw_sha256": "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397",
+      "source_git_blob_sha1": "39e0ed6602151f235148e6c08413aa7eda5b9038",
+      "retention_mode": "reused_exact_body",
+      "retained_or_reused_path": "licenses/msi-authoring/cfg-if-1.0.5/LICENSE-MIT",
+      "retention_note": "Existing body SHA-256 and length match the pinned backtrace body."
+    },
+    {
+      "id": "backtrace-apache",
+      "source_url": "https://github.com/rust-lang/backtrace-rs/blob/d902726a1dcdc1e1c66f73d1162181b5423c645b/LICENSE-APACHE",
+      "source_revision": "d902726a1dcdc1e1c66f73d1162181b5423c645b",
+      "source_path": "LICENSE-APACHE",
+      "raw_bytes": 10847,
+      "raw_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "source_git_blob_sha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+      "retention_mode": "reused_exact_body",
+      "retained_or_reused_path": "licenses/msi-authoring/fnv-1.0.7/LICENSE-APACHE",
+      "retention_note": "Existing body SHA-256 and length match the pinned backtrace body."
+    },
+    {
+      "id": "backtrace-manifest",
+      "source_url": "https://github.com/rust-lang/backtrace-rs/blob/d902726a1dcdc1e1c66f73d1162181b5423c645b/Cargo.toml",
+      "source_revision": "d902726a1dcdc1e1c66f73d1162181b5423c645b",
+      "source_path": "Cargo.toml",
+      "raw_bytes": 2944,
+      "raw_sha256": "88f61931ab9a172abc1b9080c9115a2bda8bd93a897e4cf54a64421a232011c1",
+      "source_git_blob_sha1": "1a32f286f3923e824add64ad939b014b4bbe6e20",
+      "retention_mode": "source_reference_only",
+      "retained_or_reused_path": null,
+      "retention_note": "Pinned Cargo manifest is identity/license-expression evidence, not a notice body; no source copy."
+    },
+    {
+      "id": "internal-windows-link-manifest",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/windows_link/Cargo.toml",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "library/windows_link/Cargo.toml",
+      "raw_bytes": 324,
+      "raw_sha256": "9fe4a9eb8f5caefc48022503d9637e8bebcefc1054ec880cf5007c05f0306900",
+      "source_git_blob_sha1": "fc5d0a69bfb5e8f0e9bc0f55b1aa5b325c02e4a4",
+      "retention_mode": "source_reference_only",
+      "retained_or_reused_path": null,
+      "retention_note": "Pinned manifest is source identity evidence; no source copy."
+    },
+    {
+      "id": "internal-windows-link-source",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/windows_link/src/lib.rs",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "library/windows_link/src/lib.rs",
+      "raw_bytes": 2001,
+      "raw_sha256": "427a26e97718c512d1f18fa3ddd04e54f55d36003a2ade3944c345de440db4b9",
+      "source_git_blob_sha1": "3446e2113dda99b0abc5b44a61b0fae88e420200",
+      "retention_mode": "source_reference_only",
+      "retained_or_reused_path": null,
+      "retention_note": "Pinned implementation source is hash-referenced only; implementation code is not copied."
+    },
+    {
+      "id": "rust-unicode-license",
+      "source_url": "https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/LICENSES/Unicode-3.0.txt",
+      "source_revision": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "source_path": "LICENSES/Unicode-3.0.txt",
+      "raw_bytes": 1995,
+      "raw_sha256": "f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443",
+      "source_git_blob_sha1": "ee8e69b233293872fcb4d6d4930ec196b63626e7",
+      "retention_mode": "retained_new",
+      "retained_or_reused_path": "licenses/rust-std-current/f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443-LICENSES-Unicode-3.0.txt",
+      "retention_note": "Exact Rust source LICENSES/Unicode-3.0.txt required by the pinned REUSE annotation for core Unicode."
+    }
+  ],
+  "source_scope_mappings": [
+    {
+      "scope": "Rust standard-library root",
+      "identity": "Rust source commit 58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "license_expression": "MIT OR Apache-2.0",
+      "complete_terms": [
+        "rust-root-mit",
+        "rust-root-apache"
+      ],
+      "source_notices": [
+        "rust-copyright",
+        "rust-reuse"
+      ],
+      "status": "Both complete root terms and current source notices are referenced; no recipient option or delivery is established."
+    },
+    {
+      "scope": "compiler-builtins",
+      "identity": "Cargo manifest library/compiler-builtins/compiler-builtins/Cargo.toml at the pinned Rust source revision; package version 0.1.160.",
+      "license_expression": "MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)",
+      "complete_terms_material": "compiler-builtins-combined",
+      "status": "Preserve the full conjunction and combined third-party notices; do not reduce it to the Rust root option.",
+      "manifest_source_record": "compiler-builtins-manifest"
+    },
+    {
+      "scope": "compiler-builtins libm",
+      "identity": "library/compiler-builtins/libm source at the Rust commit",
+      "license_material": "libm-combined",
+      "supporting_attribution": "Jorge Aparicio, musl/math, and CORE-MATH notices remain in the full combined text",
+      "status": "Full current combined body is reused exactly; no generator or linked-set claim."
+    },
+    {
+      "scope": "backtrace",
+      "identity": "rust-lang/backtrace-rs submodule d902726a1dcdc1e1c66f73d1162181b5423c645b",
+      "license_expression": "MIT OR Apache-2.0",
+      "complete_terms": [
+        "backtrace-mit",
+        "backtrace-apache"
+      ],
+      "source_notice": "rust-reuse records Alex Crichton attribution",
+      "status": "Pinned submodule identity and current source terms are recorded separately from registry crates."
+    },
+    {
+      "scope": "core Unicode",
+      "identity": "library/core/src/unicode/unicode_data.rs at the Rust source commit",
+      "license_expression": "Unicode-3.0",
+      "notice_body_path": "licenses/rust-std-current/f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443-LICENSES-Unicode-3.0.txt",
+      "source_notice": "REUSE.toml records Copyright 1991-2024 Unicode, Inc.",
+      "status": "Exact existing body reused; generation and executable membership are not asserted.",
+      "source_material_record": "rust-unicode-license"
+    },
+    {
+      "scope": "std mpmc",
+      "identity": "library/std/src/sync/mpmc/** at the Rust source commit",
+      "license_expression": "MIT OR Apache-2.0",
+      "complete_terms": [
+        "rust-root-mit",
+        "rust-root-apache"
+      ],
+      "source_notice": "REUSE.toml records Copyright 2019 The Crossbeam Project Developers and The Rust Project Developers",
+      "status": "The pinned source attribution and both complete Rust root options are retained; no source code is copied."
+    },
+    {
+      "scope": "internal windows-link",
+      "identity": "library/windows_link, version 0.0.0 at the Rust source commit",
+      "source_evidence": [
+        "internal-windows-link-manifest",
+        "internal-windows-link-source"
+      ],
+      "status": "Distinct from registry windows-link 0.2.1; source is hash-referenced, not copied.",
+      "license_expression": "MIT OR Apache-2.0",
+      "complete_terms": [
+        "rust-root-mit",
+        "rust-root-apache"
+      ],
+      "grant_evidence": "Pinned Rust REUSE.toml library/** annotation; distinct from registry windows-link 0.2.1."
+    }
+  ],
+  "material_summary": {
+    "upstream_source_responses_checked": 13,
+    "upstream_git_blob_matches": 13,
+    "new_raw_files": 6,
+    "new_raw_bytes": 1525430,
+    "existing_exact_license_bodies_reused": 4,
+    "source_or_manifest_records_not_copied": 4,
+    "all_recipient_rows": "NOT_BOUND"
+  },
+  "html_review": {
+    "result": "Static inventory retained after scan",
+    "active_script_or_embedded_resource_markers": 0,
+    "http_url_strings": 527,
+    "href_attributes": 148,
+    "note": "No script/iframe/object/embed/form/javascript URL/src/link/image/CSS URL/import/event/data URL markers were found. Hyperlinks remain in the raw inventory."
+  },
+  "limitations": [
+    "The installed rust-std component manifest enumerates 45 contained files (123116800 bytes); it is an installed component inventory, not an executable dependency or linker set.",
+    "The separate COPYRIGHT-library.html is a broad standard-library source/dependency inventory and is not one of the 45 manifest members.",
+    "The local channel manifest declares the rust-std archive SHA256, but that archive is absent locally and the remote archive hash was not independently verified.",
+    "No product executable was built or run in this stage; no exact final executable link set, recipient NOTICE, signature, installer, or release acceptance is established.",
+    "No whole toolchain or cross-platform COPYRIGHT/REUSE row is automatically treated as selected Windows product content.",
+    "R2/R4, CRT deployment, signer, clean-VM, P0/N, final payload, and installation gates remain open or not evaluated."
+  ],
+  "recipient_binding": "NOT_BOUND",
+  "final_notice_status": "NOT_ASSESSED"
+}
