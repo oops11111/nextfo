@@ -1368,6 +1368,31 @@ mod tests {
 
     #[cfg(feature = "protected-transaction-storage")]
     #[test]
+    fn expired_after_stop_result_sync_refuses_writer_even_if_reader_sees_confirmation() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(43));
+        journal.protected_mode = true;
+        let receipt = journal.record_intent(Operation::StopOldOwner).unwrap();
+        let result = journal.record_result_checked(receipt, OperationResult::Confirmed, |stage| {
+            if stage == WriteStage::AfterSync {
+                Err(JournalError::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err(JournalError::UnknownOutcome));
+        assert_eq!(
+            journal.record_intent(Operation::SwitchImage).err(),
+            Some(JournalError::UnknownOutcome)
+        );
+        drop(journal);
+        let snapshot = Journal::inspect(dir.file()).unwrap();
+        assert_eq!(snapshot.record_count, 2);
+        assert_eq!(snapshot.recovery, RecoveryStatus::RecordedConfirmations);
+    }
+
+    #[cfg(feature = "protected-transaction-storage")]
+    #[test]
     fn protected_cancellation_before_sync_preserves_append_as_unknown() {
         let dir = TestDir::new();
         let mut journal = create(&dir, attempt(42));

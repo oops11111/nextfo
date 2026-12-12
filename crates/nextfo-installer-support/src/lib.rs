@@ -21,6 +21,14 @@ pub use maintenance::{BarrierCause, JournalFailureKind, StartBarrierFailure};
 #[cfg(all(windows, feature = "i2-start-barrier"))]
 pub use windows_maintenance::{acquire_start_barrier, StartBarrier};
 
+#[cfg(all(feature = "i2-owner-stop", any(windows, test)))]
+pub use maintenance::OwnerStopFailureKind;
+
+#[cfg(all(windows, feature = "i2-owner-stop"))]
+pub use windows_maintenance::{
+    acquire_owner_stop_barrier, OwnerStopBarrier, OwnerStopFailure, StoppedOwnerBarrier,
+};
+
 use std::ffi::OsString;
 
 /// Fixed refusal categories. Native error text and service data are not retained.

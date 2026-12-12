@@ -172,12 +172,21 @@ pub struct Client<R, W> {
 impl<R: BufRead, W: Write> Client<R, W> {
     /// Wraps a transport. Call [`Client::hello`] first.
     pub fn new(reader: R, writer: W) -> Self {
-        Self {
+        Self::with_initial_id(reader, writer, 1).expect("the default request id is valid")
+    }
+
+    /// Creates a client with an explicit first request id for a dedicated
+    /// protocol exchange. Zero is reserved for malformed/unreadable frames.
+    pub(crate) fn with_initial_id(reader: R, writer: W, initial_id: u64) -> Option<Self> {
+        if initial_id == 0 {
+            return None;
+        }
+        Some(Self {
             reader,
             writer,
-            next_id: 1,
+            next_id: initial_id,
             usable: true,
-        }
+        })
     }
 
     /// Sends one request and reads its reply.
@@ -189,6 +198,17 @@ impl<R: BufRead, W: Write> Client<R, W> {
                 outcome_unknown: false,
             }));
         }
+        let id = self.next_id;
+        let Some(next_id) = id.checked_add(1) else {
+            // Do not wrap an id or send a request whose reply could be
+            // confused with a prior line. This failure occurs before I/O.
+            self.usable = false;
+            return Err(ClientError::Failed(ClientFailure {
+                stage: FailureStage::Write,
+                kind: FailureKind::Protocol,
+                outcome_unknown: false,
+            }));
+        };
         let unknown = mutates(&request);
         // A failed/partial exchange poisons this stream. A late reply must
         // never be accepted as the response to a later request.
@@ -200,8 +220,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
                 outcome_unknown: unknown,
             })
         };
-        let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = next_id;
         let line = RequestLine::new(id, request);
         self.writer
             .write_all(encode_request(&line).as_bytes())
@@ -328,6 +347,7 @@ mod tests {
         conn: Connection,
         pending: Vec<u8>,
         out: VecDeque<u8>,
+        request_ids: Vec<u64>,
         closed: bool,
     }
 
@@ -344,9 +364,13 @@ mod tests {
             while let Some(pos) = lb.pending.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = lb.pending.drain(..=pos).collect();
                 let (resp, close) = match decode_request(&line) {
-                    Decoded::Reject { id, error, close } => (ResponseLine::err(id, error), close),
+                    Decoded::Reject { id, error, close } => {
+                        lb.request_ids.push(id);
+                        (ResponseLine::err(id, error), close)
+                    }
                     Decoded::Request(req) => {
                         let lb = &mut *lb;
+                        lb.request_ids.push(req.id);
                         let r = lb.core.handle(&mut lb.conn, req);
                         (r.line, r.close)
                     }
@@ -378,6 +402,7 @@ mod tests {
             conn: Connection::with_caller(Some(crate::authz::fakes::elevated_admin())),
             pending: Vec::new(),
             out: VecDeque::new(),
+            request_ids: Vec::new(),
             closed: false,
         })));
         (
@@ -436,6 +461,91 @@ mod tests {
             }
         ));
         assert_eq!(shared.0.borrow().core.guard().unlock_calls, 1);
+    }
+
+    #[test]
+    fn explicit_initial_id_is_correlated_and_zero_is_rejected() {
+        assert!(
+            Client::<std::io::Cursor<Vec<u8>>, Vec<u8>>::with_initial_id(
+                std::io::Cursor::new(Vec::new()),
+                Vec::new(),
+                0
+            )
+            .is_none()
+        );
+
+        let shared = Shared(Rc::new(RefCell::new(Loopback {
+            core: ServiceCore::new(FakeGuard::default(), FakeSession::default()),
+            conn: Connection::with_caller(Some(crate::authz::fakes::elevated_admin())),
+            pending: Vec::new(),
+            out: VecDeque::new(),
+            request_ids: Vec::new(),
+            closed: false,
+        })));
+        let request_id = 0x4a37_91c2_d801_5e62;
+        let mut client =
+            Client::with_initial_id(BufReader::new(shared.clone()), shared.clone(), request_id)
+                .unwrap();
+        assert!(client
+            .hello("maintenance-peer")
+            .unwrap()
+            .starts_with("nextfo-service "));
+        assert_eq!(shared.0.borrow().request_ids, [request_id]);
+        assert!(shared.0.borrow().pending.is_empty());
+    }
+
+    #[test]
+    fn an_old_hello_reply_id_is_rejected() {
+        let request_id = 0x4a37_91c2_d801_5e62;
+        let response = encode_response(&ResponseLine::ok(
+            request_id - 1,
+            Response::Hello {
+                version: PROTOCOL_VERSION,
+                server: "nextfo-service test".into(),
+            },
+        ));
+        let mut client = Client::with_initial_id(
+            BufReader::new(std::io::Cursor::new(response.into_bytes())),
+            Vec::new(),
+            request_id,
+        )
+        .unwrap();
+        assert!(matches!(
+            client.hello("maintenance-peer"),
+            Err(ClientError::Failed(ClientFailure {
+                stage: FailureStage::Hello,
+                kind: FailureKind::Protocol,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn request_id_overflow_refuses_before_writing_and_poisons_client() {
+        let shared = Shared(Rc::new(RefCell::new(Loopback {
+            core: ServiceCore::new(FakeGuard::default(), FakeSession::default()),
+            conn: Connection::with_caller(Some(crate::authz::fakes::elevated_admin())),
+            pending: Vec::new(),
+            out: VecDeque::new(),
+            request_ids: Vec::new(),
+            closed: false,
+        })));
+        let mut client =
+            Client::with_initial_id(BufReader::new(shared.clone()), shared.clone(), u64::MAX)
+                .unwrap();
+        assert!(matches!(
+            client.call(Request::Status),
+            Err(ClientError::Failed(ClientFailure {
+                stage: FailureStage::Write,
+                kind: FailureKind::Protocol,
+                outcome_unknown: false,
+            }))
+        ));
+        assert!(shared.0.borrow().request_ids.is_empty());
+        assert!(shared.0.borrow().pending.is_empty());
+        assert!(client.call(Request::Status).is_err());
+        assert!(shared.0.borrow().request_ids.is_empty());
+        assert!(shared.0.borrow().pending.is_empty());
     }
 
     #[test]
