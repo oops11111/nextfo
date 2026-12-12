@@ -26,6 +26,10 @@ use windows_sys::Win32::System::Services::{
 };
 
 use crate::config_profile::ProfileFields;
+#[cfg(feature = "i2-image-stop")]
+use crate::maintenance::{
+    drop_owner_only_after_success, execute_staged_image_commit, CommitImageFailureKind,
+};
 #[cfg(feature = "i2-owner-stop")]
 use crate::maintenance::{
     execute_owner_stop, open_owner_pipe_if_active, OwnerServiceSnapshot, OwnerServiceState,
@@ -207,6 +211,24 @@ pub struct ServiceHealthFailure<'journal> {
     journal_error: Option<JournalFailureKind>,
     _started: Box<ServiceStartObservedImageOwner<'journal>>,
     _peer: Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub struct CommitImageFailure<'journal> {
+    kind: CommitImageFailureKind,
+    journal_error: Option<JournalFailureKind>,
+    _owner: Box<ServiceHealthConfirmedImageOwner<'journal>>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl CommitImageFailure<'_> {
+    pub fn kind(&self) -> CommitImageFailureKind {
+        self.kind
+    }
+
+    pub fn journal_error(&self) -> Option<JournalFailureKind> {
+        self.journal_error
+    }
 }
 
 #[cfg(feature = "i2-image-stop")]
@@ -675,6 +697,34 @@ pub fn check_staged_service_health<'journal>(
             journal_error: error.journal_error,
             _started: Box::new(owner),
             _peer: peer,
+        }),
+    }
+}
+
+/// Consume a health-confirmed transaction owner by recording the final
+/// `CommitImage` intent and confirmation in its existing journal. This stage
+/// performs only journal I/O. Success releases the
+/// retained transaction resources; any refusal or uncertain journal result
+/// returns the owner so it cannot be mistaken for a committed transaction.
+#[cfg(feature = "i2-image-stop")]
+pub fn commit_staged_service_image<'journal>(
+    mut owner: ServiceHealthConfirmedImageOwner<'journal>,
+) -> Result<(), CommitImageFailure<'journal>> {
+    let transaction =
+        execute_staged_image_commit(&mut owner._started._restored._switched._journal, || {
+            owner
+                ._started
+                ._restored
+                ._switched
+                ._candidate
+                .cancellation_requested()
+        });
+    match drop_owner_only_after_success(owner, transaction) {
+        Ok(()) => Ok(()),
+        Err((error, owner)) => Err(CommitImageFailure {
+            kind: error.kind,
+            journal_error: error.journal_error,
+            _owner: Box::new(owner),
         }),
     }
 }

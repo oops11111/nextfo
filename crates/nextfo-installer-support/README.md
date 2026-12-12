@@ -145,3 +145,15 @@ cancellation, timeout, or uncertain journal completion does not produce a
 health-confirmed owner. Fake ordering and name-comparison tests run without
 SCM, the pipe server, Program Files, or the production journal factory; those
 runtime paths remain `NOT_RUN`.
+
+## Opt-in image commit marker
+
+`commit_staged_service_image` consumes the health-confirmed transaction owner
+and writes the existing `CommitImage` intent and result to that transaction's
+journal. On success it releases the file, service, and peer handles owned by
+that transaction owner. The caller owns the journal. Cancellation, a refused
+intent, or an uncertain result returns an error that retains the owner.
+Even a late cancellation after a confirmed write
+does not return success. The commit marker is not a signature, distribution,
+or release authorization. Tests use fake journal ports; production journal and
+installer execution remain `NOT_RUN`.

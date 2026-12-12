@@ -765,6 +765,87 @@ where
 }
 
 #[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitImageFailureKind {
+    Cancelled,
+    Journal(JournalFailureKind),
+    ResultUnknown,
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CommitImageTransactionFailure {
+    pub kind: CommitImageFailureKind,
+    pub journal_error: Option<JournalFailureKind>,
+}
+
+/// Appends only the final CommitImage journal transition. It performs no
+/// service, filesystem, or process operation. Any uncertain journal result
+/// is returned as failure so the caller cannot report commit success.
+#[cfg(feature = "i2-image-stop")]
+pub(crate) fn execute_staged_image_commit<J, C>(
+    journal: &mut J,
+    mut cancelled: C,
+) -> Result<(), CommitImageTransactionFailure>
+where
+    J: JournalPort,
+    C: FnMut() -> bool,
+{
+    let refusal = |kind| CommitImageTransactionFailure {
+        kind,
+        journal_error: None,
+    };
+    if cancelled() {
+        return Err(refusal(CommitImageFailureKind::Cancelled));
+    }
+    let receipt = journal
+        .record_intent(Operation::CommitImage)
+        .map_err(|error| CommitImageTransactionFailure {
+            kind: CommitImageFailureKind::Journal(error),
+            journal_error: Some(error),
+        })?;
+
+    if cancelled() {
+        let mut abort = || cancelled();
+        let journal_error = journal
+            .record_result_with_check(receipt, OperationResult::Failed, &mut abort)
+            .err();
+        return Err(CommitImageTransactionFailure {
+            kind: CommitImageFailureKind::Cancelled,
+            journal_error,
+        });
+    }
+
+    let mut abort = || cancelled();
+    if let Err(error) =
+        journal.record_result_with_check(receipt, OperationResult::Confirmed, &mut abort)
+    {
+        return Err(CommitImageTransactionFailure {
+            kind: CommitImageFailureKind::ResultUnknown,
+            journal_error: Some(error),
+        });
+    }
+    if cancelled() {
+        return Err(refusal(CommitImageFailureKind::ResultUnknown));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub(crate) fn drop_owner_only_after_success<T, E>(
+    owner: T,
+    result: Result<(), E>,
+) -> Result<(), (E, T)> {
+    match result {
+        Ok(()) => {
+            drop(owner);
+            Ok(())
+        }
+        Err(error) => Err((error, owner)),
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
 fn check_health_candidate_profile<S, V>(
     service: &mut S,
     verify_candidate: &mut V,
@@ -4782,5 +4863,193 @@ mod staged_service_health_tests {
         assert!(!events
             .borrow()
             .contains(&Event::Persisted(OperationResult::Confirmed)));
+    }
+}
+
+#[cfg(all(test, feature = "i2-image-stop"))]
+mod commit_image_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Intent(Operation),
+        ResultAttempt(OperationResult),
+        Result(OperationResult),
+        Persisted(OperationResult),
+    }
+
+    struct FakeJournal {
+        events: Rc<RefCell<Vec<Event>>>,
+        cancelled: Rc<Cell<bool>>,
+        cancel_on_intent: bool,
+        cancel_after_confirm: bool,
+        intent_error: Option<JournalFailureKind>,
+        result_error: Option<JournalFailureKind>,
+    }
+
+    type Fixture = (FakeJournal, Rc<RefCell<Vec<Event>>>, Rc<Cell<bool>>);
+
+    impl JournalPort for FakeJournal {
+        type Receipt = ();
+
+        fn record_intent(&mut self, operation: Operation) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Intent(operation));
+            if self.cancel_on_intent {
+                self.cancelled.set(true);
+            }
+            match self.intent_error {
+                Some(error) => Err(error),
+                None if operation == Operation::CommitImage => Ok(()),
+                None => Err(JournalFailureKind::ExistingStateRequiresReview),
+            }
+        }
+
+        fn record_result(
+            &mut self,
+            _: (),
+            result: OperationResult,
+        ) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Result(result));
+            if let Some(error) = self.result_error {
+                return Err(error);
+            }
+            self.events.borrow_mut().push(Event::Persisted(result));
+            if result == OperationResult::Confirmed && self.cancel_after_confirm {
+                self.cancelled.set(true);
+            }
+            Ok(())
+        }
+
+        fn record_result_with_check(
+            &mut self,
+            receipt: (),
+            result: OperationResult,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::ResultAttempt(result));
+            if should_abort() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            self.record_result(receipt, result)
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let cancelled = Rc::new(Cell::new(false));
+        let journal = FakeJournal {
+            events: events.clone(),
+            cancelled: cancelled.clone(),
+            cancel_on_intent: false,
+            cancel_after_confirm: false,
+            intent_error: None,
+            result_error: None,
+        };
+        (journal, events, cancelled)
+    }
+
+    #[test]
+    fn cancellation_before_intent_performs_no_journal_operation() {
+        let (mut journal, events, cancelled) = fixture();
+        cancelled.set(true);
+        let error = execute_staged_image_commit(&mut journal, || cancelled.get()).unwrap_err();
+        assert_eq!(error.kind, CommitImageFailureKind::Cancelled);
+        assert_eq!(error.journal_error, None);
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn intent_refusal_does_not_attempt_a_result() {
+        let (mut journal, events, cancelled) = fixture();
+        journal.intent_error = Some(JournalFailureKind::PendingUnknown);
+        let error = execute_staged_image_commit(&mut journal, || cancelled.get()).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CommitImageFailureKind::Journal(JournalFailureKind::PendingUnknown)
+        );
+        assert_eq!(
+            error.journal_error,
+            Some(JournalFailureKind::PendingUnknown)
+        );
+        assert_eq!(*events.borrow(), [Event::Intent(Operation::CommitImage)]);
+    }
+
+    #[test]
+    fn successful_commit_records_only_intent_then_confirmation() {
+        let (mut journal, events, cancelled) = fixture();
+        execute_staged_image_commit(&mut journal, || cancelled.get()).unwrap();
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::Intent(Operation::CommitImage),
+                Event::ResultAttempt(OperationResult::Confirmed),
+                Event::Result(OperationResult::Confirmed),
+                Event::Persisted(OperationResult::Confirmed),
+            ]
+        );
+    }
+
+    #[test]
+    fn cancellation_after_intent_attempts_failure_and_never_confirms() {
+        let (mut journal, events, cancelled) = fixture();
+        journal.cancel_on_intent = true;
+        let error = execute_staged_image_commit(&mut journal, || cancelled.get()).unwrap_err();
+        assert_eq!(error.kind, CommitImageFailureKind::Cancelled);
+        assert_eq!(error.journal_error, Some(JournalFailureKind::Cancelled));
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::Intent(Operation::CommitImage),
+                Event::ResultAttempt(OperationResult::Failed),
+            ]
+        );
+    }
+
+    #[test]
+    fn uncertain_result_and_late_cancellation_never_return_success() {
+        let (mut journal, events, cancelled) = fixture();
+        journal.result_error = Some(JournalFailureKind::PendingUnknown);
+        let error = execute_staged_image_commit(&mut journal, || cancelled.get()).unwrap_err();
+        assert_eq!(error.kind, CommitImageFailureKind::ResultUnknown);
+        assert_eq!(
+            error.journal_error,
+            Some(JournalFailureKind::PendingUnknown)
+        );
+        assert!(!events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Confirmed)));
+
+        let (mut journal, events, cancelled) = fixture();
+        journal.cancel_after_confirm = true;
+        let error = execute_staged_image_commit(&mut journal, || cancelled.get()).unwrap_err();
+        assert_eq!(error.kind, CommitImageFailureKind::ResultUnknown);
+        assert_eq!(error.journal_error, None);
+        assert!(events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Confirmed)));
+    }
+
+    #[test]
+    fn transaction_owner_is_released_only_after_success() {
+        struct DropProbe(Rc<Cell<u32>>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let retained = drop_owner_only_after_success(DropProbe(drops.clone()), Err("journal"));
+        assert_eq!(drops.get(), 0);
+        let (error, owner) = retained.unwrap_err();
+        assert_eq!(error, "journal");
+        drop(owner);
+        assert_eq!(drops.get(), 1);
+
+        let success = drop_owner_only_after_success(DropProbe(drops.clone()), Ok::<(), &str>(()));
+        assert!(success.is_ok());
+        assert_eq!(drops.get(), 2);
     }
 }
