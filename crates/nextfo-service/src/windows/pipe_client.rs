@@ -13,6 +13,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
 use crate::client::{request_budget, Client, ClientError, LOCAL_BUDGET};
+#[cfg(feature = "i2-owner-pipe")]
+use crate::client::{ClientFailure, FailureStage};
 use crate::protocol::{Request, Response, PIPE_NAME};
 
 #[derive(Clone, Debug)]
@@ -118,9 +120,26 @@ pub(super) fn connect_named(name: &str, budget: Duration) -> io::Result<PipeClie
     connect_named_until(name, Instant::now() + budget)
 }
 fn connect_named_until(name: &str, deadline: Instant) -> io::Result<PipeClient> {
+    let file = open_pipe_file(name, deadline, None)?;
+    if name == PIPE_NAME {
+        verify_pipe_server(&file)?;
+    }
+    let deadline = Arc::new(Mutex::new(deadline));
+    let transport = Transport {
+        file: Arc::new(file),
+        deadline: Arc::clone(&deadline),
+    };
+    Ok(PipeClient {
+        inner: Client::new(BufReader::new(transport.clone()), transport),
+        deadline,
+        first_request: true,
+    })
+}
+
+fn open_pipe_file(name: &str, deadline: Instant, security_qos: Option<u32>) -> io::Result<File> {
     let mut was_busy = false;
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    let file = loop {
+    loop {
         remaining_ms(deadline).map_err(|error| {
             if was_busy {
                 io::Error::from_raw_os_error(ERROR_PIPE_BUSY as i32)
@@ -128,12 +147,15 @@ fn connect_named_until(name: &str, deadline: Instant) -> io::Result<PipeClient> 
                 error
             }
         })?;
-        match OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .access_mode(crate::pipe_security::CLIENT_ACCESS_MASK)
-            .custom_flags(FILE_FLAG_OVERLAPPED)
-            .open(name)
-        {
-            Ok(file) => break file,
+            .custom_flags(FILE_FLAG_OVERLAPPED);
+        if let Some(flags) = security_qos {
+            options.security_qos_flags(flags);
+        }
+        match options.open(name) {
+            Ok(file) => return Ok(file),
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                 was_busy = true;
                 let ms = remaining_ms(deadline)
@@ -150,20 +172,150 @@ fn connect_named_until(name: &str, deadline: Instant) -> io::Result<PipeClient> 
             }
             Err(error) => return Err(error),
         }
-    };
-    if name == PIPE_NAME {
-        verify_pipe_server(&file)?;
     }
+}
+
+/// Opaque same-connection pipe peer retained for the fixed owner-stop action.
+/// It exposes only identity comparisons and completion observations.
+#[cfg(feature = "i2-owner-pipe")]
+pub struct OwnerStopPipe {
+    pipe: Arc<File>,
+    process: OwnedHandle,
+    process_id: u32,
+    creation_time: u64,
+}
+
+/// Bounded wait result for the same retained peer process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(feature = "i2-owner-pipe")]
+pub enum OwnerProcessWait {
+    Signaled,
+    Timeout,
+    Unknown,
+}
+
+#[cfg(feature = "i2-owner-pipe")]
+impl OwnerStopPipe {
+    /// Rechecks that the retained pipe endpoint and process still match the
+    /// SCM PID. No raw PID or handle is returned to the caller.
+    pub fn matches_service_process(&mut self, service_pid: u32) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let mut pipe_pid = 0u32;
+        // SAFETY: retained live pipe handle and writable output.
+        if unsafe { GetNamedPipeServerProcessId(self.pipe.as_raw_handle(), &mut pipe_pid) } == 0 {
+            return false;
+        }
+        let Some((pid, creation)) = query_process_identity(self.process.0) else {
+            return false;
+        };
+        // SAFETY: the retained process handle owns SYNCHRONIZE; zero-time
+        // polling does not block or release it.
+        let wait = unsafe { WaitForSingleObject(self.process.0, 0) };
+        peer_identity_matches(
+            self.process_id,
+            self.creation_time,
+            pipe_pid,
+            pid,
+            creation,
+            service_pid,
+            wait,
+        )
+    }
+
+    /// Waits once on the retained process handle. `timeout_ms` must be finite.
+    pub fn wait_for_exit(&mut self, timeout_ms: u32) -> OwnerProcessWait {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        if timeout_ms == u32::MAX {
+            return OwnerProcessWait::Unknown;
+        }
+        // SAFETY: retained process handle has SYNCHRONIZE access and remains
+        // owned for the complete wait.
+        match unsafe { WaitForSingleObject(self.process.0, timeout_ms) } {
+            WAIT_OBJECT_0 => OwnerProcessWait::Signaled,
+            WAIT_TIMEOUT => OwnerProcessWait::Timeout,
+            _ => OwnerProcessWait::Unknown,
+        }
+    }
+}
+
+/// Opens the fixed local pipe under identification-level SQOS, verifies and
+/// retains its LocalSystem server process, and performs only the ordinary
+/// read-only Hello with a fresh request id. No business request is exposed.
+#[cfg(feature = "i2-owner-pipe")]
+pub fn connect_owner_stop_pipe() -> Result<OwnerStopPipe, ClientError> {
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+
+    let request_id = random_initial_request_id().map_err(|error| {
+        ClientError::Failed(ClientFailure::from_io(FailureStage::Open, &error, false))
+    })?;
+    let deadline = Instant::now() + LOCAL_BUDGET;
+    let file = open_pipe_file(
+        PIPE_NAME,
+        deadline,
+        Some(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION),
+    )
+    .map_err(|error| {
+        ClientError::Failed(ClientFailure::from_io(FailureStage::Open, &error, false))
+    })?;
+    let (process, process_id, creation_time) = verify_pipe_server_retained(&file)?;
+    let pipe = Arc::new(file);
     let deadline = Arc::new(Mutex::new(deadline));
     let transport = Transport {
-        file: Arc::new(file),
-        deadline: Arc::clone(&deadline),
-    };
-    Ok(PipeClient {
-        inner: Client::new(BufReader::new(transport.clone()), transport),
+        file: Arc::clone(&pipe),
         deadline,
-        first_request: true,
+    };
+    let mut client =
+        Client::with_initial_id(BufReader::new(transport.clone()), transport, request_id).ok_or(
+            ClientError::Failed(ClientFailure {
+                stage: FailureStage::Open,
+                kind: crate::client::FailureKind::Protocol,
+                outcome_unknown: false,
+            }),
+        )?;
+    client.hello("nextfo-installer-support")?;
+    Ok(OwnerStopPipe {
+        pipe,
+        process,
+        process_id,
+        creation_time,
     })
+}
+
+#[cfg(feature = "i2-owner-pipe")]
+fn random_initial_request_id() -> io::Result<u64> {
+    random_initial_request_id_with(|bytes| {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        // SAFETY: synchronous system RNG fills this exclusively borrowed buffer.
+        unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            ) >= 0
+        }
+    })
+}
+
+#[cfg(feature = "i2-owner-pipe")]
+fn random_initial_request_id_with(fill: impl FnOnce(&mut [u8; 8]) -> bool) -> io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    if !fill(&mut bytes) {
+        return Err(io::Error::other("request id randomness unavailable"));
+    }
+    let id = u64::from_ne_bytes(bytes);
+    if id == 0 || id == u64::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request id outside supported range",
+        ));
+    }
+    Ok(id)
 }
 
 /// Fail-closed server-identity check for the production pipe (S-1): the
@@ -183,49 +335,54 @@ fn connect_named_until(name: &str, deadline: Instant) -> io::Result<PipeClient> 
 /// user against the real service is required before this is claimed to
 /// prevent impersonation on a standard-user desktop.
 fn verify_pipe_server(file: &File) -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+    let _ = open_verified_pipe_server(file, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    Ok(())
+}
+
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper is constructed only from a successful native
+        // open which transferred unique handle ownership to this value.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+fn refusal() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the pipe server is not the LocalSystem Nextfo Guard service; refusing to send any request",
+    )
+}
+
+fn open_verified_pipe_server(file: &File, process_access: u32) -> io::Result<(OwnedHandle, u32)> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::{
         GetTokenInformation, IsWellKnownSid, TokenUser, WinLocalSystemSid, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    struct OwnedHandle(HANDLE);
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            // SAFETY: we own the handle.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-    fn refused() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the pipe server is not the LocalSystem Nextfo Guard service; refusing to send any request",
-        )
-    }
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken};
 
     let mut pid = 0u32;
     // SAFETY: valid pipe handle and output pointer.
     let ok = unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) };
     if ok == 0 || pid == 0 {
-        return Err(refused());
+        return Err(refusal());
     }
     // SAFETY: process id from the pipe query.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let process = unsafe { OpenProcess(process_access, 0, pid) };
     if process == INVALID_HANDLE_VALUE || process.is_null() {
-        return Err(refused());
+        return Err(refusal());
     }
     let process = OwnedHandle(process);
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: valid process handle and output pointer.
     let ok = unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) };
     if ok == 0 || token.is_null() {
-        return Err(refused());
+        return Err(refusal());
     }
     let token = OwnedHandle(token);
     let mut buf = vec![0u8; 256];
@@ -254,22 +411,152 @@ fn verify_pipe_server(file: &File) -> io::Result<()> {
         };
     }
     if ok == 0 {
-        return Err(refused());
+        return Err(refusal());
     }
     // SAFETY: on success the buffer starts with a TOKEN_USER; read unaligned.
     let user: TOKEN_USER = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
     // SAFETY: SID pointer from a successful TokenUser query.
     let is_system = unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) } != 0;
     if !is_system {
-        return Err(refused());
+        return Err(refusal());
     }
-    Ok(())
+    Ok((process, pid))
+}
+
+#[cfg(feature = "i2-owner-pipe")]
+fn verify_pipe_server_retained(file: &File) -> Result<(OwnedHandle, u32, u64), ClientError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+
+    let (process, pipe_pid) = open_verified_pipe_server(
+        file,
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+    )
+    .map_err(|error| {
+        ClientError::Failed(ClientFailure::from_io(FailureStage::Open, &error, false))
+    })?;
+    let Some((process_id, creation_time)) = query_process_identity(process.0) else {
+        return Err(ClientError::Failed(ClientFailure {
+            stage: FailureStage::Open,
+            kind: crate::client::FailureKind::Unreachable,
+            outcome_unknown: false,
+        }));
+    };
+    let mut current_pipe_pid = 0u32;
+    // SAFETY: same retained pipe handle and writable PID output.
+    let ok = unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut current_pipe_pid) };
+    // SAFETY: retained process handle owns SYNCHRONIZE; zero-time query only.
+    let wait = unsafe { WaitForSingleObject(process.0, 0) };
+    if ok == 0 || pipe_pid != process_id || current_pipe_pid != pipe_pid || wait != WAIT_TIMEOUT {
+        return Err(ClientError::Failed(ClientFailure {
+            stage: FailureStage::Open,
+            kind: crate::client::FailureKind::Unreachable,
+            outcome_unknown: false,
+        }));
+    }
+    Ok((process, process_id, creation_time))
+}
+
+#[cfg(feature = "i2-owner-pipe")]
+fn query_process_identity(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<(u32, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetProcessId, GetProcessTimes};
+
+    // SAFETY: caller retains a live process handle with query rights.
+    let pid = unsafe { GetProcessId(handle) };
+    if pid == 0 {
+        return None;
+    }
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: all output pointers are valid; only creation time is consumed.
+    if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    Some((
+        pid,
+        (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime),
+    ))
+}
+
+#[cfg(feature = "i2-owner-pipe")]
+fn peer_identity_matches(
+    expected_pid: u32,
+    expected_creation: u64,
+    pipe_pid: u32,
+    process_pid: u32,
+    process_creation: u64,
+    service_pid: u32,
+    wait_status: u32,
+) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    expected_pid != 0
+        && expected_pid == pipe_pid
+        && expected_pid == process_pid
+        && expected_pid == service_pid
+        && expected_creation == process_creation
+        && wait_status == WAIT_TIMEOUT
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::windows::io::AsRawHandle;
+
+    #[cfg(feature = "i2-owner-pipe")]
+    #[test]
+    fn owner_stop_request_id_requires_a_fresh_nonzero_nonmax_value() {
+        assert_eq!(
+            random_initial_request_id_with(|bytes| {
+                *bytes = 0x4a37_91c2_d801_5e62u64.to_ne_bytes();
+                true
+            })
+            .unwrap(),
+            0x4a37_91c2_d801_5e62
+        );
+        for invalid in [0u64, u64::MAX] {
+            assert!(random_initial_request_id_with(|bytes| {
+                *bytes = invalid.to_ne_bytes();
+                true
+            })
+            .is_err());
+        }
+        assert!(random_initial_request_id_with(|_| false).is_err());
+    }
+
+    #[cfg(feature = "i2-owner-pipe")]
+    #[test]
+    fn owner_peer_identity_requires_same_live_process_and_pipe() {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+        assert!(peer_identity_matches(
+            41,
+            0x1234,
+            41,
+            41,
+            0x1234,
+            41,
+            WAIT_TIMEOUT
+        ));
+        for (pipe, process, creation, service, wait) in [
+            (42, 41, 0x1234, 41, WAIT_TIMEOUT),
+            (41, 42, 0x1234, 41, WAIT_TIMEOUT),
+            (41, 41, 0x5678, 41, WAIT_TIMEOUT),
+            (41, 41, 0x1234, 42, WAIT_TIMEOUT),
+            (41, 41, 0x1234, 41, WAIT_OBJECT_0),
+            (41, 41, 0x1234, 41, u32::MAX),
+        ] {
+            assert!(!peer_identity_matches(
+                41, 0x1234, pipe, process, creation, service, wait
+            ));
+        }
+    }
 
     #[test]
     fn deadline_is_absolute_and_never_infinite() {

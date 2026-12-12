@@ -9,6 +9,7 @@ description = "Nextfo Guard service: pipe protocol, service core, Windows servic
 [features]
 default = []
 private-native-status-timing = ["nextfo-guard/private-native-status-timing"]
+i2-owner-pipe = []
 
 [dependencies]
 nextfo-core = { workspace = true }

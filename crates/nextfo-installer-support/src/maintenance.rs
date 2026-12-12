@@ -69,6 +69,19 @@ pub(crate) trait JournalPort {
         receipt: Self::Receipt,
         result: OperationResult,
     ) -> Result<(), JournalFailureKind>;
+
+    #[cfg(feature = "i2-owner-stop")]
+    fn record_result_with_check(
+        &mut self,
+        receipt: Self::Receipt,
+        result: OperationResult,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<(), JournalFailureKind> {
+        if should_abort() {
+            return Err(JournalFailureKind::Cancelled);
+        }
+        self.record_result(receipt, result)
+    }
 }
 
 pub(crate) trait ServiceConfigPort {
@@ -252,6 +265,386 @@ where
         return Err(StartBarrierFailure::CancelledAfterConfirmation);
     }
     Ok(journal)
+}
+
+#[cfg(feature = "i2-owner-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnerStopFailureKind {
+    DeadlineBeforeIntent,
+    DeadlineBeforeStop,
+    CancelledBeforeIntent,
+    ServiceUnavailable,
+    ConfigurationMismatch,
+    PeerMismatch,
+    JournalRefused,
+    CancelledBeforeStop,
+    StopOutcomeUnknown,
+    ProcessWaitTimeout,
+    ProcessWaitUnknown,
+    ServiceNotStopped,
+    ServiceExitFailed,
+    ConfigurationNotDisabled,
+    ResultUnknown,
+}
+
+#[cfg(feature = "i2-owner-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OwnerStopOutcomeFailure {
+    pub cause: OwnerStopFailureKind,
+    pub journal_error: Option<JournalFailureKind>,
+}
+
+#[cfg(feature = "i2-owner-stop")]
+impl From<OwnerStopFailureKind> for OwnerStopOutcomeFailure {
+    fn from(cause: OwnerStopFailureKind) -> Self {
+        Self {
+            cause,
+            journal_error: None,
+        }
+    }
+}
+
+#[cfg(feature = "i2-owner-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnerServiceState {
+    Running,
+    Stopped,
+    Other,
+}
+
+#[cfg(feature = "i2-owner-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OwnerServiceSnapshot {
+    pub own_process: bool,
+    pub state: OwnerServiceState,
+    pub process_id: u32,
+    /// Derived only from the documented Win32 exit code on STOPPED. The
+    /// service-specific field is undefined for ordinary Win32 exit statuses.
+    pub normal_exit: bool,
+}
+
+#[cfg(feature = "i2-owner-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerWait {
+    Signaled,
+    Timeout,
+    Unknown,
+}
+
+#[cfg(feature = "i2-owner-stop")]
+pub(crate) trait OwnerStopServicePort: ServiceConfigPort {
+    fn query_owner_status(&mut self) -> Result<OwnerServiceSnapshot, ()>;
+    fn stop_owner(&mut self) -> Result<(), ()>;
+}
+
+#[cfg(feature = "i2-owner-stop")]
+pub(crate) trait OwnerStopPeerPort {
+    fn matches_service_process(&mut self, process_id: u32) -> Result<bool, ()>;
+    fn wait_for_exit(&mut self, timeout_ms: u32) -> PeerWait;
+}
+
+#[cfg(feature = "i2-owner-stop")]
+pub(crate) const OWNER_STOP_WAIT_MS: u32 = 30_000;
+
+#[cfg(feature = "i2-owner-stop")]
+fn is_running_owner(snapshot: OwnerServiceSnapshot) -> bool {
+    snapshot.own_process && snapshot.state == OwnerServiceState::Running && snapshot.process_id != 0
+}
+
+#[cfg(feature = "i2-owner-stop")]
+pub(crate) fn open_owner_pipe_if_active<P>(
+    cancelled: bool,
+    open: impl FnOnce() -> Result<P, ()>,
+) -> Result<P, OwnerStopFailureKind> {
+    if cancelled {
+        return Err(OwnerStopFailureKind::CancelledBeforeIntent);
+    }
+    open().map_err(|_| OwnerStopFailureKind::PeerMismatch)
+}
+
+#[cfg(feature = "i2-owner-stop")]
+fn record_owner_stop_failure<J: JournalPort>(
+    journal: &mut J,
+    receipt: J::Receipt,
+    result: OperationResult,
+    failure: OwnerStopFailureKind,
+    deadline: std::time::Instant,
+    now: &mut impl FnMut() -> std::time::Instant,
+) -> OwnerStopOutcomeFailure {
+    let mut expired = || now() >= deadline;
+    OwnerStopOutcomeFailure {
+        cause: failure,
+        journal_error: journal
+            .record_result_with_check(receipt, result, &mut expired)
+            .err(),
+    }
+}
+
+/// Stop the fixed owner over production-used ports. The caller retains the
+/// service, pipe-peer and journal owners around this function, including on
+/// every error. Pre-effect refusals record Failed after intent; once the
+/// synchronous STOP call begins, every unconfirmed path records Unknown.
+#[cfg(feature = "i2-owner-stop")]
+pub(crate) fn execute_owner_stop<J, S, P, C>(
+    journal: &mut J,
+    service: &mut S,
+    peer: &mut P,
+    mut is_cancelled: C,
+    deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
+) -> Result<(), OwnerStopOutcomeFailure>
+where
+    J: JournalPort,
+    S: OwnerStopServicePort,
+    P: OwnerStopPeerPort,
+    C: FnMut() -> bool,
+{
+    if now() >= deadline {
+        return Err(OwnerStopFailureKind::DeadlineBeforeIntent.into());
+    }
+    if is_cancelled() {
+        return Err(OwnerStopFailureKind::CancelledBeforeIntent.into());
+    }
+    match service.read_profile() {
+        Ok(fields) if match_start_type(fields, SERVICE_DISABLED).is_ok() => {}
+        Ok(_) => return Err(OwnerStopFailureKind::ConfigurationMismatch.into()),
+        Err(_) => return Err(OwnerStopFailureKind::ServiceUnavailable.into()),
+    }
+    let before = service
+        .query_owner_status()
+        .map_err(|_| OwnerStopFailureKind::ServiceUnavailable)?;
+    if !is_running_owner(before) {
+        return Err(OwnerStopFailureKind::ServiceUnavailable.into());
+    }
+    if !peer
+        .matches_service_process(before.process_id)
+        .map_err(|_| OwnerStopFailureKind::PeerMismatch)?
+    {
+        return Err(OwnerStopFailureKind::PeerMismatch.into());
+    }
+    // Profile/status/peer reads may be synchronous. Recheck immediately at
+    // the intent boundary so a slow observation cannot create a late intent.
+    if now() >= deadline {
+        return Err(OwnerStopFailureKind::DeadlineBeforeIntent.into());
+    }
+    if is_cancelled() {
+        return Err(OwnerStopFailureKind::CancelledBeforeIntent.into());
+    }
+    let receipt = journal
+        .record_intent(Operation::StopOldOwner)
+        .map_err(|error| OwnerStopOutcomeFailure {
+            cause: OwnerStopFailureKind::JournalRefused,
+            journal_error: Some(error),
+        })?;
+
+    if now() >= deadline {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            OwnerStopFailureKind::DeadlineBeforeStop,
+            deadline,
+            &mut now,
+        ));
+    }
+
+    if is_cancelled() {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            OwnerStopFailureKind::CancelledBeforeStop,
+            deadline,
+            &mut now,
+        ));
+    }
+    let profile = service.read_profile();
+    let snapshot = service.query_owner_status();
+    let still_matches = match (&profile, &snapshot) {
+        (Ok(fields), Ok(status))
+            if match_start_type(*fields, SERVICE_DISABLED).is_ok() && is_running_owner(*status) =>
+        {
+            peer.matches_service_process(status.process_id)
+                .unwrap_or(false)
+        }
+        _ => false,
+    };
+    if !still_matches || is_cancelled() {
+        let cause = if is_cancelled() {
+            OwnerStopFailureKind::CancelledBeforeStop
+        } else if profile.is_ok() && snapshot.is_ok() {
+            OwnerStopFailureKind::PeerMismatch
+        } else {
+            OwnerStopFailureKind::ServiceUnavailable
+        };
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            cause,
+            deadline,
+            &mut now,
+        ));
+    }
+    if now() >= deadline {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            OwnerStopFailureKind::DeadlineBeforeStop,
+            deadline,
+            &mut now,
+        ));
+    }
+
+    // This synchronous control is issued exactly once. An error does not
+    // prove that no stop effect was accepted, so it is always Unknown.
+    if service.stop_owner().is_err() {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            OwnerStopFailureKind::StopOutcomeUnknown,
+            deadline,
+            &mut now,
+        ));
+    }
+    if is_cancelled() || now() >= deadline {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            OwnerStopFailureKind::StopOutcomeUnknown,
+            deadline,
+            &mut now,
+        ));
+    }
+    let Some(wait_ms) = remaining_ms(deadline, now()) else {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            OwnerStopFailureKind::StopOutcomeUnknown,
+            deadline,
+            &mut now,
+        ));
+    };
+    match peer.wait_for_exit(wait_ms) {
+        PeerWait::Timeout => {
+            return Err(record_owner_stop_failure(
+                journal,
+                receipt,
+                OperationResult::Unknown,
+                OwnerStopFailureKind::ProcessWaitTimeout,
+                deadline,
+                &mut now,
+            ));
+        }
+        PeerWait::Unknown => {
+            return Err(record_owner_stop_failure(
+                journal,
+                receipt,
+                OperationResult::Unknown,
+                OwnerStopFailureKind::ProcessWaitUnknown,
+                deadline,
+                &mut now,
+            ));
+        }
+        PeerWait::Signaled => {}
+    }
+    if is_cancelled() || now() >= deadline {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            OwnerStopFailureKind::StopOutcomeUnknown,
+            deadline,
+            &mut now,
+        ));
+    }
+    let after = match service.query_owner_status() {
+        Ok(status) => status,
+        Err(_) => {
+            return Err(record_owner_stop_failure(
+                journal,
+                receipt,
+                OperationResult::Unknown,
+                OwnerStopFailureKind::ServiceUnavailable,
+                deadline,
+                &mut now,
+            ));
+        }
+    };
+    if now() >= deadline {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            OwnerStopFailureKind::StopOutcomeUnknown,
+            deadline,
+            &mut now,
+        ));
+    }
+    if !after.own_process || after.state != OwnerServiceState::Stopped {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            OwnerStopFailureKind::ServiceNotStopped,
+            deadline,
+            &mut now,
+        ));
+    }
+    if !after.normal_exit {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            OwnerStopFailureKind::ServiceExitFailed,
+            deadline,
+            &mut now,
+        ));
+    }
+    match service.read_profile() {
+        Ok(fields) if match_start_type(fields, SERVICE_DISABLED).is_ok() => {}
+        _ => {
+            return Err(record_owner_stop_failure(
+                journal,
+                receipt,
+                OperationResult::Unknown,
+                OwnerStopFailureKind::ConfigurationNotDisabled,
+                deadline,
+                &mut now,
+            ));
+        }
+    }
+    if is_cancelled() || now() >= deadline {
+        return Err(record_owner_stop_failure(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            OwnerStopFailureKind::StopOutcomeUnknown,
+            deadline,
+            &mut now,
+        ));
+    }
+    let mut expired = || now() >= deadline;
+    journal
+        .record_result_with_check(receipt, OperationResult::Confirmed, &mut expired)
+        .map_err(|error| OwnerStopOutcomeFailure {
+            cause: OwnerStopFailureKind::ResultUnknown,
+            journal_error: Some(error),
+        })
+}
+
+#[cfg(feature = "i2-owner-stop")]
+fn remaining_ms(deadline: std::time::Instant, now: std::time::Instant) -> Option<u32> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    let rounded_up_ms = remaining.as_nanos().div_ceil(1_000_000);
+    Some(rounded_up_ms.min(u32::MAX as u128 - 1) as u32)
 }
 
 #[cfg(test)]
@@ -692,5 +1085,441 @@ mod tests {
             ))
         );
         assert_eq!(*events.borrow(), [Event::Read(7)]);
+    }
+}
+
+#[cfg(all(test, feature = "i2-owner-stop"))]
+mod owner_stop_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Profile,
+        Status,
+        PeerCheck,
+        Intent(Operation),
+        Stop,
+        Wait(u32),
+        Result(OperationResult),
+    }
+
+    #[derive(Clone)]
+    struct FakeClock(Rc<Cell<u64>>);
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self(Rc::new(Cell::new(0)))
+        }
+
+        fn now(&self, base: Instant) -> Instant {
+            base + Duration::from_millis(self.0.get())
+        }
+
+        fn advance(&self, milliseconds: u64) {
+            self.0.set(self.0.get().saturating_add(milliseconds));
+        }
+    }
+
+    struct FakeJournal {
+        events: Rc<RefCell<Vec<Event>>>,
+        clock: FakeClock,
+        fail_intent: bool,
+        fail_result: bool,
+        slow_result_ms: u64,
+        confirmed_persisted: bool,
+    }
+
+    impl JournalPort for FakeJournal {
+        type Receipt = ();
+
+        fn record_intent(&mut self, operation: Operation) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Intent(operation));
+            if self.fail_intent {
+                Err(JournalFailureKind::Busy)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn record_result(
+            &mut self,
+            _receipt: Self::Receipt,
+            result: OperationResult,
+        ) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Result(result));
+            if result == OperationResult::Confirmed {
+                self.confirmed_persisted = true;
+            }
+            if self.fail_result {
+                Err(JournalFailureKind::PendingUnknown)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn record_result_with_check(
+            &mut self,
+            receipt: Self::Receipt,
+            result: OperationResult,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Result<(), JournalFailureKind> {
+            if should_abort() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            self.record_result(receipt, result)?;
+            self.clock.advance(self.slow_result_ms);
+            if should_abort() {
+                // A result may have reached stable storage before a late
+                // return. This models only the current call's uncertainty.
+                Err(JournalFailureKind::PendingUnknown)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct FakeService {
+        events: Rc<RefCell<Vec<Event>>>,
+        profiles: std::collections::VecDeque<Result<ProfileFields, ServiceReadFailure>>,
+        statuses: std::collections::VecDeque<Result<OwnerServiceSnapshot, ()>>,
+        clock: FakeClock,
+        slow_status_ms: u64,
+        stop_result: Result<(), ()>,
+    }
+
+    impl ServiceConfigPort for FakeService {
+        fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+            self.events.borrow_mut().push(Event::Profile);
+            self.profiles
+                .pop_front()
+                .unwrap_or(Err(ServiceReadFailure::Unavailable))
+        }
+
+        fn disable_start_mode(&mut self) -> Result<(), ()> {
+            Err(())
+        }
+    }
+
+    impl OwnerStopServicePort for FakeService {
+        fn query_owner_status(&mut self) -> Result<OwnerServiceSnapshot, ()> {
+            self.events.borrow_mut().push(Event::Status);
+            self.clock.advance(self.slow_status_ms);
+            self.statuses.pop_front().unwrap_or(Err(()))
+        }
+
+        fn stop_owner(&mut self) -> Result<(), ()> {
+            self.events.borrow_mut().push(Event::Stop);
+            self.stop_result
+        }
+    }
+
+    struct FakePeer {
+        events: Rc<RefCell<Vec<Event>>>,
+        matches: bool,
+        wait: PeerWait,
+    }
+
+    impl OwnerStopPeerPort for FakePeer {
+        fn matches_service_process(&mut self, _process_id: u32) -> Result<bool, ()> {
+            self.events.borrow_mut().push(Event::PeerCheck);
+            Ok(self.matches)
+        }
+
+        fn wait_for_exit(&mut self, timeout_ms: u32) -> PeerWait {
+            self.events.borrow_mut().push(Event::Wait(timeout_ms));
+            self.wait
+        }
+    }
+
+    fn fixed_profile() -> ProfileFields {
+        ProfileFields {
+            service_type: 0x10,
+            start_type: SERVICE_DISABLED,
+            error_control: 1,
+            account_matches: true,
+            dependencies_match: true,
+        }
+    }
+
+    fn running() -> OwnerServiceSnapshot {
+        OwnerServiceSnapshot {
+            own_process: true,
+            state: OwnerServiceState::Running,
+            process_id: 77,
+            normal_exit: false,
+        }
+    }
+
+    fn stopped() -> OwnerServiceSnapshot {
+        OwnerServiceSnapshot {
+            own_process: true,
+            state: OwnerServiceState::Stopped,
+            process_id: 0,
+            normal_exit: true,
+        }
+    }
+
+    fn fixture(
+        slow_status_ms: u64,
+        slow_result_ms: u64,
+        stop_result: Result<(), ()>,
+        fail_result: bool,
+    ) -> (
+        FakeJournal,
+        FakeService,
+        FakePeer,
+        FakeClock,
+        Rc<RefCell<Vec<Event>>>,
+        Instant,
+    ) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let clock = FakeClock::new();
+        let base = Instant::now();
+        (
+            FakeJournal {
+                events: events.clone(),
+                clock: clock.clone(),
+                fail_intent: false,
+                fail_result,
+                slow_result_ms,
+                confirmed_persisted: false,
+            },
+            FakeService {
+                events: events.clone(),
+                profiles: [fixed_profile(), fixed_profile(), fixed_profile()]
+                    .into_iter()
+                    .map(Ok)
+                    .collect(),
+                statuses: [Ok(running()), Ok(running()), Ok(stopped())]
+                    .into_iter()
+                    .collect(),
+                clock: clock.clone(),
+                slow_status_ms,
+                stop_result,
+            },
+            FakePeer {
+                events: events.clone(),
+                matches: true,
+                wait: PeerWait::Signaled,
+            },
+            clock,
+            events,
+            base,
+        )
+    }
+
+    fn run(
+        journal: &mut FakeJournal,
+        service: &mut FakeService,
+        peer: &mut FakePeer,
+        clock: &FakeClock,
+        base: Instant,
+        deadline_ms: u64,
+    ) -> Result<(), OwnerStopOutcomeFailure> {
+        execute_owner_stop(
+            journal,
+            service,
+            peer,
+            || false,
+            base + Duration::from_millis(deadline_ms),
+            || clock.now(base),
+        )
+    }
+
+    #[test]
+    fn slow_pre_intent_observation_writes_no_intent_and_never_stops() {
+        let (mut journal, mut service, mut peer, clock, events, base) =
+            fixture(30_001, 0, Ok(()), false);
+        let result = run(&mut journal, &mut service, &mut peer, &clock, base, 30_000);
+        assert!(matches!(
+            result,
+            Err(OwnerStopOutcomeFailure {
+                cause: OwnerStopFailureKind::DeadlineBeforeIntent,
+                ..
+            })
+        ));
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Intent(_) | Event::Stop)));
+    }
+
+    #[test]
+    fn stop_failure_remains_primary_when_journal_result_also_fails() {
+        let (mut journal, mut service, mut peer, clock, events, base) =
+            fixture(0, 0, Err(()), true);
+        let result = run(&mut journal, &mut service, &mut peer, &clock, base, 30_000);
+        assert_eq!(
+            result,
+            Err(OwnerStopOutcomeFailure {
+                cause: OwnerStopFailureKind::StopOutcomeUnknown,
+                journal_error: Some(JournalFailureKind::PendingUnknown),
+            })
+        );
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .filter(|event| **event == Event::Stop)
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::Result(OperationResult::Unknown))
+        );
+    }
+
+    #[test]
+    fn late_confirmed_write_returns_unknown_for_this_call() {
+        let (mut journal, mut service, mut peer, clock, events, base) =
+            fixture(0, 30_001, Ok(()), false);
+        let result = run(&mut journal, &mut service, &mut peer, &clock, base, 30_000);
+        assert_eq!(
+            result,
+            Err(OwnerStopOutcomeFailure {
+                cause: OwnerStopFailureKind::ResultUnknown,
+                journal_error: Some(JournalFailureKind::PendingUnknown),
+            })
+        );
+        assert!(journal.confirmed_persisted);
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::Result(OperationResult::Confirmed))
+        );
+    }
+
+    #[test]
+    fn successful_stop_is_single_intent_single_control_and_confirmed_only_after_evidence() {
+        let (mut journal, mut service, mut peer, clock, events, base) =
+            fixture(0, 0, Ok(()), false);
+        run(&mut journal, &mut service, &mut peer, &clock, base, 30_000).unwrap();
+        let events = events.borrow();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Intent(Operation::StopOldOwner)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.iter().filter(|event| **event == Event::Stop).count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == Event::PeerCheck)
+                .count(),
+            2
+        );
+        let intent = events
+            .iter()
+            .position(|event| *event == Event::Intent(Operation::StopOldOwner))
+            .unwrap();
+        let stop = events
+            .iter()
+            .position(|event| *event == Event::Stop)
+            .unwrap();
+        let wait = events
+            .iter()
+            .position(|event| matches!(event, Event::Wait(_)))
+            .unwrap();
+        let result = events
+            .iter()
+            .position(|event| *event == Event::Result(OperationResult::Confirmed))
+            .unwrap();
+        assert!(intent < stop && stop < wait && wait < result);
+        assert!(matches!(events[wait], Event::Wait(ms) if (1..=OWNER_STOP_WAIT_MS).contains(&ms)));
+    }
+
+    #[test]
+    fn unconfirmed_wait_or_stopped_status_never_records_confirmation() {
+        for (wait, final_state, normal_exit, expected_cause) in [
+            (
+                PeerWait::Timeout,
+                OwnerServiceState::Stopped,
+                true,
+                OwnerStopFailureKind::ProcessWaitTimeout,
+            ),
+            (
+                PeerWait::Unknown,
+                OwnerServiceState::Stopped,
+                true,
+                OwnerStopFailureKind::ProcessWaitUnknown,
+            ),
+            (
+                PeerWait::Signaled,
+                OwnerServiceState::Other,
+                true,
+                OwnerStopFailureKind::ServiceNotStopped,
+            ),
+            (
+                PeerWait::Signaled,
+                OwnerServiceState::Stopped,
+                false,
+                OwnerStopFailureKind::ServiceExitFailed,
+            ),
+        ] {
+            let (mut journal, mut service, mut peer, clock, events, base) =
+                fixture(0, 0, Ok(()), false);
+            peer.wait = wait;
+            service.statuses = [
+                Ok(running()),
+                Ok(running()),
+                Ok(OwnerServiceSnapshot {
+                    state: final_state,
+                    normal_exit,
+                    ..stopped()
+                }),
+            ]
+            .into_iter()
+            .collect();
+            let result = run(&mut journal, &mut service, &mut peer, &clock, base, 30_000);
+            assert!(
+                matches!(result, Err(OwnerStopOutcomeFailure { cause, .. }) if cause == expected_cause)
+            );
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|event| **event == Event::Stop)
+                    .count(),
+                1
+            );
+            assert!(!events
+                .borrow()
+                .contains(&Event::Result(OperationResult::Confirmed)));
+            assert_eq!(
+                events.borrow().last(),
+                Some(&Event::Result(OperationResult::Unknown))
+            );
+        }
+    }
+
+    #[test]
+    fn remaining_wait_uses_ceil_without_adding_an_extra_millisecond() {
+        let now = Instant::now();
+        assert_eq!(
+            remaining_ms(now + Duration::from_millis(30_000), now),
+            Some(30_000)
+        );
+        assert_eq!(remaining_ms(now + Duration::from_nanos(1), now), Some(1));
+        assert_eq!(remaining_ms(now, now), None);
+        assert_eq!(remaining_ms(now - Duration::from_nanos(1), now), None);
+    }
+
+    #[test]
+    fn cancelled_owner_barrier_does_not_open_maintenance_pipe() {
+        let calls = Cell::new(0);
+        let result = open_owner_pipe_if_active(true, || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(result, Err(OwnerStopFailureKind::CancelledBeforeIntent));
+        assert_eq!(calls.get(), 0);
     }
 }

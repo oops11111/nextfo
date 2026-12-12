@@ -881,15 +881,41 @@ impl ProtectedJournal {
         receipt: IntentReceipt,
         result: OperationResult,
     ) -> Result<(), ProtectedStorageError> {
+        self.record_result_with_check(receipt, result, || false)
+    }
+
+    /// Persist a result only while the caller's additional monotonic/cancel
+    /// condition remains valid at the journal write checkpoints. If it
+    /// becomes invalid after append begins, this call returns an unknown
+    /// outcome. The bytes may already contain a complete result; this does
+    /// not predict what a later reader will observe.
+    pub fn record_result_with_check(
+        &self,
+        receipt: IntentReceipt,
+        result: OperationResult,
+        mut should_abort: impl FnMut() -> bool,
+    ) -> Result<(), ProtectedStorageError> {
         let mut admission = NATIVE_ADMISSION.try_enter().map_err(map_admission)?;
         if PROTECTED_MUTATION_UNKNOWN.load(Ordering::SeqCst) {
             return Err(ProtectedStorageError::PendingUnknown);
         }
         let mut state = self.state.try_lock().map_err(map_state_lock)?;
         let cancelled = self.cancellation.clone();
-        let write = state.journal.record_result_checked(receipt, result, |_| {
-            cancelled.check().map_err(|_| JournalError::Cancelled)
-        });
+        let mut check = || {
+            if cancelled.is_cancelled() || should_abort() {
+                Err(JournalError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let write = state
+            .journal
+            .record_result_checked(receipt, result, |_| check());
+        let write = match write {
+            Ok(value) if check().is_ok() => Ok(value),
+            Ok(_) => Err(JournalError::UnknownOutcome),
+            Err(error) => Err(error),
+        };
         map_write_result(write, &self.state, &mut admission)
     }
 }

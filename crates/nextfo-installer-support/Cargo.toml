@@ -12,6 +12,7 @@ i2-start-barrier = [
     "dep:nextfo-payload-manifest-contract",
     "nextfo-payload-manifest-contract/protected-transaction-storage",
 ]
+i2-owner-stop = ["i2-start-barrier", "dep:nextfo-service", "nextfo-service/i2-owner-pipe"]
 
 [lib]
 path = "src/lib.rs"
@@ -22,6 +23,7 @@ path = "src/main.rs"
 
 [dependencies]
 nextfo-payload-manifest-contract = { path = "../../tools/payload-manifest-contract", default-features = false, optional = true }
+nextfo-service = { path = "../nextfo-service", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "=0.8.1"

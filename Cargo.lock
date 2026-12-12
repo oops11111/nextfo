@@ -1482,6 +1482,7 @@ name = "nextfo-installer-support"
 version = "0.1.0"
 dependencies = [
  "nextfo-payload-manifest-contract",
+ "nextfo-service",
  "windows-service",
  "windows-sys 0.61.2",
 ]
