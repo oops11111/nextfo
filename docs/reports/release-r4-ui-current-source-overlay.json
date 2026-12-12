@@ -1,0 +1,175 @@
+{
+  "format": "nextfo-current-ui-source-overlay-v1",
+  "status": "CURRENT_SOURCE_BINDING",
+  "scope": "Current selected Windows x64 UI/CLI normal/build source binding; not a payload or recipient notice.",
+  "historical_registry_crosswalk": {
+    "path": "docs/reports/release-r4-ui-cli-selected-material-crosswalk.json",
+    "sha256": "bfc742b313ccb6961ad4dbd2f9443915d64f780494843d612d320b20db739479",
+    "bytes": 468327,
+    "rows": 176,
+    "retained_registry_rows": 175,
+    "retained_rows_canonicalization": "UTF-8 JSON array, sort_keys=true, separators=comma-colon, ensure_ascii=false",
+    "retained_rows_sha256": "cf249198c31836fa1cb6118994b1aa7e52e16865d67a9d61890d878c446093eb",
+    "excluded_registry_identity": {
+      "name": "egui_glow",
+      "version": "0.37.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum_sha256": "9275ca5cc35a6b7c94e0e8cedf22542f66cb0cf45ed8ab2657c78ff49fec7268",
+      "selected_features": [],
+      "note": "Historical registry identity remains unchanged in its original crosswalk; this overlay does not inherit its permission status for the local component."
+    },
+    "permission_scope_note": "The retained 175 rows preserve their existing bounded review statuses; the old egui_glow OPEN registry row is not inherited by or evidence for the modified local component.",
+    "retained_rows_join_result": "PASS: 175 of 175 exact name/version/source/checksum records joined to the current lock and graph; all selected feature unions match."
+  },
+  "current_source_graph": {
+    "root_packages": [
+      "nextfo-ui",
+      "nextfo-cli"
+    ],
+    "target": "x86_64-pc-windows-msvc",
+    "edge_kinds": [
+      "normal",
+      "build"
+    ],
+    "root_default_features_disabled": true,
+    "source_commit": "052279983171e28c0ae096037dd2c184f82d5a8e",
+    "line_count": 23795,
+    "raw_bytes": 872794,
+    "sha256": "dd476a9709f4fe008bc6253d0e0d3651a2c6ac923b20587c8ee6f562bc429cf1",
+    "cargo_manifest_sha256": "ee5bc757e5d30fdb10187682fbfd85970d1a7f45a55ba64e15677d6adbda52e4",
+    "cargo_lock_sha256": "c26b3c1c3c3ff85531b205df46c2bb3273d2264e9d07aa4e0d9c32badeb2aa51",
+    "observation": "The selected dependency/feature sequence matches the hash-bound pre-override sequence after one egui_glow registry-to-local source display normalization. No graph edge or feature change is recorded.",
+    "observed_revision": "052279983171e28c0ae096037dd2c184f82d5a8e",
+    "binding_revision": "08ae2efeba1d8f41ab0b16c9873917367d7af14b",
+    "observation_timing": "The graph observation predates the current base; the intervening merged changes are material/report/checker updates, while Cargo.toml and Cargo.lock hashes remain identical.",
+    "distinct_package_labels": 186,
+    "registry_rows_joined": 175,
+    "retained_feature_join": "PASS: all 175 retained package rows and selected feature unions were matched against the captured tree."
+  },
+  "local_component": {
+    "name": "egui_glow",
+    "version": "0.37.0",
+    "source_kind": "vendored_modified_source_not_workspace_member",
+    "path": "vendor/egui_glow-0.37.0",
+    "archive_sha256": "9275ca5cc35a6b7c94e0e8cedf22542f66cb0cf45ed8ab2657c78ff49fec7268",
+    "selected_features": [],
+    "workspace_member": false,
+    "dependency_relation": "Original pinned dependencies/features retained; root patch redirects only egui_glow to local path.",
+    "permission_review": "BOUNDED_SOURCE_REVIEWED",
+    "selected_license_option": "Apache-2.0 for combined modified component; preserve complete upstream MIT text as well.",
+    "license_materials": [
+      {
+        "path": "vendor/egui_glow-0.37.0/LICENSE-APACHE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      {
+        "path": "vendor/egui_glow-0.37.0/LICENSE-MIT",
+        "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
+      }
+    ],
+    "source_inventory": {
+      "count": 13,
+      "files": [
+        {
+          "path": "vendor/egui_glow-0.37.0/Cargo.toml",
+          "bytes": 6324,
+          "sha256": "f5df0f7e029c28ed7c98b9139b89de98a241222675395ac374688ba3fc494ea3"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/LICENSE-APACHE",
+          "bytes": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/LICENSE-MIT",
+          "bytes": 1092,
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/README.md",
+          "bytes": 1593,
+          "sha256": "5bad50ecd66bd2341c3f4da067a96742c119de5b430bf6b98c6f6afbcdec45a0"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/examples/pure_glow.rs",
+          "bytes": 12740,
+          "sha256": "b0148400017588905089ac6f088d87d0e243755f1e5e2947a46f5a6297419425"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/src/lib.rs",
+          "bytes": 5473,
+          "sha256": "671df91c2f99cd7784892819007cefac2c737e2279450506a1e8cf1f218aef51"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/src/misc_util.rs",
+          "bytes": 993,
+          "sha256": "e11c70e50f84468875805394b640381ccaf8f9fac152f59785e0d36781c1e7d9"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/src/painter.rs",
+          "bytes": 27515,
+          "sha256": "fbebbfb983c2100993a2351a8513c675fe3ec6a099067993a192bedc5030140d"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/src/shader/fragment.glsl",
+          "bytes": 1838,
+          "sha256": "3e7dbf1140b4126ca61bc7422cfe909d75fd44010b5fc915ae3d4b5ef1b15f8c"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/src/shader/vertex.glsl",
+          "bytes": 917,
+          "sha256": "3cb1b2595e55858acf4aca1179ab20c192d571c46a1498e3206c73887dc9b0c7"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/src/shader_version.rs",
+          "bytes": 2846,
+          "sha256": "450c2cc0cd3efd8aad788ad2f047409973101916998631dec72d53ce721e6d0a"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/src/vao.rs",
+          "bytes": 5769,
+          "sha256": "132716ca5268b66caf76f1767de00b31380abf8ff054dd26c790747284ccccf1"
+        },
+        {
+          "path": "vendor/egui_glow-0.37.0/src/winit.rs",
+          "bytes": 4447,
+          "sha256": "3bed8a69e267cf1dec015770f8c00a5d07425ac204477470946652ce2a96b197"
+        }
+      ]
+    },
+    "s1_report": {
+      "path": "docs/reports/release-r4-egui-glow-local-override.md",
+      "sha256": "b1ebdc41254dc0d10944da5521faa5f403234742b40e198e2effe1e1a886df3b"
+    },
+    "graphics_observation": {
+      "report": "docs/reports/ui-ordered-dither-sr3-graphics-fixture.md",
+      "scope": "Finite owned Windows desktop GL 3.3 / GLSL 140 observation with dithering off/on; not all drivers, ES, VM, candidate binary, or release acceptance.",
+      "recipient_payload_status": "NOT_BOUND",
+      "sha256": "c91f3bb7b9baf19a6162fbaee114de56aad3c194e6ecdde43d5d0cf3644a8a0e"
+    },
+    "historical_registry_permission_status": "OPEN (preserved only in immutable historical index; not inherited by local source)"
+  },
+  "recipient_binding": "NOT_BOUND",
+  "acceptance_status": {
+    "historical_175_registry_rows": "INHERITED_BY_EXACT_CROSSWALK_AND_RETAINED_ROWS_HASH; recheck current identity/features before any clearance inference",
+    "local_egui_glow_source": "BOUND_TO_S1_INVENTORY_AND_REPORT",
+    "candidate_executable_membership": "NOT_ESTABLISHED; the existing candidate build predates the local source override",
+    "recipient_notice": "NOT_CREATED",
+    "overall_release": "NOT_ACCEPTED",
+    "retained_registry_rows": "175/175 exact identity and selected-feature joins; inherited bounded statuses only",
+    "local_source_inventory": "13/13 file hashes match the S1 report and current vendor files",
+    "graphics_profile": "Observed GL 3.3 / GLSL 140 only; no repeat run in this stage"
+  },
+  "validation_to_run_in_repo_stage": [
+    "Exact join retained 175 identities/features to current graph and old index hash",
+    "Verify all 13 local file hashes and selected license materials",
+    "Negative cases: changed source/checksum/features; missing local file; incomplete retained row set",
+    "Keep 176-row historical crosswalk byte-identical",
+    "Authored-file privacy/link/whitespace and all required CI"
+  ],
+  "repository": {
+    "base_commit": "08ae2efeba1d8f41ab0b16c9873917367d7af14b",
+    "current_commit": "08ae2efeba1d8f41ab0b16c9873917367d7af14b",
+    "working_tree_scope": "source/material docs only"
+  }
+}
