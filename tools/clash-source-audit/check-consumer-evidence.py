@@ -54,6 +54,12 @@ FOCUSED_TESTS = {
 UPSTREAM = "2f62452678211746348b97e72fee0e78b8dc1b40"
 SOURCE = f"git+https://github.com/oops11111/tun-rs.git?rev={REV}#{REV}"
 SHA = re.compile(r"[0-9a-f]{64}\Z")
+SIDECAR_GRAPH = BASE + "audit/windows-x64-tun-git-selected.json"
+SIDECAR_MANIFEST = BASE + "tun-rs-git-manifest.json"
+SIDECAR_CROSSWALK = AUDIT + "windows-x64-tun-git-material-crosswalk.json"
+SIDECAR_REPORT = "docs/reports/release-r4-sidecar-current-notice-mapping.md"
+SIDECAR_ATTRIBUTION = "licenses/sidecar-selected/SOURCE-ATTRIBUTIONS.md"
+SIDECAR_ATTRIBUTES = "licenses/sidecar-selected/.gitattributes"
 
 
 def require(condition, code):
@@ -98,6 +104,258 @@ def load(root):
         require(path.is_file(), "missing_input")
         result[name] = path.read_bytes()
     return result
+
+
+def read_safe(root, name):
+    path = root
+    for part in PurePosixPath(relative(name)).parts:
+        path = path / part
+        require(not path.is_symlink() and not (getattr(path.lstat(), "st_file_attributes", 0) & 0x400),
+                "sidecar_linked_input")
+    require(path.is_file(), "sidecar_missing_input")
+    return path.read_bytes()
+
+
+def sidecar_inputs(root):
+    crosswalk = decode(read_safe(root, SIDECAR_CROSSWALK))
+    graph_raw = read_safe(root, SIDECAR_GRAPH)
+    graph_record = decode(graph_raw)
+    manifest_raw = read_safe(root, SIDECAR_MANIFEST)
+    manifest = decode(manifest_raw)
+    blobs = {}
+    for material in crosswalk["material_pool"]:
+        for name in [material["repository_path"], *material["other_exact_paths"]]:
+            require(name.startswith("licenses/"), "sidecar_pool_path")
+            blobs[name] = read_safe(root, name)
+    blobs[SIDECAR_ATTRIBUTION] = read_safe(root, SIDECAR_ATTRIBUTION)
+    blobs[SIDECAR_ATTRIBUTES] = read_safe(root, SIDECAR_ATTRIBUTES)
+    report = read_safe(root, SIDECAR_REPORT)
+    pool_dir = root / "licenses/sidecar-selected"
+    roster = []
+    for path in pool_dir.iterdir():
+        require(not path.is_symlink() and not (getattr(path.lstat(), "st_file_attributes", 0) & 0x400),
+                "sidecar_linked_input")
+        roster.append(path.relative_to(root).as_posix())
+    return crosswalk, graph_record, manifest, blobs, report, graph_raw, manifest_raw, roster
+
+
+def _sidecar_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            yield from _sidecar_strings(key)
+            yield from _sidecar_strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _sidecar_strings(child)
+
+
+def validate_sidecar_data(crosswalk, graph_record, manifest, blobs, report, graph_raw, manifest_raw, roster):
+    """Validate material/index consistency only; this is not a permission or release decision."""
+    require(crosswalk["schema"] == "nextfo-sidecar-current-source-material-crosswalk-v1",
+            "sidecar_schema")
+    graph_packages, graph_edges = graph(graph_record)
+    scope = crosswalk["scope"]
+    require(scope["graph"] == SIDECAR_GRAPH and scope["manifest"] == SIDECAR_MANIFEST and
+            scope["target"] == "x86_64-pc-windows-msvc" and
+            scope["upstream_commit"] == UPSTREAM and scope["default_features"] is False and
+            exact_set(scope["root_features"], "sidecar_root_features") == {"shadowsocks", "aws-lc-rs", "tun"} and
+            exact_set(scope["edge_selection"], "sidecar_edge_selection") == {"normal", "build"},
+            "sidecar_scope")
+    require(scope["identity_count"] == 505 and scope["edge_count"] == len(graph_edges) == 1615,
+            "sidecar_graph_counts")
+    require(scope["graph_sha256"] == hashlib.sha256(graph_raw).hexdigest(),
+            "sidecar_graph_hash")
+    require(scope["manifest_sha256"] == hashlib.sha256(manifest_raw).hexdigest(), "sidecar_manifest_hash")
+    require(scope["lock_sha256"] == manifest["files"]["Cargo.lock"]["after_sha256"], "sidecar_lock_hash")
+    require(scope["recipient_binding"] == "NOT_BOUND" and
+            crosswalk["totals"]["recipient_bound_rows"] == 0, "sidecar_recipient_binding")
+
+    rows = crosswalk["packages"]
+    require(isinstance(rows, list) and len(rows) == len(graph_packages) == 505, "sidecar_package_count")
+    by_id = {}
+    for row in rows:
+        require(row["package_id"] not in by_id, "sidecar_duplicate_package")
+        by_id[row["package_id"]] = row
+        require(row["recipient_payload_status"] == "NOT_BOUND", "sidecar_recipient_binding")
+        source_package = graph_packages.get(row["package_id"])
+        require(source_package is not None and
+                (row["name"], row["version"], row["source"], row["checksum_sha256"],
+                 row["selected_features"], row["cargo_license_expression"], row["license_file_metadata"]) ==
+                (source_package["name"], source_package["version"], source_package["source"],
+                 source_package["checksum"], source_package["features"], source_package["license"],
+                 source_package["license_file"]), "sidecar_package_identity")
+        if row["source"].startswith("registry+"):
+            require(row["archive"] == {"bytes": row["archive"]["bytes"],
+                    "sha256": row["checksum_sha256"], "matches_lock_checksum": True} and
+                    type(row["archive"]["bytes"]) is int and row["archive"]["bytes"] > 0,
+                    "sidecar_archive_binding")
+        else:
+            require(row["archive"] is None, "sidecar_archive_binding")
+        require(row["permission_review_status"] in
+                {"BOUNDED_REVIEWED", "PARTIAL", "OPEN", "NOT_REVIEWED"}, "sidecar_permission_status")
+        if row["permission_review_status"] == "BOUNDED_REVIEWED":
+            options = row["selected_license_options"]
+            refs = row["selected_materials"]
+            require(isinstance(options, list) and options and
+                    all(isinstance(option, str) and option for option in options) and
+                    len(options) == len(set(options)) and isinstance(refs, list) and refs and
+                    all(ref.get("license_option") in options for ref in refs) and
+                    set(options) <= {ref.get("license_option") for ref in refs},
+                    "sidecar_selected_route")
+    require(set(by_id) == set(graph_packages), "sidecar_package_identity")
+    require(crosswalk["totals"]["registry_archive_identities"] ==
+            sum(row["source"].startswith("registry+") for row in rows) and
+            crosswalk["totals"]["git_source_identities"] ==
+            sum(row["source"].startswith("git+") for row in rows) and
+            crosswalk["totals"]["workspace_source_identities"] ==
+            sum(row["source"] == "fixed-upstream-workspace" for row in rows),
+            "sidecar_source_identity_counts")
+    counts = {status: sum(row["permission_review_status"] == status for row in rows)
+              for status in ("BOUNDED_REVIEWED", "PARTIAL", "OPEN", "NOT_REVIEWED")}
+    require(crosswalk["totals"]["permission_status_counts"] == counts, "sidecar_status_counts")
+    require(crosswalk["totals"]["source_material_occurrences"] ==
+            sum(len(row["source_materials"]) for row in rows), "sidecar_source_count")
+
+    pool = crosswalk["material_pool"]
+    pool_by_hash = {}
+    pool_paths = set()
+    new_count = reused_count = byte_total = 0
+    for item in pool:
+        require(set(item) == {"sha256", "bytes", "repository_path", "other_exact_paths", "storage"},
+                "sidecar_pool_fields")
+        h = item["sha256"]
+        require(isinstance(h, str) and SHA.fullmatch(h) and h not in pool_by_hash,
+                "sidecar_pool_hash")
+        require(isinstance(item["bytes"], int) and item["bytes"] > 0, "sidecar_pool_length")
+        require(item["storage"] in {"new-byte-preserving-copy", "reused-exact-repository-bytes"},
+                "sidecar_pool_storage")
+        names = [item["repository_path"], *item["other_exact_paths"]]
+        require(isinstance(item["other_exact_paths"], list), "sidecar_pool_paths")
+        for name in names:
+            relative(name)
+            require(name.startswith("licenses/"), "sidecar_pool_path")
+            require(name not in pool_paths and name in blobs, "sidecar_pool_path")
+            raw = blobs[name]
+            require(len(raw) == item["bytes"] and hashlib.sha256(raw).hexdigest() == h,
+                    "sidecar_pool_bytes")
+            pool_paths.add(name)
+        pool_by_hash[h] = item
+        byte_total += item["bytes"]
+        if item["storage"] == "new-byte-preserving-copy": new_count += 1
+        else: reused_count += 1
+    require(crosswalk["totals"]["pool"] == {
+        "unique_material_bodies": len(pool), "unique_material_bytes": byte_total,
+        "new_copies": new_count, "reused_exact_repository_materials": reused_count,
+    }, "sidecar_pool_totals")
+
+    def verify_reference(ref):
+        require(isinstance(ref, dict), "sidecar_material_reference")
+        relative(ref["material_path"])
+        material = pool_by_hash.get(ref["sha256"])
+        require(material is not None and ref.get("bytes", material["bytes"]) == material["bytes"] and
+                ref["material_path"] in {material["repository_path"], *material["other_exact_paths"]},
+                "sidecar_material_reference")
+    for row in rows:
+        for ref in row["source_materials"]:
+            verify_reference(ref)
+        for ref in row["selected_materials"]:
+            verify_reference(ref)
+        for additional in row.get("additional_source_evidence", []):
+            material_path = additional.get("data_terms_material")
+            if material_path:
+                relative(material_path)
+                require(any(material_path in {p["repository_path"], *p["other_exact_paths"]}
+                            for p in pool), "sidecar_additional_material")
+    attribution = crosswalk.get("source_attribution_documents")
+    require(isinstance(attribution, list) and len(attribution) == 1 and
+            isinstance(attribution[0], dict), "sidecar_attribution_shape")
+    require(attribution == [{"path": SIDECAR_ATTRIBUTION,
+            "bytes": len(blobs[SIDECAR_ATTRIBUTION]),
+            "sha256": hashlib.sha256(blobs[SIDECAR_ATTRIBUTION]).hexdigest(),
+            "scope": attribution[0]["scope"]}], "sidecar_attribution_hash")
+    expected_sidecar_files = {item["repository_path"] for item in pool
+                              if item["storage"] == "new-byte-preserving-copy"}
+    expected_sidecar_files.update({SIDECAR_ATTRIBUTION, SIDECAR_ATTRIBUTES})
+    require(set(roster) == expected_sidecar_files and
+            blobs[SIDECAR_ATTRIBUTES] == b"* -text\n*.gitattributes text eol=lf\n",
+            "sidecar_collection_roster")
+    report_text = report.decode("utf-8")
+    attribution_text = blobs[SIDECAR_ATTRIBUTION].decode("utf-8")
+    require("NOT_BOUND" in report_text and "not a final NOTICE" in report_text,
+            "sidecar_report_boundary")
+    all_strings = list(_sidecar_strings(crosswalk)) + [report_text, attribution_text]
+    require(not any(re.search(r"(?i)(?:^|[\s\"'=])[a-z]:[\\/]|\\.codex[\\/]|appdata[\\\\/]", s)
+                    for s in all_strings), "sidecar_private_path")
+    return {"packages": len(rows), "edges": len(graph_edges), "materials": len(pool),
+            "material_bytes": byte_total, "source_material_occurrences": crosswalk["totals"]["source_material_occurrences"],
+            "recipient_binding": "NOT_BOUND", "result": "DATA_CONSISTENT_NOT_CLEARANCE"}
+
+
+def run_sidecar_tests(inputs):
+    original = inputs
+
+    def mutated(edit):
+        crosswalk, graph_record, manifest, blobs, report, graph_raw, manifest_raw, roster = copy.deepcopy(original)
+        edit(crosswalk, graph_record, manifest, blobs, report, roster)
+        return validate_sidecar_data(crosswalk, graph_record, manifest, blobs, report, graph_raw, manifest_raw, roster)
+
+    class SidecarFixtures(unittest.TestCase):
+        def test_current_crosswalk_data_consistent(self):
+            self.assertEqual(validate_sidecar_data(*original)["result"], "DATA_CONSISTENT_NOT_CLEARANCE")
+
+        def test_missing_package_row(self):
+            with self.assertRaisesRegex(ValueError, "sidecar_package_count"):
+                mutated(lambda c, *_: c["packages"].pop())
+
+        def test_feature_set_must_match_graph(self):
+            with self.assertRaisesRegex(ValueError, "sidecar_package_identity"):
+                mutated(lambda c, *_: c["packages"][0]["selected_features"].append("unexpected"))
+
+        def test_changed_raw_material_is_rejected(self):
+            item = original[0]["material_pool"][0]
+            path = item["repository_path"]
+            with self.assertRaisesRegex(ValueError, "sidecar_pool_bytes"):
+                mutated(lambda _c, _g, _m, b, _r, _roster: b.__setitem__(path, b[path] + b"x"))
+
+        def test_row_material_reference_must_resolve(self):
+            with self.assertRaisesRegex(ValueError, "sidecar_material_reference"):
+                mutated(lambda c, *_: c["packages"][0]["source_materials"][0].__setitem__(
+                    "material_path", "licenses/sidecar-selected/other-body"))
+
+        def test_unsafe_pool_path_is_rejected(self):
+            with self.assertRaisesRegex(ValueError, "relative_path"):
+                mutated(lambda c, *_: c["material_pool"][0].__setitem__("repository_path", "../outside"))
+
+        def test_recipient_claim_is_rejected(self):
+            with self.assertRaisesRegex(ValueError, "sidecar_recipient_binding"):
+                mutated(lambda c, *_: c["packages"][0].__setitem__("recipient_payload_status", "BOUND"))
+
+        def test_unreferenced_pool_removal_is_rejected(self):
+            with self.assertRaisesRegex(ValueError, "sidecar_pool_totals"):
+                mutated(lambda c, *_: c["material_pool"].pop())
+
+        def test_status_totals_must_match_rows(self):
+            with self.assertRaisesRegex(ValueError, "sidecar_status_counts"):
+                mutated(lambda c, *_: c["totals"]["permission_status_counts"].__setitem__("PARTIAL", 1))
+
+        def test_unlisted_collection_file_is_rejected(self):
+            with self.assertRaisesRegex(ValueError, "sidecar_collection_roster"):
+                mutated(lambda _c, _g, _m, _b, _r, roster: roster.append(
+                    "licenses/sidecar-selected/unlisted"))
+
+        def test_bounded_row_requires_selected_full_text(self):
+            with self.assertRaisesRegex(ValueError, "sidecar_selected_route"):
+                mutated(lambda c, *_: c["packages"][0].__setitem__("selected_materials", []))
+
+        def test_missing_attribution_record_is_rejected(self):
+            with self.assertRaisesRegex(ValueError, "sidecar_attribution_shape"):
+                mutated(lambda c, *_: c.__setitem__("source_attribution_documents", []))
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(SidecarFixtures)
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    require(result.wasSuccessful(), "sidecar_fixture_failure")
 
 
 def exact_set(values, code):
@@ -510,11 +768,14 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     raw = load(root)
+    sidecar = sidecar_inputs(root)
     if args.self_test:
         run_tests(raw)
+        run_sidecar_tests(sidecar)
     else:
         print(json.dumps(validate(raw), sort_keys=True))
-        print("Candidate evidence integrity only; no build/license/release clearance. R2/R4 HOLD.")
+        print(json.dumps(validate_sidecar_data(*sidecar), sort_keys=True))
+        print("Evidence consistency only; no build/license/release clearance. Recipient payload remains NOT_BOUND.")
 
 
 if __name__ == "__main__":
