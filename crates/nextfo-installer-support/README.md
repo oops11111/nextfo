@@ -76,3 +76,20 @@ not start the service, restore start mode, perform health checks, roll back,
 delete images or grant release/signature authorization. Tests use fake SCM and
 journal ports plus owned temporary files; actual SCM, Program Files, MSI/VM,
 service loading, restart, rollback and release checks remain `NOT_RUN`.
+
+## Opt-in start-mode restoration
+
+After a confirmed `SwitchImage`, the same `i2-image-stop` transaction owner can
+be consumed by the start-mode restoration step. It records `RestoreStartMode`
+before changing only the fixed service's stored start type to automatic through
+the retained SCM handle, then reads back the complete profile and candidate
+command on that handle and rechecks the retained image. Errors, cancellation,
+readback mismatch, mutation errors and uncertain journal results keep the
+owners and do not permit a retry through that transaction.
+
+A successful result means only that the automatic-start configuration was read
+back and recorded. Restoring this setting may allow the service to start; it
+does not claim the service remains stopped, has started, or is healthy. Startup,
+health checks, recovery, rollback and release acceptance remain separate and
+`NOT_RUN`. Tests for this step use fake service and journal ports; no real SCM
+configuration change was run.

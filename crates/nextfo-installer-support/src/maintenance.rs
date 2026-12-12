@@ -566,6 +566,190 @@ where
         })
 }
 
+#[cfg(feature = "i2-image-stop")]
+pub(crate) trait StartModeRestoreServicePort: ServiceConfigPort {
+    fn restore_auto_start(&mut self) -> Result<(), ()>;
+    fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure>;
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartModeRestoreFailureKind {
+    Cancelled,
+    ProfileMismatch,
+    CommandMismatch,
+    CandidateMismatch,
+    Journal(JournalFailureKind),
+    ChangeOutcomeUnknown,
+    ReadbackUnavailable,
+    ReadbackMismatch,
+    ResultUnknown,
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StartModeRestoreFailure {
+    pub kind: StartModeRestoreFailureKind,
+    pub journal_error: Option<JournalFailureKind>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn restore_start_mode_result<J: JournalPort>(
+    journal: &mut J,
+    receipt: J::Receipt,
+    result: OperationResult,
+    kind: StartModeRestoreFailureKind,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> StartModeRestoreFailure {
+    let journal_error = if result == OperationResult::Failed {
+        journal.record_result(receipt, result).err()
+    } else {
+        journal
+            .record_result_with_check(receipt, result, cancelled)
+            .err()
+    };
+    StartModeRestoreFailure {
+        kind,
+        journal_error,
+    }
+}
+
+/// Restore only the stored automatic start type after a confirmed image
+/// switch. A successful return means the fixed profile and image command were
+/// read back through the same service handle; it does not mean the service
+/// started or is healthy.
+#[cfg(feature = "i2-image-stop")]
+pub(crate) fn execute_staged_start_mode_restore<J, S, V, C>(
+    journal: &mut J,
+    service: &mut S,
+    mut verify_candidate: V,
+    mut cancelled: C,
+) -> Result<(), StartModeRestoreFailure>
+where
+    J: JournalPort,
+    S: StartModeRestoreServicePort,
+    V: FnMut() -> Result<(), StartModeRestoreFailureKind>,
+    C: FnMut() -> bool,
+{
+    let mut check_disabled_image = |service: &mut S| -> Result<(), StartModeRestoreFailureKind> {
+        match_start_type(
+            service
+                .read_profile()
+                .map_err(|_| StartModeRestoreFailureKind::ProfileMismatch)?,
+            SERVICE_DISABLED,
+        )
+        .map_err(|_| StartModeRestoreFailureKind::ProfileMismatch)?;
+        match service.verify_bound_candidate_command() {
+            Ok(true) => {}
+            Ok(false) => return Err(StartModeRestoreFailureKind::CommandMismatch),
+            Err(_) => return Err(StartModeRestoreFailureKind::ProfileMismatch),
+        }
+        verify_candidate()
+    };
+    if cancelled() {
+        return Err(StartModeRestoreFailure {
+            kind: StartModeRestoreFailureKind::Cancelled,
+            journal_error: None,
+        });
+    }
+    check_disabled_image(service).map_err(|kind| StartModeRestoreFailure {
+        kind,
+        journal_error: None,
+    })?;
+    if cancelled() {
+        return Err(StartModeRestoreFailure {
+            kind: StartModeRestoreFailureKind::Cancelled,
+            journal_error: None,
+        });
+    }
+    let receipt = journal
+        .record_intent(Operation::RestoreStartMode)
+        .map_err(|error| StartModeRestoreFailure {
+            kind: StartModeRestoreFailureKind::Journal(error),
+            journal_error: Some(error),
+        })?;
+    if cancelled() {
+        return Err(restore_start_mode_result(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            StartModeRestoreFailureKind::Cancelled,
+            &mut cancelled,
+        ));
+    }
+    if let Err(kind) = check_disabled_image(service) {
+        return Err(restore_start_mode_result(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            kind,
+            &mut cancelled,
+        ));
+    }
+    if cancelled() {
+        return Err(restore_start_mode_result(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            StartModeRestoreFailureKind::Cancelled,
+            &mut cancelled,
+        ));
+    }
+
+    let change_failed = service.restore_auto_start().is_err();
+    let readback = service.read_profile();
+    let readback_result = match readback {
+        Err(_) => Err(StartModeRestoreFailureKind::ReadbackUnavailable),
+        Ok(profile) if match_start_type(profile, SERVICE_AUTO_START).is_err() => {
+            Err(StartModeRestoreFailureKind::ProfileMismatch)
+        }
+        Ok(_) => match service.verify_bound_candidate_command() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(StartModeRestoreFailureKind::ReadbackMismatch),
+            Err(_) => Err(StartModeRestoreFailureKind::ReadbackUnavailable),
+        },
+    };
+    if let Err(kind) = readback_result {
+        return Err(restore_start_mode_result(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            if change_failed {
+                StartModeRestoreFailureKind::ChangeOutcomeUnknown
+            } else {
+                kind
+            },
+            &mut cancelled,
+        ));
+    }
+    let candidate_result = verify_candidate();
+    if change_failed {
+        return Err(restore_start_mode_result(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            StartModeRestoreFailureKind::ChangeOutcomeUnknown,
+            &mut cancelled,
+        ));
+    }
+    if let Err(kind) = candidate_result {
+        return Err(restore_start_mode_result(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            kind,
+            &mut cancelled,
+        ));
+    }
+    let mut abort = || cancelled();
+    journal
+        .record_result_with_check(receipt, OperationResult::Confirmed, &mut abort)
+        .map_err(|error| StartModeRestoreFailure {
+            kind: StartModeRestoreFailureKind::ResultUnknown,
+            journal_error: Some(error),
+        })
+}
+
 #[cfg(feature = "i2-owner-stop")]
 pub(crate) const OWNER_STOP_WAIT_MS: u32 = 30_000;
 
@@ -2546,5 +2730,463 @@ mod staged_image_switch_tests {
         assert!(events
             .borrow()
             .contains(&Event::Result(OperationResult::Unknown)));
+    }
+}
+
+#[cfg(all(test, feature = "i2-image-stop"))]
+mod staged_start_mode_restore_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Read(u32),
+        CandidateCommand,
+        VerifyCandidate,
+        Intent(Operation),
+        RestoreAuto,
+        ResultAttempt(OperationResult),
+        ResultPersisted(OperationResult),
+    }
+
+    struct FakeJournal {
+        events: Rc<RefCell<Vec<Event>>>,
+        fail_intent: Option<JournalFailureKind>,
+        fail_result: Option<JournalFailureKind>,
+        cancelled: Rc<Cell<bool>>,
+        cancel_on_result: bool,
+    }
+
+    impl JournalPort for FakeJournal {
+        type Receipt = ();
+
+        fn record_intent(&mut self, operation: Operation) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Intent(operation));
+            if operation != Operation::RestoreStartMode {
+                return Err(JournalFailureKind::ExistingStateRequiresReview);
+            }
+            self.fail_intent.map_or(Ok(()), Err)
+        }
+
+        fn record_result(
+            &mut self,
+            _: (),
+            result: OperationResult,
+        ) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::ResultAttempt(result));
+            if self.cancelled.get() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            if let Some(error) = self.fail_result {
+                return Err(error);
+            }
+            self.events
+                .borrow_mut()
+                .push(Event::ResultPersisted(result));
+            Ok(())
+        }
+
+        fn record_result_with_check(
+            &mut self,
+            receipt: (),
+            result: OperationResult,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Result<(), JournalFailureKind> {
+            if should_abort() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            if self.cancel_on_result {
+                self.cancelled.set(true);
+            }
+            self.record_result(receipt, result)
+        }
+    }
+
+    struct FakeService {
+        events: Rc<RefCell<Vec<Event>>>,
+        profiles: VecDeque<Result<ProfileFields, ServiceReadFailure>>,
+        commands: VecDeque<Result<bool, ServiceReadFailure>>,
+        change: Result<(), ()>,
+        cancel_after_read: Option<(usize, Rc<Cell<bool>>)>,
+        cancel_on_change: Option<Rc<Cell<bool>>>,
+        reads: usize,
+    }
+
+    impl ServiceConfigPort for FakeService {
+        fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+            self.reads += 1;
+            let result = self
+                .profiles
+                .pop_front()
+                .unwrap_or(Err(ServiceReadFailure::Unavailable));
+            self.events.borrow_mut().push(Event::Read(
+                result.map(|profile| profile.start_type).unwrap_or(u32::MAX),
+            ));
+            if self
+                .cancel_after_read
+                .as_ref()
+                .is_some_and(|(at, _)| *at == self.reads)
+            {
+                self.cancel_after_read.as_ref().unwrap().1.set(true);
+            }
+            result
+        }
+
+        fn disable_start_mode(&mut self) -> Result<(), ()> {
+            Err(())
+        }
+    }
+
+    impl StartModeRestoreServicePort for FakeService {
+        fn restore_auto_start(&mut self) -> Result<(), ()> {
+            self.events.borrow_mut().push(Event::RestoreAuto);
+            if let Some(cancelled) = &self.cancel_on_change {
+                cancelled.set(true);
+            }
+            self.change
+        }
+
+        fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure> {
+            self.events.borrow_mut().push(Event::CandidateCommand);
+            self.commands
+                .pop_front()
+                .unwrap_or(Err(ServiceReadFailure::Unavailable))
+        }
+    }
+
+    fn profile(start_type: u32) -> ProfileFields {
+        ProfileFields {
+            service_type: 0x10,
+            start_type,
+            error_control: 1,
+            account_matches: true,
+            dependencies_match: true,
+        }
+    }
+
+    fn fixture() -> (FakeJournal, FakeService, Rc<RefCell<Vec<Event>>>) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let cancelled = Rc::new(Cell::new(false));
+        let journal = FakeJournal {
+            events: events.clone(),
+            fail_intent: None,
+            fail_result: None,
+            cancelled,
+            cancel_on_result: false,
+        };
+        let service = FakeService {
+            events: events.clone(),
+            profiles: [
+                Ok(profile(SERVICE_DISABLED)),
+                Ok(profile(SERVICE_DISABLED)),
+                Ok(profile(SERVICE_AUTO_START)),
+            ]
+            .into_iter()
+            .collect(),
+            commands: [Ok(true), Ok(true), Ok(true)].into_iter().collect(),
+            change: Ok(()),
+            cancel_after_read: None,
+            cancel_on_change: None,
+            reads: 0,
+        };
+        (journal, service, events)
+    }
+
+    fn run(
+        journal: &mut FakeJournal,
+        service: &mut FakeService,
+        events: &Rc<RefCell<Vec<Event>>>,
+        cancel: impl FnMut() -> bool,
+        mut verify: impl FnMut() -> Result<(), StartModeRestoreFailureKind>,
+    ) -> Result<(), StartModeRestoreFailure> {
+        execute_staged_start_mode_restore(
+            journal,
+            service,
+            || {
+                events.borrow_mut().push(Event::VerifyCandidate);
+                verify()
+            },
+            cancel,
+        )
+    }
+
+    #[test]
+    fn successful_restore_is_ordered_and_confirms_only_after_full_readback() {
+        let (mut journal, mut service, events) = fixture();
+        run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap();
+        let trace = events.borrow();
+        let intent = trace
+            .iter()
+            .position(|event| *event == Event::Intent(Operation::RestoreStartMode))
+            .unwrap();
+        let change = trace
+            .iter()
+            .position(|event| *event == Event::RestoreAuto)
+            .unwrap();
+        let confirmation = trace
+            .iter()
+            .position(|event| *event == Event::ResultPersisted(OperationResult::Confirmed))
+            .unwrap();
+        assert!(intent < change && change < confirmation);
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|event| **event == Event::RestoreAuto)
+                .count(),
+            1
+        );
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|event| **event == Event::Read(SERVICE_AUTO_START))
+                .count(),
+            1
+        );
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|event| **event == Event::VerifyCandidate)
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn preflight_mismatch_and_cancel_do_not_record_or_mutate() {
+        let (mut journal, mut service, events) = fixture();
+        service.profiles = [Ok(profile(SERVICE_AUTO_START))].into_iter().collect();
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::ProfileMismatch);
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Intent(_) | Event::RestoreAuto)));
+
+        let (mut journal, mut service, events) = fixture();
+        let journal_cancelled = journal.cancelled.clone();
+        let cancel_after_initial_candidate = journal.cancelled.clone();
+        let error = execute_staged_start_mode_restore(
+            &mut journal,
+            &mut service,
+            || {
+                events.borrow_mut().push(Event::VerifyCandidate);
+                cancel_after_initial_candidate.set(true);
+                Ok(())
+            },
+            || journal_cancelled.get(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::Cancelled);
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Intent(_) | Event::RestoreAuto)));
+
+        let (mut journal, mut service, events) = fixture();
+        service.commands = [Ok(false)].into_iter().collect();
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::CommandMismatch);
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Intent(_) | Event::RestoreAuto)));
+
+        let (mut journal, mut service, events) = fixture();
+        journal.fail_intent = Some(JournalFailureKind::PendingUnknown);
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(
+            error.kind,
+            StartModeRestoreFailureKind::Journal(JournalFailureKind::PendingUnknown)
+        );
+        assert!(!events.borrow().contains(&Event::RestoreAuto));
+
+        let (mut journal, mut service, events) = fixture();
+        service.cancel_after_read = Some((1, journal.cancelled.clone()));
+        let journal_cancelled = journal.cancelled.clone();
+        let error = run(
+            &mut journal,
+            &mut service,
+            &events,
+            || journal_cancelled.get(),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::Cancelled);
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, Event::Intent(_) | Event::RestoreAuto)));
+    }
+
+    #[test]
+    fn post_intent_drift_or_cancel_records_failed_without_mutation() {
+        let (mut journal, mut service, events) = fixture();
+        service.profiles = [Ok(profile(SERVICE_DISABLED)), Ok(profile(3))]
+            .into_iter()
+            .collect();
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::ProfileMismatch);
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::ResultPersisted(OperationResult::Failed))
+        );
+        assert!(!events.borrow().contains(&Event::RestoreAuto));
+
+        let (mut journal, mut service, events) = fixture();
+        service.cancel_after_read = Some((2, journal.cancelled.clone()));
+        let journal_cancelled = journal.cancelled.clone();
+        let error = run(
+            &mut journal,
+            &mut service,
+            &events,
+            || journal_cancelled.get(),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::Cancelled);
+        assert_eq!(error.journal_error, Some(JournalFailureKind::Cancelled));
+        assert!(events
+            .borrow()
+            .contains(&Event::ResultAttempt(OperationResult::Failed)));
+        assert!(!events
+            .borrow()
+            .contains(&Event::ResultPersisted(OperationResult::Failed)));
+        assert!(!events.borrow().contains(&Event::RestoreAuto));
+    }
+
+    #[test]
+    fn change_error_is_unknown_even_when_readback_matches_and_no_retry_occurs() {
+        let (mut journal, mut service, events) = fixture();
+        service.change = Err(());
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(
+            error.kind,
+            StartModeRestoreFailureKind::ChangeOutcomeUnknown
+        );
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::ResultPersisted(OperationResult::Unknown))
+        );
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .filter(|e| **e == Event::RestoreAuto)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn cancel_during_synchronous_change_reads_back_but_never_confirms() {
+        let (mut journal, mut service, events) = fixture();
+        let cancellation = journal.cancelled.clone();
+        service.cancel_on_change = Some(cancellation.clone());
+        let error = run(
+            &mut journal,
+            &mut service,
+            &events,
+            || cancellation.get(),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::ResultUnknown);
+        assert_eq!(error.journal_error, Some(JournalFailureKind::Cancelled));
+        assert!(events.borrow().contains(&Event::Read(SERVICE_AUTO_START)));
+        assert!(!events
+            .borrow()
+            .contains(&Event::ResultPersisted(OperationResult::Confirmed)));
+    }
+
+    #[test]
+    fn readback_candidate_and_result_failures_remain_unknown() {
+        let (mut journal, mut service, events) = fixture();
+        service.profiles = [
+            Ok(profile(SERVICE_DISABLED)),
+            Ok(profile(SERVICE_DISABLED)),
+            Ok(profile(SERVICE_DISABLED)),
+        ]
+        .into_iter()
+        .collect();
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::ProfileMismatch);
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::ResultPersisted(OperationResult::Unknown))
+        );
+
+        let (mut journal, mut service, events) = fixture();
+        service.profiles = [
+            Ok(profile(SERVICE_DISABLED)),
+            Ok(profile(SERVICE_DISABLED)),
+            Err(ServiceReadFailure::Unavailable),
+        ]
+        .into_iter()
+        .collect();
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::ReadbackUnavailable);
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::ResultPersisted(OperationResult::Unknown))
+        );
+
+        let (mut journal, mut service, events) = fixture();
+        let verifies = Cell::new(0);
+        let error = run(
+            &mut journal,
+            &mut service,
+            &events,
+            || false,
+            || {
+                let next = verifies.get() + 1;
+                verifies.set(next);
+                if next == 3 {
+                    Err(StartModeRestoreFailureKind::CandidateMismatch)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::CandidateMismatch);
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::ResultPersisted(OperationResult::Unknown))
+        );
+
+        let (mut journal, mut service, events) = fixture();
+        journal.fail_result = Some(JournalFailureKind::PendingUnknown);
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::ResultUnknown);
+        assert_eq!(
+            error.journal_error,
+            Some(JournalFailureKind::PendingUnknown)
+        );
+        assert!(!events
+            .borrow()
+            .contains(&Event::ResultPersisted(OperationResult::Confirmed)));
+
+        let (mut journal, mut service, events) = fixture();
+        service.commands = [Ok(true), Ok(true), Ok(false)].into_iter().collect();
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::ReadbackMismatch);
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::ResultPersisted(OperationResult::Unknown))
+        );
+
+        let (mut journal, mut service, events) = fixture();
+        journal.cancel_on_result = true;
+        let error = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(error.kind, StartModeRestoreFailureKind::ResultUnknown);
+        assert_eq!(error.journal_error, Some(JournalFailureKind::Cancelled));
+        assert!(events
+            .borrow()
+            .contains(&Event::ResultAttempt(OperationResult::Confirmed)));
+        assert!(!events
+            .borrow()
+            .contains(&Event::ResultPersisted(OperationResult::Confirmed)));
     }
 }

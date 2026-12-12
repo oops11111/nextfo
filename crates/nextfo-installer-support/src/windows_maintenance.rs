@@ -19,6 +19,8 @@ use nextfo_payload_manifest_contract::protected_storage::{
 use nextfo_payload_manifest_contract::Manifest;
 use windows_service::service::{Service, ServiceAccess};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+#[cfg(feature = "i2-image-stop")]
+use windows_sys::Win32::System::Services::SERVICE_AUTO_START;
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfigW, SERVICE_DISABLED, SERVICE_NO_CHANGE,
 };
@@ -35,6 +37,10 @@ use crate::maintenance::{execute_staged_image_stop, StagedImageStopFailureKind};
 #[cfg(feature = "i2-image-stop")]
 use crate::maintenance::{
     execute_staged_image_switch, ImageSwitchFailureKind, ImageSwitchServicePort,
+};
+#[cfg(feature = "i2-image-stop")]
+use crate::maintenance::{
+    execute_staged_start_mode_restore, StartModeRestoreFailureKind, StartModeRestoreServicePort,
 };
 use crate::maintenance::{
     execute_start_barrier, JournalFailureKind, JournalPort, ServiceConfigPort, ServiceReadFailure,
@@ -144,6 +150,31 @@ pub struct SwitchedStagedImageOwner<'journal> {
     _service: Service,
     _peer: nextfo_service::windows::pipe_client::OwnerStopPipe,
     _journal: StagedImageTransitionJournal<'journal>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub struct StartModeRestoreFailure<'journal> {
+    journal_error: Option<JournalFailureKind>,
+    _owner: Box<SwitchedStagedImageOwner<'journal>>,
+    kind: StartModeRestoreFailureKind,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl StartModeRestoreFailure<'_> {
+    pub fn kind(&self) -> StartModeRestoreFailureKind {
+        self.kind
+    }
+    pub fn journal_error(&self) -> Option<JournalFailureKind> {
+        self.journal_error
+    }
+}
+
+/// Opaque ownership after `RestoreStartMode` is durably confirmed. This says
+/// only that the fixed automatic-start profile was read back; it does not
+/// claim that the service remains stopped, starts, or is healthy.
+#[cfg(feature = "i2-image-stop")]
+pub struct RestoredStartModeImageOwner<'journal> {
+    _switched: SwitchedStagedImageOwner<'journal>,
 }
 
 #[cfg(feature = "i2-image-stop")]
@@ -373,6 +404,51 @@ pub fn switch_staged_service_image<'journal>(
     })
 }
 
+/// Restore only the stored automatic-start configuration after a confirmed
+/// image switch. The call consumes the switched owner, uses its same journal
+/// and retained service handle, and does not start the service. A successful
+/// return confirms only the configuration readback, not service health.
+#[cfg(feature = "i2-image-stop")]
+pub fn restore_staged_service_auto_start<'journal>(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    mut owner: SwitchedStagedImageOwner<'journal>,
+) -> Result<RestoredStartModeImageOwner<'journal>, StartModeRestoreFailure<'journal>> {
+    let transaction = {
+        let mut service = NativeStartModeRestoreService {
+            service: &owner._service,
+            candidate: &owner._candidate,
+            pending_binary_path: None,
+        };
+        let candidate = &owner._candidate;
+        execute_staged_start_mode_restore(
+            &mut owner._journal,
+            &mut service,
+            || {
+                reverify_staged_service_image(manifest, clone_scope_for_switch(&scope), candidate)
+                    .map_err(|error| match error.kind {
+                        crate::StageImageFailureKind::Cancelled => {
+                            StartModeRestoreFailureKind::Cancelled
+                        }
+                        crate::StageImageFailureKind::Busy => {
+                            StartModeRestoreFailureKind::Journal(JournalFailureKind::Busy)
+                        }
+                        _ => StartModeRestoreFailureKind::CandidateMismatch,
+                    })
+            },
+            || candidate.cancellation_requested(),
+        )
+    };
+    if let Err(error) = transaction {
+        return Err(StartModeRestoreFailure {
+            kind: error.kind,
+            journal_error: error.journal_error,
+            _owner: Box::new(owner),
+        });
+    }
+    Ok(RestoredStartModeImageOwner { _switched: owner })
+}
+
 #[cfg(feature = "i2-image-stop")]
 fn clone_scope_for_switch<'a>(scope: &JournalScope<'a>) -> JournalScope<'a> {
     JournalScope {
@@ -442,6 +518,59 @@ impl ImageSwitchServicePort for NativeImageSwitchService<'_, '_> {
     }
 
     fn verify_bound_new_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+        let command = self
+            .pending_binary_path
+            .take()
+            .ok_or(ServiceReadFailure::Malformed)?;
+        Ok(self.candidate.matches_registered_service_command(&command))
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+struct NativeStartModeRestoreService<'a, 'journal> {
+    service: &'a Service,
+    candidate: &'a StagedServiceImage<'journal>,
+    pending_binary_path: Option<Vec<u16>>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ServiceConfigPort for NativeStartModeRestoreService<'_, '_> {
+    fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+        self.pending_binary_path = None;
+        let snapshot = read_service_config_snapshot(self.service).map_err(map_service_read)?;
+        self.pending_binary_path = Some(snapshot.binary_path);
+        Ok(snapshot.profile)
+    }
+
+    fn disable_start_mode(&mut self) -> Result<(), ()> {
+        Err(())
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl StartModeRestoreServicePort for NativeStartModeRestoreService<'_, '_> {
+    fn restore_auto_start(&mut self) -> Result<(), ()> {
+        // SAFETY: this is the same retained handle opened with CHANGE_CONFIG;
+        // only dwStartType changes. Every other setting remains unchanged.
+        let ok = unsafe {
+            ChangeServiceConfigW(
+                self.service.raw_handle(),
+                SERVICE_NO_CHANGE,
+                SERVICE_AUTO_START,
+                SERVICE_NO_CHANGE,
+                null(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                null(),
+            )
+        };
+        (ok != 0).then_some(()).ok_or(())
+    }
+
+    fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure> {
         let command = self
             .pending_binary_path
             .take()
