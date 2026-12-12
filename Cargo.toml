@@ -16,7 +16,7 @@ members = [
     "crates/nextfo-cli",
     "crates/nextfo-ui",
 ]
-exclude = ["vendor/egui_glow-0.37.0"]
+exclude = ["vendor/egui_glow-0.37.0", "tools/payload-manifest-contract"]
 
 [workspace.package]
 version = "0.1.0"

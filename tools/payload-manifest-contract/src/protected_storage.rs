@@ -522,6 +522,12 @@ impl CancellationToken {
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
+    /// Observe cancellation for the same token used to create a protected
+    /// writer. This does not interrupt an already-entered synchronous call.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
     fn check(&self) -> Result<(), ProtectedStorageError> {
         if self.cancelled.load(Ordering::SeqCst) {
             Err(ProtectedStorageError::Cancelled)
@@ -1524,8 +1530,10 @@ mod tests {
     #[test]
     fn cancellation_token_is_checked_before_bootstrap_steps() {
         let token = CancellationToken::new();
+        assert!(!token.is_cancelled());
         assert_eq!(token.check(), Ok(()));
         token.cancel();
+        assert!(token.is_cancelled());
         assert_eq!(token.check(), Err(ProtectedStorageError::Cancelled));
     }
 

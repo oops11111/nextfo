@@ -1,12 +1,14 @@
 use crate::PreflightRefusal;
 
 const EXPECTED_SERVICE_TYPE: u32 = 0x10; // SERVICE_WIN32_OWN_PROCESS
-const EXPECTED_START_TYPE: u32 = 0x2; // SERVICE_AUTO_START
+pub(crate) const SERVICE_AUTO_START: u32 = 0x2;
+#[cfg(feature = "i2-start-barrier")]
+pub(crate) const SERVICE_DISABLED: u32 = 0x4;
 const EXPECTED_ERROR_CONTROL: u32 = 0x1; // SERVICE_ERROR_NORMAL
 pub(crate) const EXPECTED_ACCOUNT: &[u8] = b"LocalSystem";
 pub(crate) const EXPECTED_DEPENDENCIES: &[u8] = b"BFE";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProfileFields {
     pub service_type: u32,
     pub start_type: u32,
@@ -16,8 +18,15 @@ pub(crate) struct ProfileFields {
 }
 
 pub(crate) fn matches_fixed_profile(fields: ProfileFields) -> Result<(), PreflightRefusal> {
+    matches_fixed_profile_with_start(fields, SERVICE_AUTO_START)
+}
+
+pub(crate) fn matches_fixed_profile_with_start(
+    fields: ProfileFields,
+    expected_start_type: u32,
+) -> Result<(), PreflightRefusal> {
     if fields.service_type != EXPECTED_SERVICE_TYPE
-        || fields.start_type != EXPECTED_START_TYPE
+        || fields.start_type != expected_start_type
         || fields.error_control != EXPECTED_ERROR_CONTROL
         || !fields.account_matches
         || !fields.dependencies_match
@@ -111,7 +120,7 @@ mod tests {
     fn fields() -> ProfileFields {
         ProfileFields {
             service_type: EXPECTED_SERVICE_TYPE,
-            start_type: EXPECTED_START_TYPE,
+            start_type: SERVICE_AUTO_START,
             error_control: EXPECTED_ERROR_CONTROL,
             account_matches: true,
             dependencies_match: true,

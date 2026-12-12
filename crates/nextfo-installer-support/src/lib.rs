@@ -9,6 +9,18 @@ mod config_profile;
 #[cfg(windows)]
 mod windows_preflight;
 
+#[cfg(all(feature = "i2-start-barrier", any(windows, test)))]
+mod maintenance;
+
+#[cfg(all(windows, feature = "i2-start-barrier"))]
+mod windows_maintenance;
+
+#[cfg(all(windows, feature = "i2-start-barrier"))]
+pub use maintenance::{BarrierCause, JournalFailureKind, StartBarrierFailure};
+
+#[cfg(all(windows, feature = "i2-start-barrier"))]
+pub use windows_maintenance::{acquire_start_barrier, StartBarrier};
+
 use std::ffi::OsString;
 
 /// Fixed refusal categories. Native error text and service data are not retained.
