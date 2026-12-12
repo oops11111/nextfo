@@ -15,6 +15,9 @@ pub mod transaction;
 #[cfg(feature = "fs-journal")]
 pub mod journal;
 
+#[cfg(all(windows, feature = "windows-handle-facts"))]
+pub mod windows_handle_facts;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Evidence,

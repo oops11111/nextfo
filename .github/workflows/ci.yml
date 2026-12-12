@@ -82,6 +82,15 @@ jobs:
       - name: R4 file journal tests
         run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features fs-journal
 
+      - name: R4 Windows handle facts clippy
+        run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: R4 Windows handle facts tests
+        run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --all-features
+
+      - name: R4 Windows handle facts docs
+        run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --doc --all-features
+
       - name: build
         run: cargo build --workspace
 
