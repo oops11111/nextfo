@@ -201,9 +201,9 @@ pub struct Journal {
     held: bool,
     first_failure: Option<JournalError>,
     protected_mode: bool,
-    #[cfg(feature = "protected-image-staging")]
+    #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
     image_stage_confirmed: bool,
-    #[cfg(feature = "protected-image-staging")]
+    #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
     only_image_stage_history: bool,
     #[cfg(test)]
     fault: Option<FaultPoint>,
@@ -400,9 +400,9 @@ impl Journal {
             held: false,
             first_failure: None,
             protected_mode,
-            #[cfg(feature = "protected-image-staging")]
+            #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
             image_stage_confirmed: false,
-            #[cfg(feature = "protected-image-staging")]
+            #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
             only_image_stage_history: true,
             #[cfg(test)]
             fault: None,
@@ -424,7 +424,7 @@ impl Journal {
         if self.pending.is_some() || self.held {
             return Err(self.fail(JournalError::InvalidTransition));
         }
-        #[cfg(feature = "protected-image-staging")]
+        #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
         if operation != Operation::StageImage {
             self.only_image_stage_history = false;
         }
@@ -494,7 +494,7 @@ impl Journal {
             result != OperationResult::Confirmed,
             &mut checkpoint,
         )?;
-        #[cfg(feature = "protected-image-staging")]
+        #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
         if result == OperationResult::Confirmed && pending.operation == Operation::StageImage {
             self.image_stage_confirmed = true;
         }
@@ -1352,6 +1352,26 @@ pub(crate) mod tests {
         manifest
     }
 
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn transition_eligibility_requires_only_completed_stage_operations() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(64));
+        assert!(!journal.eligible_for_image_transition());
+        let stage = journal.record_intent(Operation::StageImage).unwrap();
+        assert!(!journal.eligible_for_image_transition());
+        journal
+            .record_result(stage, OperationResult::Confirmed)
+            .unwrap();
+        assert!(journal.eligible_for_image_transition());
+        let barrier = journal
+            .record_intent(Operation::AcquireStartBarrier)
+            .unwrap();
+        journal
+            .record_result(barrier, OperationResult::Confirmed)
+            .unwrap();
+        assert!(!journal.eligible_for_image_transition());
+    }
     fn rename_record(manifest: &mut Manifest, from: &str, to: &str) {
         manifest
             .records

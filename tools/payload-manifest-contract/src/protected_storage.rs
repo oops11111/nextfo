@@ -6,6 +6,7 @@
 //! current thread to have no impersonation token. It does not create a System
 //! worker or change existing product/service wiring.
 
+#[cfg(feature = "protected-image-staging")]
 use std::cell::Cell;
 use std::fs::File;
 use std::marker::PhantomData;
