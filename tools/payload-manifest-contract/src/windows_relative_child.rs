@@ -20,7 +20,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    INVALID_HANDLE_VALUE, STATUS_SHARING_VIOLATION, STATUS_SUCCESS,
+    INVALID_HANDLE_VALUE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SHARING_VIOLATION, STATUS_SUCCESS,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
@@ -150,6 +150,26 @@ pub(crate) fn open_existing_file_with_access(
     share_access: u32,
     retained: &[File],
 ) -> Result<File, OpenChildError> {
+    open_optional_existing_file_with_access(
+        root,
+        component,
+        expected,
+        desired_access,
+        share_access,
+        retained,
+    )?
+    .ok_or(OpenChildError::OpenFailed)
+}
+
+/// Only a native name-not-found response is represented by an absent child.
+pub(crate) fn open_optional_existing_file_with_access(
+    root: &File,
+    component: &OsStr,
+    expected: ExpectedChildKind,
+    desired_access: u32,
+    share_access: u32,
+    retained: &[File],
+) -> Result<Option<File>, OpenChildError> {
     let name = validate_component(component)?;
     let mut admission = NATIVE_ADMISSION.try_enter().map_err(map_admission_error)?;
 
@@ -193,6 +213,9 @@ pub(crate) fn open_existing_file_with_access(
             if status == STATUS_SHARING_VIOLATION {
                 return Err(OpenChildError::Busy);
             }
+            if status == STATUS_OBJECT_NAME_NOT_FOUND {
+                return Ok(None);
+            }
             if status < 0 {
                 return Err(OpenChildError::OpenFailed);
             }
@@ -229,7 +252,7 @@ pub(crate) fn open_existing_file_with_access(
                 return Err(OpenChildError::UnexpectedChildKind);
             }
 
-            Ok(child_file)
+            Ok(Some(child_file))
         },
     )
 }
@@ -602,6 +625,25 @@ mod tests {
         assert_eq!(
             open_existing_child(&root, OsStr::new("missing"), ExpectedChildKind::File).err(),
             Some(OpenChildError::OpenFailed)
+        );
+        let optional_file = |name: &str| {
+            open_optional_existing_file_with_access(
+                &root,
+                OsStr::new(name),
+                ExpectedChildKind::File,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &[],
+            )
+        };
+        assert!(optional_file("missing").unwrap().is_none());
+        let existing = optional_file("leaf.bin").unwrap().unwrap();
+        assert!(observe_handle(&existing)
+            .unwrap()
+            .same_open_object_as(&first_facts));
+        assert_eq!(
+            optional_file("subdir").unwrap_err(),
+            OpenChildError::UnexpectedChildKind
         );
         assert!(!dir.path("root\\missing").exists());
         assert_eq!(

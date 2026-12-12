@@ -205,6 +205,15 @@ pub struct Journal {
     fault: Option<FaultPoint>,
 }
 
+/// A fixed service-image binding derived from the live journal scope. It is
+/// not signature or source authorization.
+#[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+pub(crate) struct ServiceImageBinding {
+    pub sha256: [u8; 32],
+    pub length: u64,
+    pub generation: String,
+}
+
 impl Journal {
     /// Create a new journal file and retain its locked read/write handle.
     /// Existing files are never truncated.
@@ -261,6 +270,56 @@ impl Journal {
             return Err(JournalError::InvalidManifest);
         }
         validate_scope(manifest, scope).map(|_| ())
+    }
+
+    #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+    pub(crate) fn service_image_binding(
+        &self,
+        manifest: &Manifest,
+        scope: &JournalScope<'_>,
+    ) -> Result<ServiceImageBinding, JournalError> {
+        if manifest.records.is_empty()
+            || validate(manifest).verdict != Verdict::ContractConsistent
+            || scope.attempt != self.attempt
+            || validate_scope(manifest, scope)? != self.manifest_binding
+        {
+            return Err(JournalError::InvalidScope);
+        }
+
+        let package = observed_record(manifest, scope.new_package, Role::PackageMember)?;
+        let installed = observed_record(manifest, scope.new_installed, Role::InstalledFile)?;
+        let (package_sha, package_len) = observed_identity(package)?;
+        let (installed_sha, installed_len) = observed_identity(installed)?;
+        if package_sha != installed_sha || package_len != installed_len {
+            return Err(JournalError::InvalidScope);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"nextfo-service-image-generation-v1\0");
+        hasher.update(self.attempt.0);
+        hasher.update(installed_sha);
+        hasher.update(installed_len.to_le_bytes());
+        let generation_digest: [u8; 32] = hasher.finalize().into();
+        let mut generation = String::with_capacity(64);
+        for byte in generation_digest {
+            use std::fmt::Write as _;
+            write!(&mut generation, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        let destination_path = format!("images/{generation}/nextfo-cli.exe");
+        let destination = installed
+            .destination
+            .as_ref()
+            .ok_or(JournalError::InvalidScope)?;
+        if destination.root != RootClaim::ApprovedSymbol("ProgramFilesNextfo".to_owned())
+            || destination.path != destination_path
+        {
+            return Err(JournalError::InvalidScope);
+        }
+
+        Ok(ServiceImageBinding {
+            sha256: installed_sha,
+            length: installed_len,
+            generation,
+        })
     }
 
     fn from_empty_file(
@@ -869,6 +928,29 @@ fn observed_record<'a>(
         .ok_or(JournalError::InvalidScope)
 }
 
+#[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+fn observed_identity(record: &crate::Record) -> Result<([u8; 32], u64), JournalError> {
+    let crate::ByteClaim::Observed(identity) = &record.bytes else {
+        return Err(JournalError::InvalidScope);
+    };
+    if !crate::valid_digest(&identity.sha256) || identity.length == 0 {
+        return Err(JournalError::InvalidScope);
+    }
+    let mut decoded = [0u8; 32];
+    let (pairs, _) = identity.sha256.as_bytes().as_chunks::<2>();
+    for (index, pair) in pairs.iter().enumerate() {
+        let nibble = |value: u8| match value {
+            b'0'..=b'9' => Some(value - b'0'),
+            b'a'..=b'f' => Some(value - b'a' + 10),
+            _ => None,
+        };
+        let high = nibble(pair[0]).ok_or(JournalError::InvalidScope)?;
+        let low = nibble(pair[1]).ok_or(JournalError::InvalidScope)?;
+        decoded[index] = high << 4 | low;
+    }
+    Ok((decoded, identity.length))
+}
+
 fn distinct_content(left: &crate::Record, right: &crate::Record) -> bool {
     match (&left.bytes, &right.bytes) {
         (ByteClaim::Observed(left), ByteClaim::Observed(right)) => {
@@ -1028,7 +1110,7 @@ fn obligation_tag(kind: ObligationKind) -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1079,7 +1161,7 @@ mod tests {
         AttemptId::new(bytes).unwrap()
     }
 
-    fn scoped_manifest() -> Manifest {
+    pub(crate) fn scoped_manifest() -> Manifest {
         let mut manifest = valid_fixture();
         rename_record(&mut manifest, "package", "old-package");
         rename_record(&mut manifest, "installed", "old-installed");
@@ -1189,7 +1271,7 @@ mod tests {
         }
     }
 
-    fn scope(attempt: AttemptId) -> JournalScope<'static> {
+    pub(crate) fn scope(attempt: AttemptId) -> JournalScope<'static> {
         JournalScope {
             old_package: "old-package",
             new_package: "new-package",
@@ -1205,6 +1287,107 @@ mod tests {
 
     fn bytes_from_handle(journal: &mut Journal) -> Vec<u8> {
         read_bounded(&mut journal.file).unwrap()
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn service_member_destination_names_the_generation_that_will_be_written() {
+        // Independent SHA-256 vectors for attempts 91 and 92, 32 bytes of
+        // 0xbb as the member digest, and length 27 encoded little-endian.
+        let generation = "15337f906e00ced945ec8ff7981e94886820ae086e55e6ceae84bbec682837c2";
+        let other = "612a1c311700636c2f0fa1f52b979de668bab7eea9fb4e814fcfc07779ac0977";
+        for (path, accepted) in [
+            (format!("images/{generation}/nextfo-cli.exe"), true),
+            (format!("images/{other}/nextfo-cli.exe"), false),
+            (String::from("nextfo-cli.exe"), false),
+        ] {
+            let dir = TestDir::new();
+            let mut manifest = scoped_manifest();
+            for record in &mut manifest.records {
+                if record.id == "new-package" {
+                    set_identity(record, "expanded-member", 'b', 27);
+                }
+                if record.id == "new-installed" {
+                    let destination = record.destination.as_mut().unwrap();
+                    destination.root = RootClaim::ApprovedSymbol("ProgramFilesNextfo".into());
+                    destination.path = path.clone();
+                }
+            }
+            let id = attempt(91);
+            let mut journal = Journal::create(dir.file(), &manifest, scope(id)).unwrap();
+            let binding = journal.service_image_binding(&manifest, &scope(id));
+            if accepted {
+                let binding = binding.unwrap();
+                assert_eq!(binding.generation, generation);
+                assert_eq!(binding.sha256, [0xbb; 32]);
+                assert_eq!(binding.length, 27);
+            } else {
+                assert!(matches!(binding, Err(JournalError::InvalidScope)));
+            }
+            assert!(bytes_from_handle(&mut journal).is_empty());
+        }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn service_image_binding_rejects_attempt_manifest_and_member_identity_substitution() {
+        let id = attempt(93);
+        let manifest = scoped_manifest();
+
+        // A live writer is bound to the attempt used at creation, even when
+        // the caller supplies an otherwise valid scope and manifest.
+        let attempt_dir = TestDir::new();
+        let mut attempt_journal =
+            Journal::create(attempt_dir.file(), &manifest, scope(id)).unwrap();
+        assert!(matches!(
+            attempt_journal.service_image_binding(&manifest, &scope(attempt(94))),
+            Err(JournalError::InvalidScope)
+        ));
+        assert!(bytes_from_handle(&mut attempt_journal).is_empty());
+
+        // A different, still-valid manifest cannot be substituted into the
+        // writer's manifest binding.
+        let manifest_dir = TestDir::new();
+        let mut manifest_journal =
+            Journal::create(manifest_dir.file(), &manifest, scope(id)).unwrap();
+        let mut other_manifest = scoped_manifest();
+        other_manifest.obligations.reverse();
+        assert_eq!(
+            validate(&other_manifest).verdict,
+            Verdict::ContractConsistent
+        );
+        assert!(matches!(
+            manifest_journal.service_image_binding(&other_manifest, &scope(id)),
+            Err(JournalError::InvalidScope)
+        ));
+        assert!(bytes_from_handle(&mut manifest_journal).is_empty());
+
+        // Package-member and installed-file identities are independently
+        // checked even when each changed manifest remains contract-consistent
+        // and is the exact manifest bound to its writer.
+        for (package_digit, package_length) in [('c', 27), ('b', 28)] {
+            let identity_dir = TestDir::new();
+            let mut mismatched = scoped_manifest();
+            let package = mismatched
+                .records
+                .iter_mut()
+                .find(|record| record.id == "new-package")
+                .unwrap();
+            set_identity(
+                package,
+                "expanded-member-mismatch",
+                package_digit,
+                package_length,
+            );
+            assert_eq!(validate(&mismatched).verdict, Verdict::ContractConsistent);
+            let mut identity_journal =
+                Journal::create(identity_dir.file(), &mismatched, scope(id)).unwrap();
+            assert!(matches!(
+                identity_journal.service_image_binding(&mismatched, &scope(id)),
+                Err(JournalError::InvalidScope)
+            ));
+            assert!(bytes_from_handle(&mut identity_journal).is_empty());
+        }
     }
 
     fn replace_bytes_on_handle(journal: &mut Journal, bytes: &[u8]) {
