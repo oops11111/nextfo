@@ -1,0 +1,221 @@
+{
+  "schema": "nextfo-r4-candidate-inputs-v1",
+  "recorded_date": "2026-12-12",
+  "status": "candidate_inputs_only",
+  "purpose": "Bind fresh unsigned UI and CLI input bytes to the reviewed source revision and selected build inputs. This is not a final payload or release inventory.",
+  "source": {
+    "repository_commit": "cdb6b12272a11955d9e9cd67aea8944dd55a1cd7",
+    "git_tree": "a284f73a4d3336758c0d0b44055a48419b8a5442",
+    "working_tree_clean_before_build": true,
+    "working_tree_clean_after_build": true,
+    "root_manifest": {
+      "repository_path": "Cargo.toml",
+      "bytes": 818,
+      "sha256": "ee5bc757e5d30fdb10187682fbfd85970d1a7f45a55ba64e15677d6adbda52e4"
+    },
+    "workspace_lock": {
+      "repository_path": "Cargo.lock",
+      "bytes": 82610,
+      "sha256": "c26b3c1c3c3ff85531b205df46c2bb3273d2264e9d07aa4e0d9c32badeb2aa51"
+    },
+    "selected_workspace_manifests": [
+      {
+        "repository_path": "crates/nextfo-ui/Cargo.toml",
+        "bytes": 1848,
+        "sha256": "ec66fbb2cecacf864b37fe3e83ff67e8b6900bdffb002b9c5340ab461f4c86aa"
+      },
+      {
+        "repository_path": "crates/nextfo-cli/Cargo.toml",
+        "bytes": 935,
+        "sha256": "7745cca2d388a4ededf8959e4f2986cdaa9db93e7060e8e2caf524a8d4adc3ed"
+      }
+    ],
+    "current_local_source_overlay": {
+      "repository_path": "docs/reports/release-r4-ui-current-source-overlay.json",
+      "sha256": "e79f95feb73581ea0dda3e92d67f769ee4db4607c5f5bd42655631b7cff01d8e",
+      "local_component": "egui_glow 0.37.0; 13 inventoried files; modified vendored source is not a workspace member",
+      "source_membership_note": "This overlay binds source inventory and permission-review scope; this record separately observes exact raw bytes in the fresh UI executable."
+    },
+    "historical_registry_crosswalk": {
+      "repository_path": "docs/reports/release-r4-ui-cli-selected-material-crosswalk.json",
+      "sha256": "bfc742b313ccb6961ad4dbd2f9443915d64f780494843d612d320b20db739479",
+      "retained_registry_rows": 175,
+      "retained_rows_canonical_sha256": "cf249198c31836fa1cb6118994b1aa7e52e16865d67a9d61890d878c446093eb",
+      "note": "The historical 176-row file is unchanged; its egui_glow registry row is not reused as authority for the local override."
+    },
+    "selected_tree": {
+      "command": "cargo +1.99.1 tree --locked --offline --target x86_64-pc-windows-msvc --no-default-features -p nextfo-ui -p nextfo-cli -e normal,build --no-dedupe --prefix none --format '{p}|{f}'",
+      "raw_bytes": 872836,
+      "sha256": "6ee8821708c1933fe95a15601dcab96072e747613bd9a129556dcfef07da4394",
+      "distinct_package_labels": 186,
+      "registry_rows": 175,
+      "local_package_labels": 11,
+      "blank_trailing_lines": 1,
+      "exact_lock_source_checksum_matches": 175,
+      "feature_union_matches": 175,
+      "mismatches": 0,
+      "scope_note": "Selected normal/build tree evidence only. Cargo documents this tree as an approximation of compilation; it is not a claim of exact linker membership."
+    },
+    "effective_build_configuration_check": {
+      "private_record": "candidate-cargo-config-preflight-20261212.json",
+      "applicable_config_files_found": 0,
+      "relevant_ambient_override_names_present": 0,
+      "scope_note": "Only relevant config-key and override-name presence was checked; no credentials or unrelated environment values were read or recorded."
+    },
+    "build": {
+      "command": "cargo +1.99.1 build --locked --offline --release --target x86_64-pc-windows-msvc --no-default-features -p nextfo-ui -p nextfo-cli --target-dir target/candidate-cdb6b12 --message-format json-render-diagnostics",
+      "exit_code": 0,
+      "elapsed_seconds": 82,
+      "toolchain": {
+        "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)"
+      },
+      "target": "x86_64-pc-windows-msvc",
+      "profile": "release",
+      "selected_root_default_features_enabled": false,
+      "explicit_root_features": [],
+      "build_output_log": "The JSON-lines stream was observed in the command session but not retained as a complete raw log; no full compiler-artifact inventory is claimed.",
+      "tests_run": "NOT_RUN",
+      "product_executables_run": false,
+      "installed_or_distributed": false
+    }
+  },
+  "candidate_artifacts": [
+    {
+      "role": "ui",
+      "file_name": "nextfo-ui.exe",
+      "bytes": 6618112,
+      "sha256": "dc953150de99f5cdb52a53bd36d5d0f8c68c8bd9ee6e05519272972af5d38258",
+      "format": "PE/COFF",
+      "architecture": "AMD64",
+      "pe32_plus": true,
+      "default_root_features": [],
+      "imports": [
+        "OPENGL32.dll",
+        "VCRUNTIME140.dll",
+        "advapi32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "bcryptprimitives.dll",
+        "comctl32.dll",
+        "comdlg32.dll",
+        "dwmapi.dll",
+        "gdi32.dll",
+        "imm32.dll",
+        "kernel32.dll",
+        "msimg32.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "shell32.dll",
+        "user32.dll",
+        "uxtheme.dll"
+      ],
+      "delay_imports": [],
+      "pe_security_directory": {
+        "offset": 0,
+        "length": 0
+      },
+      "built_from_commit": "cdb6b12272a11955d9e9cd67aea8944dd55a1cd7",
+      "executed_in_this_stage": false,
+      "installed_or_distributed_in_this_stage": false
+    },
+    {
+      "role": "cli",
+      "file_name": "nextfo-cli.exe",
+      "bytes": 3783168,
+      "sha256": "42bbc0ed98317efc97864c7e6bfb79590c9a18fe6ac6607b2157aff8fdcf081d",
+      "format": "PE/COFF",
+      "architecture": "AMD64",
+      "pe32_plus": true,
+      "default_root_features": [],
+      "imports": [
+        "KERNEL32.dll",
+        "VCRUNTIME140.dll",
+        "WS2_32.dll",
+        "advapi32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "fwpuclnt.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "winhttp.dll",
+        "ws2_32.dll"
+      ],
+      "delay_imports": [],
+      "pe_security_directory": {
+        "offset": 0,
+        "length": 0
+      },
+      "built_from_commit": "cdb6b12272a11955d9e9cd67aea8944dd55a1cd7",
+      "executed_in_this_stage": false,
+      "installed_or_distributed_in_this_stage": false
+    }
+  ],
+  "materials": {
+    "ui_font": {
+      "ttf": {
+        "repository_path": "crates/nextfo-ui/assets/noto-sans-cjk-sc-subset.ttf",
+        "bytes": 70848,
+        "sha256": "eb06229212c39b89e2fe10051aed7fe54f3f83a5963b3d4abae41aa489ba6834",
+        "raw_bytes_match_ui_exe_at_offset": {
+          "offset": 4984464,
+          "match": true
+        },
+        "runtime_font_use": "NOT_EVALUATED"
+      },
+      "subset_codepoint_map": {
+        "repository_path": "crates/nextfo-ui/assets/subset-unicodes.txt",
+        "bytes": 3038,
+        "sha256": "3371dbdc8297bc9bbbb844958da6b6089a4ac46464e54d01f80e86af954ba2da",
+        "binary_inclusion": "NOT_ESTABLISHED"
+      },
+      "license_material": {
+        "repository_path": "crates/nextfo-ui/assets/OFL-1.1-Noto-Sans-CJK.txt",
+        "bytes": 4301,
+        "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+        "recipient_notice_delivery": "NOT_EVALUATED"
+      }
+    },
+    "current_fragment_shader": {
+      "repository_path": "vendor/egui_glow-0.37.0/src/shader/fragment.glsl",
+      "bytes": 1838,
+      "sha256": "3e7dbf1140b4126ca61bc7422cfe909d75fd44010b5fc915ae3d4b5ef1b15f8c",
+      "raw_bytes_match_ui_exe_at_offset": {
+        "offset": 5322776,
+        "match": true
+      },
+      "runtime_shader_use": "NOT_EVALUATED"
+    }
+  },
+  "reproducibility_claimed": false,
+  "trust_validation": {
+    "authenticode_or_winverifytrust": "NOT_RUN",
+    "catalog_trust": "NOT_CHECKED",
+    "pe_security_directory_note": "A zero security-directory offset and length mean no embedded PE certificate-table data was observed in these files; this is not a trust validation and does not rule out catalog trust."
+  },
+  "not_evaluated": [
+    "final payload membership and placement",
+    "final installer or MSI bytes",
+    "final recipient NOTICE delivery",
+    "complete linked third-party permission and notice coverage (not established by this record)",
+    "runtime use of embedded font or fragment shader",
+    "CRT deployment/provisioning and standard-library target notices",
+    "signature chain validation",
+    "installation, upgrade, or uninstall",
+    "overall R2 or R4 acceptance",
+    "sidecar and Wintun were not rebuilt or re-bound by this refresh; their prior independent records remain separate"
+  ]
+}
