@@ -12,7 +12,7 @@ The default-off `i2-start-barrier` library feature adds a narrow, journaled acti
 
 This feature adds no maintenance command to the executable. Callers must be a trusted non-impersonating LocalSystem installer host and invoke the action only at the reviewed upgrade barrier phase; the current package does not authenticate an MSI origin or provide the deferred MSI action. A failed or uncertain write/effect is held and cannot be retried from the same transaction namespace. Dropping the owner does not restore the start type. A successful barrier does not prove the old service owner exited or authorize a file switch.
 
-The feature tests use the same production ordering seam with fake service and journal adapters. They do not call SCM or the protected ProgramData factory. Owner stop/wait, image switch, may-start restoration, candidate start/health, MSI scheduling, crash recovery and repeated-upgrade reconciliation remain later stages.
+The feature tests use the same production ordering seam with fake service and journal adapters. They do not call SCM or the protected ProgramData factory. Subsequent opt-in source stages are described below; none establishes installation or runtime acceptance.
 
 ## Optional old-image command observation
 
@@ -122,3 +122,26 @@ exercise the shared fake service/journal ordering and deadlines only. The new
 entry, StartService, SCM status observations, installer host, Windows VM,
 startup identity/health, rollback, signing and release checks remain
 `NOT_RUN`.
+
+## Opt-in service health observation
+
+After the same transaction records a start request (or observes automatic
+startup after the confirmed image switch), `check_staged_service_health`
+requires the old retained process handle to remain signaled. It waits within
+one 30-second monotonic budget for the retained SCM service handle to report
+`RUNNING`, opens a fresh fixed local pipe with an absolute remaining deadline,
+and performs only the read-only Hello. The new pipe peer must be a distinct
+process instance from the stopped owner, match the current SCM PID and remain
+live. Its native process image name is compared in memory with the NT name
+derived from the retained candidate file; the candidate bytes, single-link
+identity, protected path ancestry, service profile and stored command are
+rechecked before the same journal records `CheckServiceHealth`.
+
+This is a bounded service-instance/path binding under the protected namespace
+and trusted installer-host assumptions. It does not read a process-mapped
+image file ID or prove mapped image-section bytes, network connectivity,
+signature validity, or release readiness. Unknown state, peer/path mismatch,
+cancellation, timeout, or uncertain journal completion does not produce a
+health-confirmed owner. Fake ordering and name-comparison tests run without
+SCM, the pipe server, Program Files, or the production journal factory; those
+runtime paths remain `NOT_RUN`.

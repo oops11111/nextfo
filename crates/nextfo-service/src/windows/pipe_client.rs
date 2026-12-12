@@ -224,6 +224,36 @@ impl OwnerStopPipe {
         )
     }
 
+    /// Compares the live, same-instance pipe peer's native process image name
+    /// with a name obtained from the retained candidate file. The observed
+    /// name remains local and is never exposed or formatted.
+    pub fn matches_service_process_native_image_name(
+        &mut self,
+        service_pid: u32,
+        matches_candidate: impl FnOnce(&[u16]) -> bool,
+    ) -> bool {
+        if !self.matches_service_process(service_pid) {
+            return false;
+        }
+        let Some(observed) = query_process_native_image_name(self.process.0) else {
+            return false;
+        };
+        let candidate_matches = candidate_name_match(&observed, matches_candidate);
+        let peer_still_matches = self.matches_service_process(service_pid);
+        candidate_matches && peer_still_matches
+    }
+
+    /// Whether the retained process object is distinct from an earlier
+    /// process instance. PID alone is deliberately insufficient.
+    pub fn is_distinct_process_instance_from(&self, previous: &Self) -> bool {
+        process_instance_is_distinct(
+            self.process_id,
+            self.creation_time,
+            previous.process_id,
+            previous.creation_time,
+        )
+    }
+
     /// Waits once on the retained process handle. `timeout_ms` must be finite.
     pub fn wait_for_exit(&mut self, timeout_ms: u32) -> OwnerProcessWait {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -246,12 +276,18 @@ impl OwnerStopPipe {
 /// read-only Hello with a fresh request id. No business request is exposed.
 #[cfg(feature = "i2-owner-pipe")]
 pub fn connect_owner_stop_pipe() -> Result<OwnerStopPipe, ClientError> {
+    connect_owner_stop_pipe_until(Instant::now() + LOCAL_BUDGET)
+}
+
+/// As [`connect_owner_stop_pipe`], but opening, verifying, and the Hello share
+/// the caller's absolute transaction deadline.
+#[cfg(feature = "i2-owner-pipe")]
+pub fn connect_owner_stop_pipe_until(deadline: Instant) -> Result<OwnerStopPipe, ClientError> {
     use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 
     let request_id = random_initial_request_id().map_err(|error| {
         ClientError::Failed(ClientFailure::from_io(FailureStage::Open, &error, false))
     })?;
-    let deadline = Instant::now() + LOCAL_BUDGET;
     let file = open_pipe_file(
         PIPE_NAME,
         deadline,
@@ -282,6 +318,46 @@ pub fn connect_owner_stop_pipe() -> Result<OwnerStopPipe, ClientError> {
         process_id,
         creation_time,
     })
+}
+
+#[cfg(feature = "i2-owner-pipe")]
+fn query_process_native_image_name(
+    process: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<Vec<u16>> {
+    use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_NATIVE};
+
+    const MAX_NATIVE_IMAGE_UNITS: usize = 32_768;
+    let mut name = vec![0u16; MAX_NATIVE_IMAGE_UNITS];
+    let mut length = u32::try_from(name.len()).ok()?;
+    // SAFETY: the retained process handle has PROCESS_QUERY_LIMITED_INFORMATION
+    // and the buffer is writable for the supplied character count.
+    if unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_NATIVE, name.as_mut_ptr(), &mut length)
+    } == 0
+        || length == 0
+        || length as usize > name.len()
+    {
+        return None;
+    }
+    name.truncate(length as usize);
+    (!name.contains(&0)).then_some(name)
+}
+
+#[cfg(feature = "i2-owner-pipe")]
+fn candidate_name_match(observed: &[u16], matches_candidate: impl FnOnce(&[u16]) -> bool) -> bool {
+    !observed.is_empty() && !observed.contains(&0) && matches_candidate(observed)
+}
+
+#[cfg(feature = "i2-owner-pipe")]
+fn process_instance_is_distinct(
+    current_pid: u32,
+    current_creation: u64,
+    previous_pid: u32,
+    previous_creation: u64,
+) -> bool {
+    current_pid != 0
+        && previous_pid != 0
+        && (current_pid, current_creation) != (previous_pid, previous_creation)
 }
 
 #[cfg(feature = "i2-owner-pipe")]
@@ -554,6 +630,46 @@ mod tests {
         ] {
             assert!(!peer_identity_matches(
                 41, 0x1234, pipe, process, creation, service, wait
+            ));
+        }
+    }
+
+    #[cfg(feature = "i2-owner-pipe")]
+    #[test]
+    fn native_image_name_requires_exact_well_formed_candidate_match() {
+        let candidate: Vec<u16> =
+            "\\Device\\Volume3\\Program Files\\Nextfo\\images\\g1\\nextfo-cli.exe"
+                .encode_utf16()
+                .collect();
+        assert!(candidate_name_match(&candidate, |observed| observed == candidate));
+
+        let mut changed_case = candidate.clone();
+        changed_case[1] = b'd' as u16;
+        assert!(!candidate_name_match(&changed_case, |observed| observed == candidate));
+        assert!(!candidate_name_match(
+            &candidate[..candidate.len() - 1],
+            |observed| { observed == candidate }
+        ));
+
+        let mut malformed = candidate.clone();
+        malformed.push(0);
+        assert!(!candidate_name_match(&malformed, |observed| observed == candidate));
+        assert!(!candidate_name_match(&[], |_| true));
+    }
+
+    #[cfg(feature = "i2-owner-pipe")]
+    #[test]
+    fn process_instance_requires_nonzero_identity_and_creation_pair_difference() {
+        assert!(process_instance_is_distinct(52, 900, 41, 700));
+        assert!(process_instance_is_distinct(52, 900, 52, 700));
+        for (pid, creation, old_pid, old_creation) in
+            [(0, 900, 41, 700), (52, 900, 0, 700), (41, 700, 41, 700)]
+        {
+            assert!(!process_instance_is_distinct(
+                pid,
+                creation,
+                old_pid,
+                old_creation
             ));
         }
     }
