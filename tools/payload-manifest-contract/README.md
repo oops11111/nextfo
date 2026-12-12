@@ -60,17 +60,26 @@ filesystem replacement operations. A journal receipt is evidence that the
 component observed the specified bytes on read-back; it grants no permission
 to execute an operation and does not prove a real owner or system state.
 
-Journal format v1 is a bounded sequence of fixed-size frames. Each frame
-contains a magic/version, frame length, monotonically increasing sequence,
-runtime attempt identifier, manifest SHA-256, fixed intent/result tags,
-previous-frame digest, and a SHA-256 digest over domain-separated canonical
-frame bytes. The digest detects accidental alteration; it is not a MAC,
-signature, authentication, or authorization. No paths, free-form errors, or
-raw manifest text are stored in the journal. Readers reject truncation,
-unsupported versions/tags, digest or sequence mismatch, and oversized input.
-Pending and unknown outcomes are returned only as non-success recovery statuses;
-they never create a live writer or receipt. Readers never truncate, replay, or
-treat missing or corrupt state as fresh. Receipts are in-memory values bound to
+Journal format v1 remains readable for inspection, but new journals and records
+are written only as format v2. Both formats use bounded fixed-size frames with
+magic/version, frame length, monotonically increasing sequence, runtime attempt
+identifier, manifest SHA-256, operation/result tags, previous-frame digest, and
+a SHA-256 digest over domain-separated canonical frame bytes. V1 and v2 use
+different record magic, versions, and digest domains; a journal cannot mix the
+two formats. V1 supports the original four operation tags. V2 retains those
+tags and adds `StageImage`, `AcquireStartBarrier`, `RestoreStartMode`,
+`RequestServiceStart`, and `CheckServiceHealth`. Readers accept historical v1
+records but reject v1 records using v2-only tags. The digest detects accidental
+alteration; it is not a MAC, signature, authentication, or authorization. No
+paths, free-form errors, or raw manifest text are stored in the journal.
+The v2 change is limited to record framing/domain and operation-tag support;
+manifest and scope binding domains are unchanged.
+Readers reject truncation, unsupported versions/tags, digest or sequence
+mismatch, and oversized input. Pending and unknown outcomes are returned only
+as non-success recovery statuses; they never create a live writer or receipt.
+Readers never truncate, replay, migrate, or treat missing or corrupt state as
+fresh. V1-only binaries do not understand v2 journals; this change does not
+rewrite or migrate existing journals. Receipts are in-memory values bound to
 one journal instance and attempt; they cannot be reconstructed after restart.
 An inspection attempt during a live writer returns `Busy` without parsing a
 partial snapshot; after the writer handle is dropped, cold inspection may parse
@@ -80,6 +89,15 @@ the stored claims.
 that the transaction is complete.
 A valid observed prefix cannot prove that no complete trailing frame was
 removed; there is no external anchor or authentication claim.
+
+The operation tags are caller-supplied claims; the journal does not enforce a
+complete service or installer schedule. In particular, `RestoreStartMode` may
+itself cause a service start and therefore has its own explicit intent/result.
+`RequestServiceStart` confirmation is not a health observation; callers record
+`CheckServiceHealth` separately. The existing transaction model retains its
+switch, health-check, then final-commit order. This format change does not
+require committing before restoring a service's start mode and does not define
+coordinator ordering between these tags.
 
 The component uses a cooperative per-file lock and a caller-owned trusted
 directory. The lock does not provide global single-install or cross-attempt
@@ -106,7 +124,11 @@ write/sync/read-back failures with sticky first failure and
 preserved bytes; (J5) pending/missing/corrupt recovery holds without replay;
 (J6) cross-instance, cross-attempt, stale, duplicate, and late receipt
 rejection; (J7) changed read-back, broken digest chain, repeated/gapped or
-overflowing sequences. Existing transaction-model assertions remain intact.
+overflowing sequences; (J8) an independently fixed v1 intent/result vector
+that remains readable without rewriting; (J9) v2 writes for all nine operation
+tags while v1 rejects the five new tags; and (J10) mixed-format chains, mismatched
+magic/version pairs, wrong digest domains, and checksum-valid unknown tags.
+Existing transaction-model assertions remain intact.
 
 These checks establish only the bounded component behavior. They do not prove
 ACL/security policy, directory durability, power-loss or process-kill recovery,
