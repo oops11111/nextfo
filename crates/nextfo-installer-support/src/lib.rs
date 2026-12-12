@@ -1,0 +1,126 @@
+//! Fixed, read-only service configuration preflight for a future installer action.
+//!
+//! A matching stored configuration is not proof of the running owner, process
+//! image, caller token, or authorization to perform an upgrade.
+
+#[cfg(any(windows, test))]
+mod config_profile;
+
+#[cfg(windows)]
+mod windows_preflight;
+
+use std::ffi::OsString;
+
+/// Fixed refusal categories. Native error text and service data are not retained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreflightRefusal {
+    UnsupportedPlatform,
+    Unavailable,
+    MalformedConfiguration,
+    ConfigurationMismatch,
+}
+
+/// Fixed service profile matched by the read-only preflight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StoredServiceConfigMatches {
+    _sealed: (),
+}
+
+/// Read the fixed local `NextfoGuard` SCM configuration and compare its stored
+/// profile. This does not authorize or prove an upgrade operation.
+pub fn stored_config_matches() -> Result<StoredServiceConfigMatches, PreflightRefusal> {
+    #[cfg(windows)]
+    {
+        windows_preflight::stored_config_matches()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(PreflightRefusal::UnsupportedPlatform)
+    }
+}
+
+/// Parse the fixed command and invoke the supplied preflight only for the one
+/// accepted verb.
+pub fn run_cli<I>(args: I) -> u8
+where
+    I: IntoIterator<Item = OsString>,
+{
+    run_cli_with(args, stored_config_matches)
+}
+
+/// Internal injection seam keeps tests away from SCM without exposing a way
+/// for callers to substitute a successful preflight result.
+fn run_cli_with<I, F>(args: I, preflight: F) -> u8
+where
+    I: IntoIterator<Item = OsString>,
+    F: FnOnce() -> Result<StoredServiceConfigMatches, PreflightRefusal>,
+{
+    let mut args = args.into_iter();
+    let accepted = args.next().as_deref() == Some(std::ffi::OsStr::new("preflight-upgrade"))
+        && args.next().is_none();
+    if !accepted {
+        eprintln!("usage: nextfo-install-action preflight-upgrade");
+        return 2;
+    }
+
+    match preflight() {
+        Ok(_) => {
+            println!("stored-service-config=matches");
+            0
+        }
+        Err(_) => {
+            println!("stored-service-config=refused");
+            3
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_verb_uses_injected_preflight_only() {
+        let invoked = std::cell::Cell::new(false);
+        let code = run_cli_with([OsString::from("preflight-upgrade")], || {
+            invoked.set(true);
+            Ok(StoredServiceConfigMatches { _sealed: () })
+        });
+        assert_eq!(code, 0);
+        assert!(invoked.get());
+    }
+
+    #[test]
+    fn malformed_arguments_do_not_invoke_preflight() {
+        for args in [
+            Vec::<OsString>::new(),
+            vec![OsString::from("status")],
+            vec![OsString::from("preflight-upgrade"), OsString::from("extra")],
+        ] {
+            let invoked = std::cell::Cell::new(false);
+            let code = run_cli_with(args, || {
+                invoked.set(true);
+                Ok(StoredServiceConfigMatches { _sealed: () })
+            });
+            assert_eq!(code, 2);
+            assert!(!invoked.get());
+        }
+    }
+
+    #[test]
+    fn refused_preflight_has_fixed_exit_class() {
+        let code = run_cli_with([OsString::from("preflight-upgrade")], || {
+            Err(PreflightRefusal::Unavailable)
+        });
+        assert_eq!(code, 3);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_platform_is_explicitly_refused() {
+        assert_eq!(
+            stored_config_matches(),
+            Err(PreflightRefusal::UnsupportedPlatform)
+        );
+    }
+}

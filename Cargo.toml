@@ -11,6 +11,7 @@ members = [
     "crates/nextfo-netwatch",
     "crates/nextfo-svc",
     "crates/nextfo-service",
+    "crates/nextfo-installer-support",
     "crates/nextfo-session",
     "crates/nextfo-cli",
     "crates/nextfo-ui",
