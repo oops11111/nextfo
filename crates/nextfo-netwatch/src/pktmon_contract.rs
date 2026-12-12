@@ -8,6 +8,128 @@ use std::ops::Range;
 
 const MAX_FAKE_BUFFER_BYTES: usize = 64 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportName {
+    PacketMonitorInitialize,
+    LegacyStart,
+    LegacyStop,
+}
+
+impl ExportName {
+    fn exact_name(self) -> &'static str {
+        match self {
+            Self::PacketMonitorInitialize => "PacketMonitorInitialize",
+            Self::LegacyStart => "PktmonStart",
+            Self::LegacyStop => "PktmonStop",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FakeLookup {
+    Present,
+    Missing,
+    ModuleUnavailable,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PktmonCapability {
+    PktmonNewApiUnavailable,
+    ExportObservedOnly,
+    Unknown,
+}
+
+trait FakeExportResolver {
+    fn lookup_by_name(&mut self, name: ExportName) -> FakeLookup;
+}
+
+fn probe_pktmon_capability(resolver: &mut impl FakeExportResolver) -> PktmonCapability {
+    match resolver.lookup_by_name(ExportName::PacketMonitorInitialize) {
+        FakeLookup::Present => PktmonCapability::ExportObservedOnly,
+        FakeLookup::Missing => PktmonCapability::PktmonNewApiUnavailable,
+        FakeLookup::ModuleUnavailable => PktmonCapability::PktmonNewApiUnavailable,
+        FakeLookup::Unknown => PktmonCapability::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    struct Resolver {
+        initialize: FakeLookup,
+        legacy_exports: Vec<ExportName>,
+        calls: Vec<ExportName>,
+    }
+
+    impl FakeExportResolver for Resolver {
+        fn lookup_by_name(&mut self, name: ExportName) -> FakeLookup {
+            self.calls.push(name);
+            match name {
+                ExportName::PacketMonitorInitialize => self.initialize,
+                ExportName::LegacyStart | ExportName::LegacyStop => {
+                    if self.legacy_exports.contains(&name) {
+                        FakeLookup::Present
+                    } else {
+                        FakeLookup::Missing
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolver(initialize: FakeLookup) -> Resolver {
+        Resolver {
+            initialize,
+            legacy_exports: Vec::new(),
+            calls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn missing_initialize_rejects_without_legacy_fallback_or_later_calls() {
+        let mut resolver = resolver(FakeLookup::Missing);
+        resolver.legacy_exports = vec![ExportName::LegacyStart, ExportName::LegacyStop];
+
+        let result = probe_pktmon_capability(&mut resolver);
+
+        assert_eq!(result, PktmonCapability::PktmonNewApiUnavailable);
+        assert_eq!(resolver.calls, [ExportName::PacketMonitorInitialize]);
+        assert!(resolver.legacy_exports.contains(&ExportName::LegacyStart));
+        assert!(resolver.legacy_exports.contains(&ExportName::LegacyStop));
+        assert_eq!(resolver.calls[0].exact_name(), "PacketMonitorInitialize");
+    }
+
+    #[test]
+    fn present_initialize_is_only_an_export_observation() {
+        let mut resolver = resolver(FakeLookup::Present);
+
+        assert_eq!(
+            probe_pktmon_capability(&mut resolver),
+            PktmonCapability::ExportObservedOnly
+        );
+        assert_eq!(resolver.calls, [ExportName::PacketMonitorInitialize]);
+    }
+
+    #[test]
+    fn unavailable_module_and_unknown_resolution_fail_closed() {
+        let mut unavailable = resolver(FakeLookup::ModuleUnavailable);
+        assert_eq!(
+            probe_pktmon_capability(&mut unavailable),
+            PktmonCapability::PktmonNewApiUnavailable
+        );
+        assert_eq!(unavailable.calls, [ExportName::PacketMonitorInitialize]);
+
+        let mut unknown = resolver(FakeLookup::Unknown);
+        assert_eq!(
+            probe_pktmon_capability(&mut unknown),
+            PktmonCapability::Unknown
+        );
+        assert_eq!(unknown.calls, [ExportName::PacketMonitorInitialize]);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Guid([u8; 16]);
 

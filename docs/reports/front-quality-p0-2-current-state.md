@@ -50,6 +50,43 @@ The next step is a separately reviewed detector/validation plan with explicit
 allowed observations and controlled-state evidence; no implementation or
 additional live action is authorized by this report.
 
+## Status at the time of the 2026-12-03 snapshot
+
 The [P0-1 parser subgate](front-quality-p0-1-parser.md) remains separate; its
 HTTPS CONNECT data path is still not accepted. Both P0 prerequisites remain
 open, and N1–N4 must not start based on these limited records.
+
+## Current test-only provider-independent checkpoint (2026-12-12)
+
+This additive checkpoint does not revise the historical snapshot above. P0-1
+has since been accepted for its bounded scope; see the [v15 acceptance
+report](front-quality-p0-1-phase-c-v15-acceptance.md). P0-2 remains
+**NOT ACCEPTED**.
+
+`nextfo-netwatch` now has a provider-independent synthetic witness model beside
+the earlier optional Packet Monitor-shaped fakes. PC1 checks exact-name lookup
+of `PacketMonitorInitialize`; it does not load a DLL or call
+`GetProcAddress`, and that native integration remains NOT IMPLEMENTED / NOT
+RUN. Missing initialization rejects the Packet Monitor provider without
+legacy fallback; the provider-independent witness does not depend on Packet
+Monitor.
+
+The fake witness requires a separately supplied active attempt/challenge/epoch
+context, retained exclusive reservation, validated ready acknowledgement before
+first fake IO, matching same-socket post-IO tuple, independent challenge-bound
+service receipt, and a separate same-flow boundary fixture with both directional
+counter intervals positive and loss-free. The synthetic intervals carry an
+explicit continuity status; reset, wrap, unknown, missing, and zero-delta
+intervals reject even if the observed number rises. The fake cannot detect an
+unreported reset. A different server-observed peer is allowed for NAT; it is
+not substituted with the client tuple. Wrong ACKs, shared or unknown ownership,
+stale context/trace, cancellation or timeout, aggregate counters, ETW-only,
+route/GUID-only, discontinuous intervals, and incomplete directions are
+rejected by the synthetic model.
+
+No qualifying real same-flow physical-boundary counter API has been identified
+or implemented. Interface totals and per-TCP connection statistics cannot be
+combined into same-flow physical-egress proof; ETW is auxiliary. The current
+local test run covered 68 `nextfo-netwatch --lib` tests. These tests establish
+only the stated fake contract. No native API, DLL, network, sidecar, product,
+installer, or live-path operation was run; N1–N4 remain gated.
