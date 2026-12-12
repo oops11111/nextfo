@@ -145,3 +145,43 @@ cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml
 cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features windows-handle-facts
 cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --doc --features windows-handle-facts
 ```
+
+## Optional Windows relative child open
+
+The opt-in `windows-relative-child` feature opens one existing child relative
+to a caller-supplied directory `File`. It accepts one bounded component,
+requests read-attributes access, uses `FILE_OPEN` with
+`FILE_OPEN_REPARSE_POINT`, and checks the returned handle's type and reparse
+attribute before returning its owned handle. It never creates, overwrites, or
+deletes a child. A child borrow keeps the supplied root `File` borrowed, but
+does not prove how that root was opened or prevent unsafe/raw-handle use by the
+caller. This is not a trusted-root, ACL, path-provenance, journal, or installer
+primitive.
+
+The process-local nonblocking gate covers this primitive's root/child metadata
+queries and open operation. An unexpected `STATUS_PENDING` retains the stable
+request and cloned root handle until process exit and immediately refuses later
+calls through this primitive; it does not inspect pending outputs or claim
+cleanup. A shared fake completion seam covers this pending decision; an actual
+OS `STATUS_PENDING` was not observed (`NOT_RUN`). A missing child was exercised
+and returns `OpenFailed`. No native query-error condition was fabricated or
+claimed as tested. Other code using the handles or Windows APIs is outside this
+gate. Native query failures are fixed errors without paths or OS text.
+
+Windows tests use uniquely created, owned temporary directories and children.
+They check relative opening, missing/type-mismatched children, a held root
+across rename and same-name replacement, and a temporary symlink with
+`ALLOW_UNPRIVILEGED_CREATE` requested, without requesting elevation or changing
+privileges. If that symlink cannot be created, the test fails as blocked rather
+than silently skipping it. Cleanup removes only tracked files and directories
+nonrecursively. These tests do not establish behavior for other filesystems,
+protected roots, ACLs, services, installers, or every Windows profile. The
+`windows-relative-child` feature forwards SDK features on the already-audited
+`windows-sys` dependency; it adds no package or lockfile entry and is off by
+default.
+
+```text
+cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features windows-relative-child -- -D warnings
+cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features windows-relative-child
+cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --doc --features windows-relative-child
+```
