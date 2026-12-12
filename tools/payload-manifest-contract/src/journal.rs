@@ -18,15 +18,47 @@ use crate::{
     RelationTarget, Role, RootClaim, Verdict,
 };
 
-const MAGIC: &[u8; 8] = b"NFXJNL01";
-const FORMAT_VERSION: u16 = 1;
+const MAGIC_V1: &[u8; 8] = b"NFXJNL01";
+const MAGIC_V2: &[u8; 8] = b"NFXJNL02";
+const FORMAT_VERSION_V1: u16 = 1;
+const FORMAT_VERSION_V2: u16 = 2;
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const RECORD_BYTES: usize = 137;
 const RECORD_PREFIX_BYTES: usize = RECORD_BYTES - 32;
 const ZERO_DIGEST: [u8; 32] = [0; 32];
-const RECORD_DOMAIN: &[u8] = b"nextfo-payload-journal-record-v1\0";
+const RECORD_DOMAIN_V1: &[u8] = b"nextfo-payload-journal-record-v1\0";
+const RECORD_DOMAIN_V2: &[u8] = b"nextfo-payload-journal-record-v2\0";
 const MANIFEST_DOMAIN: &[u8] = b"nextfo-payload-journal-manifest-v1\0";
 const SCOPE_DOMAIN: &[u8] = b"nextfo-payload-journal-scope-v1\0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JournalFormat {
+    V1,
+    V2,
+}
+
+impl JournalFormat {
+    fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::V1 => MAGIC_V1,
+            Self::V2 => MAGIC_V2,
+        }
+    }
+
+    fn version(self) -> u16 {
+        match self {
+            Self::V1 => FORMAT_VERSION_V1,
+            Self::V2 => FORMAT_VERSION_V2,
+        }
+    }
+
+    fn record_domain(self) -> &'static [u8] {
+        match self {
+            Self::V1 => RECORD_DOMAIN_V1,
+            Self::V2 => RECORD_DOMAIN_V2,
+        }
+    }
+}
 
 /// Fixed error categories only; no path, manifest field, or OS error text is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +113,11 @@ pub enum Operation {
     SwitchImage = 2,
     CommitImage = 3,
     RestoreOldImagePreservingData = 4,
+    StageImage = 5,
+    AcquireStartBarrier = 6,
+    RestoreStartMode = 7,
+    RequestServiceStart = 8,
+    CheckServiceHealth = 9,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +172,7 @@ struct Pending {
     operation: Operation,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Intent(Operation),
     Result(Operation, OperationResult),
@@ -497,7 +534,10 @@ impl Journal {
         } else {
             Operation::StopOldOwner as u8
         };
-        let digest = hash_record_prefix(&bytes[start..start + RECORD_PREFIX_BYTES]);
+        let digest = hash_record_prefix_for(
+            JournalFormat::V2,
+            &bytes[start..start + RECORD_PREFIX_BYTES],
+        );
         bytes[start + RECORD_PREFIX_BYTES..].copy_from_slice(&digest);
         self.file.set_len(0).map_err(|_| JournalError::IoFailure)?;
         self.file
@@ -532,6 +572,7 @@ fn snapshot_from_file(file: &mut File) -> Result<JournalSnapshot, JournalError> 
 
 #[derive(Clone, Copy)]
 struct ParsedLog {
+    format: Option<JournalFormat>,
     record_count: u64,
     last_digest: [u8; 32],
     manifest_binding: Option<[u8; 32]>,
@@ -556,6 +597,7 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
         return Err(JournalError::Corrupt);
     }
     let mut parsed = ParsedLog {
+        format: None,
         record_count: 0,
         last_digest: ZERO_DIGEST,
         manifest_binding: None,
@@ -565,6 +607,9 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
     };
     for chunk in chunks {
         let record = decode_record(chunk)?;
+        if parsed.format.is_some_and(|format| format != record.format) {
+            return Err(JournalError::Corrupt);
+        }
         let expected_sequence = parsed
             .record_count
             .checked_add(1)
@@ -603,6 +648,7 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
             }
         }
         parsed.record_count = record.sequence;
+        parsed.format = Some(record.format);
         parsed.last_digest = record.digest;
         parsed.manifest_binding = Some(record.manifest_binding);
         parsed.attempt = Some(record.attempt);
@@ -611,6 +657,7 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
 }
 
 struct DecodedRecord {
+    format: JournalFormat,
     sequence: u64,
     attempt: AttemptId,
     manifest_binding: [u8; 32],
@@ -627,9 +674,9 @@ fn encode_record(
     previous_digest: [u8; 32],
 ) -> Result<Vec<u8>, JournalError> {
     let mut bytes = Vec::with_capacity(RECORD_BYTES);
-    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(JournalFormat::V2.magic());
     bytes.extend_from_slice(&(RECORD_BYTES as u32).to_le_bytes());
-    bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&JournalFormat::V2.version().to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
     bytes.extend_from_slice(&attempt.0);
     bytes.extend_from_slice(&manifest_binding);
@@ -649,13 +696,13 @@ fn encode_record(
     if bytes.len() != RECORD_PREFIX_BYTES {
         return Err(JournalError::Corrupt);
     }
-    let digest = hash_record_prefix(&bytes);
+    let digest = hash_record_prefix_for(JournalFormat::V2, &bytes);
     bytes.extend_from_slice(&digest);
     Ok(bytes)
 }
 
 fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, JournalError> {
-    if bytes.len() != RECORD_BYTES || &bytes[..8] != MAGIC {
+    if bytes.len() != RECORD_BYTES {
         return Err(JournalError::Corrupt);
     }
     let declared_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -663,9 +710,17 @@ fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, JournalError> {
     if declared_len != RECORD_BYTES {
         return Err(JournalError::Corrupt);
     }
-    if version != FORMAT_VERSION {
-        return Err(JournalError::Unsupported);
-    }
+    let format = match (&bytes[..8], version) {
+        (magic, FORMAT_VERSION_V1) if magic == MAGIC_V1 => JournalFormat::V1,
+        (magic, FORMAT_VERSION_V2) if magic == MAGIC_V2 => JournalFormat::V2,
+        (magic, 1 | 2) if magic == MAGIC_V1 || magic == MAGIC_V2 => {
+            return Err(JournalError::Corrupt);
+        }
+        (magic, _) if magic == MAGIC_V1 || magic == MAGIC_V2 => {
+            return Err(JournalError::Unsupported);
+        }
+        _ => return Err(JournalError::Corrupt),
+    };
     let sequence = u64::from_le_bytes(bytes[14..22].try_into().unwrap());
     let attempt = AttemptId(bytes[22..38].try_into().unwrap());
     if attempt.0 == [0; 16] {
@@ -673,11 +728,11 @@ fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, JournalError> {
     }
     let manifest_binding = bytes[38..70].try_into().unwrap();
     let event_tag = bytes[70];
-    let operation = decode_operation(bytes[71]).ok_or(JournalError::Unsupported)?;
+    let operation = decode_operation(format, bytes[71]).ok_or(JournalError::Unsupported)?;
     let result_tag = bytes[72];
     let previous_digest = bytes[73..105].try_into().unwrap();
     let digest: [u8; 32] = bytes[105..137].try_into().unwrap();
-    if hash_record_prefix(&bytes[..RECORD_PREFIX_BYTES]) != digest {
+    if hash_record_prefix_for(format, &bytes[..RECORD_PREFIX_BYTES]) != digest {
         return Err(JournalError::Corrupt);
     }
     let event = match event_tag {
@@ -689,6 +744,7 @@ fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, JournalError> {
         _ => return Err(JournalError::Unsupported),
     };
     Ok(DecodedRecord {
+        format,
         sequence,
         attempt,
         manifest_binding,
@@ -698,12 +754,17 @@ fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, JournalError> {
     })
 }
 
-fn decode_operation(value: u8) -> Option<Operation> {
-    match value {
-        1 => Some(Operation::StopOldOwner),
-        2 => Some(Operation::SwitchImage),
-        3 => Some(Operation::CommitImage),
-        4 => Some(Operation::RestoreOldImagePreservingData),
+fn decode_operation(format: JournalFormat, value: u8) -> Option<Operation> {
+    match (format, value) {
+        (_, 1) => Some(Operation::StopOldOwner),
+        (_, 2) => Some(Operation::SwitchImage),
+        (_, 3) => Some(Operation::CommitImage),
+        (_, 4) => Some(Operation::RestoreOldImagePreservingData),
+        (JournalFormat::V2, 5) => Some(Operation::StageImage),
+        (JournalFormat::V2, 6) => Some(Operation::AcquireStartBarrier),
+        (JournalFormat::V2, 7) => Some(Operation::RestoreStartMode),
+        (JournalFormat::V2, 8) => Some(Operation::RequestServiceStart),
+        (JournalFormat::V2, 9) => Some(Operation::CheckServiceHealth),
         _ => None,
     }
 }
@@ -723,9 +784,9 @@ fn frame_digest(frame: &[u8]) -> [u8; 32] {
         .expect("fixed record digest range")
 }
 
-fn hash_record_prefix(prefix: &[u8]) -> [u8; 32] {
+fn hash_record_prefix_for(format: JournalFormat, prefix: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(RECORD_DOMAIN);
+    hasher.update(format.record_domain());
     hasher.update(prefix);
     hasher.finalize().into()
 }
@@ -1534,20 +1595,194 @@ mod tests {
             let mut bytes = valid.clone();
             let second_start = RECORD_BYTES;
             bytes[second_start + offset] = value;
-            rehash_record(&mut bytes, second_start);
+            rehash_record(&mut bytes, second_start, JournalFormat::V2);
             assert_eq!(parse_log(&bytes).err(), Some(expected));
         }
 
         let mut broken_link = valid;
         let second_start = RECORD_BYTES;
         broken_link[second_start + 73] ^= 1;
-        rehash_record(&mut broken_link, second_start);
+        rehash_record(&mut broken_link, second_start, JournalFormat::V2);
         assert_eq!(parse_log(&broken_link).err(), Some(JournalError::Corrupt));
     }
 
-    fn rehash_record(bytes: &mut [u8], start: usize) {
-        let digest = hash_record_prefix(&bytes[start..start + RECORD_PREFIX_BYTES]);
+    fn rehash_record(bytes: &mut [u8], start: usize, format: JournalFormat) {
+        let digest = hash_record_prefix_for(format, &bytes[start..start + RECORD_PREFIX_BYTES]);
         bytes[start + RECORD_PREFIX_BYTES..start + RECORD_BYTES].copy_from_slice(&digest);
+    }
+
+    fn bytes_from_hex(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+        assert!(remainder.is_empty());
+        pairs
+            .iter()
+            .map(|pair| {
+                let digit = |byte: u8| match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    _ => panic!("invalid fixed hex fixture"),
+                };
+                digit(pair[0]) * 16 + digit(pair[1])
+            })
+            .collect()
+    }
+
+    const V1_INTENT_HEX: &str = concat!(
+        "4e46584a4e4c30318900000001000100000000000000",
+        "11111111111111111111111111111111",
+        "2222222222222222222222222222222222222222222222222222222222222222",
+        "0101000000000000000000000000000000000000000000000000000000000000000000",
+        "dcaf29d6a6ad58aa92c5c8f71a3121ef98d5450bceb309d0b8cdf2895ff35258",
+    );
+
+    const V1_CONFIRMED_RESULT_HEX: &str = concat!(
+        "4e46584a4e4c30318900000001000200000000000000",
+        "11111111111111111111111111111111",
+        "2222222222222222222222222222222222222222222222222222222222222222",
+        "020101dcaf29d6a6ad58aa92c5c8f71a3121ef98d5450bceb309d0b8cdf2895ff35258",
+        "3ec94fb5a8f0d7b7cf5206e5d25939e713c04d1a0c69bdd8d533d706802aff3c",
+    );
+
+    #[test]
+    fn j8_v1_golden_records_inspect_read_only_and_are_not_rewritten() {
+        // Independently fixed v1 bytes: two frames (intent + confirmed result),
+        // using the v1 record digest domain and historical tags 1/1.
+        let dir = TestDir::new();
+        let mut golden = bytes_from_hex(V1_INTENT_HEX);
+        golden.extend_from_slice(&bytes_from_hex(V1_CONFIRMED_RESULT_HEX));
+        assert_eq!(golden.len(), RECORD_BYTES * 2);
+        fs::write(dir.file(), &golden).unwrap();
+
+        let snapshot = Journal::inspect(dir.file()).unwrap();
+        assert_eq!(snapshot.record_count, 2);
+        assert_eq!(snapshot.recovery, RecoveryStatus::RecordedConfirmations);
+        assert_eq!(fs::read(dir.file()).unwrap(), golden);
+
+        let create_result = Journal::create(dir.file(), &scoped_manifest(), scope(attempt(8)));
+        assert!(matches!(create_result, Err(JournalError::ExistingFile)));
+        assert_eq!(fs::read(dir.file()).unwrap(), golden);
+    }
+
+    #[test]
+    fn j9_v2_writes_all_operation_tags_and_v1_reads_only_old_tags() {
+        let dir = TestDir::new();
+        let mut journal = create(&dir, attempt(9));
+        let operations = [
+            Operation::StopOldOwner,
+            Operation::SwitchImage,
+            Operation::CommitImage,
+            Operation::RestoreOldImagePreservingData,
+            Operation::StageImage,
+            Operation::AcquireStartBarrier,
+            Operation::RestoreStartMode,
+            Operation::RequestServiceStart,
+            Operation::CheckServiceHealth,
+        ];
+        for operation in operations {
+            let receipt = journal.record_intent(operation).unwrap();
+            journal
+                .record_result(receipt, OperationResult::Confirmed)
+                .unwrap();
+        }
+        let bytes = bytes_from_handle(&mut journal);
+        assert_eq!(bytes.len(), operations.len() * 2 * RECORD_BYTES);
+        let (frames, remainder) = bytes.as_chunks::<RECORD_BYTES>();
+        assert!(remainder.is_empty());
+        for (index, frame) in frames.iter().enumerate() {
+            assert_eq!(&frame[..8], MAGIC_V2);
+            assert_eq!(
+                u16::from_le_bytes(frame[12..14].try_into().unwrap()),
+                FORMAT_VERSION_V2
+            );
+            let record = decode_record(frame).unwrap();
+            assert_eq!(record.format, JournalFormat::V2);
+            assert_eq!(record.sequence, index as u64 + 1);
+            let expected_operation = operations[index / 2];
+            let expected_event = if index % 2 == 0 {
+                Event::Intent(expected_operation)
+            } else {
+                Event::Result(expected_operation, OperationResult::Confirmed)
+            };
+            assert_eq!(record.event, expected_event);
+        }
+        drop(journal);
+        assert_eq!(
+            Journal::inspect(dir.file()).unwrap().record_count,
+            operations.len() as u64 * 2
+        );
+
+        assert_eq!(
+            decode_operation(JournalFormat::V1, 4),
+            Some(Operation::RestoreOldImagePreservingData)
+        );
+        for tag in 5..=9 {
+            assert_eq!(decode_operation(JournalFormat::V1, tag), None);
+            assert!(decode_operation(JournalFormat::V2, tag).is_some());
+        }
+    }
+
+    #[test]
+    fn j10_v1_v2_mixing_and_wrong_digest_domains_reject() {
+        let v1 = bytes_from_hex(V1_INTENT_HEX);
+        let v1_record = decode_record(&v1).unwrap();
+        let v2 = encode_record(
+            2,
+            v1_record.attempt,
+            v1_record.manifest_binding,
+            Event::Result(Operation::StopOldOwner, OperationResult::Confirmed),
+            v1_record.digest,
+        )
+        .unwrap();
+        let mut mixed = v1;
+        mixed.extend_from_slice(&v2);
+        assert_eq!(parse_log(&mixed).err(), Some(JournalError::Corrupt));
+
+        let mut mismatched_magic_version = bytes_from_hex(V1_INTENT_HEX);
+        mismatched_magic_version[12..14].copy_from_slice(&FORMAT_VERSION_V2.to_le_bytes());
+        rehash_record(&mut mismatched_magic_version, 0, JournalFormat::V2);
+        assert_eq!(
+            decode_record(&mismatched_magic_version).err(),
+            Some(JournalError::Corrupt)
+        );
+
+        let mut wrong_domain = v2;
+        rehash_record(&mut wrong_domain, 0, JournalFormat::V1);
+        assert_eq!(
+            decode_record(&wrong_domain).err(),
+            Some(JournalError::Corrupt)
+        );
+
+        let mut v1_new_tag = bytes_from_hex(V1_INTENT_HEX);
+        v1_new_tag[71] = Operation::StageImage as u8;
+        rehash_record(&mut v1_new_tag, 0, JournalFormat::V1);
+        assert_eq!(
+            frame_digest(&v1_new_tag),
+            hash_record_prefix_for(JournalFormat::V1, &v1_new_tag[..RECORD_PREFIX_BYTES])
+        );
+        assert_eq!(
+            decode_record(&v1_new_tag).err(),
+            Some(JournalError::Unsupported)
+        );
+
+        let mut unknown_tag = encode_record(
+            1,
+            v1_record.attempt,
+            v1_record.manifest_binding,
+            Event::Intent(Operation::StopOldOwner),
+            ZERO_DIGEST,
+        )
+        .unwrap();
+        unknown_tag[71] = 99;
+        rehash_record(&mut unknown_tag, 0, JournalFormat::V2);
+        assert_eq!(
+            frame_digest(&unknown_tag),
+            hash_record_prefix_for(JournalFormat::V2, &unknown_tag[..RECORD_PREFIX_BYTES])
+        );
+        assert_eq!(
+            decode_record(&unknown_tag).err(),
+            Some(JournalError::Unsupported)
+        );
     }
 
     #[test]
