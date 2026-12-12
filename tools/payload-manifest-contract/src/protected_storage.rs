@@ -6,6 +6,7 @@
 //! current thread to have no impersonation token. It does not create a System
 //! worker or change existing product/service wiring.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::marker::PhantomData;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -623,6 +624,8 @@ struct ProtectedState {
 pub struct ProtectedJournal {
     state: Rc<Mutex<ProtectedState>>,
     cancellation: CancellationToken,
+    #[cfg(feature = "protected-image-staging")]
+    image_transition_claimed: Cell<bool>,
 }
 
 /// Fixed result for one copy-as-is service-image staging operation. The
@@ -632,6 +635,25 @@ pub struct ProtectedJournal {
 pub struct StagedServiceImage<'journal> {
     files: StagedImageFiles,
     journal: &'journal ProtectedJournal,
+}
+
+/// Journal capability for one staged-image disable/stop transaction. It is
+/// minted once per live writer and allows only the barrier and owner-stop
+/// operations in that order. Dropping it never releases the writer's claim.
+#[cfg(feature = "protected-image-staging")]
+pub struct StagedImageTransitionJournal<'journal> {
+    journal: &'journal ProtectedJournal,
+    phase: StagedImageTransitionPhase,
+}
+
+#[cfg(feature = "protected-image-staging")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagedImageTransitionPhase {
+    Ready,
+    Pending(Operation),
+    BarrierConfirmed,
+    StopConfirmed,
+    Held,
 }
 
 /// Retained observation of the manifest-bound previously installed service
@@ -670,7 +692,7 @@ struct StagedImageFiles {
 }
 
 #[cfg(feature = "protected-image-staging")]
-impl StagedServiceImage<'_> {
+impl<'journal> StagedServiceImage<'journal> {
     pub fn generation(&self) -> &str {
         &self.files.generation
     }
@@ -685,6 +707,101 @@ impl StagedServiceImage<'_> {
 
     pub fn cancellation_requested(&self) -> bool {
         self.journal.cancellation.is_cancelled()
+    }
+
+    /// Claims the writer's one-shot disable/stop phase. Repeated or competing
+    /// staged candidates on this writer cannot mint another transaction. The
+    /// claim remains consumed on every outcome, including refusal and unknown.
+    pub fn claim_transition_journal(
+        &self,
+    ) -> Result<StagedImageTransitionJournal<'journal>, ProtectedStorageError> {
+        self.journal.claim_image_transition_journal()
+    }
+}
+
+#[cfg(feature = "protected-image-staging")]
+impl StagedImageTransitionJournal<'_> {
+    /// Records only the two ordered intents supported by this bounded
+    /// transaction. Any error makes this capability sticky and non-reusable.
+    pub fn record_intent(
+        &mut self,
+        operation: Operation,
+    ) -> Result<IntentReceipt, ProtectedStorageError> {
+        let permitted = matches!(
+            (self.phase, operation),
+            (
+                StagedImageTransitionPhase::Ready,
+                Operation::AcquireStartBarrier
+            ) | (
+                StagedImageTransitionPhase::BarrierConfirmed,
+                Operation::StopOldOwner
+            )
+        );
+        if !permitted {
+            self.phase = StagedImageTransitionPhase::Held;
+            return Err(ProtectedStorageError::Journal(
+                JournalError::InvalidTransition,
+            ));
+        }
+        match self.journal.record_intent_inner(operation, true) {
+            Ok(receipt) => {
+                self.phase = StagedImageTransitionPhase::Pending(operation);
+                Ok(receipt)
+            }
+            Err(error) => {
+                self.phase = StagedImageTransitionPhase::Held;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn record_result(
+        &mut self,
+        receipt: IntentReceipt,
+        result: OperationResult,
+    ) -> Result<(), ProtectedStorageError> {
+        self.record_result_with_check(receipt, result, || false)
+    }
+
+    pub fn record_result_with_check(
+        &mut self,
+        receipt: IntentReceipt,
+        result: OperationResult,
+        should_abort: impl FnMut() -> bool,
+    ) -> Result<(), ProtectedStorageError> {
+        let StagedImageTransitionPhase::Pending(operation) = self.phase else {
+            self.phase = StagedImageTransitionPhase::Held;
+            return Err(ProtectedStorageError::Journal(
+                JournalError::InvalidTransition,
+            ));
+        };
+        match self
+            .journal
+            .record_result_inner(receipt, result, should_abort, true)
+        {
+            Ok(()) if result == OperationResult::Confirmed => {
+                self.phase = match operation {
+                    Operation::AcquireStartBarrier => StagedImageTransitionPhase::BarrierConfirmed,
+                    Operation::StopOldOwner => StagedImageTransitionPhase::StopConfirmed,
+                    _ => StagedImageTransitionPhase::Held,
+                };
+                if self.phase == StagedImageTransitionPhase::Held {
+                    Err(ProtectedStorageError::Journal(
+                        JournalError::InvalidTransition,
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Ok(()) => {
+                self.phase = StagedImageTransitionPhase::Held;
+                Err(ProtectedStorageError::PendingUnknown)
+            }
+            Err(error) => {
+                self.phase = StagedImageTransitionPhase::Held;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1057,6 +1174,8 @@ fn create_fresh_after_actor_inner(
             },
         })),
         cancellation,
+        #[cfg(feature = "protected-image-staging")]
+        image_transition_claimed: Cell::new(false),
     })
 }
 
@@ -1148,6 +1267,23 @@ fn inspect_existing_after_actor() -> Result<ExistingJournalInspection, Protected
 }
 
 impl ProtectedJournal {
+    #[cfg(feature = "protected-image-staging")]
+    fn claim_image_transition_journal(
+        &self,
+    ) -> Result<StagedImageTransitionJournal<'_>, ProtectedStorageError> {
+        self.cancellation.check()?;
+        let state = self.state.try_lock().map_err(map_state_lock)?;
+        if !state.journal.eligible_for_image_transition() || self.image_transition_claimed.get() {
+            return Err(ProtectedStorageError::ExistingStateRequiresReview);
+        }
+        self.image_transition_claimed.set(true);
+        drop(state);
+        Ok(StagedImageTransitionJournal {
+            journal: self,
+            phase: StagedImageTransitionPhase::Ready,
+        })
+    }
+
     /// Request cancellation for this writer. Cancellation does not interrupt a
     /// synchronous filesystem call; uncertain append outcomes remain held.
     pub fn cancel(&self) {
@@ -1158,6 +1294,20 @@ impl ProtectedJournal {
         &self,
         operation: Operation,
     ) -> Result<IntentReceipt, ProtectedStorageError> {
+        self.record_intent_inner(operation, false)
+    }
+
+    fn record_intent_inner(
+        &self,
+        operation: Operation,
+        transition_capability: bool,
+    ) -> Result<IntentReceipt, ProtectedStorageError> {
+        #[cfg(feature = "protected-image-staging")]
+        if self.image_transition_claimed.get() && !transition_capability {
+            return Err(ProtectedStorageError::ExistingStateRequiresReview);
+        }
+        #[cfg(not(feature = "protected-image-staging"))]
+        let _ = transition_capability;
         let mut admission = NATIVE_ADMISSION.try_enter().map_err(map_admission)?;
         if PROTECTED_MUTATION_UNKNOWN.load(Ordering::SeqCst) {
             return Err(ProtectedStorageError::PendingUnknown);
@@ -1187,8 +1337,24 @@ impl ProtectedJournal {
         &self,
         receipt: IntentReceipt,
         result: OperationResult,
-        mut should_abort: impl FnMut() -> bool,
+        should_abort: impl FnMut() -> bool,
     ) -> Result<(), ProtectedStorageError> {
+        self.record_result_inner(receipt, result, should_abort, false)
+    }
+
+    fn record_result_inner(
+        &self,
+        receipt: IntentReceipt,
+        result: OperationResult,
+        mut should_abort: impl FnMut() -> bool,
+        transition_capability: bool,
+    ) -> Result<(), ProtectedStorageError> {
+        #[cfg(feature = "protected-image-staging")]
+        if self.image_transition_claimed.get() && !transition_capability {
+            return Err(ProtectedStorageError::ExistingStateRequiresReview);
+        }
+        #[cfg(not(feature = "protected-image-staging"))]
+        let _ = transition_capability;
         let mut admission = NATIVE_ADMISSION.try_enter().map_err(map_admission)?;
         if PROTECTED_MUTATION_UNKNOWN.load(Ordering::SeqCst) {
             return Err(ProtectedStorageError::PendingUnknown);
@@ -3080,6 +3246,113 @@ mod tests {
 
     #[cfg(feature = "protected-image-staging")]
     #[test]
+    fn image_transition_claim_is_stage_scoped_ordered_and_one_shot() {
+        use crate::journal::tests::{scope, scoped_manifest};
+        use crate::journal::{AttemptId, RecoveryStatus};
+
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        let mut sandbox = OwnedSandbox::new();
+        let manifest = scoped_manifest();
+        let attempt = |value| {
+            let mut bytes = [0; 16];
+            bytes[15] = value;
+            AttemptId::new(bytes).unwrap()
+        };
+
+        // A live writer with no confirmed StageImage prefix cannot claim the
+        // transition. After a valid prefix, a single capability is minted.
+        let writer =
+            protected_writer_for_test(&mut sandbox, "one-shot", &manifest, scope(attempt(91)));
+        assert_eq!(
+            writer.claim_image_transition_journal().err(),
+            Some(ProtectedStorageError::ExistingStateRequiresReview)
+        );
+        let stage = writer.record_intent(Operation::StageImage).unwrap();
+        writer
+            .record_result(stage, OperationResult::Confirmed)
+            .unwrap();
+        {
+            let mut transition = writer.claim_image_transition_journal().unwrap();
+            assert_eq!(
+                writer.claim_image_transition_journal().err(),
+                Some(ProtectedStorageError::ExistingStateRequiresReview)
+            );
+            assert_eq!(
+                writer.record_intent(Operation::AcquireStartBarrier).err(),
+                Some(ProtectedStorageError::ExistingStateRequiresReview)
+            );
+            assert_eq!(
+                transition.record_intent(Operation::StopOldOwner).err(),
+                Some(ProtectedStorageError::Journal(
+                    JournalError::InvalidTransition
+                ))
+            );
+        }
+        assert_eq!(
+            writer.claim_image_transition_journal().err(),
+            Some(ProtectedStorageError::ExistingStateRequiresReview)
+        );
+        drop(writer);
+        let snapshot = Journal::inspect(sandbox.path("one-shot.journal")).unwrap();
+        assert_eq!(snapshot.record_count, 2);
+        assert_eq!(snapshot.recovery, RecoveryStatus::RecordedConfirmations);
+
+        // The capability permits exactly the ordered barrier/stop pair and
+        // remains one-shot after it is dropped or reaches completion.
+        let completed =
+            protected_writer_for_test(&mut sandbox, "completed", &manifest, scope(attempt(92)));
+        let stage = completed.record_intent(Operation::StageImage).unwrap();
+        completed
+            .record_result(stage, OperationResult::Confirmed)
+            .unwrap();
+        {
+            let mut transition = completed.claim_image_transition_journal().unwrap();
+            let barrier = transition
+                .record_intent(Operation::AcquireStartBarrier)
+                .unwrap();
+            transition
+                .record_result(barrier, OperationResult::Confirmed)
+                .unwrap();
+            let stop = transition.record_intent(Operation::StopOldOwner).unwrap();
+            transition
+                .record_result(stop, OperationResult::Confirmed)
+                .unwrap();
+        }
+        assert_eq!(
+            completed.record_intent(Operation::SwitchImage).err(),
+            Some(ProtectedStorageError::ExistingStateRequiresReview)
+        );
+        drop(completed);
+        let snapshot = Journal::inspect(sandbox.path("completed.journal")).unwrap();
+        assert_eq!(snapshot.record_count, 6);
+        assert_eq!(snapshot.recovery, RecoveryStatus::RecordedConfirmations);
+
+        // A generic writer that already wrote the same confirmed operations
+        // is not upgraded into the exclusive capability after the fact.
+        let prewritten =
+            protected_writer_for_test(&mut sandbox, "prewritten", &manifest, scope(attempt(93)));
+        for operation in [
+            Operation::StageImage,
+            Operation::AcquireStartBarrier,
+            Operation::StopOldOwner,
+        ] {
+            let receipt = prewritten.record_intent(operation).unwrap();
+            prewritten
+                .record_result(receipt, OperationResult::Confirmed)
+                .unwrap();
+        }
+        assert_eq!(
+            prewritten.claim_image_transition_journal().err(),
+            Some(ProtectedStorageError::ExistingStateRequiresReview)
+        );
+        drop(prewritten);
+        let snapshot = Journal::inspect(sandbox.path("prewritten.journal")).unwrap();
+        assert_eq!(snapshot.record_count, 6);
+        assert_eq!(snapshot.recovery, RecoveryStatus::RecordedConfirmations);
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
     fn image_copy_rejects_a_source_append_after_the_first_chunk() {
         use crate::journal::tests::{scope, scoped_manifest};
         use crate::journal::{AttemptId, RecoveryStatus};
@@ -3571,6 +3844,38 @@ mod tests {
 
         fn remember_dir(&mut self, path: PathBuf) {
             self.directories.push(path);
+        }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    fn protected_writer_for_test(
+        sandbox: &mut OwnedSandbox,
+        name: &str,
+        manifest: &Manifest,
+        scope: JournalScope<'_>,
+    ) -> ProtectedJournal {
+        let journal_path = sandbox.path(&format!("{name}.journal"));
+        let journal = Journal::create(&journal_path, manifest, scope).unwrap();
+        sandbox.remember_file(journal_path);
+        let lease_path = sandbox.path(&format!("{name}.lease"));
+        fs::write(&lease_path, []).unwrap();
+        sandbox.remember_file(lease_path.clone());
+        ProtectedJournal {
+            state: Rc::new(Mutex::new(ProtectedState {
+                journal,
+                _context: ProtectedContext {
+                    _volume_root: open_owned_directory(&sandbox.root),
+                    _program_data: open_owned_directory(&sandbox.root),
+                    _nextfo: open_owned_directory(&sandbox.root),
+                    _installer: open_owned_directory(&sandbox.root),
+                    _transactions: open_owned_directory(&sandbox.root),
+                    _fresh_leaf: fresh_transactions_leaf(LeafDisposition::CreatedByThisCall)
+                        .unwrap(),
+                    _lease: File::open(lease_path).unwrap(),
+                },
+            })),
+            cancellation: CancellationToken::default(),
+            image_transition_claimed: Cell::new(false),
         }
     }
 

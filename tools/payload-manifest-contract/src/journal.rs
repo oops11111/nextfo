@@ -201,6 +201,10 @@ pub struct Journal {
     held: bool,
     first_failure: Option<JournalError>,
     protected_mode: bool,
+    #[cfg(feature = "protected-image-staging")]
+    image_stage_confirmed: bool,
+    #[cfg(feature = "protected-image-staging")]
+    only_image_stage_history: bool,
     #[cfg(test)]
     fault: Option<FaultPoint>,
 }
@@ -396,6 +400,10 @@ impl Journal {
             held: false,
             first_failure: None,
             protected_mode,
+            #[cfg(feature = "protected-image-staging")]
+            image_stage_confirmed: false,
+            #[cfg(feature = "protected-image-staging")]
+            only_image_stage_history: true,
             #[cfg(test)]
             fault: None,
         })
@@ -415,6 +423,10 @@ impl Journal {
         self.ensure_usable()?;
         if self.pending.is_some() || self.held {
             return Err(self.fail(JournalError::InvalidTransition));
+        }
+        #[cfg(feature = "protected-image-staging")]
+        if operation != Operation::StageImage {
+            self.only_image_stage_history = false;
         }
         let sequence = self.next_sequence;
         let frame = encode_record(
@@ -459,6 +471,7 @@ impl Journal {
         let Some(pending) = self.pending else {
             return Err(self.fail(JournalError::WrongReceipt));
         };
+        let operation = pending.operation;
         if !Arc::ptr_eq(&self.instance, &receipt.instance)
             || receipt.attempt != self.attempt
             || receipt.sequence != pending.sequence
@@ -482,10 +495,26 @@ impl Journal {
             result != OperationResult::Confirmed,
             &mut checkpoint,
         )?;
+        #[cfg(feature = "protected-image-staging")]
+        if result == OperationResult::Confirmed && operation == Operation::StageImage {
+            self.image_stage_confirmed = true;
+        }
         if result != OperationResult::Confirmed {
             return Err(self.fail(JournalError::UnknownOutcome));
         }
         Ok(())
+    }
+
+    /// Whether a live writer contains only confirmed StageImage operations
+    /// and is idle, which is the minimum history accepted by the one-shot
+    /// image disable/stop capability.
+    #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+    pub(crate) fn eligible_for_image_transition(&self) -> bool {
+        self.image_stage_confirmed
+            && self.only_image_stage_history
+            && self.pending.is_none()
+            && !self.held
+            && self.first_failure.is_none()
     }
 
     /// Parse an existing journal without resuming it or restoring any receipt.

@@ -27,6 +27,8 @@ pub enum JournalFailureKind {
 pub enum BarrierCause {
     CancelledBeforeEffect,
     ProfileChangedBeforeEffect,
+    CommandChangedBeforeEffect,
+    CommandReadbackMismatch,
     ChangeFailureAndReadbackUnavailable,
     ChangeFailureWithDisabledReadback,
     ChangeFailureWithOtherReadback,
@@ -41,6 +43,7 @@ pub enum StartBarrierFailure {
     ServiceUnavailable,
     MalformedConfiguration,
     ConfigurationMismatch,
+    CommandMismatch,
     Cancelled,
     StorageRefused(JournalFailureKind),
     Rejected {
@@ -87,6 +90,20 @@ pub(crate) trait JournalPort {
 pub(crate) trait ServiceConfigPort {
     fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure>;
     fn disable_start_mode(&mut self) -> Result<(), ()>;
+
+    fn verify_bound_old_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+        Ok(true)
+    }
+}
+
+fn check_bound_old_image_command<S: ServiceConfigPort>(
+    service: &mut S,
+) -> Result<(), StartBarrierFailure> {
+    match service.verify_bound_old_image_command() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(StartBarrierFailure::CommandMismatch),
+        Err(error) => Err(map_read_failure(error)),
+    }
 }
 
 fn match_start_type(
@@ -151,6 +168,7 @@ where
     }
     let initial = service.read_profile().map_err(map_read_failure)?;
     match_start_type(initial, SERVICE_AUTO_START)?;
+    check_bound_old_image_command(service)?;
 
     let mut journal = create_journal().map_err(StartBarrierFailure::StorageRefused)?;
     if is_cancelled() {
@@ -161,6 +179,7 @@ where
     // before recording the intent. No service configuration has changed.
     let before_intent = service.read_profile().map_err(map_read_failure)?;
     match_start_type(before_intent, SERVICE_AUTO_START)?;
+    check_bound_old_image_command(service)?;
 
     if is_cancelled() {
         return Err(StartBarrierFailure::Cancelled);
@@ -198,6 +217,17 @@ where
             ));
         }
     };
+    if let Err(error) = check_bound_old_image_command(service) {
+        return Err(record_nonconfirmed(
+            &mut journal,
+            receipt,
+            OperationResult::Failed,
+            match error {
+                StartBarrierFailure::CommandMismatch => BarrierCause::CommandChangedBeforeEffect,
+                _ => BarrierCause::ReadbackUnavailable,
+            },
+        ));
+    }
     debug_assert_eq!(before_effect.start_type, SERVICE_AUTO_START);
 
     if is_cancelled() {
@@ -227,6 +257,27 @@ where
             ));
         }
     };
+    let command_after_effect = service.verify_bound_old_image_command();
+    if command_after_effect != Ok(true) {
+        return Err(record_nonconfirmed(
+            &mut journal,
+            receipt,
+            OperationResult::Unknown,
+            if !change_succeeded {
+                match command_after_effect {
+                    Ok(false) => BarrierCause::ChangeFailureWithOtherReadback,
+                    Err(_) => BarrierCause::ChangeFailureAndReadbackUnavailable,
+                    Ok(true) => unreachable!(),
+                }
+            } else {
+                match command_after_effect {
+                    Ok(false) => BarrierCause::CommandReadbackMismatch,
+                    Err(_) => BarrierCause::ReadbackUnavailable,
+                    Ok(true) => unreachable!(),
+                }
+            },
+        ));
+    }
 
     if !change_succeeded {
         let cause = if after_effect.start_type == SERVICE_DISABLED
@@ -275,6 +326,7 @@ pub enum OwnerStopFailureKind {
     CancelledBeforeIntent,
     ServiceUnavailable,
     ConfigurationMismatch,
+    CommandMismatch,
     PeerMismatch,
     JournalRefused,
     CancelledBeforeStop,
@@ -346,9 +398,35 @@ pub(crate) trait OwnerStopPeerPort {
 #[cfg(feature = "i2-owner-stop")]
 pub(crate) const OWNER_STOP_WAIT_MS: u32 = 30_000;
 
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StagedImageStopFailureKind {
+    Barrier(StartBarrierFailure),
+    Pipe(OwnerStopFailureKind),
+    Owner(OwnerStopOutcomeFailure),
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub(crate) struct StagedImageStopFailure<J, P> {
+    pub kind: StagedImageStopFailureKind,
+    pub journal: Option<J>,
+    pub peer: Option<P>,
+}
+
 #[cfg(feature = "i2-owner-stop")]
 fn is_running_owner(snapshot: OwnerServiceSnapshot) -> bool {
     snapshot.own_process && snapshot.state == OwnerServiceState::Running && snapshot.process_id != 0
+}
+
+#[cfg(feature = "i2-owner-stop")]
+fn verify_old_command<S: OwnerStopServicePort>(
+    service: &mut S,
+) -> Result<(), OwnerStopFailureKind> {
+    match service.verify_bound_old_image_command() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(OwnerStopFailureKind::CommandMismatch),
+        Err(_) => Err(OwnerStopFailureKind::ServiceUnavailable),
+    }
 }
 
 #[cfg(feature = "i2-owner-stop")]
@@ -360,6 +438,71 @@ pub(crate) fn open_owner_pipe_if_active<P>(
         return Err(OwnerStopFailureKind::CancelledBeforeIntent);
     }
     open().map_err(|_| OwnerStopFailureKind::PeerMismatch)
+}
+
+/// Compose the existing start-disable and owner-stop ordering over one service
+/// port and one journal capability. The caller retains the candidate and
+/// native owners on either outcome; success returns the still-live capability
+/// and the verified pipe peer for the following image-selection stage.
+#[cfg(feature = "i2-image-stop")]
+pub(crate) fn execute_staged_image_stop<J, S, P, F, O, C>(
+    service: &mut S,
+    create_journal: F,
+    open_peer: O,
+    mut is_cancelled: C,
+    mut now: impl FnMut() -> std::time::Instant,
+) -> Result<(J, P), StagedImageStopFailure<J, P>>
+where
+    J: JournalPort,
+    S: OwnerStopServicePort,
+    P: OwnerStopPeerPort,
+    F: FnOnce() -> Result<J, JournalFailureKind>,
+    O: FnOnce() -> Result<P, ()>,
+    C: FnMut() -> bool,
+{
+    let mut journal = match execute_start_barrier(service, create_journal, &mut is_cancelled) {
+        Ok(journal) => journal,
+        Err(error) => {
+            return Err(StagedImageStopFailure {
+                kind: StagedImageStopFailureKind::Barrier(error),
+                journal: None,
+                peer: None,
+            });
+        }
+    };
+    let deadline = now() + std::time::Duration::from_millis(u64::from(OWNER_STOP_WAIT_MS));
+    let mut peer = match open_owner_pipe_if_active(is_cancelled(), open_peer) {
+        Ok(peer) => peer,
+        Err(error) => {
+            return Err(StagedImageStopFailure {
+                kind: StagedImageStopFailureKind::Pipe(error),
+                journal: Some(journal),
+                peer: None,
+            });
+        }
+    };
+    if now() >= deadline {
+        return Err(StagedImageStopFailure {
+            kind: StagedImageStopFailureKind::Pipe(OwnerStopFailureKind::DeadlineBeforeIntent),
+            journal: Some(journal),
+            peer: Some(peer),
+        });
+    }
+    if let Err(error) = execute_owner_stop(
+        &mut journal,
+        service,
+        &mut peer,
+        &mut is_cancelled,
+        deadline,
+        &mut now,
+    ) {
+        return Err(StagedImageStopFailure {
+            kind: StagedImageStopFailureKind::Owner(error),
+            journal: Some(journal),
+            peer: Some(peer),
+        });
+    }
+    Ok((journal, peer))
 }
 
 #[cfg(feature = "i2-owner-stop")]
@@ -410,6 +553,7 @@ where
         Ok(_) => return Err(OwnerStopFailureKind::ConfigurationMismatch.into()),
         Err(_) => return Err(OwnerStopFailureKind::ServiceUnavailable.into()),
     }
+    verify_old_command(service)?;
     let before = service
         .query_owner_status()
         .map_err(|_| OwnerStopFailureKind::ServiceUnavailable)?;
@@ -460,9 +604,16 @@ where
     }
     let profile = service.read_profile();
     let snapshot = service.query_owner_status();
+    let command_matches = if profile.is_ok() {
+        service.verify_bound_old_image_command()
+    } else {
+        Err(ServiceReadFailure::Unavailable)
+    };
     let still_matches = match (&profile, &snapshot) {
         (Ok(fields), Ok(status))
-            if match_start_type(*fields, SERVICE_DISABLED).is_ok() && is_running_owner(*status) =>
+            if match_start_type(*fields, SERVICE_DISABLED).is_ok()
+                && is_running_owner(*status)
+                && command_matches == Ok(true) =>
         {
             peer.matches_service_process(status.process_id)
                 .unwrap_or(false)
@@ -472,6 +623,10 @@ where
     if !still_matches || is_cancelled() {
         let cause = if is_cancelled() {
             OwnerStopFailureKind::CancelledBeforeStop
+        } else if command_matches == Ok(false) {
+            OwnerStopFailureKind::CommandMismatch
+        } else if command_matches.is_err() {
+            OwnerStopFailureKind::ServiceUnavailable
         } else if profile.is_ok() && snapshot.is_ok() {
             OwnerStopFailureKind::PeerMismatch
         } else {
@@ -613,6 +768,19 @@ where
                 receipt,
                 OperationResult::Unknown,
                 OwnerStopFailureKind::ConfigurationNotDisabled,
+                deadline,
+                &mut now,
+            ));
+        }
+    }
+    match verify_old_command(service) {
+        Ok(()) => {}
+        Err(cause) => {
+            return Err(record_owner_stop_failure(
+                journal,
+                receipt,
+                OperationResult::Unknown,
+                cause,
                 deadline,
                 &mut now,
             ));
@@ -1521,5 +1689,355 @@ mod owner_stop_tests {
         });
         assert_eq!(result, Err(OwnerStopFailureKind::CancelledBeforeIntent));
         assert_eq!(calls.get(), 0);
+    }
+}
+
+#[cfg(all(test, feature = "i2-image-stop"))]
+mod staged_image_stop_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Read,
+        Command,
+        Intent(Operation),
+        Disable,
+        OpenPipe,
+        Status,
+        PeerCheck,
+        Stop,
+        Wait,
+        Result(OperationResult),
+    }
+
+    struct FakeClock {
+        base: Instant,
+        elapsed_ms: Cell<u64>,
+    }
+
+    impl FakeClock {
+        fn now(&self) -> Instant {
+            self.base + Duration::from_millis(self.elapsed_ms.get())
+        }
+
+        fn advance(&self, ms: u64) {
+            self.elapsed_ms
+                .set(self.elapsed_ms.get().saturating_add(ms));
+        }
+    }
+
+    struct FakeJournal(Rc<RefCell<Vec<Event>>>);
+
+    impl JournalPort for FakeJournal {
+        type Receipt = Operation;
+
+        fn record_intent(&mut self, operation: Operation) -> Result<Operation, JournalFailureKind> {
+            self.0.borrow_mut().push(Event::Intent(operation));
+            Ok(operation)
+        }
+
+        fn record_result(
+            &mut self,
+            receipt: Operation,
+            result: OperationResult,
+        ) -> Result<(), JournalFailureKind> {
+            assert!(matches!(
+                receipt,
+                Operation::AcquireStartBarrier | Operation::StopOldOwner
+            ));
+            self.0.borrow_mut().push(Event::Result(result));
+            Ok(())
+        }
+
+        fn record_result_with_check(
+            &mut self,
+            receipt: Operation,
+            result: OperationResult,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Result<(), JournalFailureKind> {
+            if should_abort() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            self.record_result(receipt, result)
+        }
+    }
+
+    struct FakeService {
+        events: Rc<RefCell<Vec<Event>>>,
+        profiles: VecDeque<Result<ProfileFields, ServiceReadFailure>>,
+        commands: VecDeque<Result<bool, ServiceReadFailure>>,
+        pending_command: Option<Result<bool, ServiceReadFailure>>,
+        statuses: VecDeque<Result<OwnerServiceSnapshot, ()>>,
+    }
+
+    impl ServiceConfigPort for FakeService {
+        fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+            self.events.borrow_mut().push(Event::Read);
+            self.pending_command = Some(
+                self.commands
+                    .pop_front()
+                    .unwrap_or(Err(ServiceReadFailure::Unavailable)),
+            );
+            self.profiles
+                .pop_front()
+                .unwrap_or(Err(ServiceReadFailure::Unavailable))
+        }
+
+        fn disable_start_mode(&mut self) -> Result<(), ()> {
+            self.events.borrow_mut().push(Event::Disable);
+            Ok(())
+        }
+
+        fn verify_bound_old_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+            self.events.borrow_mut().push(Event::Command);
+            self.pending_command
+                .take()
+                .unwrap_or(Err(ServiceReadFailure::Unavailable))
+        }
+    }
+
+    impl OwnerStopServicePort for FakeService {
+        fn query_owner_status(&mut self) -> Result<OwnerServiceSnapshot, ()> {
+            self.events.borrow_mut().push(Event::Status);
+            self.statuses.pop_front().unwrap_or(Err(()))
+        }
+
+        fn stop_owner(&mut self) -> Result<(), ()> {
+            self.events.borrow_mut().push(Event::Stop);
+            Ok(())
+        }
+    }
+
+    struct FakePeer(Rc<RefCell<Vec<Event>>>);
+
+    impl OwnerStopPeerPort for FakePeer {
+        fn matches_service_process(&mut self, _process_id: u32) -> Result<bool, ()> {
+            self.0.borrow_mut().push(Event::PeerCheck);
+            Ok(true)
+        }
+
+        fn wait_for_exit(&mut self, _timeout_ms: u32) -> PeerWait {
+            self.0.borrow_mut().push(Event::Wait);
+            PeerWait::Signaled
+        }
+    }
+
+    fn profile(start_type: u32) -> ProfileFields {
+        ProfileFields {
+            service_type: 0x10,
+            start_type,
+            error_control: 1,
+            account_matches: true,
+            dependencies_match: true,
+        }
+    }
+
+    fn running() -> OwnerServiceSnapshot {
+        OwnerServiceSnapshot {
+            own_process: true,
+            state: OwnerServiceState::Running,
+            process_id: 77,
+            normal_exit: false,
+        }
+    }
+
+    fn stopped() -> OwnerServiceSnapshot {
+        OwnerServiceSnapshot {
+            own_process: true,
+            state: OwnerServiceState::Stopped,
+            process_id: 0,
+            normal_exit: true,
+        }
+    }
+
+    fn fixture() -> (FakeJournal, FakeService, Rc<RefCell<Vec<Event>>>, FakeClock) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let clock = FakeClock {
+            base: Instant::now(),
+            elapsed_ms: Cell::new(0),
+        };
+        let service = FakeService {
+            events: events.clone(),
+            profiles: [
+                profile(SERVICE_AUTO_START),
+                profile(SERVICE_AUTO_START),
+                profile(SERVICE_AUTO_START),
+                profile(SERVICE_DISABLED),
+                profile(SERVICE_DISABLED),
+                profile(SERVICE_DISABLED),
+                profile(SERVICE_DISABLED),
+            ]
+            .into_iter()
+            .map(Ok)
+            .collect(),
+            commands: [Ok(true); 7].into_iter().collect(),
+            pending_command: None,
+            statuses: [Ok(running()), Ok(running()), Ok(stopped())]
+                .into_iter()
+                .collect(),
+        };
+        (FakeJournal(events.clone()), service, events, clock)
+    }
+
+    #[test]
+    fn composite_uses_one_ordered_disable_and_stop_with_same_journal() {
+        let (journal, mut service, events, clock) = fixture();
+        let peer_events = events.clone();
+        let result = execute_staged_image_stop(
+            &mut service,
+            || Ok(journal),
+            || {
+                events.borrow_mut().push(Event::OpenPipe);
+                Ok(FakePeer(peer_events))
+            },
+            || false,
+            || clock.now(),
+        );
+        let (_journal, _peer) = match result {
+            Ok(value) => value,
+            Err(failure) => panic!(
+                "composite fake transaction failed: {:?}; trace={:?}",
+                failure.kind,
+                events.borrow()
+            ),
+        };
+        let events = events.borrow();
+        let intents = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Intent(operation) => Some(*operation),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            intents,
+            [Operation::AcquireStartBarrier, Operation::StopOldOwner]
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == Event::Disable)
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.iter().filter(|event| **event == Event::Stop).count(),
+            1
+        );
+        let acquire = events
+            .iter()
+            .position(|event| *event == Event::Intent(Operation::AcquireStartBarrier))
+            .unwrap();
+        let disabled = events
+            .iter()
+            .position(|event| *event == Event::Disable)
+            .unwrap();
+        let open = events
+            .iter()
+            .position(|event| *event == Event::OpenPipe)
+            .unwrap();
+        let stop_intent = events
+            .iter()
+            .position(|event| *event == Event::Intent(Operation::StopOldOwner))
+            .unwrap();
+        let stop = events
+            .iter()
+            .position(|event| *event == Event::Stop)
+            .unwrap();
+        assert!(acquire < disabled && disabled < open && open < stop_intent && stop_intent < stop);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == Event::Result(OperationResult::Confirmed))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn slow_pipe_open_keeps_owners_and_never_records_stop_or_stops() {
+        let (journal, mut service, events, clock) = fixture();
+        let peer_events = events.clone();
+        let result = execute_staged_image_stop(
+            &mut service,
+            || Ok(journal),
+            || {
+                events.borrow_mut().push(Event::OpenPipe);
+                clock.advance(u64::from(OWNER_STOP_WAIT_MS) + 1);
+                Ok(FakePeer(peer_events))
+            },
+            || false,
+            || clock.now(),
+        );
+        let failure = match result {
+            Err(failure) => failure,
+            Ok(_) => panic!("slow pipe open must not stop the owner"),
+        };
+        assert_eq!(
+            failure.kind,
+            StagedImageStopFailureKind::Pipe(OwnerStopFailureKind::DeadlineBeforeIntent)
+        );
+        assert!(failure.journal.is_some() && failure.peer.is_some());
+        let events = events.borrow();
+        assert_eq!(
+            events.iter().filter(|event| **event == Event::Stop).count(),
+            0
+        );
+        assert!(!events.contains(&Event::Intent(Operation::StopOldOwner)));
+    }
+
+    #[test]
+    fn command_drift_before_stop_keeps_owners_and_never_stops() {
+        let (journal, mut service, events, clock) = fixture();
+        service.commands = [
+            Ok(true),
+            Ok(true),
+            Ok(true),
+            Ok(true),
+            Ok(true),
+            Ok(false),
+            Ok(true),
+        ]
+        .into_iter()
+        .collect();
+        let peer_events = events.clone();
+        let result = execute_staged_image_stop(
+            &mut service,
+            || Ok(journal),
+            || {
+                events.borrow_mut().push(Event::OpenPipe);
+                Ok(FakePeer(peer_events))
+            },
+            || false,
+            || clock.now(),
+        );
+        let failure = match result {
+            Err(failure) => failure,
+            Ok(_) => panic!("command drift must refuse owner stop"),
+        };
+        assert_eq!(
+            failure.kind,
+            StagedImageStopFailureKind::Owner(OwnerStopOutcomeFailure {
+                cause: OwnerStopFailureKind::CommandMismatch,
+                journal_error: None,
+            })
+        );
+        assert!(failure.journal.is_some() && failure.peer.is_some());
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .filter(|event| **event == Event::Stop)
+                .count(),
+            0
+        );
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::Result(OperationResult::Failed))
+        );
     }
 }

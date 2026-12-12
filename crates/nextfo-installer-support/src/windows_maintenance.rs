@@ -1,9 +1,14 @@
 //! Windows adapter for the default-off journaled start barrier.
 
+use std::marker::PhantomData;
 use std::ptr::{null, null_mut};
 
 use nextfo_payload_manifest_contract::journal::{
     JournalError, JournalScope, Operation, OperationResult,
+};
+#[cfg(feature = "i2-image-stage")]
+use nextfo_payload_manifest_contract::protected_storage::{
+    bind_old_service_image, BoundOldServiceImage, StagedImageTransitionJournal, StagedServiceImage,
 };
 use nextfo_payload_manifest_contract::protected_storage::{
     create_fresh_system_journal, CancellationToken, ProtectedJournal, ProtectedStorageError,
@@ -22,11 +27,17 @@ use crate::maintenance::{
     OwnerStopFailureKind, OwnerStopOutcomeFailure, OwnerStopPeerPort, OwnerStopServicePort,
     PeerWait, OWNER_STOP_WAIT_MS,
 };
+#[cfg(feature = "i2-image-stop")]
+use crate::maintenance::{execute_staged_image_stop, StagedImageStopFailureKind};
 use crate::maintenance::{
     execute_start_barrier, JournalFailureKind, JournalPort, ServiceConfigPort, ServiceReadFailure,
     StartBarrierFailure,
 };
 use crate::windows_preflight::read_profile_fields;
+#[cfg(feature = "i2-image-stage")]
+use crate::windows_preflight::read_service_config_snapshot;
+#[cfg(feature = "i2-image-stop")]
+use crate::OldImageCommandRefusal;
 use crate::PreflightRefusal;
 
 const SERVICE_NAME: &str = "NextfoGuard";
@@ -48,6 +59,206 @@ pub struct StartBarrier {
 pub struct StoppedOwnerBarrier {
     _barrier: StartBarrier,
     _peer: nextfo_service::windows::pipe_client::OwnerStopPipe,
+}
+
+/// Fixed stage for a failed bound-image stop transaction. It never contains
+/// service names, paths, command text, or operating-system error strings.
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageStopFailureStage {
+    OldImage(OldImageCommandRefusal),
+    StartBarrier(StartBarrierFailure),
+    Pipe(OwnerStopFailureKind),
+    OwnerStop(OwnerStopFailureKind),
+}
+
+/// Error ownership for the composite transaction. Private retained fields
+/// prevent retrying the same writer or extracting a partial success token.
+#[cfg(feature = "i2-image-stop")]
+pub struct ImageStopFailure<'journal> {
+    stage: ImageStopFailureStage,
+    journal_error: Option<JournalFailureKind>,
+    _owners: Box<StagedImageOwners<'journal>>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ImageStopFailure<'_> {
+    pub fn stage(&self) -> ImageStopFailureStage {
+        self.stage
+    }
+
+    pub fn journal_error(&self) -> Option<JournalFailureKind> {
+        self.journal_error
+    }
+}
+
+/// Successful same-writer, same-service-handle stop state. It retains the
+/// candidate, old image, completed transition capability, and owner peer for
+/// a later explicitly reviewed SwitchImage stage. It exposes no mutation API.
+#[cfg(feature = "i2-image-stop")]
+pub struct StoppedStagedImageOwner<'journal> {
+    _candidate: StagedServiceImage<'journal>,
+    _old_image: BoundOldServiceImage<'journal>,
+    _manager: ServiceManager,
+    _service: Service,
+    _peer: nextfo_service::windows::pipe_client::OwnerStopPipe,
+    _journal: StagedImageTransitionJournal<'journal>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+struct StagedImageOwners<'journal> {
+    candidate: StagedServiceImage<'journal>,
+    old_image: Option<BoundOldServiceImage<'journal>>,
+    manager: Option<ServiceManager>,
+    service: Option<Service>,
+    peer: Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+    journal: Option<StagedImageTransitionJournal<'journal>>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl<'journal> StagedImageOwners<'journal> {
+    fn failure(
+        self,
+        stage: ImageStopFailureStage,
+        journal_error: Option<JournalFailureKind>,
+    ) -> ImageStopFailure<'journal> {
+        ImageStopFailure {
+            stage,
+            journal_error,
+            _owners: Box::new(self),
+        }
+    }
+}
+
+/// Validate the staged candidate and old image, then disable and stop the old
+/// fixed service through one retained SCM service handle and the candidate's
+/// existing journal writer. The candidate is consumed, making this entry
+/// single-use; errors retain all owners privately and cannot be retried.
+#[cfg(feature = "i2-image-stop")]
+pub fn disable_and_stop_staged_old_owner<'journal>(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    candidate: StagedServiceImage<'journal>,
+) -> Result<StoppedStagedImageOwner<'journal>, ImageStopFailure<'journal>> {
+    let mut owners = StagedImageOwners {
+        candidate,
+        old_image: None,
+        manager: None,
+        service: None,
+        peer: None,
+        journal: None,
+    };
+    if owners.candidate.cancellation_requested() {
+        return Err(owners.failure(
+            ImageStopFailureStage::OldImage(OldImageCommandRefusal::Cancelled),
+            None,
+        ));
+    }
+    owners.old_image = match bind_old_service_image(manifest, scope, &owners.candidate) {
+        Ok(image) => Some(image),
+        Err(error) => {
+            let refusal = match error.kind {
+                crate::StageImageFailureKind::Cancelled => OldImageCommandRefusal::Cancelled,
+                crate::StageImageFailureKind::Busy => OldImageCommandRefusal::Busy,
+                _ => OldImageCommandRefusal::OldImageMismatch,
+            };
+            return Err(owners.failure(ImageStopFailureStage::OldImage(refusal), None));
+        }
+    };
+    owners.manager =
+        match ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) {
+            Ok(manager) => Some(manager),
+            Err(_) => {
+                return Err(owners.failure(
+                    ImageStopFailureStage::OldImage(OldImageCommandRefusal::ServiceUnavailable),
+                    None,
+                ));
+            }
+        };
+    let access = ServiceAccess::QUERY_CONFIG
+        | ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::QUERY_STATUS
+        | ServiceAccess::STOP;
+    owners.service = match owners
+        .manager
+        .as_ref()
+        .expect("manager assigned above")
+        .open_service(SERVICE_NAME, access)
+    {
+        Ok(service) => Some(service),
+        Err(_) => {
+            return Err(owners.failure(
+                ImageStopFailureStage::OldImage(OldImageCommandRefusal::ServiceUnavailable),
+                None,
+            ));
+        }
+    };
+
+    let transaction = {
+        let service = owners.service.as_ref().expect("service assigned above");
+        let old_image = owners.old_image.as_ref().expect("old image bound above");
+        let mut native = NativeService {
+            service,
+            bound_old_image: Some(old_image),
+            pending_binary_path: None,
+            _image_marker: PhantomData,
+        };
+        let candidate = &owners.candidate;
+        execute_staged_image_stop(
+            &mut native,
+            || {
+                candidate
+                    .claim_transition_journal()
+                    .map_err(map_storage_failure)
+            },
+            || nextfo_service::windows::pipe_client::connect_owner_stop_pipe().map_err(|_| ()),
+            || candidate.cancellation_requested(),
+            std::time::Instant::now,
+        )
+    };
+    match transaction {
+        Ok((journal, peer)) => {
+            owners.journal = Some(journal);
+            owners.peer = Some(peer);
+        }
+        Err(failure) => {
+            owners.journal = failure.journal;
+            owners.peer = failure.peer;
+            let (stage, journal_error) = match failure.kind {
+                StagedImageStopFailureKind::Barrier(error) => {
+                    (ImageStopFailureStage::StartBarrier(error), None)
+                }
+                StagedImageStopFailureKind::Pipe(error) => {
+                    (ImageStopFailureStage::Pipe(error), None)
+                }
+                StagedImageStopFailureKind::Owner(error) => (
+                    ImageStopFailureStage::OwnerStop(error.cause),
+                    error.journal_error,
+                ),
+            };
+            return Err(owners.failure(stage, journal_error));
+        }
+    }
+
+    let StagedImageOwners {
+        candidate,
+        old_image: Some(old_image),
+        manager: Some(manager),
+        service: Some(service),
+        peer: Some(peer),
+        journal: Some(journal),
+    } = owners
+    else {
+        unreachable!("all image-stop owners are present after success")
+    };
+    Ok(StoppedStagedImageOwner {
+        _candidate: candidate,
+        _old_image: old_image,
+        _manager: manager,
+        _service: service,
+        _peer: peer,
+        _journal: journal,
+    })
 }
 
 /// Stop-capable barrier minted only by the acquisition path that requested
@@ -133,7 +344,14 @@ fn acquire_start_barrier_with_access(
     let service = manager
         .open_service(SERVICE_NAME, access)
         .map_err(|_| StartBarrierFailure::ServiceUnavailable)?;
-    let mut native_service = NativeService { service };
+    let mut native_service = NativeService {
+        service: &service,
+        #[cfg(feature = "i2-image-stage")]
+        bound_old_image: None,
+        #[cfg(feature = "i2-image-stage")]
+        pending_binary_path: None,
+        _image_marker: PhantomData,
+    };
 
     let writer_cancellation = cancellation.clone();
     let journal_factory = move || {
@@ -146,7 +364,7 @@ fn acquire_start_barrier_with_access(
 
     Ok(StartBarrier {
         _manager: manager,
-        _service: native_service.service,
+        _service: service,
         _journal: journal,
         #[cfg(feature = "i2-owner-stop")]
         cancellation,
@@ -211,18 +429,28 @@ impl StartBarrier {
     }
 }
 
-struct NativeService {
-    service: Service,
+struct NativeService<'service, 'image, 'journal> {
+    service: &'service Service,
+    #[cfg(feature = "i2-image-stage")]
+    bound_old_image: Option<&'image BoundOldServiceImage<'journal>>,
+    #[cfg(feature = "i2-image-stage")]
+    pending_binary_path: Option<Vec<u16>>,
+    _image_marker: PhantomData<(&'image (), &'journal ())>,
 }
 
-impl ServiceConfigPort for NativeService {
+impl ServiceConfigPort for NativeService<'_, '_, '_> {
     fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
-        read_profile_fields(&self.service).map_err(|error| match error {
-            PreflightRefusal::MalformedConfiguration => ServiceReadFailure::Malformed,
-            PreflightRefusal::UnsupportedPlatform
-            | PreflightRefusal::Unavailable
-            | PreflightRefusal::ConfigurationMismatch => ServiceReadFailure::Unavailable,
-        })
+        #[cfg(feature = "i2-image-stage")]
+        {
+            self.pending_binary_path = None;
+        }
+        #[cfg(feature = "i2-image-stage")]
+        if self.bound_old_image.is_some() {
+            let snapshot = read_service_config_snapshot(self.service).map_err(map_service_read)?;
+            self.pending_binary_path = Some(snapshot.binary_path);
+            return Ok(snapshot.profile);
+        }
+        read_profile_fields(self.service).map_err(map_service_read)
     }
 
     fn disable_start_mode(&mut self) -> Result<(), ()> {
@@ -245,6 +473,85 @@ impl ServiceConfigPort for NativeService {
             )
         };
         (succeeded != 0).then_some(()).ok_or(())
+    }
+
+    #[cfg(feature = "i2-image-stage")]
+    fn verify_bound_old_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+        let Some(old_image) = self.bound_old_image else {
+            return Ok(true);
+        };
+        let command = self
+            .pending_binary_path
+            .take()
+            .ok_or(ServiceReadFailure::Malformed)?;
+        Ok(old_image.matches_registered_service_command(&command))
+    }
+}
+
+fn map_service_read(error: PreflightRefusal) -> ServiceReadFailure {
+    match error {
+        PreflightRefusal::MalformedConfiguration => ServiceReadFailure::Malformed,
+        PreflightRefusal::UnsupportedPlatform
+        | PreflightRefusal::Unavailable
+        | PreflightRefusal::ConfigurationMismatch => ServiceReadFailure::Unavailable,
+    }
+}
+
+#[cfg(feature = "i2-owner-stop")]
+fn query_owner_status(service: &Service) -> Result<OwnerServiceSnapshot, ()> {
+    use windows_sys::Win32::System::Services::{
+        QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+        SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+    };
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    // SAFETY: the retained service handle has QUERY_STATUS, and the complete
+    // fixed SDK structure is writable for this synchronous call.
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            service.raw_handle(),
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(());
+    }
+    let state = match status.dwCurrentState {
+        SERVICE_RUNNING => OwnerServiceState::Running,
+        SERVICE_STOPPED => OwnerServiceState::Stopped,
+        _ => OwnerServiceState::Other,
+    };
+    Ok(OwnerServiceSnapshot {
+        own_process: status.dwServiceType == SERVICE_WIN32_OWN_PROCESS,
+        state,
+        process_id: status.dwProcessId,
+        normal_exit: status.dwWin32ExitCode == windows_sys::Win32::Foundation::NO_ERROR,
+    })
+}
+
+#[cfg(feature = "i2-owner-stop")]
+fn stop_service_owner(service: &Service) -> Result<(), ()> {
+    use windows_sys::Win32::System::Services::{
+        ControlService, SERVICE_CONTROL_STOP, SERVICE_STATUS,
+    };
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: the retained service handle has SERVICE_STOP and output is a
+    // valid SDK status structure. This sends STOP once and is synchronous.
+    let ok = unsafe { ControlService(service.raw_handle(), SERVICE_CONTROL_STOP, &mut status) };
+    (ok != 0).then_some(()).ok_or(())
+}
+
+#[cfg(feature = "i2-owner-stop")]
+impl OwnerStopServicePort for NativeService<'_, '_, '_> {
+    fn query_owner_status(&mut self) -> Result<OwnerServiceSnapshot, ()> {
+        query_owner_status(self.service)
+    }
+
+    fn stop_owner(&mut self) -> Result<(), ()> {
+        stop_service_owner(self.service)
     }
 }
 
@@ -272,49 +579,11 @@ impl ServiceConfigPort for StopService<'_> {
 #[cfg(feature = "i2-owner-stop")]
 impl OwnerStopServicePort for StopService<'_> {
     fn query_owner_status(&mut self) -> Result<OwnerServiceSnapshot, ()> {
-        use windows_sys::Win32::System::Services::{
-            QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
-            SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
-        };
-        let mut status = SERVICE_STATUS_PROCESS::default();
-        let mut needed = 0u32;
-        // SAFETY: same retained service handle has QUERY_STATUS, and the
-        // complete fixed SDK structure is writable for this synchronous call.
-        let ok = unsafe {
-            QueryServiceStatusEx(
-                self.service.raw_handle(),
-                SC_STATUS_PROCESS_INFO,
-                (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
-                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
-                &mut needed,
-            )
-        };
-        if ok == 0 {
-            return Err(());
-        }
-        let state = match status.dwCurrentState {
-            SERVICE_RUNNING => OwnerServiceState::Running,
-            SERVICE_STOPPED => OwnerServiceState::Stopped,
-            _ => OwnerServiceState::Other,
-        };
-        Ok(OwnerServiceSnapshot {
-            own_process: status.dwServiceType == SERVICE_WIN32_OWN_PROCESS,
-            state,
-            process_id: status.dwProcessId,
-            normal_exit: status.dwWin32ExitCode == windows_sys::Win32::Foundation::NO_ERROR,
-        })
+        query_owner_status(self.service)
     }
 
     fn stop_owner(&mut self) -> Result<(), ()> {
-        use windows_sys::Win32::System::Services::{
-            ControlService, SERVICE_CONTROL_STOP, SERVICE_STATUS,
-        };
-        let mut status = SERVICE_STATUS::default();
-        // SAFETY: same retained service handle has SERVICE_STOP; output is a
-        // valid SDK status structure. This sends STOP once and is synchronous.
-        let ok =
-            unsafe { ControlService(self.service.raw_handle(), SERVICE_CONTROL_STOP, &mut status) };
-        (ok != 0).then_some(()).ok_or(())
+        stop_service_owner(self.service)
     }
 }
 
@@ -360,6 +629,34 @@ impl JournalPort for ProtectedJournal {
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<(), JournalFailureKind> {
         ProtectedJournal::record_result_with_check(self, receipt, result, should_abort)
+            .map_err(map_storage_failure)
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl JournalPort for StagedImageTransitionJournal<'_> {
+    type Receipt = nextfo_payload_manifest_contract::journal::IntentReceipt;
+
+    fn record_intent(&mut self, operation: Operation) -> Result<Self::Receipt, JournalFailureKind> {
+        StagedImageTransitionJournal::record_intent(self, operation).map_err(map_storage_failure)
+    }
+
+    fn record_result(
+        &mut self,
+        receipt: Self::Receipt,
+        result: OperationResult,
+    ) -> Result<(), JournalFailureKind> {
+        StagedImageTransitionJournal::record_result(self, receipt, result)
+            .map_err(map_storage_failure)
+    }
+
+    fn record_result_with_check(
+        &mut self,
+        receipt: Self::Receipt,
+        result: OperationResult,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<(), JournalFailureKind> {
+        StagedImageTransitionJournal::record_result_with_check(self, receipt, result, should_abort)
             .map_err(map_storage_failure)
     }
 }
