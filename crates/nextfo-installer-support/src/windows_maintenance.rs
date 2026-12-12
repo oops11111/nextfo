@@ -6,9 +6,12 @@ use std::ptr::{null, null_mut};
 use nextfo_payload_manifest_contract::journal::{
     JournalError, JournalScope, Operation, OperationResult,
 };
+#[cfg(feature = "i2-image-stop")]
+use nextfo_payload_manifest_contract::protected_storage::seal_staged_service_image_for_switch;
 #[cfg(feature = "i2-image-stage")]
 use nextfo_payload_manifest_contract::protected_storage::{
-    bind_old_service_image, BoundOldServiceImage, StagedImageTransitionJournal, StagedServiceImage,
+    bind_old_service_image, reverify_staged_service_image, BoundOldServiceImage,
+    StagedImageTransitionJournal, StagedServiceImage,
 };
 use nextfo_payload_manifest_contract::protected_storage::{
     create_fresh_system_journal, CancellationToken, ProtectedJournal, ProtectedStorageError,
@@ -29,6 +32,10 @@ use crate::maintenance::{
 };
 #[cfg(feature = "i2-image-stop")]
 use crate::maintenance::{execute_staged_image_stop, StagedImageStopFailureKind};
+#[cfg(feature = "i2-image-stop")]
+use crate::maintenance::{
+    execute_staged_image_switch, ImageSwitchFailureKind, ImageSwitchServicePort,
+};
 use crate::maintenance::{
     execute_start_barrier, JournalFailureKind, JournalPort, ServiceConfigPort, ServiceReadFailure,
     StartBarrierFailure,
@@ -97,6 +104,40 @@ impl ImageStopFailure<'_> {
 /// a later explicitly reviewed SwitchImage stage. It exposes no mutation API.
 #[cfg(feature = "i2-image-stop")]
 pub struct StoppedStagedImageOwner<'journal> {
+    _candidate: StagedServiceImage<'journal>,
+    _old_image: BoundOldServiceImage<'journal>,
+    _manager: ServiceManager,
+    _service: Service,
+    _peer: nextfo_service::windows::pipe_client::OwnerStopPipe,
+    _journal: StagedImageTransitionJournal<'journal>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageSwitchFailureStage {
+    Candidate(crate::StageImageFailureKind),
+    Transaction(ImageSwitchFailureKind),
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub struct ImageSwitchFailure<'journal> {
+    stage: ImageSwitchFailureStage,
+    journal_error: Option<JournalFailureKind>,
+    _owner: Box<StoppedStagedImageOwner<'journal>>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ImageSwitchFailure<'_> {
+    pub fn stage(&self) -> ImageSwitchFailureStage {
+        self.stage
+    }
+    pub fn journal_error(&self) -> Option<JournalFailureKind> {
+        self.journal_error
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub struct SwitchedStagedImageOwner<'journal> {
     _candidate: StagedServiceImage<'journal>,
     _old_image: BoundOldServiceImage<'journal>,
     _manager: ServiceManager,
@@ -259,6 +300,154 @@ pub fn disable_and_stop_staged_old_owner<'journal>(
         _peer: peer,
         _journal: journal,
     })
+}
+
+/// Consume a confirmed stop owner, establish a strict retained reader for the
+/// candidate, and update only the fixed service's stored ImagePath through the
+/// same SCM handle. This does not start the service or authorize release.
+#[cfg(feature = "i2-image-stop")]
+pub fn switch_staged_service_image<'journal>(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    mut owner: StoppedStagedImageOwner<'journal>,
+) -> Result<SwitchedStagedImageOwner<'journal>, ImageSwitchFailure<'journal>> {
+    if let Err(error) = seal_staged_service_image_for_switch(
+        manifest,
+        clone_scope_for_switch(&scope),
+        &mut owner._candidate,
+    ) {
+        return Err(ImageSwitchFailure {
+            stage: ImageSwitchFailureStage::Candidate(error.kind),
+            journal_error: None,
+            _owner: Box::new(owner),
+        });
+    }
+    let transaction = {
+        let mut service = NativeImageSwitchService {
+            service: &owner._service,
+            old_image: &owner._old_image,
+            candidate: &owner._candidate,
+            pending_binary_path: None,
+        };
+        let candidate = &owner._candidate;
+        execute_staged_image_switch(
+            &mut owner._journal,
+            &mut service,
+            || {
+                reverify_staged_service_image(manifest, clone_scope_for_switch(&scope), candidate)
+                    .map_err(|error| match error.kind {
+                        crate::StageImageFailureKind::Cancelled => {
+                            ImageSwitchFailureKind::Cancelled
+                        }
+                        crate::StageImageFailureKind::Busy => {
+                            ImageSwitchFailureKind::Journal(JournalFailureKind::Busy)
+                        }
+                        _ => ImageSwitchFailureKind::ReadbackMismatch,
+                    })
+            },
+            || candidate.cancellation_requested(),
+        )
+    };
+    if let Err(error) = transaction {
+        return Err(ImageSwitchFailure {
+            stage: ImageSwitchFailureStage::Transaction(error.kind),
+            journal_error: error.journal_error,
+            _owner: Box::new(owner),
+        });
+    }
+    let StoppedStagedImageOwner {
+        _candidate,
+        _old_image,
+        _manager,
+        _service,
+        _peer,
+        _journal,
+    } = owner;
+    Ok(SwitchedStagedImageOwner {
+        _candidate,
+        _old_image,
+        _manager,
+        _service,
+        _peer,
+        _journal,
+    })
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn clone_scope_for_switch<'a>(scope: &JournalScope<'a>) -> JournalScope<'a> {
+    JournalScope {
+        old_package: scope.old_package,
+        new_package: scope.new_package,
+        old_installed: scope.old_installed,
+        new_installed: scope.new_installed,
+        attempt: scope.attempt,
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+struct NativeImageSwitchService<'a, 'journal> {
+    service: &'a Service,
+    old_image: &'a BoundOldServiceImage<'journal>,
+    candidate: &'a StagedServiceImage<'journal>,
+    pending_binary_path: Option<Vec<u16>>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ServiceConfigPort for NativeImageSwitchService<'_, '_> {
+    fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+        self.pending_binary_path = None;
+        let snapshot = read_service_config_snapshot(self.service).map_err(map_service_read)?;
+        self.pending_binary_path = Some(snapshot.binary_path);
+        Ok(snapshot.profile)
+    }
+
+    fn disable_start_mode(&mut self) -> Result<(), ()> {
+        Err(())
+    }
+
+    fn verify_bound_old_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+        let command = self
+            .pending_binary_path
+            .take()
+            .ok_or(ServiceReadFailure::Malformed)?;
+        Ok(self.old_image.matches_registered_service_command(&command))
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ImageSwitchServicePort for NativeImageSwitchService<'_, '_> {
+    fn change_binary_path(&mut self) -> Result<(), ()> {
+        let mut command = self.candidate.registered_service_command().ok_or(())?;
+        if command.last() != Some(&0) {
+            return Err(());
+        }
+        // SAFETY: this is the same retained handle opened with CHANGE_CONFIG;
+        // only lpBinaryPathName is non-null and all unrelated fields are NO_CHANGE.
+        let ok = unsafe {
+            ChangeServiceConfigW(
+                self.service.raw_handle(),
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                command.as_mut_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                null(),
+            )
+        };
+        (ok != 0).then_some(()).ok_or(())
+    }
+
+    fn verify_bound_new_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+        let command = self
+            .pending_binary_path
+            .take()
+            .ok_or(ServiceReadFailure::Malformed)?;
+        Ok(self.candidate.matches_registered_service_command(&command))
+    }
 }
 
 /// Stop-capable barrier minted only by the acquisition path that requested

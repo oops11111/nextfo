@@ -395,6 +395,177 @@ pub(crate) trait OwnerStopPeerPort {
     fn wait_for_exit(&mut self, timeout_ms: u32) -> PeerWait;
 }
 
+#[cfg(feature = "i2-image-stop")]
+pub(crate) trait ImageSwitchServicePort: ServiceConfigPort {
+    fn change_binary_path(&mut self) -> Result<(), ()>;
+    fn verify_bound_new_image_command(&mut self) -> Result<bool, ServiceReadFailure>;
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageSwitchFailureKind {
+    Cancelled,
+    ProfileMismatch,
+    OldCommandMismatch,
+    Journal(JournalFailureKind),
+    ChangeOutcomeUnknown,
+    ReadbackUnavailable,
+    ReadbackMismatch,
+    ResultUnknown,
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ImageSwitchFailure {
+    pub kind: ImageSwitchFailureKind,
+    pub journal_error: Option<JournalFailureKind>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn switch_result<J: JournalPort>(
+    journal: &mut J,
+    receipt: J::Receipt,
+    result: OperationResult,
+    kind: ImageSwitchFailureKind,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> ImageSwitchFailure {
+    ImageSwitchFailure {
+        kind,
+        journal_error: journal
+            .record_result_with_check(receipt, result, cancelled)
+            .err(),
+    }
+}
+
+/// Switch only the stored binary path after the prior stop capability has
+/// been confirmed. The caller retains journal/service/image owners on every
+/// path; an error after the mutation call begins is always recorded Unknown.
+#[cfg(feature = "i2-image-stop")]
+pub(crate) fn execute_staged_image_switch<J, S, V, C>(
+    journal: &mut J,
+    service: &mut S,
+    mut verify_candidate: V,
+    mut cancelled: C,
+) -> Result<(), ImageSwitchFailure>
+where
+    J: JournalPort,
+    S: ImageSwitchServicePort,
+    V: FnMut() -> Result<(), ImageSwitchFailureKind>,
+    C: FnMut() -> bool,
+{
+    let mut check_old = |service: &mut S| -> Result<(), ImageSwitchFailureKind> {
+        match_start_type(
+            service
+                .read_profile()
+                .map_err(|_| ImageSwitchFailureKind::ProfileMismatch)?,
+            SERVICE_DISABLED,
+        )
+        .map_err(|_| ImageSwitchFailureKind::ProfileMismatch)?;
+        match service.verify_bound_old_image_command() {
+            Ok(true) => {}
+            Ok(false) => return Err(ImageSwitchFailureKind::OldCommandMismatch),
+            Err(_) => return Err(ImageSwitchFailureKind::ProfileMismatch),
+        };
+        verify_candidate()?;
+        Ok(())
+    };
+    if cancelled() {
+        return Err(ImageSwitchFailure {
+            kind: ImageSwitchFailureKind::Cancelled,
+            journal_error: None,
+        });
+    }
+    check_old(service).map_err(|kind| ImageSwitchFailure {
+        kind,
+        journal_error: None,
+    })?;
+    let receipt = journal
+        .record_intent(Operation::SwitchImage)
+        .map_err(|error| ImageSwitchFailure {
+            kind: ImageSwitchFailureKind::Journal(error),
+            journal_error: Some(error),
+        })?;
+    if cancelled() {
+        return Err(switch_result(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            ImageSwitchFailureKind::Cancelled,
+            &mut cancelled,
+        ));
+    }
+    if let Err(kind) = check_old(service) {
+        return Err(switch_result(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            kind,
+            &mut cancelled,
+        ));
+    }
+    if cancelled() {
+        return Err(switch_result(
+            journal,
+            receipt,
+            OperationResult::Failed,
+            ImageSwitchFailureKind::Cancelled,
+            &mut cancelled,
+        ));
+    }
+    let change_failed = service.change_binary_path().is_err();
+    let readback = service.read_profile();
+    let readback_result = match readback {
+        Err(_) => Err(ImageSwitchFailureKind::ReadbackUnavailable),
+        Ok(profile) if match_start_type(profile, SERVICE_DISABLED).is_err() => {
+            Err(ImageSwitchFailureKind::ProfileMismatch)
+        }
+        Ok(_) => match service.verify_bound_new_image_command() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ImageSwitchFailureKind::ReadbackMismatch),
+            Err(_) => Err(ImageSwitchFailureKind::ReadbackUnavailable),
+        },
+    };
+    if let Err(kind) = readback_result {
+        return Err(switch_result(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            if change_failed {
+                ImageSwitchFailureKind::ChangeOutcomeUnknown
+            } else {
+                kind
+            },
+            &mut cancelled,
+        ));
+    }
+    let candidate_result = verify_candidate();
+    if change_failed {
+        return Err(switch_result(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            ImageSwitchFailureKind::ChangeOutcomeUnknown,
+            &mut cancelled,
+        ));
+    }
+    if let Err(kind) = candidate_result {
+        return Err(switch_result(
+            journal,
+            receipt,
+            OperationResult::Unknown,
+            kind,
+            &mut cancelled,
+        ));
+    }
+    let mut abort = || cancelled();
+    journal
+        .record_result_with_check(receipt, OperationResult::Confirmed, &mut abort)
+        .map_err(|error| ImageSwitchFailure {
+            kind: ImageSwitchFailureKind::ResultUnknown,
+            journal_error: Some(error),
+        })
+}
+
 #[cfg(feature = "i2-owner-stop")]
 pub(crate) const OWNER_STOP_WAIT_MS: u32 = 30_000;
 
@@ -1269,6 +1440,8 @@ mod owner_stop_tests {
         Status,
         PeerCheck,
         Intent(Operation),
+        #[cfg(feature = "i2-image-stop")]
+        ChangeBinaryPath,
         Stop,
         Wait(u32),
         Result(OperationResult),
@@ -1495,6 +1668,44 @@ mod owner_stop_tests {
             base + Duration::from_millis(deadline_ms),
             || clock.now(base),
         )
+    }
+
+    #[cfg(feature = "i2-image-stop")]
+    impl ImageSwitchServicePort for FakeService {
+        fn change_binary_path(&mut self) -> Result<(), ()> {
+            self.events.borrow_mut().push(Event::ChangeBinaryPath);
+            Ok(())
+        }
+
+        fn verify_bound_new_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+            Ok(true)
+        }
+    }
+
+    #[cfg(feature = "i2-image-stop")]
+    #[test]
+    fn late_switch_confirmation_keeps_the_current_call_unknown() {
+        let (mut journal, mut service, _, clock, events, base) = fixture(0, 1, Ok(()), false);
+        let result = execute_staged_image_switch(
+            &mut journal,
+            &mut service,
+            || Ok(()),
+            || clock.now(base) > base,
+        );
+        assert!(journal.confirmed_persisted);
+        assert_eq!(
+            result,
+            Err(ImageSwitchFailure {
+                kind: ImageSwitchFailureKind::ResultUnknown,
+                journal_error: Some(JournalFailureKind::PendingUnknown),
+            })
+        );
+        let changes = events
+            .borrow()
+            .iter()
+            .filter(|event| **event == Event::ChangeBinaryPath)
+            .count();
+        assert_eq!(changes, 1);
     }
 
     #[test]
@@ -2061,5 +2272,279 @@ mod staged_image_stop_tests {
             events.borrow().last(),
             Some(&Event::Result(OperationResult::Failed))
         );
+    }
+}
+
+#[cfg(all(test, feature = "i2-image-stop"))]
+mod staged_image_switch_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Read,
+        OldCommand,
+        VerifyCandidate,
+        Intent,
+        Change,
+        NewCommand,
+        Result(OperationResult),
+    }
+
+    struct FakeJournal {
+        events: Rc<RefCell<Vec<Event>>>,
+        fail_result: bool,
+    }
+
+    impl JournalPort for FakeJournal {
+        type Receipt = ();
+        fn record_intent(&mut self, operation: Operation) -> Result<(), JournalFailureKind> {
+            assert_eq!(operation, Operation::SwitchImage);
+            self.events.borrow_mut().push(Event::Intent);
+            Ok(())
+        }
+        fn record_result(
+            &mut self,
+            _: (),
+            result: OperationResult,
+        ) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Result(result));
+            if self.fail_result {
+                Err(JournalFailureKind::PendingUnknown)
+            } else {
+                Ok(())
+            }
+        }
+        fn record_result_with_check(
+            &mut self,
+            receipt: (),
+            result: OperationResult,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Result<(), JournalFailureKind> {
+            if should_abort() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            self.record_result(receipt, result)
+        }
+    }
+
+    struct FakeService {
+        events: Rc<RefCell<Vec<Event>>>,
+        profiles: VecDeque<Result<ProfileFields, ServiceReadFailure>>,
+        old_commands: VecDeque<Result<bool, ServiceReadFailure>>,
+        new_command: Result<bool, ServiceReadFailure>,
+        change: Result<(), ()>,
+        cancel_on_change: Option<Rc<Cell<bool>>>,
+    }
+
+    impl ServiceConfigPort for FakeService {
+        fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+            self.events.borrow_mut().push(Event::Read);
+            self.profiles
+                .pop_front()
+                .unwrap_or(Err(ServiceReadFailure::Unavailable))
+        }
+        fn disable_start_mode(&mut self) -> Result<(), ()> {
+            Err(())
+        }
+        fn verify_bound_old_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+            self.events.borrow_mut().push(Event::OldCommand);
+            self.old_commands
+                .pop_front()
+                .unwrap_or(Err(ServiceReadFailure::Unavailable))
+        }
+    }
+
+    impl ImageSwitchServicePort for FakeService {
+        fn change_binary_path(&mut self) -> Result<(), ()> {
+            self.events.borrow_mut().push(Event::Change);
+            if let Some(cancel) = &self.cancel_on_change {
+                cancel.set(true);
+            }
+            self.change
+        }
+        fn verify_bound_new_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+            self.events.borrow_mut().push(Event::NewCommand);
+            self.new_command
+        }
+    }
+
+    fn disabled() -> ProfileFields {
+        ProfileFields {
+            service_type: 0x10,
+            start_type: SERVICE_DISABLED,
+            error_control: 1,
+            account_matches: true,
+            dependencies_match: true,
+        }
+    }
+
+    fn fixture() -> (FakeJournal, FakeService, Rc<RefCell<Vec<Event>>>) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let service = FakeService {
+            events: events.clone(),
+            profiles: [Ok(disabled()), Ok(disabled()), Ok(disabled())]
+                .into_iter()
+                .collect(),
+            old_commands: [Ok(true), Ok(true)].into_iter().collect(),
+            new_command: Ok(true),
+            change: Ok(()),
+            cancel_on_change: None,
+        };
+        (
+            FakeJournal {
+                events: events.clone(),
+                fail_result: false,
+            },
+            service,
+            events,
+        )
+    }
+
+    fn run(
+        journal: &mut FakeJournal,
+        service: &mut FakeService,
+        events: &Rc<RefCell<Vec<Event>>>,
+        cancel: impl FnMut() -> bool,
+        mut verify: impl FnMut() -> Result<(), ImageSwitchFailureKind>,
+    ) -> Result<(), ImageSwitchFailure> {
+        execute_staged_image_switch(
+            journal,
+            service,
+            || {
+                events.borrow_mut().push(Event::VerifyCandidate);
+                verify()
+            },
+            cancel,
+        )
+    }
+
+    #[test]
+    fn successful_switch_orders_snapshot_intent_change_readback_and_confirmation() {
+        let (mut journal, mut service, events) = fixture();
+        run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap();
+        let trace = events.borrow();
+        let intent = trace.iter().position(|e| *e == Event::Intent).unwrap();
+        let change = trace.iter().position(|e| *e == Event::Change).unwrap();
+        let result = trace
+            .iter()
+            .position(|e| *e == Event::Result(OperationResult::Confirmed))
+            .unwrap();
+        assert!(intent < change && change < result);
+        assert_eq!(trace.iter().filter(|e| **e == Event::Change).count(), 1);
+        assert_eq!(
+            trace.last(),
+            Some(&Event::Result(OperationResult::Confirmed))
+        );
+    }
+
+    #[test]
+    fn preflight_or_post_intent_drift_never_changes_binary_path() {
+        let (mut journal, mut service, events) = fixture();
+        service.old_commands = [Ok(false)].into_iter().collect();
+        let failure = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(failure.kind, ImageSwitchFailureKind::OldCommandMismatch);
+        assert!(!events.borrow().contains(&Event::Intent));
+        assert!(!events.borrow().contains(&Event::Change));
+
+        let (mut journal, mut service, events) = fixture();
+        service.old_commands = [Ok(true), Ok(false)].into_iter().collect();
+        let failure = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(failure.kind, ImageSwitchFailureKind::OldCommandMismatch);
+        assert!(events
+            .borrow()
+            .contains(&Event::Result(OperationResult::Failed)));
+        assert!(!events.borrow().contains(&Event::Change));
+    }
+
+    #[test]
+    fn cancellation_before_effect_records_failed_and_never_mutates() {
+        let (mut journal, mut service, events) = fixture();
+        let checks = Cell::new(0);
+        let failure = run(
+            &mut journal,
+            &mut service,
+            &events,
+            || {
+                let next = checks.get() + 1;
+                checks.set(next);
+                next == 3
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, ImageSwitchFailureKind::Cancelled);
+        assert!(events
+            .borrow()
+            .contains(&Event::Result(OperationResult::Failed)));
+        assert!(!events.borrow().contains(&Event::Change));
+    }
+
+    #[test]
+    fn change_error_still_reads_back_but_never_confirms_even_if_change_landed() {
+        let (mut journal, mut service, events) = fixture();
+        service.change = Err(());
+        let failure = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(failure.kind, ImageSwitchFailureKind::ChangeOutcomeUnknown);
+        assert!(events.borrow().contains(&Event::NewCommand));
+        assert!(events
+            .borrow()
+            .contains(&Event::Result(OperationResult::Unknown)));
+        assert!(!events
+            .borrow()
+            .contains(&Event::Result(OperationResult::Confirmed)));
+
+        let (mut journal, mut service, events) = fixture();
+        service.change = Err(());
+        let cancelled = Rc::new(Cell::new(false));
+        service.cancel_on_change = Some(cancelled.clone());
+        let failure = run(
+            &mut journal,
+            &mut service,
+            &events,
+            || cancelled.get(),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, ImageSwitchFailureKind::ChangeOutcomeUnknown);
+        assert!(!events
+            .borrow()
+            .contains(&Event::Result(OperationResult::Confirmed)));
+    }
+
+    #[test]
+    fn mismatched_readback_or_final_candidate_recheck_is_unknown() {
+        let (mut journal, mut service, events) = fixture();
+        service.new_command = Ok(false);
+        let failure = run(&mut journal, &mut service, &events, || false, || Ok(())).unwrap_err();
+        assert_eq!(failure.kind, ImageSwitchFailureKind::ReadbackMismatch);
+        assert!(events
+            .borrow()
+            .contains(&Event::Result(OperationResult::Unknown)));
+
+        let (mut journal, mut service, events) = fixture();
+        let verifies = Cell::new(0);
+        let failure = run(
+            &mut journal,
+            &mut service,
+            &events,
+            || false,
+            || {
+                let next = verifies.get() + 1;
+                verifies.set(next);
+                if next == 3 {
+                    Err(ImageSwitchFailureKind::ReadbackMismatch)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, ImageSwitchFailureKind::ReadbackMismatch);
+        assert!(events
+            .borrow()
+            .contains(&Event::Result(OperationResult::Unknown)));
     }
 }
