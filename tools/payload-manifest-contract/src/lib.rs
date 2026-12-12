@@ -24,6 +24,12 @@ pub mod windows_handle_security_facts;
 #[cfg(all(windows, feature = "windows-relative-child"))]
 pub mod windows_relative_child;
 
+#[cfg(all(windows, feature = "protected-transaction-storage"))]
+pub mod protected_storage;
+
+#[cfg(all(windows, feature = "windows-relative-child"))]
+mod windows_nt_request;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Evidence,

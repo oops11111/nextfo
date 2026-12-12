@@ -128,6 +128,7 @@ impl DaclObservation {
 pub struct HandleSecurityFacts<'file> {
     owner: Option<SidBytes>,
     dacl: DaclObservation,
+    dacl_protected: bool,
     _file_borrow: PhantomData<&'file File>,
 }
 
@@ -138,6 +139,37 @@ impl HandleSecurityFacts<'_> {
 
     pub fn dacl(&self) -> &DaclObservation {
         &self.dacl
+    }
+
+    /// Whether the descriptor reports `SE_DACL_PROTECTED`.
+    pub fn dacl_protected(&self) -> bool {
+        self.dacl_protected
+    }
+
+    #[cfg(all(test, feature = "protected-transaction-storage"))]
+    pub(crate) fn synthetic_for_policy_test(
+        owner: Option<Vec<u8>>,
+        dacl_state: DaclState,
+        dacl_protected: bool,
+        aces: Vec<(AccessAceKind, u8, u32, Vec<u8>)>,
+    ) -> HandleSecurityFacts<'static> {
+        HandleSecurityFacts {
+            owner: owner.map(SidBytes),
+            dacl: DaclObservation {
+                state: dacl_state,
+                aces: aces
+                    .into_iter()
+                    .map(|(kind, flags, mask, trustee)| AccessAce {
+                        kind,
+                        flags,
+                        mask,
+                        trustee: SidBytes(trustee),
+                    })
+                    .collect(),
+            },
+            dacl_protected,
+            _file_borrow: PhantomData,
+        }
     }
 }
 
@@ -283,10 +315,10 @@ fn parse_acl(bytes: &[u8], offset: usize) -> Result<DaclObservation, Observation
 
 fn parse_relative_descriptor(
     bytes: &[u8],
-) -> Result<(Option<SidBytes>, DaclObservation), ObservationErrorKind> {
+) -> Result<(Option<SidBytes>, DaclObservation, bool), ObservationErrorKind> {
     use windows_sys::Win32::Security::{
         SECURITY_DESCRIPTOR_CONTROL, SECURITY_DESCRIPTOR_RELATIVE, SE_DACL_PRESENT,
-        SE_SELF_RELATIVE,
+        SE_DACL_PROTECTED, SE_SELF_RELATIVE,
     };
 
     let header_size = size_of::<SECURITY_DESCRIPTOR_RELATIVE>();
@@ -308,6 +340,7 @@ fn parse_relative_descriptor(
         return Err(ObservationErrorKind::UnsupportedDescriptor);
     }
     let owner_at = read_u32(bytes, owner_offset)? as usize;
+    let dacl_protected = control & SE_DACL_PROTECTED != 0;
     let owner = if owner_at == 0 {
         None
     } else {
@@ -323,6 +356,7 @@ fn parse_relative_descriptor(
                 state: DaclState::Absent,
                 aces: Vec::new(),
             },
+            dacl_protected,
         ));
     }
     let dacl_at = read_u32(bytes, dacl_offset)? as usize;
@@ -333,12 +367,13 @@ fn parse_relative_descriptor(
                 state: DaclState::Null,
                 aces: Vec::new(),
             },
+            dacl_protected,
         ));
     }
     if dacl_at < header_size || !dacl_at.is_multiple_of(size_of::<u32>()) {
         return Err(ObservationErrorKind::MalformedDescriptor);
     }
-    Ok((owner, parse_acl(bytes, dacl_at)?))
+    Ok((owner, parse_acl(bytes, dacl_at)?, dacl_protected))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,10 +617,11 @@ pub fn observe_handle_security<'file>(
     if release_unconfirmed {
         allocation.preserve_after_failed_release();
     }
-    let (owner, dacl) = parsed?;
+    let (owner, dacl, dacl_protected) = parsed?;
     Ok(HandleSecurityFacts {
         owner,
         dacl,
+        dacl_protected,
         _file_borrow: PhantomData,
     })
 }
@@ -602,6 +638,7 @@ mod tests {
     const SD_HEADER: usize = 20;
     const DACL_PRESENT: u16 = 0x0004;
     const SELF_RELATIVE: u16 = 0x8000;
+    const DACL_PROTECTED: u16 = 0x1000;
 
     fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
         bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -647,6 +684,13 @@ mod tests {
         bytes
     }
 
+    fn with_protected_acl(ace_bodies: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = with_acl(ace_bodies);
+        let control = u16::from_le_bytes([bytes[2], bytes[3]]) | DACL_PROTECTED;
+        put_u16(&mut bytes, 2, control);
+        bytes
+    }
+
     fn basic_ace(kind: u8, flags: u8, mask: u32, trustee: &[u8]) -> Vec<u8> {
         let size = 8 + trustee.len();
         let mut ace = vec![kind, flags, size as u8, (size >> 8) as u8];
@@ -659,6 +703,7 @@ mod tests {
     fn distinguishes_absent_null_empty_and_populated_dacl() {
         let absent = parse_relative_descriptor(&empty_descriptor(false)).unwrap();
         assert_eq!(absent.1.state(), DaclState::Absent);
+        assert!(!absent.2);
 
         let null = parse_relative_descriptor(&empty_descriptor(true)).unwrap();
         assert_eq!(null.1.state(), DaclState::Null);
@@ -676,6 +721,10 @@ mod tests {
         assert_eq!(populated.1.aces()[0].flags(), 0x08);
         assert_eq!(populated.1.aces()[1].kind(), AccessAceKind::Deny);
         assert_eq!(populated.1.aces()[1].trustee().as_bytes(), sid(19));
+        assert!(!populated.2);
+
+        let protected = parse_relative_descriptor(&with_protected_acl(&[])).unwrap();
+        assert!(protected.2);
     }
 
     #[test]

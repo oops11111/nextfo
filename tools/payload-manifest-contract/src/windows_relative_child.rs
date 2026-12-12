@@ -7,26 +7,24 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::marker::PhantomData;
-use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
-use std::ptr::{null, null_mut};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::os::windows::io::{FromRawHandle, RawHandle};
 
-use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use crate::windows_handle_facts::{observe_handle, HandleFacts, ObservationError};
+#[cfg(test)]
+use crate::windows_nt_request::{complete, AdmissionGate};
+use crate::windows_nt_request::{
+    issue_nt_create_file, AdmissionError, NtCreateParameters, NtCreateRequest, NATIVE_ADMISSION,
+};
 use windows_sys::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, STATUS_PENDING, STATUS_SUCCESS,
-    UNICODE_STRING,
+    INVALID_HANDLE_VALUE, STATUS_SHARING_VIOLATION, STATUS_SUCCESS,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-
-use crate::windows_handle_facts::{observe_handle, HandleFacts, ObservationError};
 
 const MAX_COMPONENT_UTF16_UNITS: usize = 255;
 // NtCreateFile's FILE_OPEN result in IO_STATUS_BLOCK.Information (winternl.h).
@@ -78,7 +76,7 @@ impl RelativeChild<'_> {
 
     /// Re-observe the same owned child handle without reopening a pathname.
     pub fn observe(&self) -> Result<HandleFacts<'_>, OpenChildError> {
-        let _admission = NATIVE_ADMISSION.try_enter()?;
+        let _admission = NATIVE_ADMISSION.try_enter().map_err(map_admission_error)?;
         observe_handle(&self.file).map_err(map_observation_error)
     }
 }
@@ -108,8 +106,52 @@ pub fn open_existing_child<'root>(
     component: &OsStr,
     expected: ExpectedChildKind,
 ) -> Result<RelativeChild<'root>, OpenChildError> {
+    open_existing_child_with_share(
+        root,
+        component,
+        expected,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+/// Internal variant for the protected-storage namespace, which pins only its
+/// dedicated application directory handles against delete sharing. The
+/// caller still owns all policy decisions and the supplied root's provenance
+/// remains unknown.
+pub(crate) fn open_existing_child_with_share<'root>(
+    root: &'root File,
+    component: &OsStr,
+    expected: ExpectedChildKind,
+    share_access: u32,
+) -> Result<RelativeChild<'root>, OpenChildError> {
+    let file = open_existing_file_with_access(
+        root,
+        component,
+        expected,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        share_access,
+        &[],
+    )?;
+    Ok(RelativeChild {
+        file,
+        kind: expected,
+        _root_borrow: PhantomData,
+    })
+}
+
+/// Internal owner-returning variant used by protected storage. The request
+/// retains each ancestor handle across a pending result and asks for exactly
+/// the caller's required access mask.
+pub(crate) fn open_existing_file_with_access(
+    root: &File,
+    component: &OsStr,
+    expected: ExpectedChildKind,
+    desired_access: u32,
+    share_access: u32,
+    retained: &[File],
+) -> Result<File, OpenChildError> {
     let name = validate_component(component)?;
-    let admission = NATIVE_ADMISSION.try_enter()?;
+    let mut admission = NATIVE_ADMISSION.try_enter().map_err(map_admission_error)?;
 
     let root_facts = observe_handle(root).map_err(map_observation_error)?;
     validate_directory_root(&root_facts)?;
@@ -118,78 +160,78 @@ pub fn open_existing_child<'root>(
     // The duplicate is retained if the native request unexpectedly reports
     // pending, so the RootDirectory object cannot be dropped underneath it.
     let root_guard = root.try_clone().map_err(|_| OpenChildError::OpenFailed)?;
+    let retained_handles = retained
+        .iter()
+        .map(|file| file.try_clone().map_err(|_| OpenChildError::OpenFailed))
+        .collect::<Result<Vec<_>, _>>()?;
     let duplicate_facts = observe_handle(&root_guard).map_err(map_observation_error)?;
     validate_directory_root(&duplicate_facts)?;
     if !root_facts.same_open_object_as(&duplicate_facts) {
         return Err(OpenChildError::UnsupportedObservation);
     }
 
-    let mut request = Box::new(NativeOpenRequest::new(root_guard, name));
-    request.initialize_pointers();
+    let request = Box::new(NtCreateRequest::new(
+        root_guard,
+        retained_handles,
+        name,
+        None,
+        0,
+    ));
+    issue_nt_create_file(
+        request,
+        &mut admission,
+        NtCreateParameters {
+            desired_access,
+            file_attributes: 0,
+            share_access,
+            disposition: FILE_OPEN,
+            create_options: FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        },
+        OpenChildError::InvalidComponent,
+        OpenChildError::PendingUnknown,
+        |mut request, status| {
+            if status == STATUS_SHARING_VIOLATION {
+                return Err(OpenChildError::Busy);
+            }
+            if status < 0 {
+                return Err(OpenChildError::OpenFailed);
+            }
 
-    // SAFETY: the request owns stable UTF-16/SDK structures and the RootDirectory
-    // handle. The component was validated as one bounded name. The handle is
-    // borrowed from this request; FILE_OPEN cannot create or overwrite.
-    let status = unsafe {
-        NtCreateFile(
-            &mut request.output_handle,
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            &request.object_attributes,
-            &mut request.io_status,
-            null(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            null(),
-            0,
-        )
-    };
+            // A nonnegative terminal status may have produced a handle. Establish
+            // unique Rust ownership before rejecting an unexpected completion.
+            let raw_handle = request.take_output_handle();
+            if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+                return Err(OpenChildError::UnexpectedCompletion);
+            }
+            // SAFETY: a nonnegative NtCreateFile completion supplied this uniquely
+            // owned handle. It is immediately wrapped so every terminal path closes
+            // it exactly once through File, never through a second raw-handle owner.
+            let child_file = unsafe { File::from_raw_handle(raw_handle as RawHandle) };
 
-    complete_request(status, request, admission, |mut request| {
-        if status < 0 {
-            return Err(OpenChildError::OpenFailed);
-        }
+            if status != STATUS_SUCCESS {
+                drop(child_file);
+                return Err(OpenChildError::UnexpectedCompletion);
+            }
+            let information = request.io_information();
+            drop(request);
 
-        // A nonnegative terminal status may have produced a handle. Establish
-        // unique Rust ownership before rejecting an unexpected completion.
-        let raw_handle = request.output_handle;
-        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
-            return Err(OpenChildError::UnexpectedCompletion);
-        }
-        request.output_handle = INVALID_HANDLE_VALUE;
-        // SAFETY: a nonnegative NtCreateFile completion supplied this uniquely
-        // owned handle. It is immediately wrapped so every terminal path closes
-        // it exactly once through File, never through a second raw-handle owner.
-        let child_file = unsafe { File::from_raw_handle(raw_handle as RawHandle) };
+            if information != IO_INFORMATION_FILE_OPENED {
+                drop(child_file);
+                return Err(OpenChildError::UnexpectedCompletion);
+            }
 
-        if status != STATUS_SUCCESS {
-            drop(child_file);
-            return Err(OpenChildError::UnexpectedCompletion);
-        }
-        let information = request.io_status.Information;
-        drop(request);
+            // Admission remains held through every native metadata observation.
+            let child_facts = observe_handle(&child_file).map_err(map_observation_error)?;
+            if child_facts.is_reparse_point() {
+                return Err(OpenChildError::ChildReparsePoint);
+            }
+            if child_facts.is_directory() != (expected == ExpectedChildKind::Directory) {
+                return Err(OpenChildError::UnexpectedChildKind);
+            }
 
-        if information != IO_INFORMATION_FILE_OPENED {
-            drop(child_file);
-            return Err(OpenChildError::UnexpectedCompletion);
-        }
-
-        // Admission remains held through every native metadata observation.
-        let child_facts = observe_handle(&child_file).map_err(map_observation_error)?;
-        if child_facts.is_reparse_point() {
-            return Err(OpenChildError::ChildReparsePoint);
-        }
-        if child_facts.is_directory() != (expected == ExpectedChildKind::Directory) {
-            return Err(OpenChildError::UnexpectedChildKind);
-        }
-
-        Ok(RelativeChild {
-            file: child_file,
-            kind: expected,
-            _root_borrow: PhantomData,
-        })
-    })
+            Ok(child_file)
+        },
+    )
 }
 
 fn validate_directory_root(facts: &HandleFacts<'_>) -> Result<(), OpenChildError> {
@@ -200,6 +242,13 @@ fn validate_directory_root(facts: &HandleFacts<'_>) -> Result<(), OpenChildError
         return Err(OpenChildError::RootNotDirectory);
     }
     Ok(())
+}
+
+fn map_admission_error(error: AdmissionError) -> OpenChildError {
+    match error {
+        AdmissionError::Busy => OpenChildError::Busy,
+        AdmissionError::PendingUnknown => OpenChildError::PendingUnknown,
+    }
 }
 
 fn map_observation_error(error: ObservationError) -> OpenChildError {
@@ -257,135 +306,21 @@ fn is_reserved_dos_device_name(units: &[u16]) -> bool {
         && matches!(ascii[3], b'1'..=b'9'))
 }
 
-struct NativeOpenRequest {
-    root_guard: File,
-    name: Vec<u16>,
-    unicode_name: UNICODE_STRING,
-    object_attributes: OBJECT_ATTRIBUTES,
-    io_status: IO_STATUS_BLOCK,
-    output_handle: HANDLE,
-}
-
-impl NativeOpenRequest {
-    fn new(root_guard: File, name: Vec<u16>) -> Self {
-        Self {
-            root_guard,
-            name,
-            unicode_name: UNICODE_STRING::default(),
-            object_attributes: OBJECT_ATTRIBUTES {
-                Length: 0,
-                RootDirectory: null_mut(),
-                ObjectName: null(),
-                Attributes: 0,
-                SecurityDescriptor: null(),
-                SecurityQualityOfService: null(),
-            },
-            io_status: IO_STATUS_BLOCK::default(),
-            output_handle: INVALID_HANDLE_VALUE,
-        }
-    }
-
-    fn initialize_pointers(&mut self) {
-        let bytes = (self.name.len() * size_of::<u16>()) as u16;
-        self.unicode_name.Length = bytes;
-        self.unicode_name.MaximumLength = bytes;
-        self.unicode_name.Buffer = self.name.as_mut_ptr();
-        self.object_attributes = OBJECT_ATTRIBUTES {
-            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: self.root_guard.as_raw_handle() as HANDLE,
-            ObjectName: &self.unicode_name,
-            Attributes: OBJ_CASE_INSENSITIVE,
-            SecurityDescriptor: null(),
-            SecurityQualityOfService: null(),
-        };
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GateState {
-    Ready,
-    InFlight,
-    PendingUnknown,
-}
-
-struct AdmissionGate {
-    state: Mutex<GateState>,
-}
-
-impl AdmissionGate {
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(GateState::Ready),
-        }
-    }
-
-    fn try_enter(&self) -> Result<Admission<'_>, OpenChildError> {
-        let mut state = match self.state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => {
-                return Err(OpenChildError::Busy);
-            }
-        };
-        if *state != GateState::Ready {
-            return Err(match *state {
-                GateState::PendingUnknown => OpenChildError::PendingUnknown,
-                GateState::Ready | GateState::InFlight => OpenChildError::Busy,
-            });
-        }
-        *state = GateState::InFlight;
-        Ok(Admission { state })
-    }
-}
-
-struct Admission<'gate> {
-    state: MutexGuard<'gate, GateState>,
-}
-
-impl Admission<'_> {
-    fn mark_pending(mut self) {
-        *self.state = GateState::PendingUnknown;
-    }
-}
-
-impl Drop for Admission<'_> {
-    fn drop(&mut self) {
-        // Ordinary terminal returns (including validation/observation errors)
-        // reopen admission. PendingUnknown is sticky and is never reset here.
-        if *self.state == GateState::InFlight {
-            *self.state = GateState::Ready;
-        }
-    }
-}
-
-fn complete_request<T, R>(
-    status: i32,
-    request: Box<T>,
-    admission: Admission<'_>,
-    terminal: impl FnOnce(Box<T>) -> Result<R, OpenChildError>,
-) -> Result<R, OpenChildError> {
-    if status == STATUS_PENDING {
-        // Shared by the native path and fake decision test: retain the full
-        // request and make later dispatch impossible without inspecting outputs.
-        let _retained_request = Box::into_raw(request);
-        admission.mark_pending();
-        return Err(OpenChildError::PendingUnknown);
-    }
-    terminal(request)
-}
-
-static NATIVE_ADMISSION: AdmissionGate = AdmissionGate::new();
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows_nt_request::{NATIVE_ADMISSION, NATIVE_TEST_LOCK};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
+    use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, STATUS_PENDING};
+    #[cfg(feature = "protected-transaction-storage")]
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING,
@@ -393,10 +328,10 @@ mod tests {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+        SYMBOLIC_LINK_FLAG_DIRECTORY,
     };
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-    static TEST_NATIVE_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestDir {
         path: std::path::PathBuf,
@@ -450,6 +385,10 @@ mod tests {
             self.files.push(path);
         }
 
+        fn remember_dir(&mut self, path: std::path::PathBuf) {
+            self.dirs.push(path);
+        }
+
         fn rename_dir(&mut self, from: &std::path::Path, to: std::path::PathBuf) {
             assert!(from.starts_with(&self.path) && to.starts_with(&self.path));
             fs::rename(from, &to).expect("rename owned test directory");
@@ -464,6 +403,9 @@ mod tests {
 
     impl Drop for TestDir {
         fn drop(&mut self) {
+            if !NATIVE_ADMISSION.safe_for_fixture_cleanup() {
+                return;
+            }
             for file in self.files.drain(..) {
                 if let Err(error) = fs::remove_file(file) {
                     if error.kind() != std::io::ErrorKind::NotFound && !std::thread::panicking() {
@@ -551,23 +493,25 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let drops = Arc::new(AtomicUsize::new(0));
 
-        let admission = gate.try_enter().unwrap();
+        let mut admission = gate.try_enter().unwrap();
         calls.fetch_add(1, Ordering::SeqCst); // fake native request dispatch
         let terminal_calls = AtomicUsize::new(0);
-        let result = complete_request(
+        let result = complete(
             STATUS_PENDING,
             Box::new(DropProbe(Arc::clone(&drops))),
-            admission,
-            |_| {
+            &mut admission,
+            AdmissionError::PendingUnknown,
+            |_, _| {
                 terminal_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             },
         );
 
-        assert_eq!(result, Err(OpenChildError::PendingUnknown));
+        assert_eq!(result, Err(AdmissionError::PendingUnknown));
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         assert_eq!(terminal_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(gate.try_enter().err(), Some(OpenChildError::PendingUnknown));
+        drop(admission);
+        assert_eq!(gate.try_enter().err(), Some(AdmissionError::PendingUnknown));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -575,7 +519,7 @@ mod tests {
     fn fake_busy_admission_refuses_before_dispatch() {
         let gate = AdmissionGate::new();
         let first = gate.try_enter().unwrap();
-        assert_eq!(gate.try_enter().err(), Some(OpenChildError::Busy));
+        assert_eq!(gate.try_enter().err(), Some(AdmissionError::Busy));
         drop(first);
         assert!(gate.try_enter().is_ok());
     }
@@ -590,29 +534,37 @@ mod tests {
         assert!(gate.try_enter().is_ok());
 
         let terminal_gate = AdmissionGate::new();
-        let admission = terminal_gate.try_enter().unwrap();
-        let terminal_result = complete_request(0, Box::new(()), admission, |_| {
-            assert_eq!(terminal_gate.try_enter().err(), Some(OpenChildError::Busy));
+        let mut admission = terminal_gate.try_enter().unwrap();
+        let terminal_result = complete(0, Box::new(()), &mut admission, (), |_, _| {
+            assert_eq!(terminal_gate.try_enter().err(), Some(AdmissionError::Busy));
             Ok(())
         });
         assert_eq!(terminal_result, Ok(()));
+        drop(admission);
         assert!(terminal_gate.try_enter().is_ok());
 
         let pending_gate = AdmissionGate::new();
-        let admission = pending_gate.try_enter().unwrap();
+        let mut admission = pending_gate.try_enter().unwrap();
         assert_eq!(
-            complete_request(STATUS_PENDING, Box::new(()), admission, |_| Ok(())),
-            Err(OpenChildError::PendingUnknown)
+            complete(
+                STATUS_PENDING,
+                Box::new(()),
+                &mut admission,
+                AdmissionError::PendingUnknown,
+                |_, _| Ok(())
+            ),
+            Err(AdmissionError::PendingUnknown)
         );
+        drop(admission);
         assert_eq!(
             pending_gate.try_enter().err(),
-            Some(OpenChildError::PendingUnknown)
+            Some(AdmissionError::PendingUnknown)
         );
     }
 
     #[test]
     fn relative_open_handles_expected_kind_and_missing_without_creation() {
-        let _serial = TEST_NATIVE_LOCK.lock().unwrap();
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
         let mut dir = TestDir::new();
         let root_path = dir.create_dir("root");
         let non_directory_path =
@@ -665,9 +617,55 @@ mod tests {
         drop(root);
     }
 
+    #[cfg(feature = "protected-transaction-storage")]
+    #[test]
+    fn exclusive_child_open_reports_busy_and_releases_for_retry() {
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        let mut dir = TestDir::new();
+        let root_path = dir.create_dir("root");
+        dir.create_file("root\\transaction.lock", b"");
+        let root = open_directory(&root_path);
+
+        let lease = open_existing_file_with_access(
+            &root,
+            OsStr::new("transaction.lock"),
+            ExpectedChildKind::File,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            0,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            open_existing_file_with_access(
+                &root,
+                OsStr::new("transaction.lock"),
+                ExpectedChildKind::File,
+                FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                0,
+                &[],
+            )
+            .err(),
+            Some(OpenChildError::Busy)
+        );
+        drop(lease);
+
+        let reopened = open_existing_file_with_access(
+            &root,
+            OsStr::new("transaction.lock"),
+            ExpectedChildKind::File,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            0,
+            &[],
+        )
+        .unwrap();
+        drop(reopened);
+        assert_eq!(fs::read(dir.path("root\\transaction.lock")).unwrap(), b"");
+        drop(root);
+    }
+
     #[test]
     fn held_root_handle_survives_rename_and_path_replacement() {
-        let _serial = TEST_NATIVE_LOCK.lock().unwrap();
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
         let mut dir = TestDir::new();
         let root_path = dir.create_dir("root");
         let original_child_path = root_path.join("child.bin");
@@ -710,7 +708,7 @@ mod tests {
 
     #[test]
     fn temporary_symlink_is_opened_as_reparse_and_refused() {
-        let _serial = TEST_NATIVE_LOCK.lock().unwrap();
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
         let mut dir = TestDir::new();
         let root_path = dir.create_dir("root");
         let target = dir.path("target.bin");
@@ -747,6 +745,34 @@ mod tests {
         let root = open_directory(&root_path);
         assert_eq!(
             open_existing_child(&root, OsStr::new("link.bin"), ExpectedChildKind::File).err(),
+            Some(OpenChildError::ChildReparsePoint)
+        );
+
+        let target_dir = dir.create_dir("directory-target");
+        let directory_link = root_path.join("directory-link");
+        let mut directory_link_wide: Vec<u16> = directory_link.as_os_str().encode_wide().collect();
+        directory_link_wide.push(0);
+        let mut target_dir_wide: Vec<u16> = target_dir.as_os_str().encode_wide().collect();
+        target_dir_wide.push(0);
+        let directory_result = unsafe {
+            CreateSymbolicLinkW(
+                directory_link_wide.as_ptr(),
+                target_dir_wide.as_ptr(),
+                SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE | SYMBOLIC_LINK_FLAG_DIRECTORY,
+            )
+        };
+        assert!(
+            directory_result,
+            "BLOCKED: owned-temp directory symlink unavailable"
+        );
+        dir.remember_dir(directory_link);
+        assert_eq!(
+            open_existing_child(
+                &root,
+                OsStr::new("directory-link"),
+                ExpectedChildKind::Directory
+            )
+            .err(),
             Some(OpenChildError::ChildReparsePoint)
         );
         drop(root);
