@@ -40,6 +40,10 @@ use crate::maintenance::{
 };
 #[cfg(feature = "i2-image-stop")]
 use crate::maintenance::{
+    execute_staged_service_health, ServiceHealthFailureKind, ServiceHealthPort,
+};
+#[cfg(feature = "i2-image-stop")]
+use crate::maintenance::{
     execute_staged_service_start, execute_staged_start_mode_restore, ServiceStartDisposition,
     ServiceStartRequestFailureKind, ServiceStartRequestPort, ServiceStartState,
     StartModeRestoreFailureKind, StartModeRestoreServicePort, StartServiceCall,
@@ -189,6 +193,31 @@ pub struct ServiceStartObservedImageOwner<'journal> {
     _restored: RestoredStartModeImageOwner<'journal>,
     disposition: ServiceStartDisposition,
     state: ServiceStartState,
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub struct ServiceHealthConfirmedImageOwner<'journal> {
+    _started: ServiceStartObservedImageOwner<'journal>,
+    _peer: nextfo_service::windows::pipe_client::OwnerStopPipe,
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub struct ServiceHealthFailure<'journal> {
+    kind: ServiceHealthFailureKind,
+    journal_error: Option<JournalFailureKind>,
+    _started: Box<ServiceStartObservedImageOwner<'journal>>,
+    _peer: Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ServiceHealthFailure<'_> {
+    pub fn kind(&self) -> ServiceHealthFailureKind {
+        self.kind
+    }
+
+    pub fn journal_error(&self) -> Option<JournalFailureKind> {
+        self.journal_error
+    }
 }
 
 #[cfg(feature = "i2-image-stop")]
@@ -581,6 +610,151 @@ pub fn request_staged_service_start<'journal>(
             observed_state: error.observed_state,
             _owner: Box::new(owner),
         }),
+    }
+}
+
+/// Verify the newly started fixed service through its retained SCM handle and
+/// a fresh read-only owner pipe Hello, then append `CheckServiceHealth` to the
+/// same protected transaction. This is an operational instance/path binding
+/// under the retained protected-namespace assumptions; it does not claim to
+/// inspect mapped image-section bytes.
+#[cfg(feature = "i2-image-stop")]
+pub fn check_staged_service_health<'journal>(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    mut owner: ServiceStartObservedImageOwner<'journal>,
+) -> Result<ServiceHealthConfirmedImageOwner<'journal>, ServiceHealthFailure<'journal>> {
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(crate::maintenance::SERVICE_HEALTH_WAIT_MS);
+    let (result, peer) = {
+        let mut service = NativeServiceHealth {
+            service: &owner._restored._switched._service,
+            candidate: &owner._restored._switched._candidate,
+            old_peer: &mut owner._restored._switched._peer,
+            peer: None,
+            pending_binary_path: None,
+        };
+        let candidate = &owner._restored._switched._candidate;
+        let result = execute_staged_service_health(
+            &mut owner._restored._switched._journal,
+            &mut service,
+            owner.state,
+            || {
+                reverify_staged_service_image(manifest, clone_scope_for_switch(&scope), candidate)
+                    .map_err(|error| match error.kind {
+                        crate::StageImageFailureKind::Cancelled => {
+                            ServiceHealthFailureKind::Cancelled
+                        }
+                        crate::StageImageFailureKind::Busy => {
+                            ServiceHealthFailureKind::Journal(JournalFailureKind::Busy)
+                        }
+                        _ => ServiceHealthFailureKind::CandidateMismatch,
+                    })
+            },
+            || candidate.cancellation_requested(),
+            deadline,
+            std::time::Instant::now,
+        );
+        (result, service.peer.take())
+    };
+    match result {
+        Ok(()) => match peer {
+            Some(peer) => Ok(ServiceHealthConfirmedImageOwner {
+                _started: owner,
+                _peer: peer,
+            }),
+            None => Err(ServiceHealthFailure {
+                kind: ServiceHealthFailureKind::ResultUnknown,
+                journal_error: None,
+                _started: Box::new(owner),
+                _peer: None,
+            }),
+        },
+        Err(error) => Err(ServiceHealthFailure {
+            kind: error.kind,
+            journal_error: error.journal_error,
+            _started: Box::new(owner),
+            _peer: peer,
+        }),
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+struct NativeServiceHealth<'a, 'journal> {
+    service: &'a Service,
+    candidate: &'a StagedServiceImage<'journal>,
+    old_peer: &'a mut nextfo_service::windows::pipe_client::OwnerStopPipe,
+    peer: Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+    pending_binary_path: Option<Vec<u16>>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ServiceConfigPort for NativeServiceHealth<'_, '_> {
+    fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+        self.pending_binary_path = None;
+        let snapshot = read_service_config_snapshot(self.service).map_err(map_service_read)?;
+        self.pending_binary_path = Some(snapshot.binary_path);
+        Ok(snapshot.profile)
+    }
+
+    fn disable_start_mode(&mut self) -> Result<(), ()> {
+        Err(())
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl ServiceHealthPort for NativeServiceHealth<'_, '_> {
+    fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure> {
+        let command = self
+            .pending_binary_path
+            .take()
+            .ok_or(ServiceReadFailure::Malformed)?;
+        Ok(self.candidate.matches_registered_service_command(&command))
+    }
+
+    fn query_health_status(&mut self) -> Result<OwnerServiceSnapshot, ()> {
+        query_owner_status(self.service)
+    }
+
+    fn old_owner_is_signaled(&mut self) -> Result<bool, ()> {
+        Ok(self.old_peer.wait_for_exit(0)
+            == nextfo_service::windows::pipe_client::OwnerProcessWait::Signaled)
+    }
+
+    fn open_new_health_peer(&mut self, deadline: std::time::Instant) -> Result<(), ()> {
+        self.peer = Some(
+            nextfo_service::windows::pipe_client::connect_owner_stop_pipe_until(deadline)
+                .map_err(|_| ())?,
+        );
+        Ok(())
+    }
+
+    fn new_peer_is_distinct_from_old(&mut self) -> Result<bool, ()> {
+        let peer = self.peer.as_ref().ok_or(())?;
+        Ok(peer.is_distinct_process_instance_from(self.old_peer))
+    }
+
+    fn new_peer_matches_service(&mut self, service_pid: u32) -> Result<bool, ()> {
+        Ok(self
+            .peer
+            .as_mut()
+            .ok_or(())?
+            .matches_service_process(service_pid))
+    }
+
+    fn new_peer_matches_candidate(&mut self, service_pid: u32) -> Result<bool, ()> {
+        let candidate = self.candidate;
+        Ok(self
+            .peer
+            .as_mut()
+            .ok_or(())?
+            .matches_service_process_native_image_name(service_pid, |observed| {
+                candidate.matches_process_native_image_name(observed)
+            }))
+    }
+
+    fn wait_for_health_poll(&mut self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
     }
 }
 
@@ -1029,8 +1203,8 @@ fn map_service_read(error: PreflightRefusal) -> ServiceReadFailure {
 #[cfg(feature = "i2-owner-stop")]
 fn query_owner_status(service: &Service) -> Result<OwnerServiceSnapshot, ()> {
     use windows_sys::Win32::System::Services::{
-        QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
-        SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+        QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS_PROCESS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
     };
     let mut status = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0u32;
@@ -1050,6 +1224,7 @@ fn query_owner_status(service: &Service) -> Result<OwnerServiceSnapshot, ()> {
     }
     let state = match status.dwCurrentState {
         SERVICE_RUNNING => OwnerServiceState::Running,
+        SERVICE_START_PENDING => OwnerServiceState::StartPending,
         SERVICE_STOPPED => OwnerServiceState::Stopped,
         _ => OwnerServiceState::Other,
     };

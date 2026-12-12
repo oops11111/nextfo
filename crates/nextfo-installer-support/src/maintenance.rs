@@ -360,6 +360,8 @@ impl From<OwnerStopFailureKind> for OwnerStopOutcomeFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OwnerServiceState {
     Running,
+    #[cfg(any(windows, feature = "i2-image-stop"))]
+    StartPending,
     Stopped,
     Other,
 }
@@ -642,8 +644,290 @@ pub enum ServiceStartRequestFailureKind {
     ResultUnknown,
 }
 
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceHealthFailureKind {
+    Cancelled,
+    DeadlineBeforeIntent,
+    DeadlineExpired,
+    ProfileMismatch,
+    CandidateMismatch,
+    OldOwnerNotExited,
+    ServiceUnavailable,
+    ServiceNotRunning,
+    PeerMismatch,
+    Journal(JournalFailureKind),
+    ResultUnknown,
+}
+
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ServiceHealthCheckFailure {
+    pub kind: ServiceHealthFailureKind,
+    pub journal_error: Option<JournalFailureKind>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub(crate) trait ServiceHealthPort: ServiceConfigPort {
+    fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure>;
+    fn query_health_status(&mut self) -> Result<OwnerServiceSnapshot, ()>;
+    fn old_owner_is_signaled(&mut self) -> Result<bool, ()>;
+    fn open_new_health_peer(&mut self, deadline: std::time::Instant) -> Result<(), ()>;
+    fn new_peer_is_distinct_from_old(&mut self) -> Result<bool, ()>;
+    fn new_peer_matches_service(&mut self, service_pid: u32) -> Result<bool, ()>;
+    fn new_peer_matches_candidate(&mut self, service_pid: u32) -> Result<bool, ()>;
+    fn wait_for_health_poll(&mut self, duration: std::time::Duration);
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub(crate) fn execute_staged_service_health<J, S, V, C>(
+    journal: &mut J,
+    service: &mut S,
+    start_state: ServiceStartState,
+    mut verify_candidate: V,
+    mut cancelled: C,
+    deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
+) -> Result<(), ServiceHealthCheckFailure>
+where
+    J: JournalPort,
+    S: ServiceHealthPort,
+    V: FnMut() -> Result<(), ServiceHealthFailureKind>,
+    C: FnMut() -> bool,
+{
+    let refusal = |kind| ServiceHealthCheckFailure {
+        kind,
+        journal_error: None,
+    };
+    if cancelled() {
+        return Err(refusal(ServiceHealthFailureKind::Cancelled));
+    }
+    if now() >= deadline {
+        return Err(refusal(ServiceHealthFailureKind::DeadlineBeforeIntent));
+    }
+    if !matches!(
+        start_state,
+        ServiceStartState::Running | ServiceStartState::StartPending
+    ) {
+        return Err(refusal(ServiceHealthFailureKind::ServiceNotRunning));
+    }
+    if let Err(kind) = check_health_candidate_profile(service, &mut verify_candidate) {
+        return Err(refusal(kind));
+    }
+    if service.old_owner_is_signaled() != Ok(true) {
+        return Err(refusal(ServiceHealthFailureKind::OldOwnerNotExited));
+    }
+    if cancelled() {
+        return Err(refusal(ServiceHealthFailureKind::Cancelled));
+    }
+    if now() >= deadline {
+        return Err(refusal(ServiceHealthFailureKind::DeadlineBeforeIntent));
+    }
+    let receipt = journal
+        .record_intent(Operation::CheckServiceHealth)
+        .map_err(|error| ServiceHealthCheckFailure {
+            kind: ServiceHealthFailureKind::Journal(error),
+            journal_error: Some(error),
+        })?;
+
+    if let Err((kind, result)) = evaluate_staged_service_health(
+        service,
+        &mut verify_candidate,
+        &mut cancelled,
+        deadline,
+        &mut now,
+    ) {
+        let mut abort = || cancelled() || now() >= deadline;
+        let journal_error = journal
+            .record_result_with_check(receipt, result, &mut abort)
+            .err();
+        return Err(ServiceHealthCheckFailure {
+            kind,
+            journal_error,
+        });
+    }
+    let mut abort = || cancelled() || now() >= deadline;
+    if let Err(error) =
+        journal.record_result_with_check(receipt, OperationResult::Confirmed, &mut abort)
+    {
+        return Err(ServiceHealthCheckFailure {
+            kind: ServiceHealthFailureKind::ResultUnknown,
+            journal_error: Some(error),
+        });
+    }
+    if cancelled() || now() >= deadline {
+        return Err(ServiceHealthCheckFailure {
+            kind: ServiceHealthFailureKind::ResultUnknown,
+            journal_error: None,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn check_health_candidate_profile<S, V>(
+    service: &mut S,
+    verify_candidate: &mut V,
+) -> Result<(), ServiceHealthFailureKind>
+where
+    S: ServiceHealthPort,
+    V: FnMut() -> Result<(), ServiceHealthFailureKind>,
+{
+    match_start_type(
+        service
+            .read_profile()
+            .map_err(|_| ServiceHealthFailureKind::ProfileMismatch)?,
+        SERVICE_AUTO_START,
+    )
+    .map_err(|_| ServiceHealthFailureKind::ProfileMismatch)?;
+    match service.verify_bound_candidate_command() {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return Err(ServiceHealthFailureKind::ProfileMismatch),
+    }
+    verify_candidate()
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn evaluate_staged_service_health<S, V, C, N>(
+    service: &mut S,
+    verify_candidate: &mut V,
+    cancelled: &mut C,
+    deadline: std::time::Instant,
+    now: &mut N,
+) -> Result<(), (ServiceHealthFailureKind, OperationResult)>
+where
+    S: ServiceHealthPort,
+    V: FnMut() -> Result<(), ServiceHealthFailureKind>,
+    C: FnMut() -> bool,
+    N: FnMut() -> std::time::Instant,
+{
+    macro_rules! fail {
+        ($kind:expr, $result:expr) => {
+            return Err(($kind, $result))
+        };
+    }
+    macro_rules! unknown {
+        ($kind:expr) => {
+            fail!($kind, OperationResult::Unknown)
+        };
+    }
+
+    let mut snapshot = match service.query_health_status() {
+        Ok(snapshot) => snapshot,
+        Err(()) => unknown!(ServiceHealthFailureKind::ServiceUnavailable),
+    };
+    while snapshot.state == OwnerServiceState::StartPending {
+        if cancelled() {
+            unknown!(ServiceHealthFailureKind::Cancelled);
+        }
+        let current = now();
+        if current >= deadline {
+            unknown!(ServiceHealthFailureKind::DeadlineExpired);
+        }
+        service.wait_for_health_poll(
+            deadline
+                .saturating_duration_since(current)
+                .min(std::time::Duration::from_millis(100)),
+        );
+        if cancelled() {
+            unknown!(ServiceHealthFailureKind::Cancelled);
+        }
+        if now() >= deadline {
+            unknown!(ServiceHealthFailureKind::DeadlineExpired);
+        }
+        snapshot = match service.query_health_status() {
+            Ok(snapshot) => snapshot,
+            Err(()) => unknown!(ServiceHealthFailureKind::ServiceUnavailable),
+        };
+    }
+    if snapshot.state != OwnerServiceState::Running
+        || !snapshot.own_process
+        || snapshot.process_id == 0
+    {
+        unknown!(ServiceHealthFailureKind::ServiceNotRunning);
+    }
+    let running_pid = snapshot.process_id;
+    if cancelled() {
+        unknown!(ServiceHealthFailureKind::Cancelled);
+    }
+    if now() >= deadline {
+        unknown!(ServiceHealthFailureKind::DeadlineExpired);
+    }
+    if service.old_owner_is_signaled() != Ok(true) {
+        unknown!(ServiceHealthFailureKind::OldOwnerNotExited);
+    }
+    if service.open_new_health_peer(deadline).is_err() {
+        unknown!(ServiceHealthFailureKind::PeerMismatch);
+    }
+    if cancelled() {
+        unknown!(ServiceHealthFailureKind::Cancelled);
+    }
+    if now() >= deadline {
+        unknown!(ServiceHealthFailureKind::DeadlineExpired);
+    }
+
+    match service.new_peer_is_distinct_from_old() {
+        Ok(true) => {}
+        Ok(false) => fail!(
+            ServiceHealthFailureKind::PeerMismatch,
+            OperationResult::Failed
+        ),
+        Err(()) => unknown!(ServiceHealthFailureKind::PeerMismatch),
+    }
+    match service.new_peer_matches_service(running_pid) {
+        Ok(true) => {}
+        Ok(false) => fail!(
+            ServiceHealthFailureKind::PeerMismatch,
+            OperationResult::Failed
+        ),
+        Err(()) => unknown!(ServiceHealthFailureKind::PeerMismatch),
+    }
+    match service.new_peer_matches_candidate(running_pid) {
+        Ok(true) => {}
+        Ok(false) => fail!(
+            ServiceHealthFailureKind::CandidateMismatch,
+            OperationResult::Failed
+        ),
+        Err(()) => unknown!(ServiceHealthFailureKind::CandidateMismatch),
+    }
+    if cancelled() {
+        unknown!(ServiceHealthFailureKind::Cancelled);
+    }
+    if now() >= deadline {
+        unknown!(ServiceHealthFailureKind::DeadlineExpired);
+    }
+
+    if let Err(kind) = check_health_candidate_profile(service, verify_candidate) {
+        unknown!(kind);
+    }
+    match service.query_health_status() {
+        Ok(snapshot)
+            if snapshot.state == OwnerServiceState::Running
+                && snapshot.own_process
+                && snapshot.process_id == running_pid => {}
+        Ok(_) => unknown!(ServiceHealthFailureKind::ServiceNotRunning),
+        Err(()) => unknown!(ServiceHealthFailureKind::ServiceUnavailable),
+    }
+    if service.old_owner_is_signaled() != Ok(true)
+        || service.new_peer_matches_service(running_pid) != Ok(true)
+        || service.new_peer_matches_candidate(running_pid) != Ok(true)
+    {
+        unknown!(ServiceHealthFailureKind::PeerMismatch);
+    }
+    if cancelled() {
+        unknown!(ServiceHealthFailureKind::Cancelled);
+    }
+    if now() >= deadline {
+        unknown!(ServiceHealthFailureKind::DeadlineExpired);
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "i2-image-stop", windows))]
 pub(crate) const SERVICE_START_REQUEST_WAIT_MS: u64 = 30_000;
+
+#[cfg(all(feature = "i2-image-stop", windows))]
+pub(crate) const SERVICE_HEALTH_WAIT_MS: u64 = 30_000;
 
 #[cfg(feature = "i2-image-stop")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4149,6 +4433,352 @@ mod staged_service_start_tests {
             ServiceStartRequestFailureKind::RequestReturnedAfterDeadline
         );
         assert_eq!(error.observed_state, Some(ServiceStartState::Running));
+        assert!(!events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Confirmed)));
+    }
+}
+
+#[cfg(all(test, feature = "i2-image-stop"))]
+mod staged_service_health_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Profile,
+        Command,
+        Candidate,
+        Status(OwnerServiceState, u32),
+        OldExited,
+        Hello,
+        Distinct,
+        PeerScm,
+        PeerImage,
+        Poll,
+        Intent(Operation),
+        ResultAttempt(OperationResult),
+        Result(OperationResult),
+        Persisted(OperationResult),
+    }
+
+    struct FakeJournal {
+        events: Rc<RefCell<Vec<Event>>>,
+        cancelled: Rc<Cell<bool>>,
+    }
+
+    impl JournalPort for FakeJournal {
+        type Receipt = ();
+
+        fn record_intent(&mut self, operation: Operation) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Intent(operation));
+            (operation == Operation::CheckServiceHealth)
+                .then_some(())
+                .ok_or(JournalFailureKind::ExistingStateRequiresReview)
+        }
+
+        fn record_result(
+            &mut self,
+            _: (),
+            result: OperationResult,
+        ) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::Result(result));
+            if self.cancelled.get() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            self.events.borrow_mut().push(Event::Persisted(result));
+            Ok(())
+        }
+
+        fn record_result_with_check(
+            &mut self,
+            receipt: (),
+            result: OperationResult,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Result<(), JournalFailureKind> {
+            self.events.borrow_mut().push(Event::ResultAttempt(result));
+            if should_abort() {
+                return Err(JournalFailureKind::Cancelled);
+            }
+            self.record_result(receipt, result)
+        }
+    }
+
+    struct FakeService {
+        events: Rc<RefCell<Vec<Event>>>,
+        statuses: VecDeque<Result<OwnerServiceSnapshot, ()>>,
+        old_exited: VecDeque<Result<bool, ()>>,
+        peer_distinct: VecDeque<Result<bool, ()>>,
+        peer_service: VecDeque<Result<bool, ()>>,
+        peer_image: VecDeque<Result<bool, ()>>,
+        elapsed: Rc<Cell<Duration>>,
+        cancelled_on_hello: Option<Rc<Cell<bool>>>,
+    }
+
+    type Fixture = (
+        FakeJournal,
+        FakeService,
+        Rc<RefCell<Vec<Event>>>,
+        Rc<Cell<Duration>>,
+        Rc<Cell<bool>>,
+    );
+
+    impl ServiceConfigPort for FakeService {
+        fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
+            self.events.borrow_mut().push(Event::Profile);
+            Ok(ProfileFields {
+                service_type: 0x10,
+                start_type: SERVICE_AUTO_START,
+                error_control: 1,
+                account_matches: true,
+                dependencies_match: true,
+            })
+        }
+
+        fn disable_start_mode(&mut self) -> Result<(), ()> {
+            Err(())
+        }
+    }
+
+    impl ServiceHealthPort for FakeService {
+        fn verify_bound_candidate_command(&mut self) -> Result<bool, ServiceReadFailure> {
+            self.events.borrow_mut().push(Event::Command);
+            Ok(true)
+        }
+
+        fn query_health_status(&mut self) -> Result<OwnerServiceSnapshot, ()> {
+            let snapshot = self.statuses.pop_front().unwrap_or(Err(()));
+            if let Ok(value) = snapshot {
+                self.events
+                    .borrow_mut()
+                    .push(Event::Status(value.state, value.process_id));
+            }
+            snapshot
+        }
+
+        fn old_owner_is_signaled(&mut self) -> Result<bool, ()> {
+            self.events.borrow_mut().push(Event::OldExited);
+            self.old_exited.pop_front().unwrap_or(Err(()))
+        }
+
+        fn open_new_health_peer(&mut self, _: Instant) -> Result<(), ()> {
+            self.events.borrow_mut().push(Event::Hello);
+            if let Some(cancelled) = &self.cancelled_on_hello {
+                cancelled.set(true);
+            }
+            Ok(())
+        }
+
+        fn new_peer_is_distinct_from_old(&mut self) -> Result<bool, ()> {
+            self.events.borrow_mut().push(Event::Distinct);
+            self.peer_distinct.pop_front().unwrap_or(Err(()))
+        }
+
+        fn new_peer_matches_service(&mut self, _: u32) -> Result<bool, ()> {
+            self.events.borrow_mut().push(Event::PeerScm);
+            self.peer_service.pop_front().unwrap_or(Err(()))
+        }
+
+        fn new_peer_matches_candidate(&mut self, _: u32) -> Result<bool, ()> {
+            self.events.borrow_mut().push(Event::PeerImage);
+            self.peer_image.pop_front().unwrap_or(Err(()))
+        }
+
+        fn wait_for_health_poll(&mut self, duration: Duration) {
+            self.events.borrow_mut().push(Event::Poll);
+            self.elapsed.set(self.elapsed.get() + duration);
+        }
+    }
+
+    fn snapshot(state: OwnerServiceState, process_id: u32) -> OwnerServiceSnapshot {
+        OwnerServiceSnapshot {
+            own_process: true,
+            state,
+            process_id,
+            normal_exit: true,
+        }
+    }
+
+    fn fixture(statuses: impl IntoIterator<Item = Result<OwnerServiceSnapshot, ()>>) -> Fixture {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let elapsed = Rc::new(Cell::new(Duration::ZERO));
+        let cancelled = Rc::new(Cell::new(false));
+        let journal = FakeJournal {
+            events: events.clone(),
+            cancelled: cancelled.clone(),
+        };
+        let service = FakeService {
+            events: events.clone(),
+            statuses: statuses.into_iter().collect(),
+            old_exited: [Ok(true), Ok(true), Ok(true)].into_iter().collect(),
+            peer_distinct: [Ok(true)].into_iter().collect(),
+            peer_service: [Ok(true), Ok(true)].into_iter().collect(),
+            peer_image: [Ok(true), Ok(true)].into_iter().collect(),
+            elapsed: elapsed.clone(),
+            cancelled_on_hello: None,
+        };
+        (journal, service, events, elapsed, cancelled)
+    }
+
+    fn run(
+        journal: &mut FakeJournal,
+        service: &mut FakeService,
+        elapsed: Rc<Cell<Duration>>,
+        cancelled: Rc<Cell<bool>>,
+        start_state: ServiceStartState,
+        timeout: Duration,
+    ) -> Result<(), ServiceHealthCheckFailure> {
+        let base = Instant::now();
+        let events = service.events.clone();
+        execute_staged_service_health(
+            journal,
+            service,
+            start_state,
+            || {
+                events.borrow_mut().push(Event::Candidate);
+                Ok(())
+            },
+            move || cancelled.get(),
+            base + timeout,
+            move || base + elapsed.get(),
+        )
+    }
+
+    #[test]
+    fn pending_to_running_confirms_only_after_new_live_peer_and_candidate_match() {
+        let (mut journal, mut service, events, elapsed, cancelled) = fixture([
+            Ok(snapshot(OwnerServiceState::StartPending, 0)),
+            Ok(snapshot(OwnerServiceState::Running, 52)),
+            Ok(snapshot(OwnerServiceState::Running, 52)),
+        ]);
+        run(
+            &mut journal,
+            &mut service,
+            elapsed,
+            cancelled,
+            ServiceStartState::StartPending,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let trace = events.borrow();
+        let hello = trace.iter().position(|e| *e == Event::Hello).unwrap();
+        let confirm = trace
+            .iter()
+            .position(|e| *e == Event::Persisted(OperationResult::Confirmed))
+            .unwrap();
+        assert!(hello < confirm);
+        assert_eq!(trace.iter().filter(|e| **e == Event::Hello).count(), 1);
+        assert_eq!(trace.iter().filter(|e| **e == Event::PeerImage).count(), 2);
+        assert!(trace.contains(&Event::Intent(Operation::CheckServiceHealth)));
+    }
+
+    #[test]
+    fn previous_owner_or_wrong_new_peer_never_confirms_health() {
+        let (mut journal, mut service, events, elapsed, cancelled) =
+            fixture([Ok(snapshot(OwnerServiceState::Running, 52))]);
+        service.old_exited = [Ok(false)].into_iter().collect();
+        let error = run(
+            &mut journal,
+            &mut service,
+            elapsed,
+            cancelled,
+            ServiceStartState::Running,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceHealthFailureKind::OldOwnerNotExited);
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, Event::Intent(_))));
+
+        let (mut journal, mut service, events, elapsed, cancelled) =
+            fixture([Ok(snapshot(OwnerServiceState::Running, 52))]);
+        service.peer_distinct = [Ok(false)].into_iter().collect();
+        let error = run(
+            &mut journal,
+            &mut service,
+            elapsed,
+            cancelled,
+            ServiceStartState::Running,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceHealthFailureKind::PeerMismatch);
+        assert!(events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Failed)));
+        assert!(!events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Confirmed)));
+    }
+
+    #[test]
+    fn hello_from_an_unbound_image_or_replaced_instance_never_confirms() {
+        for (image_matches, final_pid) in [(false, 52), (true, 53)] {
+            let (mut journal, mut service, events, elapsed, cancelled) = fixture([
+                Ok(snapshot(OwnerServiceState::Running, 52)),
+                Ok(snapshot(OwnerServiceState::Running, final_pid)),
+            ]);
+            service.peer_image = [Ok(image_matches)].into_iter().collect();
+            let result = run(
+                &mut journal,
+                &mut service,
+                elapsed,
+                cancelled,
+                ServiceStartState::Running,
+                Duration::from_secs(2),
+            );
+            assert!(result.is_err());
+            let trace = events.borrow();
+            assert!(trace.contains(&Event::Hello));
+            assert!(!trace.contains(&Event::Persisted(OperationResult::Confirmed)));
+        }
+    }
+
+    #[test]
+    fn timeout_and_cancellation_after_intent_never_confirm() {
+        let (mut journal, mut service, events, elapsed, cancelled) = fixture([
+            Ok(snapshot(OwnerServiceState::StartPending, 0)),
+            Ok(snapshot(OwnerServiceState::StartPending, 0)),
+            Ok(snapshot(OwnerServiceState::StartPending, 0)),
+        ]);
+        let error = run(
+            &mut journal,
+            &mut service,
+            elapsed,
+            cancelled,
+            ServiceStartState::StartPending,
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceHealthFailureKind::DeadlineExpired);
+        assert!(events
+            .borrow()
+            .contains(&Event::ResultAttempt(OperationResult::Unknown)));
+        assert!(!events
+            .borrow()
+            .contains(&Event::Persisted(OperationResult::Unknown)));
+
+        let (mut journal, mut service, events, elapsed, cancelled) =
+            fixture([Ok(snapshot(OwnerServiceState::Running, 52))]);
+        service.cancelled_on_hello = Some(cancelled.clone());
+        let error = run(
+            &mut journal,
+            &mut service,
+            elapsed,
+            cancelled,
+            ServiceStartState::Running,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ServiceHealthFailureKind::Cancelled);
+        assert!(events
+            .borrow()
+            .contains(&Event::ResultAttempt(OperationResult::Unknown)));
         assert!(!events
             .borrow()
             .contains(&Event::Persisted(OperationResult::Confirmed)));

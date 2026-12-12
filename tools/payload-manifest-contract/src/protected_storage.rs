@@ -539,15 +539,7 @@ fn open_program_files_relative(
 ) -> Result<File, ProtectedStorageError> {
     validate_fixed_ntfs_volume(path, volume_root, cancellation)?;
     cancellation.check()?;
-    let file = open_existing_file_with_access(
-        volume_root,
-        std::ffi::OsStr::new("Program Files"),
-        ExpectedChildKind::Directory,
-        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        retained_ancestry,
-    )
-    .map_err(map_open_child)?;
+    let file = pin_program_files_component(volume_root, retained_ancestry)?;
     cancellation.check()?;
     let _admission = NATIVE_ADMISSION.try_enter().map_err(map_admission)?;
     let facts = observe_handle(&file).map_err(|_| ProtectedStorageError::UnsupportedObservation)?;
@@ -556,6 +548,22 @@ fn open_program_files_relative(
         .map_err(|_| ProtectedStorageError::UnsupportedObservation)?;
     validate_namespace_security(&security, NamespaceRole::ProgramFiles)?;
     Ok(file)
+}
+
+#[cfg(feature = "protected-image-staging")]
+fn pin_program_files_component(
+    volume_root: &File,
+    retained: &[File],
+) -> Result<File, ProtectedStorageError> {
+    open_existing_file_with_access(
+        volume_root,
+        std::ffi::OsStr::new("Program Files"),
+        ExpectedChildKind::Directory,
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        retained,
+    )
+    .map_err(map_open_child)
 }
 
 #[cfg(feature = "protected-image-staging")]
@@ -657,6 +665,7 @@ enum StagedImageTransitionPhase {
     SwitchConfirmed,
     StartModeRestored,
     StartRequestConfirmed,
+    HealthConfirmed,
     Held,
 }
 
@@ -729,6 +738,16 @@ impl<'journal> StagedServiceImage<'journal> {
         self.journal.cancellation.is_cancelled()
     }
 
+    /// Compare a native process-image name with the retained strict file's
+    /// normalized NT name. The caller separately verifies the live peer,
+    /// service instance, protected ancestry and candidate bytes.
+    pub fn matches_process_native_image_name(&self, observed: &[u16]) -> bool {
+        match &self.files.file_state {
+            StagedImageFileState::Strict(file) => matches_file_native_name(file, observed),
+            _ => false,
+        }
+    }
+
     /// Compare an SCM command snapshot to this manifest-derived candidate
     /// path. This only compares stored command text; it does not prove the
     /// bytes mapped by a future process.
@@ -770,9 +789,9 @@ impl<'journal> StagedServiceImage<'journal> {
 
 #[cfg(feature = "protected-image-staging")]
 impl StagedImageTransitionJournal<'_> {
-    /// Permits disabling the service, stopping its old owner, switching its
-    /// image, restoring its startup mode, then requesting startup. Each step
-    /// requires a confirmed predecessor.
+    /// Orders the steps from disabling the old service through checking
+    /// health. After startup mode is restored, a service that has already
+    /// started can be checked without recording a startup request.
     pub fn record_intent(
         &mut self,
         operation: Operation,
@@ -794,6 +813,10 @@ impl StagedImageTransitionJournal<'_> {
             ) | (
                 StagedImageTransitionPhase::StartModeRestored,
                 Operation::RequestServiceStart
+            ) | (
+                StagedImageTransitionPhase::StartModeRestored
+                    | StagedImageTransitionPhase::StartRequestConfirmed,
+                Operation::CheckServiceHealth
             )
         );
         if !permitted {
@@ -847,6 +870,7 @@ impl StagedImageTransitionJournal<'_> {
                     Operation::RequestServiceStart => {
                         StagedImageTransitionPhase::StartRequestConfirmed
                     }
+                    Operation::CheckServiceHealth => StagedImageTransitionPhase::HealthConfirmed,
                     _ => StagedImageTransitionPhase::Held,
                 };
                 if self.phase == StagedImageTransitionPhase::Held {
@@ -1979,6 +2003,26 @@ pub fn seal_staged_service_image_for_switch(
     verify_staged_service_image(journal, manifest, clone_scope(&scope), image)?;
     handoff_staged_file_to_strict(&mut image.files, &journal.cancellation)?;
     verify_staged_service_image(journal, manifest, scope, image)
+}
+
+#[cfg(feature = "protected-image-staging")]
+fn matches_file_native_name(file: &File, observed: &[u16]) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
+
+    if observed.is_empty() || observed.len() > MAX_KNOWN_FOLDER_UTF16 || observed.contains(&0) {
+        return false;
+    }
+    let mut name = vec![0u16; observed.len() + 1];
+    // SAFETY: the caller retains the file and the writable buffer spans the supplied capacity.
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle() as HANDLE,
+            name.as_mut_ptr(),
+            name.len() as u32,
+            VOLUME_NAME_NT,
+        )
+    } as usize;
+    written == observed.len() && name[..written] == *observed && name[written] == 0
 }
 
 #[cfg(feature = "protected-image-staging")]
@@ -3588,9 +3632,6 @@ mod tests {
     #[cfg(feature = "protected-image-staging")]
     #[test]
     fn start_request_is_admitted_only_after_restore_confirmation() {
-        use crate::journal::tests::{scope, scoped_manifest};
-        use crate::journal::{AttemptId, RecoveryStatus};
-
         let _serial = NATIVE_TEST_LOCK.lock().unwrap();
         let steps = [
             Operation::AcquireStartBarrier,
@@ -3599,6 +3640,35 @@ mod tests {
             Operation::RestoreStartMode,
             Operation::RequestServiceStart,
         ];
+        check_transition_prefixes(&steps, Operation::RequestServiceStart, &[8]);
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn health_can_follow_restore_or_confirmed_start_but_never_a_pending_request() {
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        let restored = [
+            Operation::AcquireStartBarrier,
+            Operation::StopOldOwner,
+            Operation::SwitchImage,
+            Operation::RestoreStartMode,
+        ];
+        for with_request in [false, true] {
+            let mut steps = restored.to_vec();
+            let mut allowed = vec![8];
+            if with_request {
+                steps.push(Operation::RequestServiceStart);
+                allowed.push(10);
+            }
+            steps.push(Operation::CheckServiceHealth);
+            check_transition_prefixes(&steps, Operation::CheckServiceHealth, &allowed);
+        }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    fn check_transition_prefixes(steps: &[Operation], next: Operation, allowed: &[usize]) {
+        use crate::journal::tests::{scope, scoped_manifest};
+        use crate::journal::{AttemptId, RecoveryStatus};
         // Each cut is a durable prefix, including a pending intent for every step.
         for cut in 0..=steps.len() * 2 {
             let mut sandbox = OwnedSandbox::new();
@@ -3627,8 +3697,8 @@ mod tests {
                         .record_result(receipt, OperationResult::Confirmed)
                         .unwrap();
                 }
-                let request = transition.record_intent(Operation::RequestServiceStart);
-                if cut == (steps.len() - 1) * 2 {
+                let request = transition.record_intent(next);
+                if allowed.contains(&cut) {
                     transition
                         .record_result(request.unwrap(), OperationResult::Confirmed)
                         .unwrap();
@@ -4335,6 +4405,58 @@ mod tests {
         // SAFETY: CreateFileW returned one uniquely owned handle for this
         // test-owned directory and the handle is immediately wrapped.
         unsafe { File::from_raw_handle(raw as RawHandle) }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn pinned_program_files_component_blocks_rename_until_release() {
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        let mut sandbox = OwnedSandbox::new();
+        let directory = sandbox.create_dir("Program Files");
+        let renamed = sandbox.path("renamed");
+        let root = open_owned_directory(&sandbox.root);
+        let pin = pin_program_files_component(&root, &[]).unwrap();
+        assert_eq!(
+            fs::rename(&directory, &renamed).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        drop(pin);
+        fs::rename(&directory, &renamed).unwrap();
+        fs::rename(renamed, directory).unwrap();
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn native_process_name_compares_only_with_the_exact_retained_file_name() {
+        use windows_sys::Win32::System::Threading::{
+            QueryFullProcessImageNameW, PROCESS_NAME_NATIVE,
+        };
+        let mut observed = vec![0u16; MAX_KNOWN_FOLDER_UTF16 + 1];
+        let mut length = observed.len() as u32;
+        // SAFETY: query only this test process using its valid pseudo-handle and a bounded buffer.
+        assert_ne!(
+            unsafe {
+                QueryFullProcessImageNameW(
+                    GetCurrentProcess(),
+                    PROCESS_NAME_NATIVE,
+                    observed.as_mut_ptr(),
+                    &mut length,
+                )
+            },
+            0
+        );
+        observed.truncate(length as usize);
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(matches_file_native_name(&file, &observed));
+        assert!(!matches_file_native_name(
+            &file,
+            &observed[..observed.len() - 1]
+        ));
+        observed.push(0);
+        assert!(!matches_file_native_name(&file, &observed));
+        observed.pop();
+        *observed.last_mut().unwrap() ^= 1;
+        assert!(!matches_file_native_name(&file, &observed));
     }
 
     #[cfg(feature = "protected-image-staging")]
