@@ -67,6 +67,11 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: P0-2 Packet Monitor adapter feature clippy (no loader calls)
+        run: >
+          cargo clippy --locked -p nextfo-netwatch --all-targets
+          --features pktmon-native-diagnostic -- -D warnings
+
       - name: R4 payload contract clippy
         run: cargo clippy --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets -- -D warnings
 
@@ -75,6 +80,16 @@ jobs:
 
       - name: test
         run: cargo test --workspace --all-targets
+
+      - name: P0-2 Packet Monitor fake contract and pure path tests
+        run: >
+          cargo test --locked -p nextfo-netwatch --lib
+          --features pktmon-native-diagnostic pktmon
+
+      - name: P0-2 Packet Monitor borrow compile-fail docs (compile only)
+        run: >
+          cargo test --locked -p nextfo-netwatch --doc
+          --features pktmon-native-diagnostic
 
       - name: R4 payload contract tests
         run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets

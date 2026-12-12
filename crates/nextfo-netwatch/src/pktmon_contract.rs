@@ -6,6 +6,11 @@
 
 use std::ops::Range;
 
+use super::pktmon_capability::{
+    classify_initialize_lookup, LookupResult, ModuleOperations, OwnedModule, PktmonCapability,
+    INITIALIZE_EXPORT,
+};
+
 const MAX_FAKE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +23,9 @@ enum ExportName {
 impl ExportName {
     fn exact_name(self) -> &'static str {
         match self {
-            Self::PacketMonitorInitialize => "PacketMonitorInitialize",
+            Self::PacketMonitorInitialize => INITIALIZE_EXPORT
+                .to_str()
+                .expect("fixed symbol is valid UTF-8"),
             Self::LegacyStart => "PktmonStart",
             Self::LegacyStop => "PktmonStop",
         }
@@ -33,24 +40,18 @@ enum FakeLookup {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PktmonCapability {
-    PktmonNewApiUnavailable,
-    ExportObservedOnly,
-    Unknown,
-}
-
 trait FakeExportResolver {
     fn lookup_by_name(&mut self, name: ExportName) -> FakeLookup;
 }
 
 fn probe_pktmon_capability(resolver: &mut impl FakeExportResolver) -> PktmonCapability {
-    match resolver.lookup_by_name(ExportName::PacketMonitorInitialize) {
-        FakeLookup::Present => PktmonCapability::ExportObservedOnly,
-        FakeLookup::Missing => PktmonCapability::PktmonNewApiUnavailable,
-        FakeLookup::ModuleUnavailable => PktmonCapability::PktmonNewApiUnavailable,
-        FakeLookup::Unknown => PktmonCapability::Unknown,
-    }
+    let result = match resolver.lookup_by_name(ExportName::PacketMonitorInitialize) {
+        FakeLookup::Present => LookupResult::Present,
+        FakeLookup::Missing => LookupResult::Missing,
+        FakeLookup::ModuleUnavailable => LookupResult::ModuleUnavailable,
+        FakeLookup::Unknown => LookupResult::Unknown,
+    };
+    classify_initialize_lookup(result)
 }
 
 #[cfg(test)]
@@ -127,6 +128,124 @@ mod capability_tests {
             PktmonCapability::Unknown
         );
         assert_eq!(unknown.calls, [ExportName::PacketMonitorInitialize]);
+    }
+}
+
+#[cfg(test)]
+mod module_owner_lifecycle_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Event {
+        Acquire,
+        LookupInitialize,
+        Release { succeeded: bool },
+    }
+
+    struct FakeModule {
+        trace: Rc<RefCell<Vec<Event>>>,
+        lookup: LookupResult,
+        release_succeeds: bool,
+    }
+
+    impl ModuleOperations for FakeModule {
+        fn lookup_initialize(&self) -> LookupResult {
+            self.trace.borrow_mut().push(Event::LookupInitialize);
+            self.lookup
+        }
+
+        fn release_reference(&mut self) -> bool {
+            self.trace.borrow_mut().push(Event::Release {
+                succeeded: self.release_succeeds,
+            });
+            self.release_succeeds
+        }
+    }
+
+    fn acquire_fake(
+        trace: Rc<RefCell<Vec<Event>>>,
+        available: bool,
+        lookup: LookupResult,
+        release_succeeds: bool,
+    ) -> Result<OwnedModule<FakeModule>, PktmonCapability> {
+        trace.borrow_mut().push(Event::Acquire);
+        if !available {
+            return Err(classify_initialize_lookup(LookupResult::ModuleUnavailable));
+        }
+        Ok(OwnedModule::new(FakeModule {
+            trace,
+            lookup,
+            release_succeeds,
+        }))
+    }
+
+    #[test]
+    fn acquisition_failure_has_no_lookup_or_release() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        assert!(matches!(
+            acquire_fake(trace.clone(), false, LookupResult::Present, true),
+            Err(PktmonCapability::PktmonNewApiUnavailable)
+        ));
+        assert_eq!(*trace.borrow(), [Event::Acquire]);
+    }
+
+    #[test]
+    fn explicit_success_releases_one_owned_reference() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let owner = acquire_fake(trace.clone(), true, LookupResult::Present, true)
+            .expect("fake acquisition succeeds");
+        {
+            let borrow = owner.borrow();
+            assert_eq!(
+                borrow.observe_initialize(),
+                PktmonCapability::ExportObservedOnly
+            );
+        }
+
+        assert!(owner.try_release().is_ok());
+        assert_eq!(
+            *trace.borrow(),
+            [
+                Event::Acquire,
+                Event::LookupInitialize,
+                Event::Release { succeeded: true }
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_release_failure_stays_pending_without_drop_retry() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let owner = acquire_fake(trace.clone(), true, LookupResult::Missing, false)
+            .expect("fake acquisition succeeds");
+        let pending = match owner.try_release() {
+            Ok(()) => panic!("failed release must remain pending"),
+            Err(pending) => pending,
+        };
+        assert_eq!(
+            *trace.borrow(),
+            [Event::Acquire, Event::Release { succeeded: false }]
+        );
+
+        drop(pending);
+        assert_eq!(
+            *trace.borrow(),
+            [Event::Acquire, Event::Release { succeeded: false }]
+        );
+    }
+
+    #[test]
+    fn ordinary_scope_drop_is_one_best_effort_attempt_without_receipt() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let owner = acquire_fake(trace.clone(), true, LookupResult::Unknown, false)
+            .expect("fake acquisition succeeds");
+        drop(owner);
+        assert_eq!(
+            *trace.borrow(),
+            [Event::Acquire, Event::Release { succeeded: false }]
+        );
     }
 }
 
