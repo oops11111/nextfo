@@ -362,6 +362,11 @@ missing instance) marks the read stale. A plain `status` reply reuses the
 same passive dataplane observation, so a dead child process downgrades
 the reported state from `protected` to `blocked` instead of claiming the
 tunnel is up; the block itself is never touched by this observation.
+The observation is not side-effect free (S-41): it latches
+`cleanup_pending`, so after a `status` call observes a dead child,
+`connect` is refused with "session cleanup is pending" until a
+`disconnect` / cleanup retry completes. Polling `status` can therefore
+move the session state machine; it never unlocks.
 
 ## Audit log
 
