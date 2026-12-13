@@ -324,7 +324,6 @@ impl Dataplane for ClashRsSidecar {
             terminate_with(child, &context, &SystemClock)?;
         }
         self.child.take();
-        self.status = DataplaneStatus::Stopped;
 
         if let Some(dir) = self.workdir.as_ref() {
             context.remaining().map_err(|_| cleanup_pending())?;
@@ -340,11 +339,26 @@ impl Dataplane for ClashRsSidecar {
             }
             self.workdir.take();
         }
+        // P1-24: Stopped is reported only once the owned profile is
+        // actually deleted; a failed deletion above leaves the status
+        // non-Stopped so it cannot be read as "cleanup done".
+        self.status = DataplaneStatus::Stopped;
         Ok(())
     }
 
     fn status(&self) -> DataplaneStatus {
-        self.status
+        // P1-24: while this owner still holds a session directory, the
+        // secret-bearing profile has not been deleted, so the dataplane
+        // is not Stopped even if the child already exited or was never
+        // spawned (failed start / failed cleanup). DataplaneStatus has
+        // no cleanup-pending variant, so Running is the only honest
+        // non-Stopped value; has_cleanup_resources() distinguishes
+        // ownership from liveness.
+        if self.workdir.is_some() {
+            DataplaneStatus::Running
+        } else {
+            self.status
+        }
     }
 }
 
@@ -375,13 +389,15 @@ impl ClashRsSidecar {
             }
         }
         self.child.take();
-        self.status = DataplaneStatus::Stopped;
-        if let Some(dir) = self.workdir.take() {
-            match fs::remove_dir_all(dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        match self.workdir.take() {
+            Some(dir) => match fs::remove_dir_all(dir) {
+                Ok(()) => self.status = DataplaneStatus::Stopped,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.status = DataplaneStatus::Stopped
+                }
                 Err(_) => report("cleanup_profile_pending"),
-            }
+            },
+            None => self.status = DataplaneStatus::Stopped,
         }
     }
 }
@@ -1514,7 +1530,9 @@ mod tests {
         let error = sidecar.stop().unwrap_err().to_string();
         assert!(error.contains("cleanup remains pending"));
         assert_eq!(sidecar.workdir(), Some(path.as_path()));
-        assert_eq!(sidecar.status(), DataplaneStatus::Stopped);
+        // P1-24: deletion failed, so status must not report Stopped
+        // while the owned profile still exists.
+        assert_eq!(sidecar.status(), DataplaneStatus::Running);
         assert!(
             sidecar.has_cleanup_resources(),
             "stopped is not proof that the owned profile was deleted"
@@ -1522,6 +1540,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         sidecar.stop().unwrap();
+        assert_eq!(sidecar.status(), DataplaneStatus::Stopped);
         assert_eq!(sidecar.workdir(), None);
         assert!(!sidecar.has_cleanup_resources());
         assert!(!path.exists());
