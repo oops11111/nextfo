@@ -99,8 +99,10 @@ gate, or product scope is changed by this document.
 The `nextfo-netwatch` test-only `pktmon_contract` module exercises a bounded
 synthetic contract before any ABI/helper implementation. It has no FFI, unsafe
 code, native API call, dependency, capture, or production `PathEvidence`
-connection. Its results are named `PathObservation` or
-`CompleteSyntheticWitness`; neither is actual path evidence.
+connection. Its results are named `PathObservation`; the former
+`CompleteSyntheticWitness` evaluation in this module was removed (S-21) and
+the provider witness contract is the only witness contract. Neither is actual
+path evidence.
 
 | Vectors | Fake inputs and check | Limit |
 | --- | --- | --- |

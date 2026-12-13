@@ -423,5 +423,8 @@ journal history; if the trusted host cannot supply it, it must hold.
 
 The producer performs ordinary local file reads only; it does not open the
 SCM, inspect Program Files, execute staged images, access a network, author or
-run an MSI, or modify system state. Input files must remain quiescent while
-being read. This feature has no product or installer-support wiring.
+run an MSI, or modify system state. Every path it opens must name a local
+regular file: UNC, device, drive-relative, and alternate-data-stream paths are
+rejected, as are symbolic links and other non-regular files (C-25). Input
+files must remain quiescent while being read. This feature has no product or
+installer-support wiring.
