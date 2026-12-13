@@ -3,6 +3,15 @@
 //! This module performs real file I/O when `fs-journal` is enabled. It records
 //! caller-supplied structured claims and verifies the bytes it writes; it does
 //! not establish owner truth or authorize an installer/service operation.
+//!
+//! The frame hash chain is unkeyed (I-13): it detects accidental alteration
+//! and torn writes, but anyone with write access to the file can forge a
+//! complete, self-consistent journal. It is not a MAC, signature, or
+//! authentication. Production journals therefore live only in the protected
+//! namespace (SY/BA/TrustedInstaller ACL, protected DACL) and are written
+//! through `protected_storage`; the raw writer constructor is crate-private
+//! so a host cannot accidentally create an unprotected journal at an
+//! arbitrary path.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -493,7 +502,13 @@ pub(crate) struct OldServiceImageBinding {
 impl Journal {
     /// Create a new journal file and retain its locked read/write handle.
     /// Existing files are never truncated.
-    pub fn create(
+    ///
+    /// Crate-private (I-13): this accepts an arbitrary path and enforces no
+    /// ACL, so it must not be a host entry point. Production creation goes
+    /// through the protected-storage fresh-leaf path
+    /// (`Journal::from_created_file`); this constructor remains for tests
+    /// and in-crate fixtures only.
+    pub(crate) fn create(
         path: impl AsRef<Path>,
         manifest: &Manifest,
         scope: JournalScope<'_>,

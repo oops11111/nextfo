@@ -70,7 +70,10 @@ two formats. V1 supports the original four operation tags. V2 retains those
 tags and adds `StageImage`, `AcquireStartBarrier`, `RestoreStartMode`,
 `RequestServiceStart`, and `CheckServiceHealth`. Readers accept historical v1
 records but reject v1 records using v2-only tags. The digest detects accidental
-alteration; it is not a MAC, signature, authentication, or authorization. No
+alteration; it is not a MAC, signature, authentication, or authorization.
+Anyone with write access can forge a complete self-consistent journal, so
+production journals live only in the protected namespace and the raw
+writer constructor is crate-private (I-13). No
 paths, free-form errors, or raw manifest text are stored in the journal.
 The v2 change is limited to record framing/domain and operation-tag support;
 manifest and scope binding domains are unchanged.
