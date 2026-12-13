@@ -362,26 +362,47 @@ pub fn generate(
     let output_path = output_path.as_ref();
     reject_non_local_path(output_path).map_err(|_| PackageInputError::OutputFailure)?;
     let (temporary_path, mut output) = create_temp_output(output_path)?;
+    // C-27: temporary cleanup failures are reported, never swallowed;
+    // a leftover temporary must not look like a clean generate.
+    let remove_temp = |path: &Path| -> Result<(), PackageInputError> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(PackageInputError::OutputFailure),
+        }
+    };
     if output
         .write_all(&bytes)
         .and_then(|()| output.sync_all())
         .is_err()
     {
         drop(output);
-        let _ = fs::remove_file(&temporary_path);
+        remove_temp(&temporary_path)?;
         return Err(PackageInputError::OutputFailure);
     }
     drop(output);
     match fs::hard_link(&temporary_path, output_path) {
         Ok(()) => {
-            let _ = fs::remove_file(temporary_path);
+            remove_temp(&temporary_path)?;
+            // Durability of the new directory entry (unix; Windows
+            // has no directory fsync equivalent here).
+            #[cfg(unix)]
+            {
+                let parent = output_path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|_| PackageInputError::OutputFailure)?;
+            }
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(temporary_path);
+            remove_temp(&temporary_path)?;
             return Err(PackageInputError::OutputExists);
         }
         Err(_) => {
-            let _ = fs::remove_file(temporary_path);
+            remove_temp(&temporary_path)?;
             return Err(PackageInputError::OutputFailure);
         }
     }
@@ -395,11 +416,30 @@ fn create_temp_output(output_path: &Path) -> Result<(std::path::PathBuf, File), 
         .unwrap_or(Path::new("."));
     for _ in 0..64 {
         let counter = NEXT_TEMP_OUTPUT.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(
-            ".nextfo-package-inputs-{}-{counter}.tmp",
-            std::process::id()
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        // C-27: unpredictable name (time/pid/counter xorshift) so the
+        // 64 create_new attempts cannot be pre-planted by guessing;
+        // create_new remains the safety property. Unix mode 0600.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut state = (nanos as u64)
+            ^ ((nanos >> 64) as u64)
+            ^ u64::from(std::process::id()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ counter.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let token = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let path = parent.join(format!(".nextfo-package-inputs-{token:016x}.tmp"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return Err(PackageInputError::OutputFailure),
