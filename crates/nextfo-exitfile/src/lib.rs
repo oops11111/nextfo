@@ -312,6 +312,13 @@ impl RawLanding {
             if !network.eq_ignore_ascii_case("tcp") {
                 return Err(ExitFileError::UnsupportedNetwork(network.to_string()));
             }
+            // P1-21 residual: `network: tcp` is meaningful only for the
+            // TCP landings. On Hysteria2 (UDP) it would be silently
+            // dropped while the file claims a TCP transport, so the
+            // field itself is foreign there.
+            if protocol == "hysteria2" {
+                return Err(ExitFileError::UnsupportedField("network"));
+            }
         }
         if self.ws_opts.is_some() {
             return Err(ExitFileError::UnsupportedField("ws-opts"));
@@ -831,6 +838,104 @@ landing:
         // JSON path rejects unknown fields too.
         let json = r#"{"version":1,"landing":{"name":"ss-vps","protocol":"ss-aead","server":"203.0.113.10","port":8388,"method":"aes-256-gcm","password":"example-password-not-real"},"check-url":"https://check.example.com/ip"}"#;
         assert!(parse_str(json).is_err());
+    }
+
+    #[test]
+    fn cross_protocol_whitelist_matrix_is_complete() {
+        // P1-21 residual: every RawLanding field checked against every
+        // protocol, plus the known front-node field names that have no
+        // landing meaning at all. Anything foreign or unknown must be
+        // rejected, never silently dropped.
+        let vless = "version: 1\nlanding:\n  name: v\n  protocol: vless-reality\n  server: 203.0.113.10\n  port: 443\n  uuid: \"00000000-0000-4000-8000-000000000001\"\n  reality:\n    public_key: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n    short_id: \"aabbccdd\"\n    server_name: \"example.com\"\n";
+        let ss = "version: 1\nlanding:\n  name: s\n  protocol: ss-aead\n  server: 203.0.113.10\n  port: 8388\n  method: aes-256-gcm\n  password: \"example-password-not-real\"\n";
+        let hy2 = "version: 1\nlanding:\n  name: h\n  protocol: hysteria2\n  server: 2001:db8::10\n  port: 443\n  password: \"example-password-not-real\"\n  sni: \"example.com\"\n";
+        for base in [vless, ss, hy2] {
+            assert!(parse_str(base).is_ok(), "{base}");
+        }
+        // Legitimate per-protocol fields still parse.
+        assert!(parse_str(&format!("{vless}  flow: xtls-rprx-vision\n")).is_ok());
+        assert!(parse_str(&format!("{vless}  network: tcp\n")).is_ok());
+        assert!(parse_str(&format!("{ss}  network: tcp\n")).is_ok());
+
+        let reality_block = "  reality:\n    public_key: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n    short_id: \"aabbccdd\"\n    server_name: \"example.com\"\n";
+        // Foreign fields, rejected by name.
+        let foreign: &[(&str, &str, &'static str)] = &[
+            (vless, "  method: aes-256-gcm\n", "method"),
+            (vless, "  password: \"example-password-not-real\"\n", "password"),
+            // Spaces are password characters (C-15), not absence.
+            (vless, "  password: \" \"\n", "password"),
+            (vless, "  sni: \"example.com\"\n", "sni"),
+            (ss, "  uuid: \"00000000-0000-4000-8000-000000000001\"\n", "uuid"),
+            (ss, "  flow: xtls-rprx-vision\n", "flow"),
+            (ss, reality_block, "reality"),
+            (ss, "  sni: \"example.com\"\n", "sni"),
+            (hy2, "  uuid: \"00000000-0000-4000-8000-000000000001\"\n", "uuid"),
+            (hy2, "  flow: xtls-rprx-vision\n", "flow"),
+            (hy2, reality_block, "reality"),
+            (hy2, "  method: aes-256-gcm\n", "method"),
+            // `network: tcp` on the UDP landing would be dropped silently.
+            (hy2, "  network: tcp\n", "network"),
+        ];
+        for (base, field, label) in foreign {
+            assert_eq!(
+                parse_str(&format!("{base}{field}")).unwrap_err(),
+                ExitFileError::UnsupportedField(label),
+                "{field}"
+            );
+        }
+        // Empty/null foreign fields count as absent (existing contract).
+        assert!(parse_str(&format!("{ss}  uuid: \"\"\n")).is_ok());
+        assert!(parse_str(&format!("{ss}  uuid:\n")).is_ok());
+        assert!(parse_str(&format!("{vless}  password: \"\"\n")).is_ok());
+        assert!(parse_str(&format!("{hy2}  method: \"  \"\n")).is_ok());
+
+        // Field names from front-node formats (Clash/share-link) have no
+        // landing meaning on any protocol, including the protocol they
+        // belong to as a front: a Hysteria2 landing has no obfs, and
+        // there is no AnyTLS landing for `alpn` to attach to.
+        let unknown = [
+            "obfs: salamander",
+            "obfs-password: \"example-obfs-password\"",
+            "alpn: h2",
+            "skip-cert-verify: true",
+            "udp: true",
+            "tls: true",
+            "cipher: aes-256-gcm",
+            "type: ss",
+            "plugin-opts: {mode: websocket}",
+            "ws_opts: {path: /ws}",
+            "grpc_opts: {grpc-service-name: tun}",
+            "transport: ws",
+            "fingerprint: chrome",
+            "client-fingerprint: chrome",
+            "ports: \"20000-30000\"",
+            "hop-interval: 30",
+            "up: \"100 Mbps\"",
+            "down: \"100 Mbps\"",
+            "servername: \"example.com\"",
+            "public-key: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"",
+            "short-id: \"aabbccdd\"",
+            "alter-id: 0",
+            "check-url: \"https://check.example.com/ip\"",
+            "listen: 1080",
+            "dialer-proxy: front",
+        ];
+        for base in [vless, ss, hy2] {
+            for field in unknown {
+                assert!(
+                    parse_str(&format!("{base}  {field}\n")).is_err(),
+                    "{field} on {base}"
+                );
+            }
+        }
+        // Hyphenated variants inside `reality` are unknown too.
+        assert!(parse_str(&vless.replace("public_key:", "public-key:")).is_err());
+        assert!(parse_str(&vless.replace("short_id:", "short-id:")).is_err());
+        assert!(parse_str(&vless.replace("server_name:", "server-name:")).is_err());
+        // Duplicate keys must not let a second value win silently.
+        assert!(parse_str(&format!("{ss}  method: aes-128-gcm\n")).is_err());
+        let dup_json = r#"{"version":1,"landing":{"name":"s","protocol":"ss-aead","server":"203.0.113.10","port":8388,"method":"aes-256-gcm","method":"aes-128-gcm","password":"example-password-not-real"}}"#;
+        assert!(parse_str(dup_json).is_err());
     }
 
     #[test]
