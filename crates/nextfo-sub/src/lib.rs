@@ -85,7 +85,18 @@ pub struct SubscriptionCache {
 
 impl SubscriptionCache {
     /// Replaces the cache with a successful parse and clears `last_error`.
+    ///
+    /// An all-skipped parse (no usable nodes, at least one skipped entry)
+    /// never replaces a non-empty cache (C-10): a garbage refresh body
+    /// that happens to parse must not wipe the last good nodes. The
+    /// refusal is recorded in `last_error`; nodes, skipped and the
+    /// success timestamp keep their previous values.
     pub fn apply_success(&mut self, parsed: ParseResult, at: SystemTime) {
+        if parsed.nodes.is_empty() && !parsed.skipped.is_empty() && !self.nodes.is_empty() {
+            self.last_error =
+                Some("refresh produced no usable nodes; keeping previous nodes".to_string());
+            return;
+        }
         self.nodes = parsed.nodes;
         self.skipped = parsed.skipped;
         self.last_success_at = Some(at);
@@ -1722,6 +1733,30 @@ mod tests {
             cache.last_error.as_deref(),
             Some("simulated refresh failure")
         );
+    }
+
+    #[test]
+    fn cache_refuses_all_skipped_refresh_over_good_nodes() {
+        // C-10: one garbage response must not clear good nodes.
+        let good = parse_path(&fixture("clash-ss-and-wireguard.yaml")).unwrap();
+        let mut cache = SubscriptionCache::default();
+        let t0 = SystemTime::UNIX_EPOCH;
+        cache.apply_success(good.clone(), t0);
+        let garbage = parse_share_links("ss://bogus@@@#bad\n").unwrap();
+        assert!(garbage.nodes.is_empty() && !garbage.skipped.is_empty());
+        cache.apply_success(garbage, t0 + std::time::Duration::from_secs(60));
+        assert_eq!(cache.nodes, good.nodes);
+        assert_eq!(cache.skipped, good.skipped);
+        assert_eq!(cache.last_success_at, Some(t0));
+        assert!(cache.last_error.is_some());
+        // A first load with only skipped entries is still accepted, so
+        // the skipped reasons stay visible.
+        let mut fresh = SubscriptionCache::default();
+        let only_bad = parse_share_links("ss://bogus@@@#bad\n").unwrap();
+        fresh.apply_success(only_bad, t0);
+        assert!(fresh.nodes.is_empty());
+        assert_eq!(fresh.skipped.len(), 1);
+        assert!(fresh.last_error.is_none());
     }
 
     #[test]
