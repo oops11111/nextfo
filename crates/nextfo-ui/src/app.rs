@@ -2205,6 +2205,7 @@ impl eframe::App for NextfoApp {
                     self.send(cmd);
                 }
                 TrayEffect::Refresh => self.refresh(),
+                TrayEffect::AbandonWait => self.vm.abandon_wait(),
                 TrayEffect::ShowWindow | TrayEffect::ShowUnlock => Self::show_window(ctx),
                 TrayEffect::ExitUi => self.exit_ui(ctx),
             }

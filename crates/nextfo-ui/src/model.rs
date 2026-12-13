@@ -634,6 +634,9 @@ pub enum TrayEffect {
     Send(Command),
     /// Poll again.
     Refresh,
+    /// Stop waiting for the stale in-flight command (P1-39); the
+    /// command itself is not cancelled.
+    AbandonWait,
     /// Show and focus the window.
     ShowWindow,
     /// Show the window with the unlock overlay open.
@@ -1717,15 +1720,18 @@ impl ViewModel {
         let idle = self.pending.is_none();
         let reachable = resident.is_some();
         [
+            // Panel navigation is local: it stays available while a
+            // long command occupies the worker (P1-39); submissions
+            // inside the panels remain gated on pending.
             Secondary {
                 label: Key::ActImportExit,
-                enabled: idle && reachable,
+                enabled: reachable,
                 danger: false,
                 action: SecondaryAction::ExitFilePanel,
             },
             Secondary {
                 label: Key::ActAccel,
-                enabled: idle && reachable,
+                enabled: reachable,
                 danger: false,
                 action: SecondaryAction::AccelPanel,
             },
@@ -1823,19 +1829,25 @@ impl ViewModel {
         let resident = self.resident();
         let idle = self.pending.is_none();
         let mut out = Vec::new();
-        let primary = match resident {
-            None => Some((Key::BtnRefresh, None)),
-            Some(Resident::Unprotected) => Some((Key::BtnEnableConnect, None)),
-            Some(Resident::Connecting | Resident::Protected) => {
-                Some((Key::BtnDisconnect, Some(Key::TraySubDisconnect)))
+        let primary = if self.pending_stale() {
+            // P1-39: the tray offers the same stop-waiting escape as
+            // the main window instead of a disabled primary item.
+            Some((Key::BtnStopWaiting, None))
+        } else {
+            match resident {
+                None => Some((Key::BtnRefresh, None)),
+                Some(Resident::Unprotected) => Some((Key::BtnEnableConnect, None)),
+                Some(Resident::Connecting | Resident::Protected) => {
+                    Some((Key::BtnDisconnect, Some(Key::TraySubDisconnect)))
+                }
+                Some(Resident::Blocked(_)) => Some((self.main_button().label, None)),
             }
-            Some(Resident::Blocked(_)) => Some((self.main_button().label, None)),
         };
         if let Some((label, sub)) = primary {
             out.push(TrayEntry::Item {
                 id: TrayId::Primary,
                 label,
-                enabled: idle
+                enabled: (idle || self.pending_stale())
                     && self.main_enabled()
                     && !(resident == Some(Resident::Unprotected) && self.cleanup_may_be_pending),
             });
@@ -1890,10 +1902,7 @@ impl ViewModel {
             TrayId::Primary => match self.main_button().action {
                 MainAction::Send(c) => TrayEffect::Send(c),
                 MainAction::Refresh => TrayEffect::Refresh,
-                // The tray primary item is disabled while a command is
-                // in flight, so this is unreachable through the menu;
-                // it must still not send anything.
-                MainAction::AbandonWait => TrayEffect::None,
+                MainAction::AbandonWait => TrayEffect::AbandonWait,
             },
             TrayId::Open => TrayEffect::ShowWindow,
             TrayId::UpdateSubscription => TrayEffect::Send(Command::UpdateSubscription),
@@ -3044,6 +3053,56 @@ pub(crate) mod tests {
         let vm = vm_in(UiState::Unprotected);
         assert!(!vm.front_choice_unsettled());
         assert!(vm.main_enabled());
+    }
+
+    #[test]
+    fn stale_pending_offers_tray_stop_waiting_and_panel_navigation() {
+        // P1-39 mitigations: tray primary becomes stop-waiting once
+        // stale; panel navigation stays available while pending.
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.start(Command::Connect);
+        let row = vm.secondary();
+        assert!(row[0].enabled && row[1].enabled, "panels navigable");
+        assert!(!row[2].enabled, "send actions stay gated");
+        // Not stale yet: tray primary disabled.
+        let primary = vm
+            .tray_entries()
+            .into_iter()
+            .find(|e| {
+                matches!(
+                    e,
+                    TrayEntry::Item {
+                        id: TrayId::Primary,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert!(matches!(primary, TrayEntry::Item { enabled: false, .. }));
+        assert_eq!(vm.on_tray(TrayId::Primary), TrayEffect::None);
+        vm.mark_pending_stale();
+        let primary = vm
+            .tray_entries()
+            .into_iter()
+            .find(|e| {
+                matches!(
+                    e,
+                    TrayEntry::Item {
+                        id: TrayId::Primary,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            primary,
+            TrayEntry::Item {
+                label: Key::BtnStopWaiting,
+                enabled: true,
+                ..
+            }
+        ));
+        assert_eq!(vm.on_tray(TrayId::Primary), TrayEffect::AbandonWait);
     }
 
     #[test]
