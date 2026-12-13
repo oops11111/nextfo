@@ -19,15 +19,25 @@ impl Address {
     fn is_unspecified(self) -> bool {
         match self {
             Self::V4(bytes) => bytes == [0; 4],
-            Self::V6(bytes) => bytes == [0; 16],
+            Self::V6(bytes) => {
+                bytes == [0; 16] || (self.is_ipv4_mapped_v6() && bytes[12..] == [0; 4])
+            }
         }
     }
 
-    fn same_family(self, other: Self) -> bool {
+    fn is_ipv4_mapped_v6(self) -> bool {
         matches!(
-            (self, other),
-            (Self::V4(_), Self::V4(_)) | (Self::V6(_), Self::V6(_))
+            self,
+            Self::V6(bytes) if bytes[..10] == [0; 10] && bytes[10..12] == [0xff; 2]
         )
+    }
+
+    fn same_family(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::V4(_), Self::V4(_)) => true,
+            (Self::V6(_), Self::V6(_)) => self.is_ipv4_mapped_v6() == other.is_ipv4_mapped_v6(),
+            _ => false,
+        }
     }
 }
 
@@ -672,6 +682,7 @@ impl PathWitness<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn local() -> Endpoint {
         Endpoint {
@@ -685,6 +696,10 @@ mod tests {
             address: Address::V4([198, 51, 100, 20]),
             port: 443,
         }
+    }
+
+    fn mapped_v4(octets: [u8; 4]) -> Address {
+        Address::V6(Ipv4Addr::from(octets).to_ipv6_mapped().octets())
     }
 
     fn attempt() -> AttemptId {
@@ -907,6 +922,62 @@ mod tests {
         )
     }
 
+    fn complete_result_for_network_flow(
+        transport: Transport,
+        local_address: Address,
+        remote_address: Address,
+        peer_address: Address,
+    ) -> WitnessResult {
+        let mut reservation = reservation();
+        reservation.transport = transport;
+        reservation.intended_remote = Endpoint {
+            address: remote_address,
+            port: remote().port,
+        };
+        let mut ready = ready();
+        ready.filter.transport = transport;
+        ready.filter.remote = reservation.intended_remote;
+        let mut post_io = post_io();
+        post_io.flow = FlowTuple {
+            transport,
+            local: Endpoint {
+                address: local_address,
+                port: local().port,
+            },
+            remote: reservation.intended_remote,
+        };
+        let mut receipt = receipt();
+        receipt.intended_transport = transport;
+        receipt.intended_remote = reservation.intended_remote;
+        receipt.server_observed_peer = Endpoint {
+            address: peer_address,
+            port: 60_001,
+        };
+        let mut boundary = boundary();
+        let BoundaryObservation::CorrelatedFlow(flow) = &mut boundary else {
+            unreachable!();
+        };
+        flow.flow = post_io.flow;
+        flow.samples[0].tuple = post_io.flow;
+        flow.samples[1].tuple = post_io.flow.reversed();
+
+        let mut gate = FakeSocketGate::new(attempt(), challenge(), epoch());
+        assert!(gate.reserve(reservation));
+        assert!(gate.announce());
+        assert!(gate.acknowledge_readiness(ready));
+        assert!(gate.first_io());
+        let trace = gate.finish();
+        evaluate_with_context(
+            &context(),
+            &trace,
+            Some(&reservation),
+            Some(&ready),
+            Some(&post_io),
+            Some(&receipt),
+            Some(&boundary),
+        )
+    }
+
     #[test]
     fn w1_provider_independent_socket_receipt_and_boundary_complete() {
         let reservation = reservation();
@@ -920,6 +991,79 @@ mod tests {
             WitnessResult::CompleteSyntheticWitness
         );
         assert!(receipt.server_observed_peer != post_io.flow.local);
+    }
+
+    #[test]
+    fn w1b_tcp_udp_native_families_and_mapped_v4_witnesses_complete() {
+        let address_sets = [
+            (
+                Address::V4([192, 0, 2, 10]),
+                Address::V4([198, 51, 100, 20]),
+                Address::V4([203, 0, 113, 90]),
+            ),
+            (
+                Address::V6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]),
+                Address::V6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20]),
+                Address::V6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 30]),
+            ),
+            (
+                mapped_v4([192, 0, 2, 10]),
+                mapped_v4([198, 51, 100, 20]),
+                mapped_v4([203, 0, 113, 90]),
+            ),
+        ];
+
+        for transport in [Transport::Tcp, Transport::Udp] {
+            for (local, remote, peer) in address_sets {
+                assert_eq!(
+                    complete_result_for_network_flow(transport, local, remote, peer),
+                    WitnessResult::CompleteSyntheticWitness
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w1c_mapped_wildcard_and_mixed_address_families_are_rejected() {
+        assert!(!Endpoint {
+            address: mapped_v4([0, 0, 0, 0]),
+            port: 443,
+        }
+        .concrete());
+
+        let native_v6 = Address::V6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]);
+        let native_v4 = Address::V4([192, 0, 2, 10]);
+        let mapped_remote = mapped_v4([198, 51, 100, 20]);
+        let native_v6_remote =
+            Address::V6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20]);
+
+        assert_eq!(
+            complete_result_for_network_flow(
+                Transport::Tcp,
+                native_v6,
+                mapped_remote,
+                mapped_remote
+            ),
+            WitnessResult::Rejected(WitnessRejection::InvalidPostIoFlow)
+        );
+        assert_eq!(
+            complete_result_for_network_flow(
+                Transport::Udp,
+                native_v4,
+                mapped_remote,
+                mapped_remote
+            ),
+            WitnessResult::Rejected(WitnessRejection::InvalidPostIoFlow)
+        );
+        assert_eq!(
+            complete_result_for_network_flow(
+                Transport::Tcp,
+                mapped_remote,
+                native_v6_remote,
+                native_v6_remote
+            ),
+            WitnessResult::Rejected(WitnessRejection::InvalidPostIoFlow)
+        );
     }
 
     #[test]
@@ -1387,6 +1531,16 @@ mod tests {
         for (bad, expected) in [
             (
                 IndependentServerReceipt {
+                    server_observed_peer: Endpoint {
+                        address: mapped_v4([0, 0, 0, 0]),
+                        port: 60_001,
+                    },
+                    ..receipt()
+                },
+                WitnessRejection::ServerReceiptMismatch,
+            ),
+            (
+                IndependentServerReceipt {
                     challenge: ChallengeId(99),
                     ..receipt()
                 },
@@ -1508,6 +1662,16 @@ mod tests {
         };
         wrong_socket.socket = SocketId(99);
         cases.push((wrong_socket, WitnessRejection::BoundaryMismatch));
+
+        let mut same_as_socket_source = match boundary() {
+            BoundaryObservation::CorrelatedFlow(flow) => flow,
+            _ => unreachable!(),
+        };
+        same_as_socket_source.source = reservation.source;
+        cases.push((
+            same_as_socket_source,
+            WitnessRejection::BoundaryNotIndependent,
+        ));
 
         let mut same_source = match boundary() {
             BoundaryObservation::CorrelatedFlow(flow) => flow,
