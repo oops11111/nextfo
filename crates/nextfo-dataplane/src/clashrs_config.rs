@@ -45,7 +45,7 @@ pub const CLASH_RS_TAG: &str = "v0.10.12";
 /// Commit that [`CLASH_RS_TAG`] points to.
 pub const CLASH_RS_COMMIT: &str = "2f62452678211746348b97e72fee0e78b8dc1b40";
 /// Git URL of the clash-rs repository.
-pub const CLASH_RS_GIT_URL: &str = "https://github.com/ibigbug/clash-rs";
+pub const CLASH_RS_GIT_URL: &str = "https://github.com/Watfaq-legacy/clash-rs";
 
 /// Proxy name used for the landing node in generated configuration.
 pub const LANDING_PROXY_NAME: &str = "nextfo-landing";
