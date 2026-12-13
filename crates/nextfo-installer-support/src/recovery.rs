@@ -435,4 +435,57 @@ mod tests {
             RecoveryPlan::Hold
         );
     }
+
+    #[test]
+    fn r5_unknown_image_mode_or_service_state_holds() {
+        let mut operations = prefix();
+        operations.push((Operation::RequestServiceStart, OperationResult::Confirmed));
+        operations.push((Operation::CheckServiceHealth, OperationResult::Confirmed));
+        let history = make_history(&operations);
+
+        assert_eq!(
+            plan_recovery(
+                &history,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Running
+                )
+            ),
+            RecoveryPlan::VerifyNewThenConfirm
+        );
+        assert_eq!(
+            plan_recovery(
+                &history,
+                observed(
+                    RecoveryImage::Other,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Running
+                )
+            ),
+            RecoveryPlan::Hold
+        );
+        assert_eq!(
+            plan_recovery(
+                &history,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Other,
+                    RecoveryServiceState::Running
+                )
+            ),
+            RecoveryPlan::Hold
+        );
+        assert_eq!(
+            plan_recovery(
+                &history,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Other
+                )
+            ),
+            RecoveryPlan::Hold
+        );
+    }
 }
