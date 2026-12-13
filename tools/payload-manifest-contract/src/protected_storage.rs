@@ -2738,6 +2738,28 @@ pub fn seal_staged_service_image_for_switch(
     verify_staged_service_image(journal, manifest, scope, image)
 }
 
+/// Compare two NT native image names. Windows paths are case-insensitive
+/// but case-preserving, and the process image name and the retained file's
+/// final path may differ in ASCII letter case for the same file (I-10).
+/// Only ASCII letters fold; every other unit, including non-ASCII path
+/// components, must match exactly, so the comparison never equates names
+/// the filesystem could treat as distinct beyond ASCII case.
+#[cfg(feature = "protected-image-staging")]
+fn native_image_names_equal(file_name: &[u16], observed: &[u16]) -> bool {
+    fn fold(unit: u16) -> u16 {
+        if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+            unit + (b'a' - b'A') as u16
+        } else {
+            unit
+        }
+    }
+    file_name.len() == observed.len()
+        && file_name
+            .iter()
+            .zip(observed)
+            .all(|(a, b)| fold(*a) == fold(*b))
+}
+
 #[cfg(feature = "protected-image-staging")]
 fn matches_file_native_name(file: &File, observed: &[u16]) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
@@ -2755,7 +2777,9 @@ fn matches_file_native_name(file: &File, observed: &[u16]) -> bool {
             VOLUME_NAME_NT,
         )
     } as usize;
-    written == observed.len() && name[..written] == *observed && name[written] == 0
+    written == observed.len()
+        && native_image_names_equal(&name[..written], observed)
+        && name[written] == 0
 }
 
 #[cfg(feature = "protected-image-staging")]
@@ -5281,6 +5305,31 @@ mod tests {
         observed.pop();
         *observed.last_mut().unwrap() ^= 1;
         assert!(!matches_file_native_name(&file, &observed));
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn native_image_names_fold_ascii_case_only() {
+        let name: Vec<u16> =
+            r"\Device\HarddiskVolume3\Program Files\Nextfo\images\abc\nextfo-cli.exe"
+                .encode_utf16()
+                .collect();
+        let mut upper = name.clone();
+        for unit in &mut upper {
+            if (b'a' as u16..=b'z' as u16).contains(unit) {
+                *unit -= (b'a' - b'A') as u16;
+            }
+        }
+        assert!(native_image_names_equal(&name, &upper));
+        assert!(native_image_names_equal(&name, &name));
+        // A different volume digit or file name still refuses.
+        let mut other = name.clone();
+        let digit = other.iter().position(|unit| *unit == b'3' as u16).unwrap();
+        other[digit] = b'4' as u16;
+        assert!(!native_image_names_equal(&name, &other));
+        // Non-ASCII units never fold: distinct code points stay distinct.
+        assert!(!native_image_names_equal(&[0x00c4], &[0x00e4]));
+        assert!(!native_image_names_equal(&name, &name[..name.len() - 1]));
     }
 
     #[cfg(feature = "protected-image-staging")]

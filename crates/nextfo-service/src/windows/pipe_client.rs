@@ -225,8 +225,10 @@ impl OwnerStopPipe {
     }
 
     /// Compares the live, same-instance pipe peer's native process image name
-    /// with a name obtained from the retained candidate file. The observed
-    /// name remains local and is never exposed or formatted.
+    /// with a name obtained from the retained candidate file. The candidate
+    /// comparison folds ASCII letter case only (I-10); identity still rests
+    /// on the retained process instance and SCM PID checks, not the name.
+    /// The observed name remains local and is never exposed or formatted.
     pub fn matches_service_process_native_image_name(
         &mut self,
         service_pid: u32,
