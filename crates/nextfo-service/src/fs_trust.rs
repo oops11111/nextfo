@@ -17,7 +17,10 @@
 //!
 //! **clash-rs binary** (`--clash-bin`): [`check_clash_bin`]. The file must
 //! lie under `%ProgramFiles%` / `%ProgramFiles(x86)%`, or be a path listed in
-//! the admin-owned service config ([`parse_registered`]); and every path
+//! the admin-owned service config ([`parse_registered`]) -- which also
+//! covers the `wintun.dll` sitting next to a registered clash-rs binary
+//! (P1-17), so an install outside Program Files works once an administrator
+//! registers the clash-rs path; and every path
 //! component, from the drive root to the file, must be a non-reparse object
 //! owned by SYSTEM / Administrators / TrustedInstaller whose DACL grants no
 //! dangerous right ([`dangerous_mask`]) to anyone else. The location check
@@ -315,7 +318,7 @@ impl fmt::Display for BinRefusal {
         f.write_str(match self {
             BinRefusal::Path(_) => "--clash-bin must be an absolute local path (X:\\...)",
             BinRefusal::NotInTrustedLocation => {
-                "--clash-bin must be under Program Files or registered in the admin-owned service config"
+                "--clash-bin must be under Program Files or registered by an administrator as clash_bin in the admin-owned service config (a wintun.dll next to a registered clash-rs binary is covered by that registration)"
             }
             BinRefusal::ReparsePoint => "--clash-bin path contains a symlink or junction; refused",
             BinRefusal::NotAFile => "--clash-bin is not a regular file",
@@ -337,8 +340,19 @@ fn norm(p: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Whether `path` is under a Program Files root (directory boundary) or is
-/// exactly a registered path. Case-insensitive.
+/// Whether `path` is under a Program Files root (directory boundary), is
+/// exactly a registered path, or is the `wintun.dll` next to a registered
+/// binary (P1-17). Case-insensitive.
+///
+/// The sibling rule waives only the location: the DLL still goes through
+/// the same pin, owner and DACL checks as the registered binary itself
+/// ([`check_clash_bin`] / [`pin_trusted_binary`]), its directory must be
+/// admin-only writable, and the official-hash check still applies. An
+/// administrator who registers `D:\\Tools\\clash-rs.exe` has already
+/// vouched for that admin-only directory; requiring a second registration
+/// for the DLL the service loads from the same directory added no trust
+/// decision, only a dead end. Any other file name, a subdirectory, or a
+/// different directory is not covered.
 pub fn location_trusted(path: &str, roots: &TrustRoots) -> bool {
     let p = norm(path);
     roots
@@ -349,7 +363,18 @@ pub fn location_trusted(path: &str, roots: &TrustRoots) -> bool {
             let r = norm(r);
             p.len() > r.len() + 1 && p.starts_with(&r) && p.as_bytes()[r.len()] == b'\\'
         })
-        || roots.registered.iter().any(|r| norm(r) == p)
+        || roots.registered.iter().any(|r| {
+            let r = norm(r);
+            r == p
+                || (p.ends_with("\\wintun.dll")
+                    && r.rsplit_once('\\').is_some_and(|(dir, _)| {
+                        // Not the drive root: a bare directory entry
+                        // must not cover a root-level DLL.
+                        dir.len() > 2
+                            && p.len() == dir.len() + "\\wintun.dll".len()
+                            && p.starts_with(dir)
+                    }))
+        })
 }
 
 /// Decision for a clash-rs binary. `components` are the facts for
@@ -400,8 +425,10 @@ pub fn check_clash_bin(
 
 /// Parses the admin-owned service config
 /// (`%ProgramData%\Nextfo\service.json`): `{"clash_bin": ["C:\\…\\clash-rs.exe"]}`.
-/// Every entry must pass [`check_path_text`]. The file itself must be
-/// accepted by [`check_admin_file`] before it is parsed.
+/// Every entry must pass [`check_path_text`]. Registering the clash-rs
+/// path also covers the sibling `wintun.dll` (see [`location_trusted`]);
+/// a DLL kept elsewhere must be listed as its own entry. The file itself
+/// must be accepted by [`check_admin_file`] before it is parsed.
 pub fn parse_registered(text: &str) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -841,6 +868,16 @@ mod tests {
         };
         assert!(location_trusted(r"d:\tools\CLASH-RS.exe", &reg));
         assert!(!location_trusted(r"D:\Tools\other.exe", &reg));
+        // P1-17: the sibling wintun.dll of a registered binary is
+        // location-trusted; nothing else in that directory is.
+        assert!(location_trusted(r"D:\Tools\wintun.dll", &reg));
+        assert!(location_trusted(r"d:\tools\WINTUN.DLL", &reg));
+        assert!(!location_trusted(r"D:\Tools\other.dll", &reg));
+        assert!(!location_trusted(r"D:\Tools\sub\wintun.dll", &reg));
+        assert!(!location_trusted(r"D:\wintun.dll", &reg));
+        assert!(!location_trusted(r"D:\ToolsX\wintun.dll", &reg));
+        // Without the registration the same DLL is not trusted.
+        assert!(!location_trusted(r"D:\Tools\wintun.dll", &r));
         assert_eq!(
             check_clash_bin(r"C:\Users\me\clash-rs.exe", &stock(), &r),
             Err(BinRefusal::NotInTrustedLocation)
@@ -865,6 +902,38 @@ mod tests {
         assert_eq!(
             check_clash_bin(r"D:\Tools\clash-rs.exe", &c, &reg),
             Err(BinRefusal::OwnerNotAdmin)
+        );
+        // P1-17: the sibling wintun.dll passes the location check on
+        // the clash-rs registration alone, but every other check is
+        // unchanged: admin-owned, admin-only writable, no links.
+        let mut c = stock();
+        c.remove(1); // D:\, D:\Tools, D:\Tools\wintun.dll
+        assert_eq!(check_clash_bin(r"D:\Tools\wintun.dll", &c, &reg), Ok(()));
+        let mut user_dll = c.clone();
+        user_dll[2].owner_sid = USER.into();
+        assert_eq!(
+            check_clash_bin(r"D:\Tools\wintun.dll", &user_dll, &reg),
+            Err(BinRefusal::OwnerNotAdmin)
+        );
+        let mut writable_dll = c.clone();
+        writable_dll[2].allow_aces.push((USERS.into(), MODIFY));
+        assert_eq!(
+            check_clash_bin(r"D:\Tools\wintun.dll", &writable_dll, &reg),
+            Err(BinRefusal::WritableByNonAdmin)
+        );
+        let mut writable_dir = c.clone();
+        writable_dir[1]
+            .allow_aces
+            .push((USERS.into(), FILE_WRITE_DATA));
+        assert_eq!(
+            check_clash_bin(r"D:\Tools\wintun.dll", &writable_dir, &reg),
+            Err(BinRefusal::WritableByNonAdmin)
+        );
+        let mut linked_dll = c;
+        linked_dll[2].is_reparse_point = true;
+        assert_eq!(
+            check_clash_bin(r"D:\Tools\wintun.dll", &linked_dll, &reg),
+            Err(BinRefusal::ReparsePoint)
         );
     }
 
