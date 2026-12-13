@@ -1245,6 +1245,13 @@ fn create_fresh_after_actor_inner(
             .map_err(|_| ProtectedStorageError::UnsupportedObservation)?;
         validate_namespace_security(&security, NamespaceRole::TransactionsLeaf)?;
     }
+    // Directory-entry durability (I-5): Windows offers no portable
+    // fsync-directory contract for these read/traverse ancestor handles, so
+    // entry durability rests on NTFS metadata journaling. The journal file
+    // itself is append+sync+readback per frame and a torn partial tail is
+    // truncated by the recovery writer; if a directory entry were lost
+    // entirely, the leaf would be absent and any later fresh creation must
+    // still be gated by live service/image verification by the host.
     let fresh_leaf = fresh_transactions_leaf(LeafDisposition::CreatedByThisCall)?;
 
     let file_ancestors = [

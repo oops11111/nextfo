@@ -683,7 +683,8 @@ impl Journal {
         if proposed_len > MAX_FILE_BYTES {
             return Err(JournalError::Oversized);
         }
-        if parsed_before.record_count != self.next_sequence - 1
+        if parsed_before.valid_bytes != before.len()
+            || parsed_before.record_count != self.next_sequence - 1
             || parsed_before.last_digest != self.previous_digest
             || parsed_before.pending != self.pending
             || parsed_before.blocked != self.held
@@ -726,7 +727,8 @@ impl Journal {
         let after = read_bounded(&mut self.file).map_err(|error| self.uncertain_error(error))?;
         let parsed_after = parse_log(&after).map_err(|error| self.uncertain_error(error))?;
         let expected_digest = frame_digest(frame);
-        if parsed_after.record_count != self.next_sequence
+        if parsed_after.valid_bytes != after.len()
+            || parsed_after.record_count != self.next_sequence
             || parsed_after.last_digest != expected_digest
             || parsed_after.pending != expected_pending
             || parsed_after.blocked != expected_held
@@ -807,6 +809,14 @@ impl RecoveryJournal {
         acquire_lease(&file)?;
         let bytes = read_bounded(&mut file)?;
         let parsed = parse_log(&bytes)?;
+        if parsed.valid_bytes < bytes.len() {
+            // Drop the torn partial tail before any recovery append so new
+            // frames never follow garbage. Only the incomplete tail is
+            // removed; every complete frame was hash-chain validated.
+            file.set_len(parsed.valid_bytes as u64)
+                .map_err(|_| JournalError::IoFailure)?;
+            file.sync_all().map_err(|_| JournalError::IoFailure)?;
+        }
         if parsed.normal_format == Some(JournalFormat::V1)
             || parsed.manifest_binding != Some(manifest_binding)
             || parsed.attempt != Some(scope.attempt)
@@ -979,7 +989,8 @@ impl RecoveryJournal {
         )?;
         let before = read_bounded(&mut self.file)?;
         let parsed = parse_log(&before)?;
-        if parsed.record_count + 1 != sequence
+        if parsed.valid_bytes != before.len()
+            || parsed.record_count + 1 != sequence
             || parsed.last_digest != self.previous_digest
             || parsed.pending != self.pending
             || parsed.blocked != self.blocked
@@ -1009,7 +1020,8 @@ impl RecoveryJournal {
             .map_err(|error| self.fail(uncertain_recovery_error(error)))?;
         let parsed_after =
             parse_log(&after).map_err(|error| self.fail(uncertain_recovery_error(error)))?;
-        if parsed_after.record_count != sequence
+        if parsed_after.valid_bytes != after.len()
+            || parsed_after.record_count != sequence
             || parsed_after.last_digest != frame_digest(&frame)
             || parsed_after.manifest_binding != Some(self.manifest_binding)
             || parsed_after.attempt != Some(self.attempt)
@@ -1092,23 +1104,35 @@ struct ParsedLog {
     recovery_pending: Option<RecoveryAction>,
     recovery_result: Option<(RecoveryAction, OperationResult)>,
     entries: Vec<JournalEntry>,
+    /// Bytes covered by complete, hash-chain-validated frames. A trailing
+    /// partial frame (torn append) is excluded; see `parse_log_allow_empty`.
+    valid_bytes: usize,
 }
 
 fn parse_log(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
     if bytes.is_empty() {
         return Err(JournalError::EmptyJournal);
     }
-    parse_log_allow_empty(bytes)
+    let parsed = parse_log_allow_empty(bytes)?;
+    if parsed.record_count == 0 {
+        // Only a torn first frame is present: no intent was ever durable,
+        // so no journaled side effect was authorized by these bytes.
+        return Err(JournalError::EmptyJournal);
+    }
+    Ok(parsed)
 }
 
 fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(JournalError::Oversized);
     }
-    let (chunks, remainder) = bytes.as_chunks::<RECORD_BYTES>();
-    if !remainder.is_empty() {
-        return Err(JournalError::Corrupt);
-    }
+    // A trailing partial frame is a torn append: the writer issues a
+    // receipt only after write+sync+readback of the complete frame, so a
+    // partial tail never authorized a side effect (torn intent) or leaves
+    // the preceding intent pending (torn result). Validate the hash chain
+    // up to the last complete frame and ignore the partial tail. A complete
+    // but invalid frame remains Corrupt.
+    let (chunks, _remainder) = bytes.as_chunks::<RECORD_BYTES>();
     let mut parsed = ParsedLog {
         format: None,
         normal_format: None,
@@ -1122,6 +1146,7 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
         recovery_pending: None,
         recovery_result: None,
         entries: Vec::new(),
+        valid_bytes: chunks.len() * RECORD_BYTES,
     };
     for chunk in chunks {
         let record = decode_record(chunk)?;
@@ -3450,5 +3475,94 @@ pub(crate) mod tests {
             .manifest_binding;
         assert_ne!(first_digest, ZERO_DIGEST);
         assert_ne!(first_digest, second_digest);
+    }
+
+    #[test]
+    fn i5_torn_partial_tail_is_ignored_and_truncated_before_recovery_append() {
+        let dir = TestDir::new();
+        let attempt = attempt(201);
+        let mut writer = create(&dir, attempt);
+        for operation in [
+            Operation::StageImage,
+            Operation::AcquireStartBarrier,
+            Operation::StopOldOwner,
+            Operation::SwitchImage,
+            Operation::RestoreStartMode,
+            Operation::RequestServiceStart,
+            Operation::CheckServiceHealth,
+        ] {
+            let receipt = writer.record_intent(operation).unwrap();
+            writer
+                .record_result(receipt, OperationResult::Confirmed)
+                .unwrap();
+        }
+        drop(writer);
+        let complete_len = fs::metadata(dir.file()).unwrap().len();
+        // Simulate a power loss part-way through appending the next frame.
+        OpenOptions::new()
+            .append(true)
+            .open(dir.file())
+            .unwrap()
+            .write_all(&[0xA5; 61])
+            .unwrap();
+        let history = Journal::inspect_history(dir.file()).unwrap();
+        assert_eq!(history.entries.len(), 14);
+        assert_eq!(history.snapshot.record_count, 14);
+
+        let manifest = scoped_manifest();
+        let mut recovery =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt)).unwrap();
+        assert_eq!(fs::metadata(dir.file()).unwrap().len(), complete_len);
+        recovery
+            .begin_recovery(RecoveryAction::ConfirmNewImage)
+            .unwrap();
+        recovery
+            .finish_recovery(RecoveryAction::ConfirmNewImage, OperationResult::Confirmed)
+            .unwrap();
+        drop(recovery);
+        assert_eq!(
+            Journal::inspect(dir.file()).unwrap().recovery,
+            RecoveryStatus::RecoveredNewImage
+        );
+    }
+
+    #[test]
+    fn i5_torn_result_leaves_intent_pending_and_complete_corrupt_frame_still_refused() {
+        let dir = TestDir::new();
+        let mut writer = create(&dir, attempt(202));
+        let receipt = writer.record_intent(Operation::StageImage).unwrap();
+        writer
+            .record_result(receipt, OperationResult::Confirmed)
+            .unwrap();
+        drop(writer);
+        // Tear the result frame: keep only part of it.
+        let file = OpenOptions::new().write(true).open(dir.file()).unwrap();
+        file.set_len((RECORD_BYTES + 40) as u64).unwrap();
+        drop(file);
+        let history = Journal::inspect_history(dir.file()).unwrap();
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.snapshot.recovery, RecoveryStatus::PendingIntent);
+
+        // A complete frame with a broken hash chain is corruption, not a
+        // torn append, and must still be refused.
+        let dir = TestDir::new();
+        let mut writer = create(&dir, attempt(203));
+        writer.record_intent(Operation::StageImage).unwrap();
+        drop(writer);
+        let mut bytes = fs::read(dir.file()).unwrap();
+        bytes[80] ^= 0xFF;
+        fs::write(dir.file(), bytes).unwrap();
+        assert_eq!(
+            Journal::inspect_history(dir.file()).err(),
+            Some(JournalError::Corrupt)
+        );
+
+        // Only a torn first frame: no durable intent, reported empty.
+        let dir = TestDir::new();
+        fs::write(dir.file(), [0xA5; 50]).unwrap();
+        assert_eq!(
+            Journal::inspect_history(dir.file()).err(),
+            Some(JournalError::EmptyJournal)
+        );
     }
 }
