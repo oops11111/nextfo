@@ -549,9 +549,19 @@ fn run_connect_windows_guarded(
         &mut |line| eprintln!("nextfo-cli: {line}"),
     );
     if notifier_owner.borrow().is_some() {
+        // U-13: fail-closed hold, but say so plainly and keep saying
+        // it, so this is distinguishable from a hang. The notifier
+        // callback ownership is unresolved, so this process must not
+        // exit on its own; ending it is an operator decision, and the
+        // WFP block stays installed either way until an explicit
+        // unlock.
         eprintln!("nextfo-cli: stop remains pending with protection enabled; network-change notification ownership is unresolved");
+        eprintln!("nextfo-cli: this process is intentionally holding, not hung. Public traffic stays blocked.");
+        eprintln!("nextfo-cli: to end it, terminate this process (Ctrl+C no longer applies); the guard block remains installed.");
+        eprintln!("nextfo-cli: to restore public traffic afterwards, run `nextfo-cli guard unlock --i-understand` as Administrator.");
         loop {
-            std::thread::park();
+            std::thread::park_timeout(std::time::Duration::from_secs(60));
+            eprintln!("nextfo-cli: still holding with protection enabled (notification ownership unresolved); terminate this process to end the hold, the guard block remains");
         }
     }
     ExitCode::from(outcome.exit_code())
