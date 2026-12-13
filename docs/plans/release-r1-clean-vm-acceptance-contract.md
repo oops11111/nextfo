@@ -53,6 +53,7 @@ sidecar/DLL来源与许可材料、签名实际核验结果。服务由实际 CL
 | 订阅/Skip | 主流程 Skip None 不发订阅请求、不创建订阅worker；fetch成功/失败只在另获授权子例 | 不自动选节点，不将fetch或列表更新当连接/两跳成功 |
 | Connect/完成标记 | 显式意图与匹配请求结果、session owner、guard状态；只按既定成功合同写marker | pending/失败/Unknown不写成功，不直连回退，不改当前安全合同 |
 | 服务/guard | 实际image/身份/代际、请求与任务终态；stop不解锁；SCM确实删除后uninstall才清guard | marked-for-deletion仍保留guard；阻断测试另审，不为本合同启用阻断 |
+| 升级前置状态 | 升级仅在旧服务 Running 且 Auto 启动时进行；Stopped、demand-start、disabled 初始状态明确拒绝（具名拒绝，不 journal stop 意图），先由操作者恢复 Running/Auto 再升级；首次安装的服务创建不在升级合同内 | 不得为停止态发明跳过 owner-stop 的前缀；拒绝后 journal 可经 pre-switch 恢复与 close-out 收尾，不留死锁 |
 | 升级/迁移 | 经审版本对、原数据/ACL、原子替换/journal、服务/guard状态、完成后实际版本及产物摘要 | 未知journal不降级；禁止旧/新混用或用换包重试筛绿 |
 | 回滚/中断 | 仅经审故障点和恢复路径；恢复产物、数据/ACL、服务及安全状态各自核对 | 不发明回滚实现；恢复失败/未知保留证据与owner，不继续业务步骤 |
 | 卸载/数据保留 | 实际卸载exit、SCM删除/标删分支、guard结果、残留与约定保留数据/ACL | 保留数据不等于泄漏；清除数据须有明确合同，禁止盲删未知文件 |

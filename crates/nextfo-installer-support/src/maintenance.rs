@@ -335,6 +335,9 @@ pub enum OwnerStopFailureKind {
     ProcessWaitUnknown,
     ServiceNotStopped,
     ServiceExitFailed,
+    /// I-8: upgrade requires the old service Running; a stopped old
+    /// service is refused by name before any stop intent is journaled.
+    ServiceNotRunning,
     ConfigurationNotDisabled,
     ResultUnknown,
 }
@@ -1578,7 +1581,7 @@ where
         .query_owner_status()
         .map_err(|_| OwnerStopFailureKind::ServiceUnavailable)?;
     if !is_running_owner(before) {
-        return Err(OwnerStopFailureKind::ServiceUnavailable.into());
+        return Err(OwnerStopFailureKind::ServiceNotRunning.into());
     }
     if !peer
         .matches_service_process(before.process_id)
