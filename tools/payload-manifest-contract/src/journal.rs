@@ -20,14 +20,17 @@ use crate::{
 
 const MAGIC_V1: &[u8; 8] = b"NFXJNL01";
 const MAGIC_V2: &[u8; 8] = b"NFXJNL02";
+const MAGIC_V3: &[u8; 8] = b"NFXJNL03";
 const FORMAT_VERSION_V1: u16 = 1;
 const FORMAT_VERSION_V2: u16 = 2;
+const FORMAT_VERSION_V3: u16 = 3;
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const RECORD_BYTES: usize = 137;
 const RECORD_PREFIX_BYTES: usize = RECORD_BYTES - 32;
 const ZERO_DIGEST: [u8; 32] = [0; 32];
 const RECORD_DOMAIN_V1: &[u8] = b"nextfo-payload-journal-record-v1\0";
 const RECORD_DOMAIN_V2: &[u8] = b"nextfo-payload-journal-record-v2\0";
+const RECORD_DOMAIN_V3: &[u8] = b"nextfo-payload-journal-record-v3\0";
 const MANIFEST_DOMAIN: &[u8] = b"nextfo-payload-journal-manifest-v1\0";
 const SCOPE_DOMAIN: &[u8] = b"nextfo-payload-journal-scope-v1\0";
 
@@ -35,6 +38,7 @@ const SCOPE_DOMAIN: &[u8] = b"nextfo-payload-journal-scope-v1\0";
 enum JournalFormat {
     V1,
     V2,
+    V3,
 }
 
 impl JournalFormat {
@@ -42,6 +46,7 @@ impl JournalFormat {
         match self {
             Self::V1 => MAGIC_V1,
             Self::V2 => MAGIC_V2,
+            Self::V3 => MAGIC_V3,
         }
     }
 
@@ -49,6 +54,7 @@ impl JournalFormat {
         match self {
             Self::V1 => FORMAT_VERSION_V1,
             Self::V2 => FORMAT_VERSION_V2,
+            Self::V3 => FORMAT_VERSION_V3,
         }
     }
 
@@ -56,6 +62,7 @@ impl JournalFormat {
         match self {
             Self::V1 => RECORD_DOMAIN_V1,
             Self::V2 => RECORD_DOMAIN_V2,
+            Self::V3 => RECORD_DOMAIN_V3,
         }
     }
 }
@@ -133,6 +140,112 @@ pub enum RecoveryStatus {
     RecordedConfirmations,
     PendingIntent,
     Held,
+    RecoveredNewImage,
+    OldImageRestoredAwaitingStart,
+    RecoveredOldImage,
+}
+
+/// A constrained recovery decision appended by the protected recovery API.
+/// It is not an ordinary transaction operation and cannot be written through
+/// `Journal::record_intent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RecoveryAction {
+    ConfirmNewImage = 1,
+    RestoreOldImagePreservingData = 2,
+    FinalizeRestoredOldImageStart = 3,
+}
+
+/// One validated event from an existing journal. This is diagnostic input to
+/// reconciliation, not a receipt or authorization to repeat an operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalEntry {
+    Intent {
+        sequence: u64,
+        operation: Operation,
+    },
+    Result {
+        sequence: u64,
+        operation: Operation,
+        result: OperationResult,
+    },
+    RecoveryIntent {
+        sequence: u64,
+        action: RecoveryAction,
+    },
+    RecoveryResult {
+        sequence: u64,
+        action: RecoveryAction,
+        result: OperationResult,
+    },
+}
+
+/// Immutable, fully validated journal history. Entries are returned only
+/// after frame size, sequence, binding, attempt, and hash-chain checks pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalHistory {
+    pub snapshot: JournalSnapshot,
+    pub entries: Vec<JournalEntry>,
+}
+
+/// The final normal operation in an exact, allowed upgrade prefix. This is a
+/// validated history classification, not evidence that the external effect
+/// happened; recovery must still inspect live files and service state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedRecoveryCheckpoint {
+    operation: Operation,
+    result: Option<OperationResult>,
+}
+
+impl ValidatedRecoveryCheckpoint {
+    pub fn operation(self) -> Operation {
+        self.operation
+    }
+
+    pub fn result(self) -> Option<OperationResult> {
+        self.result
+    }
+}
+
+impl JournalHistory {
+    /// Return the last ordinary operation only if the complete ordinary
+    /// prefix matches the transition sequence accepted by the writer.
+    pub fn validated_recovery_checkpoint(&self) -> Option<ValidatedRecoveryCheckpoint> {
+        valid_recovery_prefix(&self.entries)?;
+        let mut pending = None;
+        let mut checkpoint = None;
+        for entry in &self.entries {
+            match *entry {
+                JournalEntry::Intent { operation, .. } => {
+                    pending = Some(operation);
+                    checkpoint = Some(ValidatedRecoveryCheckpoint {
+                        operation,
+                        result: None,
+                    });
+                }
+                JournalEntry::Result {
+                    operation, result, ..
+                } => {
+                    if pending != Some(operation) {
+                        return None;
+                    }
+                    pending = None;
+                    checkpoint = Some(ValidatedRecoveryCheckpoint {
+                        operation,
+                        result: Some(result),
+                    });
+                }
+                JournalEntry::RecoveryIntent { .. } | JournalEntry::RecoveryResult { .. } => break,
+            }
+        }
+        checkpoint
+    }
+
+    /// Whether this validated journal prefix is eligible for the requested
+    /// recovery record. It does not authorize performing that recovery.
+    pub fn allows_recovery_action(&self, action: RecoveryAction) -> bool {
+        recovery_action_allowed(&self.entries, action)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +289,8 @@ struct Pending {
 enum Event {
     Intent(Operation),
     Result(Operation, OperationResult),
+    RecoveryIntent(RecoveryAction),
+    RecoveryResult(RecoveryAction, OperationResult),
 }
 
 #[cfg(test)]
@@ -207,6 +322,24 @@ pub struct Journal {
     only_image_stage_history: bool,
     #[cfg(test)]
     fault: Option<FaultPoint>,
+}
+
+/// A separate, narrowly scoped writer for recovery records. It can only be
+/// constructed from an existing fully validated V2/V3 journal, never from an
+/// empty file or through the ordinary transaction writer API.
+#[cfg(any(test, all(windows, feature = "protected-transaction-storage")))]
+pub struct RecoveryJournal {
+    file: File,
+    attempt: AttemptId,
+    manifest_binding: [u8; 32],
+    next_sequence: u64,
+    previous_digest: [u8; 32],
+    pending: Option<Pending>,
+    blocked: bool,
+    recovery_pending: Option<RecoveryAction>,
+    recovery_result: Option<(RecoveryAction, OperationResult)>,
+    entries: Vec<JournalEntry>,
+    first_failure: Option<JournalError>,
 }
 
 /// A fixed service-image binding derived from the live journal scope. It is
@@ -293,48 +426,7 @@ impl Journal {
         manifest: &Manifest,
         scope: &JournalScope<'_>,
     ) -> Result<ServiceImageBinding, JournalError> {
-        if manifest.records.is_empty()
-            || validate(manifest).verdict != Verdict::ContractConsistent
-            || scope.attempt != self.attempt
-            || validate_scope(manifest, scope)? != self.manifest_binding
-        {
-            return Err(JournalError::InvalidScope);
-        }
-
-        let package = observed_record(manifest, scope.new_package, Role::PackageMember)?;
-        let installed = observed_record(manifest, scope.new_installed, Role::InstalledFile)?;
-        let (package_sha, package_len) = observed_identity(package)?;
-        let (installed_sha, installed_len) = observed_identity(installed)?;
-        if package_sha != installed_sha || package_len != installed_len {
-            return Err(JournalError::InvalidScope);
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(b"nextfo-service-image-generation-v1\0");
-        hasher.update(self.attempt.0);
-        hasher.update(installed_sha);
-        hasher.update(installed_len.to_le_bytes());
-        let generation_digest: [u8; 32] = hasher.finalize().into();
-        let mut generation = String::with_capacity(64);
-        for byte in generation_digest {
-            use std::fmt::Write as _;
-            write!(&mut generation, "{byte:02x}").expect("writing to String cannot fail");
-        }
-        let destination_path = format!("images/{generation}/nextfo-cli.exe");
-        let destination = installed
-            .destination
-            .as_ref()
-            .ok_or(JournalError::InvalidScope)?;
-        if destination.root != RootClaim::ApprovedSymbol("ProgramFilesNextfo".to_owned())
-            || destination.path != destination_path
-        {
-            return Err(JournalError::InvalidScope);
-        }
-
-        Ok(ServiceImageBinding {
-            sha256: installed_sha,
-            length: installed_len,
-            generation,
-        })
+        service_image_binding_for(self.attempt, self.manifest_binding, manifest, scope)
     }
 
     #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
@@ -343,40 +435,7 @@ impl Journal {
         manifest: &Manifest,
         scope: &JournalScope<'_>,
     ) -> Result<OldServiceImageBinding, JournalError> {
-        if manifest.records.is_empty()
-            || validate(manifest).verdict != Verdict::ContractConsistent
-            || scope.attempt != self.attempt
-            || validate_scope(manifest, scope)? != self.manifest_binding
-        {
-            return Err(JournalError::InvalidScope);
-        }
-
-        // The selected old package member is the already-expanded service
-        // executable for this copy-as-is binding. The general journal model
-        // remains broader; this dedicated operation requires matching bytes.
-        let package = observed_record(manifest, scope.old_package, Role::PackageMember)?;
-        let installed = observed_record(manifest, scope.old_installed, Role::InstalledFile)?;
-        let (package_sha, package_len) = observed_identity(package)?;
-        let (installed_sha, installed_len) = observed_identity(installed)?;
-        if package_sha != installed_sha || package_len != installed_len {
-            return Err(JournalError::InvalidScope);
-        }
-
-        let destination = installed
-            .destination
-            .as_ref()
-            .ok_or(JournalError::InvalidScope)?;
-        if destination.root != RootClaim::ApprovedSymbol("ProgramFilesNextfo".to_owned())
-            || !is_canonical_service_image_path(&destination.path)
-        {
-            return Err(JournalError::InvalidScope);
-        }
-
-        Ok(OldServiceImageBinding {
-            sha256: installed_sha,
-            length: installed_len,
-            destination_path: destination.path.clone(),
-        })
+        old_service_image_binding_for(self.attempt, self.manifest_binding, manifest, scope)
     }
 
     fn from_empty_file(
@@ -526,6 +585,19 @@ impl Journal {
             .map_err(map_inspect_open_error)?;
         acquire_lease(&file)?;
         snapshot_from_file(&mut file)
+    }
+
+    /// Inspect all validated events without producing a writer or restoring
+    /// any process-local receipt. Recovery callers must still validate the
+    /// manifest, file identities and current service state before acting.
+    pub fn inspect_history(path: impl AsRef<Path>) -> Result<JournalHistory, JournalError> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.as_ref())
+            .map_err(map_inspect_open_error)?;
+        acquire_lease(&file)?;
+        history_from_file(&mut file)
     }
 
     /// Inspect an already-open file while the protected-storage owner holds
@@ -690,35 +762,310 @@ impl Journal {
     }
 }
 
+#[cfg(any(test, all(windows, feature = "protected-transaction-storage")))]
+impl RecoveryJournal {
+    /// Resume the dedicated recovery writer from a validated existing V2/V3
+    /// journal. The caller must separately hold the protected namespace lease
+    /// and verify current service and image state before recording a result.
+    #[cfg(any(test, all(windows, feature = "protected-transaction-storage")))]
+    pub(crate) fn from_existing_file(
+        mut file: File,
+        manifest: &Manifest,
+        scope: JournalScope<'_>,
+    ) -> Result<Self, JournalError> {
+        if manifest.records.is_empty() || validate(manifest).verdict != Verdict::ContractConsistent
+        {
+            return Err(JournalError::InvalidManifest);
+        }
+        let manifest_binding = validate_scope(manifest, &scope)?;
+        acquire_lease(&file)?;
+        let bytes = read_bounded(&mut file)?;
+        let parsed = parse_log(&bytes)?;
+        if parsed.normal_format == Some(JournalFormat::V1)
+            || parsed.manifest_binding != Some(manifest_binding)
+            || parsed.attempt != Some(scope.attempt)
+        {
+            return Err(JournalError::InvalidScope);
+        }
+        Ok(Self {
+            file,
+            attempt: scope.attempt,
+            manifest_binding,
+            next_sequence: parsed
+                .record_count
+                .checked_add(1)
+                .ok_or(JournalError::SequenceExhausted)?,
+            previous_digest: parsed.last_digest,
+            pending: parsed.pending,
+            blocked: parsed.blocked,
+            recovery_pending: parsed.recovery_pending,
+            recovery_result: parsed.recovery_result,
+            entries: parsed.entries,
+            first_failure: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_existing_path(
+        path: impl AsRef<Path>,
+        manifest: &Manifest,
+        scope: JournalScope<'_>,
+    ) -> Result<Self, JournalError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(map_inspect_open_error)?;
+        Self::from_existing_file(file, manifest, scope)
+    }
+
+    #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+    pub(crate) fn service_image_binding(
+        &self,
+        manifest: &Manifest,
+        scope: &JournalScope<'_>,
+    ) -> Result<ServiceImageBinding, JournalError> {
+        service_image_binding_for(self.attempt, self.manifest_binding, manifest, scope)
+    }
+
+    #[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+    pub(crate) fn old_service_image_binding(
+        &self,
+        manifest: &Manifest,
+        scope: &JournalScope<'_>,
+    ) -> Result<OldServiceImageBinding, JournalError> {
+        old_service_image_binding_for(self.attempt, self.manifest_binding, manifest, scope)
+    }
+
+    /// Append a recovery intent after checking its exact allowed journal
+    /// prefix. Service/path/byte state must already have been verified by the
+    /// protected recovery coordinator.
+    #[cfg(test)]
+    pub(crate) fn begin_recovery(&mut self, action: RecoveryAction) -> Result<(), JournalError> {
+        self.begin_recovery_with_check(action, || false)
+    }
+
+    pub(crate) fn begin_recovery_with_check(
+        &mut self,
+        action: RecoveryAction,
+        mut should_abort: impl FnMut() -> bool,
+    ) -> Result<(), JournalError> {
+        self.ensure_usable()?;
+        if should_abort() {
+            return Err(JournalError::Cancelled);
+        }
+        if self.recovery_pending.is_some()
+            || self
+                .recovery_result
+                .is_some_and(|(_, result)| result != OperationResult::Confirmed)
+        {
+            return Err(self.fail(JournalError::InvalidTransition));
+        }
+        if !recovery_action_allowed(&self.entries, action) {
+            return Err(self.fail(JournalError::InvalidTransition));
+        }
+        self.append(Event::RecoveryIntent(action), &mut should_abort)?;
+        Ok(())
+    }
+
+    /// Complete the single recovery action only after same-session readback.
+    /// A non-confirmed result is durably held and returned as unknown.
+    #[cfg(test)]
+    pub(crate) fn finish_recovery(
+        &mut self,
+        action: RecoveryAction,
+        result: OperationResult,
+    ) -> Result<(), JournalError> {
+        self.finish_recovery_with_check(action, result, || false)
+    }
+
+    pub(crate) fn finish_recovery_with_check(
+        &mut self,
+        action: RecoveryAction,
+        result: OperationResult,
+        mut should_abort: impl FnMut() -> bool,
+    ) -> Result<(), JournalError> {
+        self.ensure_usable()?;
+        if should_abort() {
+            return Err(JournalError::Cancelled);
+        }
+        if self.recovery_pending != Some(action) {
+            return Err(self.fail(JournalError::WrongReceipt));
+        }
+        self.append(Event::RecoveryResult(action, result), &mut should_abort)?;
+        if result == OperationResult::Confirmed {
+            Ok(())
+        } else {
+            Err(self.fail(JournalError::UnknownOutcome))
+        }
+    }
+
+    pub(crate) fn history(&self) -> JournalHistory {
+        let recovery = match self.recovery_result {
+            Some((RecoveryAction::ConfirmNewImage, OperationResult::Confirmed)) => {
+                RecoveryStatus::RecoveredNewImage
+            }
+            Some((RecoveryAction::RestoreOldImagePreservingData, OperationResult::Confirmed)) => {
+                RecoveryStatus::OldImageRestoredAwaitingStart
+            }
+            Some((RecoveryAction::FinalizeRestoredOldImageStart, OperationResult::Confirmed)) => {
+                RecoveryStatus::RecoveredOldImage
+            }
+            Some((_, OperationResult::Failed | OperationResult::Unknown)) => RecoveryStatus::Held,
+            None if self.recovery_pending.is_some() => RecoveryStatus::PendingIntent,
+            None if self.blocked => RecoveryStatus::Held,
+            None if self.pending.is_some() => RecoveryStatus::PendingIntent,
+            None => RecoveryStatus::RecordedConfirmations,
+        };
+        JournalHistory {
+            snapshot: JournalSnapshot {
+                record_count: self.next_sequence - 1,
+                manifest_binding: self.manifest_binding,
+                recovery,
+            },
+            entries: self.entries.clone(),
+        }
+    }
+
+    fn ensure_usable(&mut self) -> Result<(), JournalError> {
+        match self.first_failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn fail(&mut self, error: JournalError) -> JournalError {
+        *self.first_failure.get_or_insert(error)
+    }
+
+    fn append(
+        &mut self,
+        event: Event,
+        should_abort: &mut impl FnMut() -> bool,
+    ) -> Result<(), JournalError> {
+        let sequence = self.next_sequence;
+        let frame = encode_recovery_record(
+            sequence,
+            self.attempt,
+            self.manifest_binding,
+            event,
+            self.previous_digest,
+        )?;
+        let before = read_bounded(&mut self.file)?;
+        let parsed = parse_log(&before)?;
+        if parsed.record_count + 1 != sequence
+            || parsed.last_digest != self.previous_digest
+            || parsed.pending != self.pending
+            || parsed.blocked != self.blocked
+            || parsed.recovery_pending != self.recovery_pending
+            || parsed.recovery_result != self.recovery_result
+            || parsed.manifest_binding != Some(self.manifest_binding)
+            || parsed.attempt != Some(self.attempt)
+        {
+            return Err(self.fail(JournalError::Corrupt));
+        }
+        if before.len().saturating_add(frame.len()) > MAX_FILE_BYTES {
+            return Err(self.fail(JournalError::Oversized));
+        }
+        self.file
+            .seek(SeekFrom::End(0))
+            .map_err(|_| self.fail(JournalError::IoFailure))?;
+        if should_abort() {
+            return Err(self.fail(JournalError::Cancelled));
+        }
+        if self.file.write_all(&frame).is_err() {
+            return Err(self.fail(JournalError::UnknownOutcome));
+        }
+        if should_abort() || self.file.sync_all().is_err() || should_abort() {
+            return Err(self.fail(JournalError::UnknownOutcome));
+        }
+        let after = read_bounded(&mut self.file)
+            .map_err(|error| self.fail(uncertain_recovery_error(error)))?;
+        let parsed_after =
+            parse_log(&after).map_err(|error| self.fail(uncertain_recovery_error(error)))?;
+        if parsed_after.record_count != sequence
+            || parsed_after.last_digest != frame_digest(&frame)
+            || parsed_after.manifest_binding != Some(self.manifest_binding)
+            || parsed_after.attempt != Some(self.attempt)
+        {
+            return Err(self.fail(JournalError::UnknownOutcome));
+        }
+        self.next_sequence = sequence + 1;
+        self.previous_digest = frame_digest(&frame);
+        self.pending = parsed_after.pending;
+        self.blocked = parsed_after.blocked;
+        self.recovery_pending = parsed_after.recovery_pending;
+        self.recovery_result = parsed_after.recovery_result;
+        self.entries = parsed_after.entries;
+        if should_abort() {
+            return Err(self.fail(JournalError::UnknownOutcome));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(test, all(windows, feature = "protected-transaction-storage")))]
+fn uncertain_recovery_error(error: JournalError) -> JournalError {
+    let _ = error;
+    JournalError::UnknownOutcome
+}
+
 fn snapshot_from_file(file: &mut File) -> Result<JournalSnapshot, JournalError> {
+    history_from_file(file).map(|history| history.snapshot)
+}
+
+fn history_from_file(file: &mut File) -> Result<JournalHistory, JournalError> {
     let bytes = read_bounded(file)?;
     if bytes.is_empty() {
         return Err(JournalError::EmptyJournal);
     }
     let parsed = parse_log(&bytes)?;
-    let recovery = if parsed.blocked {
+    let recovery = if let Some((_, OperationResult::Failed | OperationResult::Unknown)) =
+        parsed.recovery_result
+    {
+        RecoveryStatus::Held
+    } else if parsed.recovery_pending.is_some() {
+        RecoveryStatus::PendingIntent
+    } else if let Some((action, OperationResult::Confirmed)) = parsed.recovery_result {
+        match action {
+            RecoveryAction::ConfirmNewImage => RecoveryStatus::RecoveredNewImage,
+            RecoveryAction::RestoreOldImagePreservingData => {
+                RecoveryStatus::OldImageRestoredAwaitingStart
+            }
+            RecoveryAction::FinalizeRestoredOldImageStart => RecoveryStatus::RecoveredOldImage,
+        }
+    } else if parsed.blocked {
         RecoveryStatus::Held
     } else if parsed.pending.is_some() {
         RecoveryStatus::PendingIntent
     } else {
         RecoveryStatus::RecordedConfirmations
     };
-    Ok(JournalSnapshot {
+    let snapshot = JournalSnapshot {
         record_count: parsed.record_count,
         manifest_binding: parsed.manifest_binding.ok_or(JournalError::EmptyJournal)?,
         recovery,
+    };
+    Ok(JournalHistory {
+        snapshot,
+        entries: parsed.entries,
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ParsedLog {
     format: Option<JournalFormat>,
+    normal_format: Option<JournalFormat>,
+    recovery_format_started: bool,
     record_count: u64,
     last_digest: [u8; 32],
     manifest_binding: Option<[u8; 32]>,
     attempt: Option<AttemptId>,
     pending: Option<Pending>,
     blocked: bool,
+    recovery_pending: Option<RecoveryAction>,
+    recovery_result: Option<(RecoveryAction, OperationResult)>,
+    entries: Vec<JournalEntry>,
 }
 
 fn parse_log(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
@@ -738,17 +1085,30 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
     }
     let mut parsed = ParsedLog {
         format: None,
+        normal_format: None,
+        recovery_format_started: false,
         record_count: 0,
         last_digest: ZERO_DIGEST,
         manifest_binding: None,
         attempt: None,
         pending: None,
         blocked: false,
+        recovery_pending: None,
+        recovery_result: None,
+        entries: Vec::new(),
     };
     for chunk in chunks {
         let record = decode_record(chunk)?;
-        if parsed.format.is_some_and(|format| format != record.format) {
+        if record.format == JournalFormat::V3 {
+            parsed.recovery_format_started = true;
+        } else if parsed.recovery_format_started
+            || parsed
+                .normal_format
+                .is_some_and(|format| format != record.format)
+        {
             return Err(JournalError::Corrupt);
+        } else {
+            parsed.normal_format = Some(record.format);
         }
         let expected_sequence = parsed
             .record_count
@@ -765,7 +1125,7 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
         }
         match record.event {
             Event::Intent(operation) => {
-                if parsed.pending.is_some() || parsed.blocked {
+                if parsed.recovery_format_started || parsed.pending.is_some() || parsed.blocked {
                     return Err(JournalError::Corrupt);
                 }
                 parsed.pending = Some(Pending {
@@ -773,8 +1133,15 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
                     digest: record.digest,
                     operation,
                 });
+                parsed.entries.push(JournalEntry::Intent {
+                    sequence: record.sequence,
+                    operation,
+                });
             }
             Event::Result(operation, result) => {
+                if parsed.recovery_format_started {
+                    return Err(JournalError::Corrupt);
+                }
                 let Some(pending) = parsed.pending else {
                     return Err(JournalError::Corrupt);
                 };
@@ -785,6 +1152,54 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
                 if result != OperationResult::Confirmed {
                     parsed.blocked = true;
                 }
+                parsed.entries.push(JournalEntry::Result {
+                    sequence: record.sequence,
+                    operation,
+                    result,
+                });
+            }
+            Event::RecoveryIntent(action) => {
+                if record.format != JournalFormat::V3
+                    || parsed.record_count == 0
+                    || parsed.recovery_pending.is_some()
+                    || parsed
+                        .recovery_result
+                        .is_some_and(|(_, result)| result != OperationResult::Confirmed)
+                    || !recovery_action_allowed(&parsed.entries, action)
+                {
+                    return Err(JournalError::Corrupt);
+                }
+                // V3 permits one constrained follow-up action only after a
+                // confirmed old-image configuration restoration. The earlier
+                // result remains in `entries`; this field tracks the current
+                // recovery step only.
+                parsed.recovery_result = None;
+                parsed.recovery_pending = Some(action);
+                parsed.entries.push(JournalEntry::RecoveryIntent {
+                    sequence: record.sequence,
+                    action,
+                });
+            }
+            Event::RecoveryResult(action, result) => {
+                if record.format != JournalFormat::V3
+                    || parsed.recovery_pending != Some(action)
+                    || parsed.recovery_result.is_some()
+                {
+                    return Err(JournalError::Corrupt);
+                }
+                parsed.recovery_pending = None;
+                parsed.recovery_result = Some((action, result));
+                if result == OperationResult::Confirmed {
+                    parsed.pending = None;
+                    parsed.blocked = false;
+                } else {
+                    parsed.blocked = true;
+                }
+                parsed.entries.push(JournalEntry::RecoveryResult {
+                    sequence: record.sequence,
+                    action,
+                    result,
+                });
             }
         }
         parsed.record_count = record.sequence;
@@ -794,6 +1209,178 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
         parsed.attempt = Some(record.attempt);
     }
     Ok(parsed)
+}
+
+fn recovery_action_allowed(entries: &[JournalEntry], action: RecoveryAction) -> bool {
+    let Some(prefix) = valid_recovery_prefix(entries) else {
+        return false;
+    };
+    let mut recovery_steps = Vec::new();
+    for entry in entries {
+        match *entry {
+            JournalEntry::RecoveryIntent { action, .. } => recovery_steps.push((action, None)),
+            JournalEntry::RecoveryResult { action, result, .. } => {
+                let Some(step) = recovery_steps.last_mut() else {
+                    return false;
+                };
+                if step.0 != action || step.1.is_some() {
+                    return false;
+                }
+                step.1 = Some(result);
+            }
+            _ => {}
+        }
+    }
+    match recovery_steps.as_slice() {
+        [] => match action {
+            RecoveryAction::ConfirmNewImage => prefix.health_confirmed && !prefix.committed,
+            RecoveryAction::RestoreOldImagePreservingData => {
+                prefix.switch_seen && !prefix.committed
+            }
+            RecoveryAction::FinalizeRestoredOldImageStart => false,
+        },
+        [(RecoveryAction::RestoreOldImagePreservingData, Some(OperationResult::Confirmed))] => {
+            action == RecoveryAction::FinalizeRestoredOldImageStart
+                && prefix.switch_seen
+                && !prefix.committed
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RecoveryPrefix {
+    switch_seen: bool,
+    health_confirmed: bool,
+    committed: bool,
+}
+
+fn valid_recovery_prefix(entries: &[JournalEntry]) -> Option<RecoveryPrefix> {
+    let mut operations = Vec::new();
+    let mut pending = None;
+    for entry in entries {
+        match *entry {
+            JournalEntry::Intent { operation, .. } => {
+                if pending.is_some() {
+                    return None;
+                }
+                pending = Some((operation, None));
+            }
+            JournalEntry::Result {
+                operation, result, ..
+            } => {
+                let Some((pending_operation, None)) = pending else {
+                    return None;
+                };
+                if pending_operation != operation {
+                    return None;
+                }
+                pending = Some((operation, Some(result)));
+                operations.push(pending.take().unwrap());
+            }
+            JournalEntry::RecoveryIntent { .. } | JournalEntry::RecoveryResult { .. } => {
+                break;
+            }
+        }
+    }
+    if let Some(pending) = pending {
+        operations.push(pending);
+    }
+    if operations.len() < 4 || operations.len() > 8 {
+        return None;
+    }
+    let mut switch_seen = false;
+    let mut health_confirmed = false;
+    let mut committed = false;
+    let mut cursor = 0;
+    for expected in [
+        Operation::StageImage,
+        Operation::AcquireStartBarrier,
+        Operation::StopOldOwner,
+        Operation::SwitchImage,
+    ] {
+        let (operation, result) = *operations.get(cursor)?;
+        if operation != expected {
+            return None;
+        }
+        switch_seen |= operation == Operation::SwitchImage;
+        cursor += 1;
+        if result != Some(OperationResult::Confirmed) {
+            return (cursor == operations.len()).then_some(RecoveryPrefix {
+                switch_seen,
+                health_confirmed,
+                committed,
+            });
+        }
+    }
+    if cursor == operations.len() {
+        return Some(RecoveryPrefix {
+            switch_seen,
+            health_confirmed,
+            committed,
+        });
+    }
+    let (operation, result) = *operations.get(cursor)?;
+    if operation != Operation::RestoreStartMode {
+        return None;
+    }
+    cursor += 1;
+    if result != Some(OperationResult::Confirmed) {
+        return (cursor == operations.len()).then_some(RecoveryPrefix {
+            switch_seen,
+            health_confirmed,
+            committed,
+        });
+    }
+    if cursor == operations.len() {
+        return Some(RecoveryPrefix {
+            switch_seen,
+            health_confirmed,
+            committed,
+        });
+    }
+    if operations[cursor].0 == Operation::RequestServiceStart {
+        cursor += 1;
+        if operations[cursor - 1].1 != Some(OperationResult::Confirmed) {
+            return (cursor == operations.len()).then_some(RecoveryPrefix {
+                switch_seen,
+                health_confirmed,
+                committed,
+            });
+        }
+    }
+    if cursor == operations.len() {
+        return Some(RecoveryPrefix {
+            switch_seen,
+            health_confirmed,
+            committed,
+        });
+    }
+    let (operation, result) = operations[cursor];
+    if operation != Operation::CheckServiceHealth {
+        return None;
+    }
+    cursor += 1;
+    health_confirmed = result == Some(OperationResult::Confirmed);
+    if !health_confirmed {
+        return (cursor == operations.len()).then_some(RecoveryPrefix {
+            switch_seen,
+            health_confirmed,
+            committed,
+        });
+    }
+    if cursor < operations.len() {
+        let (operation, result) = operations[cursor];
+        if operation != Operation::CommitImage || cursor + 1 != operations.len() {
+            return None;
+        }
+        committed = result == Some(OperationResult::Confirmed);
+    }
+    Some(RecoveryPrefix {
+        switch_seen,
+        health_confirmed,
+        committed,
+    })
 }
 
 struct DecodedRecord {
@@ -813,10 +1400,52 @@ fn encode_record(
     event: Event,
     previous_digest: [u8; 32],
 ) -> Result<Vec<u8>, JournalError> {
+    encode_record_for(
+        JournalFormat::V2,
+        sequence,
+        attempt,
+        manifest_binding,
+        event,
+        previous_digest,
+    )
+}
+
+#[cfg(any(test, all(windows, feature = "protected-transaction-storage")))]
+fn encode_recovery_record(
+    sequence: u64,
+    attempt: AttemptId,
+    manifest_binding: [u8; 32],
+    event: Event,
+    previous_digest: [u8; 32],
+) -> Result<Vec<u8>, JournalError> {
+    if !matches!(
+        event,
+        Event::RecoveryIntent(_) | Event::RecoveryResult(_, _)
+    ) {
+        return Err(JournalError::InvalidTransition);
+    }
+    encode_record_for(
+        JournalFormat::V3,
+        sequence,
+        attempt,
+        manifest_binding,
+        event,
+        previous_digest,
+    )
+}
+
+fn encode_record_for(
+    format: JournalFormat,
+    sequence: u64,
+    attempt: AttemptId,
+    manifest_binding: [u8; 32],
+    event: Event,
+    previous_digest: [u8; 32],
+) -> Result<Vec<u8>, JournalError> {
     let mut bytes = Vec::with_capacity(RECORD_BYTES);
-    bytes.extend_from_slice(JournalFormat::V2.magic());
+    bytes.extend_from_slice(format.magic());
     bytes.extend_from_slice(&(RECORD_BYTES as u32).to_le_bytes());
-    bytes.extend_from_slice(&JournalFormat::V2.version().to_le_bytes());
+    bytes.extend_from_slice(&format.version().to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
     bytes.extend_from_slice(&attempt.0);
     bytes.extend_from_slice(&manifest_binding);
@@ -831,12 +1460,28 @@ fn encode_record(
             bytes.push(operation as u8);
             bytes.push(result as u8);
         }
+        Event::RecoveryIntent(action) => {
+            if format != JournalFormat::V3 {
+                return Err(JournalError::InvalidTransition);
+            }
+            bytes.push(3);
+            bytes.push(action as u8);
+            bytes.push(0);
+        }
+        Event::RecoveryResult(action, result) => {
+            if format != JournalFormat::V3 {
+                return Err(JournalError::InvalidTransition);
+            }
+            bytes.push(4);
+            bytes.push(action as u8);
+            bytes.push(result as u8);
+        }
     }
     bytes.extend_from_slice(&previous_digest);
     if bytes.len() != RECORD_PREFIX_BYTES {
         return Err(JournalError::Corrupt);
     }
-    let digest = hash_record_prefix_for(JournalFormat::V2, &bytes);
+    let digest = hash_record_prefix_for(format, &bytes);
     bytes.extend_from_slice(&digest);
     Ok(bytes)
 }
@@ -853,10 +1498,14 @@ fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, JournalError> {
     let format = match (&bytes[..8], version) {
         (magic, FORMAT_VERSION_V1) if magic == MAGIC_V1 => JournalFormat::V1,
         (magic, FORMAT_VERSION_V2) if magic == MAGIC_V2 => JournalFormat::V2,
+        (magic, FORMAT_VERSION_V3) if magic == MAGIC_V3 => JournalFormat::V3,
         (magic, 1 | 2) if magic == MAGIC_V1 || magic == MAGIC_V2 => {
             return Err(JournalError::Corrupt);
         }
-        (magic, _) if magic == MAGIC_V1 || magic == MAGIC_V2 => {
+        (magic, 3) if magic == MAGIC_V1 || magic == MAGIC_V2 || magic == MAGIC_V3 => {
+            return Err(JournalError::Corrupt);
+        }
+        (magic, _) if magic == MAGIC_V1 || magic == MAGIC_V2 || magic == MAGIC_V3 => {
             return Err(JournalError::Unsupported);
         }
         _ => return Err(JournalError::Corrupt),
@@ -868,17 +1517,25 @@ fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, JournalError> {
     }
     let manifest_binding = bytes[38..70].try_into().unwrap();
     let event_tag = bytes[70];
-    let operation = decode_operation(format, bytes[71]).ok_or(JournalError::Unsupported)?;
     let result_tag = bytes[72];
     let previous_digest = bytes[73..105].try_into().unwrap();
     let digest: [u8; 32] = bytes[105..137].try_into().unwrap();
     if hash_record_prefix_for(format, &bytes[..RECORD_PREFIX_BYTES]) != digest {
         return Err(JournalError::Corrupt);
     }
-    let event = match event_tag {
-        1 if result_tag == 0 => Event::Intent(operation),
-        2 => Event::Result(
-            operation,
+    let event = match (format, event_tag) {
+        (JournalFormat::V1 | JournalFormat::V2, 1) if result_tag == 0 => {
+            Event::Intent(decode_operation(format, bytes[71]).ok_or(JournalError::Unsupported)?)
+        }
+        (JournalFormat::V1 | JournalFormat::V2, 2) => Event::Result(
+            decode_operation(format, bytes[71]).ok_or(JournalError::Unsupported)?,
+            decode_result(result_tag).ok_or(JournalError::Unsupported)?,
+        ),
+        (JournalFormat::V3, 3) if result_tag == 0 => Event::RecoveryIntent(
+            decode_recovery_action(bytes[71]).ok_or(JournalError::Unsupported)?,
+        ),
+        (JournalFormat::V3, 4) => Event::RecoveryResult(
+            decode_recovery_action(bytes[71]).ok_or(JournalError::Unsupported)?,
             decode_result(result_tag).ok_or(JournalError::Unsupported)?,
         ),
         _ => return Err(JournalError::Unsupported),
@@ -892,6 +1549,15 @@ fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, JournalError> {
         previous_digest,
         digest,
     })
+}
+
+fn decode_recovery_action(value: u8) -> Option<RecoveryAction> {
+    match value {
+        1 => Some(RecoveryAction::ConfirmNewImage),
+        2 => Some(RecoveryAction::RestoreOldImagePreservingData),
+        3 => Some(RecoveryAction::FinalizeRestoredOldImageStart),
+        _ => None,
+    }
 }
 
 fn decode_operation(format: JournalFormat, value: u8) -> Option<Operation> {
@@ -994,6 +1660,92 @@ fn validate_scope(manifest: &Manifest, scope: &JournalScope<'_>) -> Result<[u8; 
         hash_bytes(&mut hasher, id.as_bytes());
     }
     Ok(hasher.finalize().into())
+}
+
+#[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+fn service_image_binding_for(
+    attempt: AttemptId,
+    expected_binding: [u8; 32],
+    manifest: &Manifest,
+    scope: &JournalScope<'_>,
+) -> Result<ServiceImageBinding, JournalError> {
+    if manifest.records.is_empty()
+        || validate(manifest).verdict != Verdict::ContractConsistent
+        || scope.attempt != attempt
+        || validate_scope(manifest, scope)? != expected_binding
+    {
+        return Err(JournalError::InvalidScope);
+    }
+    let package = observed_record(manifest, scope.new_package, Role::PackageMember)?;
+    let installed = observed_record(manifest, scope.new_installed, Role::InstalledFile)?;
+    let (package_sha, package_len) = observed_identity(package)?;
+    let (installed_sha, installed_len) = observed_identity(installed)?;
+    if package_sha != installed_sha || package_len != installed_len {
+        return Err(JournalError::InvalidScope);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"nextfo-service-image-generation-v1\0");
+    hasher.update(attempt.0);
+    hasher.update(installed_sha);
+    hasher.update(installed_len.to_le_bytes());
+    let generation_digest: [u8; 32] = hasher.finalize().into();
+    let mut generation = String::with_capacity(64);
+    for byte in generation_digest {
+        use std::fmt::Write as _;
+        write!(&mut generation, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    let destination_path = format!("images/{generation}/nextfo-cli.exe");
+    let destination = installed
+        .destination
+        .as_ref()
+        .ok_or(JournalError::InvalidScope)?;
+    if destination.root != RootClaim::ApprovedSymbol("ProgramFilesNextfo".to_owned())
+        || destination.path != destination_path
+    {
+        return Err(JournalError::InvalidScope);
+    }
+    Ok(ServiceImageBinding {
+        sha256: installed_sha,
+        length: installed_len,
+        generation,
+    })
+}
+
+#[cfg(all(feature = "protected-image-staging", any(windows, test)))]
+fn old_service_image_binding_for(
+    attempt: AttemptId,
+    expected_binding: [u8; 32],
+    manifest: &Manifest,
+    scope: &JournalScope<'_>,
+) -> Result<OldServiceImageBinding, JournalError> {
+    if manifest.records.is_empty()
+        || validate(manifest).verdict != Verdict::ContractConsistent
+        || scope.attempt != attempt
+        || validate_scope(manifest, scope)? != expected_binding
+    {
+        return Err(JournalError::InvalidScope);
+    }
+    let package = observed_record(manifest, scope.old_package, Role::PackageMember)?;
+    let installed = observed_record(manifest, scope.old_installed, Role::InstalledFile)?;
+    let (package_sha, package_len) = observed_identity(package)?;
+    let (installed_sha, installed_len) = observed_identity(installed)?;
+    if package_sha != installed_sha || package_len != installed_len {
+        return Err(JournalError::InvalidScope);
+    }
+    let destination = installed
+        .destination
+        .as_ref()
+        .ok_or(JournalError::InvalidScope)?;
+    if destination.root != RootClaim::ApprovedSymbol("ProgramFilesNextfo".to_owned())
+        || !is_canonical_service_image_path(&destination.path)
+    {
+        return Err(JournalError::InvalidScope);
+    }
+    Ok(OldServiceImageBinding {
+        sha256: installed_sha,
+        length: installed_len,
+        destination_path: destination.path.clone(),
+    })
 }
 
 fn observed_record<'a>(
@@ -1403,6 +2155,267 @@ pub(crate) mod tests {
         Journal::create(dir.file(), &scoped_manifest(), scope(attempt)).unwrap()
     }
 
+    #[test]
+    fn r1_recovery_history_identifies_health_confirmed_before_commit() {
+        let dir = TestDir::new();
+        let attempt = attempt(101);
+        let mut writer = create(&dir, attempt);
+        for operation in [
+            Operation::StageImage,
+            Operation::AcquireStartBarrier,
+            Operation::StopOldOwner,
+            Operation::SwitchImage,
+            Operation::RestoreStartMode,
+            Operation::RequestServiceStart,
+            Operation::CheckServiceHealth,
+        ] {
+            let receipt = writer.record_intent(operation).unwrap();
+            writer
+                .record_result(receipt, OperationResult::Confirmed)
+                .unwrap();
+        }
+        drop(writer);
+
+        let history = Journal::inspect_history(dir.file()).unwrap();
+        assert_eq!(
+            history.snapshot.recovery,
+            RecoveryStatus::RecordedConfirmations
+        );
+        assert_eq!(history.entries.len(), 14);
+        assert_eq!(
+            history.entries[12],
+            JournalEntry::Intent {
+                sequence: 13,
+                operation: Operation::CheckServiceHealth
+            }
+        );
+        assert_eq!(
+            history.entries[13],
+            JournalEntry::Result {
+                sequence: 14,
+                operation: Operation::CheckServiceHealth,
+                result: OperationResult::Confirmed
+            }
+        );
+        let manifest = scoped_manifest();
+        let mut recovery =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt)).unwrap();
+        recovery
+            .begin_recovery(RecoveryAction::ConfirmNewImage)
+            .unwrap();
+        recovery
+            .finish_recovery(RecoveryAction::ConfirmNewImage, OperationResult::Confirmed)
+            .unwrap();
+        assert_eq!(
+            recovery.history().snapshot.recovery,
+            RecoveryStatus::RecoveredNewImage
+        );
+        drop(recovery);
+        assert_eq!(
+            Journal::inspect(dir.file()).unwrap().recovery,
+            RecoveryStatus::RecoveredNewImage
+        );
+    }
+
+    #[test]
+    fn r2_recovery_history_identifies_commit_as_terminal_without_replay() {
+        let dir = TestDir::new();
+        let attempt = attempt(102);
+        let mut writer = create(&dir, attempt);
+        for operation in [
+            Operation::StageImage,
+            Operation::AcquireStartBarrier,
+            Operation::StopOldOwner,
+            Operation::SwitchImage,
+            Operation::RestoreStartMode,
+            Operation::RequestServiceStart,
+            Operation::CheckServiceHealth,
+            Operation::CommitImage,
+        ] {
+            let receipt = writer.record_intent(operation).unwrap();
+            writer
+                .record_result(receipt, OperationResult::Confirmed)
+                .unwrap();
+        }
+        drop(writer);
+
+        let history = Journal::inspect_history(dir.file()).unwrap();
+        assert_eq!(
+            history.snapshot.recovery,
+            RecoveryStatus::RecordedConfirmations
+        );
+        assert_eq!(history.entries.len(), 16);
+        assert_eq!(
+            history.entries[14],
+            JournalEntry::Intent {
+                sequence: 15,
+                operation: Operation::CommitImage
+            }
+        );
+        assert_eq!(
+            history.entries[15],
+            JournalEntry::Result {
+                sequence: 16,
+                operation: Operation::CommitImage,
+                result: OperationResult::Confirmed
+            }
+        );
+        let manifest = scoped_manifest();
+        let mut recovery =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt)).unwrap();
+        assert_eq!(
+            recovery.begin_recovery(RecoveryAction::ConfirmNewImage),
+            Err(JournalError::InvalidTransition)
+        );
+        assert_eq!(
+            recovery.history().snapshot.record_count,
+            history.snapshot.record_count
+        );
+        drop(recovery);
+        assert_eq!(
+            Journal::inspect(dir.file()).unwrap().record_count,
+            history.snapshot.record_count
+        );
+    }
+
+    #[test]
+    fn r4_recovery_suffix_cannot_confirm_without_health_history() {
+        let dir = TestDir::new();
+        let attempt = attempt(103);
+        let mut writer = create(&dir, attempt);
+        let stage = writer.record_intent(Operation::StageImage).unwrap();
+        writer
+            .record_result(stage, OperationResult::Confirmed)
+            .unwrap();
+        let binding = writer.manifest_binding;
+        let previous_digest = writer.previous_digest;
+        drop(writer);
+
+        let recovery_intent = encode_recovery_record(
+            3,
+            attempt,
+            binding,
+            Event::RecoveryIntent(RecoveryAction::ConfirmNewImage),
+            previous_digest,
+        )
+        .unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(dir.file())
+            .unwrap()
+            .write_all(&recovery_intent)
+            .unwrap();
+        assert_eq!(
+            Journal::inspect_history(dir.file()).err(),
+            Some(JournalError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn r3_interrupted_old_image_recovery_resumes_without_a_second_intent() {
+        let dir = TestDir::new();
+        let attempt = attempt(104);
+        let mut writer = create(&dir, attempt);
+        for operation in [
+            Operation::StageImage,
+            Operation::AcquireStartBarrier,
+            Operation::StopOldOwner,
+            Operation::SwitchImage,
+            Operation::RestoreStartMode,
+            Operation::RequestServiceStart,
+        ] {
+            let receipt = writer.record_intent(operation).unwrap();
+            let result = if operation == Operation::RequestServiceStart {
+                OperationResult::Failed
+            } else {
+                OperationResult::Confirmed
+            };
+            assert_eq!(
+                writer.record_result(receipt, result),
+                if result == OperationResult::Failed {
+                    Err(JournalError::UnknownOutcome)
+                } else {
+                    Ok(())
+                }
+            );
+        }
+        drop(writer);
+
+        let manifest = scoped_manifest();
+        let mut recovery =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt)).unwrap();
+        recovery
+            .begin_recovery(RecoveryAction::RestoreOldImagePreservingData)
+            .unwrap();
+        assert_eq!(
+            recovery.history().snapshot.recovery,
+            RecoveryStatus::PendingIntent
+        );
+        drop(recovery);
+
+        let mut resumed =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt)).unwrap();
+        resumed
+            .finish_recovery(
+                RecoveryAction::RestoreOldImagePreservingData,
+                OperationResult::Confirmed,
+            )
+            .unwrap();
+        assert_eq!(
+            resumed.history().snapshot.recovery,
+            RecoveryStatus::OldImageRestoredAwaitingStart
+        );
+        resumed
+            .begin_recovery(RecoveryAction::FinalizeRestoredOldImageStart)
+            .unwrap();
+        assert_eq!(
+            resumed.history().snapshot.recovery,
+            RecoveryStatus::PendingIntent
+        );
+        drop(resumed);
+
+        let mut finalizing =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt)).unwrap();
+        let reopened = finalizing.history();
+        assert!(reopened.entries.iter().any(|entry| matches!(
+            entry,
+            JournalEntry::RecoveryResult {
+                action: RecoveryAction::RestoreOldImagePreservingData,
+                result: OperationResult::Confirmed,
+                ..
+            }
+        )));
+        assert!(reopened.entries.iter().any(|entry| matches!(
+            entry,
+            JournalEntry::RecoveryIntent {
+                action: RecoveryAction::FinalizeRestoredOldImageStart,
+                ..
+            }
+        )));
+        assert_eq!(reopened.snapshot.recovery, RecoveryStatus::PendingIntent);
+        finalizing
+            .finish_recovery(
+                RecoveryAction::FinalizeRestoredOldImageStart,
+                OperationResult::Confirmed,
+            )
+            .unwrap();
+        assert_eq!(
+            finalizing.history().snapshot.recovery,
+            RecoveryStatus::RecoveredOldImage
+        );
+        let records = finalizing.history().snapshot.record_count;
+        assert_eq!(
+            finalizing.begin_recovery(RecoveryAction::RestoreOldImagePreservingData),
+            Err(JournalError::InvalidTransition)
+        );
+        assert_eq!(finalizing.history().snapshot.record_count, records);
+        drop(finalizing);
+        assert_eq!(
+            Journal::inspect(dir.file()).unwrap().recovery,
+            RecoveryStatus::RecoveredOldImage
+        );
+    }
+
     fn bytes_from_handle(journal: &mut Journal) -> Vec<u8> {
         read_bounded(&mut journal.file).unwrap()
     }
@@ -1591,6 +2604,85 @@ pub(crate) mod tests {
             ));
             assert!(bytes_from_handle(&mut journal).is_empty());
         }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn recovery_journal_bindings_keep_old_and_new_images_on_the_same_attempt() {
+        let id = attempt(91);
+        let mut manifest = scoped_manifest();
+        let old_installed = manifest
+            .records
+            .iter()
+            .find(|record| record.id == "old-installed")
+            .unwrap()
+            .clone();
+        manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == "old-package")
+            .unwrap()
+            .bytes = old_installed.bytes.clone();
+        let new_installed = manifest
+            .records
+            .iter()
+            .find(|record| record.id == "new-installed")
+            .unwrap()
+            .clone();
+        manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == "new-package")
+            .unwrap()
+            .bytes = new_installed.bytes.clone();
+
+        let old_destination = manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == "old-installed")
+            .unwrap()
+            .destination
+            .as_mut()
+            .unwrap();
+        old_destination.root = RootClaim::ApprovedSymbol("ProgramFilesNextfo".into());
+        old_destination.path = "nextfo-cli.exe".into();
+
+        let (new_sha, new_length) = observed_identity(&new_installed).unwrap();
+        let generation = "15337f906e00ced945ec8ff7981e94886820ae086e55e6ceae84bbec682837c2";
+        let new_destination = manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == "new-installed")
+            .unwrap()
+            .destination
+            .as_mut()
+            .unwrap();
+        new_destination.root = RootClaim::ApprovedSymbol("ProgramFilesNextfo".into());
+        new_destination.path = format!("images/{generation}/nextfo-cli.exe");
+        assert_eq!(validate(&manifest).verdict, Verdict::ContractConsistent);
+
+        let dir = TestDir::new();
+        let mut writer = Journal::create(dir.file(), &manifest, scope(id)).unwrap();
+        let receipt = writer.record_intent(Operation::StageImage).unwrap();
+        writer
+            .record_result(receipt, OperationResult::Confirmed)
+            .unwrap();
+        drop(writer);
+
+        let recovery =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(id)).unwrap();
+        let old = recovery
+            .old_service_image_binding(&manifest, &scope(id))
+            .unwrap();
+        let new = recovery
+            .service_image_binding(&manifest, &scope(id))
+            .unwrap();
+        assert_eq!(old.sha256, observed_identity(&old_installed).unwrap().0);
+        assert_eq!(old.length, observed_identity(&old_installed).unwrap().1);
+        assert_eq!(old.destination_path, "nextfo-cli.exe");
+        assert_eq!(new.sha256, new_sha);
+        assert_eq!(new.length, new_length);
+        assert_eq!(new.generation, generation);
     }
 
     fn replace_bytes_on_handle(journal: &mut Journal, bytes: &[u8]) {

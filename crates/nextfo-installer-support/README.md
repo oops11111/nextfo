@@ -157,3 +157,29 @@ Even a late cancellation after a confirmed write
 does not return success. The commit marker is not a signature, distribution,
 or release authorization. Tests use fake journal ports; production journal and
 installer execution remain `NOT_RUN`.
+
+## Opt-in interrupted-upgrade recovery
+
+The `i2-image-stop` feature also exposes `recover_interrupted_upgrade` for a
+trusted installer host to reconcile an existing protected transaction. It
+validates the recorded lifecycle before considering recovery, then rechecks
+the manifest-bound old and new images and the fixed service configuration on
+retained handles. V1 and V2 journal records remain readable; recovery decisions
+are recorded in a V3 suffix, with each recovery step durably separated from the
+next.
+
+A healthy new image can be confirmed only after its fixed command, profile,
+service state, retained file bytes and read-only service health observation
+match. Otherwise, the recovery path may restore the old image command and
+automatic-start setting, record that result, then perform a separate start
+intent and verification. If that start intent is already pending and the
+service is still stopped, recovery holds instead of issuing StartService again.
+Unknown, incomplete, conflicting or late results remain held; the API does not
+replay an uncertain step or delete user data.
+
+This is a feature-gated source API, not wired into the CLI or an MSI action.
+Tests cover the shared recovery planner and journal persistence using fake
+service observations and owned temporary journal files. No production journal
+factory, SCM mutation, service start, Program Files access, installer host,
+rollback, Windows VM, signing, or release validation was run. These results do
+not establish live recovery behavior or release readiness.

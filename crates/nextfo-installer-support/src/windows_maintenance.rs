@@ -3,6 +3,8 @@
 use std::marker::PhantomData;
 use std::ptr::{null, null_mut};
 
+#[cfg(feature = "i2-image-stop")]
+use nextfo_payload_manifest_contract::journal::{JournalEntry, JournalHistory, RecoveryAction};
 use nextfo_payload_manifest_contract::journal::{
     JournalError, JournalScope, Operation, OperationResult,
 };
@@ -16,16 +18,22 @@ use nextfo_payload_manifest_contract::protected_storage::{
 use nextfo_payload_manifest_contract::protected_storage::{
     create_fresh_system_journal, CancellationToken, ProtectedJournal, ProtectedStorageError,
 };
+#[cfg(feature = "i2-image-stop")]
+use nextfo_payload_manifest_contract::protected_storage::{
+    open_existing_system_recovery_session, ProtectedRecoverySession,
+};
 use nextfo_payload_manifest_contract::Manifest;
 use windows_service::service::{Service, ServiceAccess};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 #[cfg(feature = "i2-image-stop")]
-use windows_sys::Win32::System::Services::SERVICE_AUTO_START;
+use windows_sys::Win32::System::Services::StartServiceW;
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfigW, SERVICE_DISABLED, SERVICE_NO_CHANGE,
 };
 
 use crate::config_profile::ProfileFields;
+#[cfg(feature = "i2-image-stop")]
+use crate::config_profile::{matches_fixed_profile_with_start, SERVICE_AUTO_START};
 #[cfg(feature = "i2-image-stop")]
 use crate::maintenance::{
     drop_owner_only_after_success, execute_staged_image_commit, CommitImageFailureKind,
@@ -55,6 +63,11 @@ use crate::maintenance::{
 use crate::maintenance::{
     execute_start_barrier, JournalFailureKind, JournalPort, ServiceConfigPort, ServiceReadFailure,
     StartBarrierFailure,
+};
+#[cfg(feature = "i2-image-stop")]
+use crate::recovery::{
+    plan_recovery_with_pending, RecoveryImage, RecoveryObservation, RecoveryPlan,
+    RecoveryServiceState, RecoveryStartMode,
 };
 use crate::windows_preflight::read_profile_fields;
 #[cfg(feature = "i2-image-stage")]
@@ -218,6 +231,51 @@ pub struct CommitImageFailure<'journal> {
     kind: CommitImageFailureKind,
     journal_error: Option<JournalFailureKind>,
     _owner: Box<ServiceHealthConfirmedImageOwner<'journal>>,
+}
+
+/// Result of reconciling an existing interrupted upgrade from validated
+/// journal history and current protected service/image observations.
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryOutcome {
+    RecoveredNewImage,
+    RecoveredOldImage,
+    AlreadyCommitted,
+    AlreadyRecoveredNewImage,
+    AlreadyRecoveredOldImage,
+}
+
+/// Fixed recovery failure categories; no service text, path, PID, or OS error
+/// is retained. The owner is returned so uncertain state remains held.
+#[cfg(feature = "i2-image-stop")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryFailureKind {
+    Cancelled,
+    DeadlineExpired,
+    Journal,
+    ServiceUnavailable,
+    ConfigurationMismatch,
+    ImageMismatch,
+    ServiceStateUnknown,
+    ServiceNotHealthy,
+    UnsupportedHistory,
+    EffectUnknown,
+}
+
+#[cfg(feature = "i2-image-stop")]
+pub struct RecoveryFailure {
+    kind: RecoveryFailureKind,
+    _session: Option<Box<ProtectedRecoverySession>>,
+    _manager: Option<ServiceManager>,
+    _service: Option<Service>,
+    _peer: Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+}
+
+#[cfg(feature = "i2-image-stop")]
+impl RecoveryFailure {
+    pub fn kind(&self) -> RecoveryFailureKind {
+        self.kind
+    }
 }
 
 #[cfg(feature = "i2-image-stop")]
@@ -727,6 +785,546 @@ pub fn commit_staged_service_image<'journal>(
             _owner: Box::new(owner),
         }),
     }
+}
+
+#[cfg(feature = "i2-image-stop")]
+const RECOVERY_WAIT_MS: u64 = 30_000;
+
+/// Reconcile one interrupted upgrade from the fixed protected journal, its
+/// manifest-bound old/new files, and the current fixed SCM service. This does
+/// not run from the CLI and does not touch user data. Any failure returns the
+/// live journal, file namespace, SCM handles, and any observed peer.
+#[cfg(feature = "i2-image-stop")]
+pub fn recover_interrupted_upgrade(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    cancellation: CancellationToken,
+) -> Result<RecoveryOutcome, RecoveryFailure> {
+    let session = match open_existing_system_recovery_session(manifest, scope, cancellation) {
+        Ok(session) => session,
+        Err(error) => {
+            return Err(recovery_failure(
+                recovery_storage_failure(error),
+                None,
+                None,
+                None,
+                None,
+            ));
+        }
+    };
+    let manager = match ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    {
+        Ok(manager) => manager,
+        Err(_) => {
+            return Err(recovery_failure(
+                RecoveryFailureKind::ServiceUnavailable,
+                Some(session),
+                None,
+                None,
+                None,
+            ));
+        }
+    };
+    let service = match manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_CONFIG
+            | ServiceAccess::CHANGE_CONFIG
+            | ServiceAccess::QUERY_STATUS
+            | ServiceAccess::START,
+    ) {
+        Ok(service) => service,
+        Err(_) => {
+            return Err(recovery_failure(
+                RecoveryFailureKind::ServiceUnavailable,
+                Some(session),
+                Some(manager),
+                None,
+                None,
+            ));
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(RECOVERY_WAIT_MS);
+    let mut peer = None;
+    match reconcile_interrupted_upgrade(&session, &service, &mut peer, deadline) {
+        Ok(outcome) => Ok(outcome),
+        Err(kind) => Err(recovery_failure(
+            kind,
+            Some(session),
+            Some(manager),
+            Some(service),
+            peer,
+        )),
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn recovery_failure(
+    kind: RecoveryFailureKind,
+    session: Option<ProtectedRecoverySession>,
+    manager: Option<ServiceManager>,
+    service: Option<Service>,
+    peer: Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+) -> RecoveryFailure {
+    RecoveryFailure {
+        kind,
+        _session: session.map(Box::new),
+        _manager: manager,
+        _service: service,
+        _peer: peer,
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn recovery_storage_failure(error: ProtectedStorageError) -> RecoveryFailureKind {
+    match error {
+        ProtectedStorageError::Cancelled => RecoveryFailureKind::Cancelled,
+        ProtectedStorageError::Journal(_) | ProtectedStorageError::PendingUnknown => {
+            RecoveryFailureKind::Journal
+        }
+        ProtectedStorageError::ActorUnavailable
+        | ProtectedStorageError::ActorRejected
+        | ProtectedStorageError::UnsupportedAnchor
+        | ProtectedStorageError::UnsupportedObservation
+        | ProtectedStorageError::UnsafeNamespace
+        | ProtectedStorageError::ExistingStateRequiresReview
+        | ProtectedStorageError::CreationMayRemain(_)
+        | ProtectedStorageError::Busy => RecoveryFailureKind::ImageMismatch,
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn recovery_record(history: &JournalHistory) -> (Option<RecoveryAction>, Option<OperationResult>) {
+    let mut action = None;
+    let mut result = None;
+    for entry in &history.entries {
+        match *entry {
+            JournalEntry::RecoveryIntent { action: next, .. } => {
+                action = Some(next);
+                result = None;
+            }
+            JournalEntry::RecoveryResult {
+                action: recorded,
+                result: recorded_result,
+                ..
+            } if action == Some(recorded) => result = Some(recorded_result),
+            _ => {}
+        }
+    }
+    (action, result)
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn reconcile_interrupted_upgrade(
+    session: &ProtectedRecoverySession,
+    service: &Service,
+    peer: &mut Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+    deadline: std::time::Instant,
+) -> Result<RecoveryOutcome, RecoveryFailureKind> {
+    if session.cancellation_requested() {
+        return Err(RecoveryFailureKind::Cancelled);
+    }
+    let history = session
+        .history()
+        .map_err(|_| RecoveryFailureKind::Journal)?;
+    if history.validated_recovery_checkpoint().is_none() {
+        return Err(RecoveryFailureKind::UnsupportedHistory);
+    }
+    let (recovery_action, recovery_result) = recovery_record(&history);
+    if recovery_result.is_some_and(|result| result != OperationResult::Confirmed) {
+        return Err(RecoveryFailureKind::EffectUnknown);
+    }
+
+    match (recovery_action, recovery_result) {
+        (Some(RecoveryAction::ConfirmNewImage), Some(OperationResult::Confirmed)) => {
+            verify_recovery_service_health(session, service, false, peer, deadline)?;
+            return Ok(RecoveryOutcome::AlreadyRecoveredNewImage);
+        }
+        (Some(RecoveryAction::RestoreOldImagePreservingData), Some(OperationResult::Confirmed)) => {
+            // This confirms the old command and automatic-start profile only.
+            // Startup has its own durable recovery intent and is not replayed
+            // from this state without a fresh service observation.
+        }
+        (Some(RecoveryAction::FinalizeRestoredOldImageStart), Some(OperationResult::Confirmed)) => {
+            verify_recovery_service_health(session, service, true, peer, deadline)?;
+            return Ok(RecoveryOutcome::AlreadyRecoveredOldImage);
+        }
+        _ => {}
+    }
+
+    let observation = inspect_recovery_service(session, service)?;
+    let pending_recovery_action = recovery_action.filter(|_| recovery_result.is_none());
+    match plan_recovery_with_pending(&history, observation, pending_recovery_action) {
+        RecoveryPlan::VerifyNewCommitted => {
+            verify_recovery_service_health(session, service, false, peer, deadline)?;
+            Ok(RecoveryOutcome::AlreadyCommitted)
+        }
+        RecoveryPlan::VerifyNewThenConfirm => {
+            verify_recovery_service_health(session, service, false, peer, deadline)?;
+            if recovery_action.is_none() {
+                session
+                    .begin(RecoveryAction::ConfirmNewImage)
+                    .map_err(|_| RecoveryFailureKind::Journal)?;
+            }
+            if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+                return Err(RecoveryFailureKind::EffectUnknown);
+            }
+            session
+                .finish(RecoveryAction::ConfirmNewImage, OperationResult::Confirmed)
+                .map_err(|_| RecoveryFailureKind::EffectUnknown)?;
+            Ok(RecoveryOutcome::RecoveredNewImage)
+        }
+        RecoveryPlan::RestoreOld | RecoveryPlan::VerifyOldThenComplete => {
+            if recovery_action == Some(RecoveryAction::RestoreOldImagePreservingData)
+                && recovery_result == Some(OperationResult::Confirmed)
+            {
+                // The old command/start mode are already durably restored.
+                // Record and verify only the separate start boundary. If the
+                // service is active, this verifies it without another start;
+                // a stopped service is handled by StartOldThenVerify.
+                finalize_old_image_start(session, service, peer, deadline, false, false)?;
+                return Ok(RecoveryOutcome::RecoveredOldImage);
+            }
+            if recovery_action.is_none() {
+                session
+                    .begin(RecoveryAction::RestoreOldImagePreservingData)
+                    .map_err(|_| RecoveryFailureKind::Journal)?;
+            }
+            if recovery_action == Some(RecoveryAction::FinalizeRestoredOldImageStart) {
+                verify_recovery_service_health(session, service, true, peer, deadline)?;
+                finish_recovery_result(session, RecoveryAction::FinalizeRestoredOldImageStart)?;
+                return Ok(RecoveryOutcome::RecoveredOldImage);
+            }
+            if recovery_action == Some(RecoveryAction::RestoreOldImagePreservingData)
+                && recovery_result.is_none()
+                && observation.image == RecoveryImage::Old
+                && matches!(
+                    observation.service_state,
+                    RecoveryServiceState::Running | RecoveryServiceState::StartPending
+                )
+            {
+                verify_recovery_service_health(session, service, true, peer, deadline)?;
+            } else {
+                restore_old_image_configuration(session, service, deadline)?;
+            }
+            finish_recovery_result(session, RecoveryAction::RestoreOldImagePreservingData)?;
+            finalize_old_image_start(session, service, peer, deadline, false, true)?;
+            Ok(RecoveryOutcome::RecoveredOldImage)
+        }
+        RecoveryPlan::StartOldThenVerify => {
+            finalize_old_image_start(session, service, peer, deadline, false, true)?;
+            Ok(RecoveryOutcome::RecoveredOldImage)
+        }
+        RecoveryPlan::Hold => Err(RecoveryFailureKind::UnsupportedHistory),
+    }
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn finish_recovery_result(
+    session: &ProtectedRecoverySession,
+    action: RecoveryAction,
+) -> Result<(), RecoveryFailureKind> {
+    if session.cancellation_requested() {
+        return Err(RecoveryFailureKind::EffectUnknown);
+    }
+    session
+        .finish(action, OperationResult::Confirmed)
+        .map_err(|_| RecoveryFailureKind::EffectUnknown)
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn inspect_recovery_service(
+    session: &ProtectedRecoverySession,
+    service: &Service,
+) -> Result<RecoveryObservation, RecoveryFailureKind> {
+    session
+        .images()
+        .reverify()
+        .map_err(|_| RecoveryFailureKind::ImageMismatch)?;
+    let snapshot = read_service_config_snapshot(service)
+        .map_err(|_| RecoveryFailureKind::ServiceUnavailable)?;
+    let (old, new) = (
+        session
+            .images()
+            .matches_old_service_command(&snapshot.binary_path),
+        session
+            .images()
+            .matches_new_service_command(&snapshot.binary_path),
+    );
+    if old == new {
+        return Err(RecoveryFailureKind::ConfigurationMismatch);
+    }
+    if !matches!(
+        snapshot.profile.start_type,
+        SERVICE_DISABLED | SERVICE_AUTO_START
+    ) || matches_fixed_profile_with_start(snapshot.profile, snapshot.profile.start_type).is_err()
+    {
+        return Err(RecoveryFailureKind::ConfigurationMismatch);
+    }
+    let state =
+        query_owner_status(service).map_err(|_| RecoveryFailureKind::ServiceStateUnknown)?;
+    let image = if old {
+        RecoveryImage::Old
+    } else if new {
+        RecoveryImage::New
+    } else {
+        RecoveryImage::Other
+    };
+    let start_mode = match snapshot.profile.start_type {
+        SERVICE_AUTO_START => RecoveryStartMode::Auto,
+        SERVICE_DISABLED => RecoveryStartMode::Disabled,
+        _ => RecoveryStartMode::Other,
+    };
+    let service_state = match state.state {
+        OwnerServiceState::Stopped => RecoveryServiceState::Stopped,
+        OwnerServiceState::Running => RecoveryServiceState::Running,
+        OwnerServiceState::StartPending => RecoveryServiceState::StartPending,
+        OwnerServiceState::Other => RecoveryServiceState::Other,
+    };
+    Ok(RecoveryObservation {
+        image,
+        start_mode,
+        service_state,
+    })
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn restore_old_image_configuration(
+    session: &ProtectedRecoverySession,
+    service: &Service,
+    deadline: std::time::Instant,
+) -> Result<(), RecoveryFailureKind> {
+    if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+        return Err(RecoveryFailureKind::Cancelled);
+    }
+    let observation = inspect_recovery_service(session, service)?;
+    if observation.service_state == RecoveryServiceState::Other
+        || (observation.image == RecoveryImage::New
+            && observation.service_state != RecoveryServiceState::Stopped)
+    {
+        return Err(RecoveryFailureKind::ServiceStateUnknown);
+    }
+    if observation.image == RecoveryImage::New {
+        let mut command = session
+            .images()
+            .old_registered_service_command()
+            .ok_or(RecoveryFailureKind::ImageMismatch)?;
+        // SAFETY: service was opened with CHANGE_CONFIG; this call changes only
+        // the bound binary command on the same retained handle.
+        let changed = unsafe {
+            ChangeServiceConfigW(
+                service.raw_handle(),
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                command.as_mut_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                null(),
+            )
+        };
+        if changed == 0 {
+            return Err(RecoveryFailureKind::EffectUnknown);
+        }
+    }
+    if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+        return Err(RecoveryFailureKind::EffectUnknown);
+    }
+    let snapshot =
+        read_service_config_snapshot(service).map_err(|_| RecoveryFailureKind::EffectUnknown)?;
+    if !session
+        .images()
+        .matches_old_service_command(&snapshot.binary_path)
+    {
+        return Err(RecoveryFailureKind::ConfigurationMismatch);
+    }
+    if observation.start_mode == RecoveryStartMode::Disabled {
+        // SAFETY: only the fixed start mode changes on the same retained SCM
+        // service handle; no unrelated configuration field is supplied.
+        let changed = unsafe {
+            ChangeServiceConfigW(
+                service.raw_handle(),
+                SERVICE_NO_CHANGE,
+                SERVICE_AUTO_START,
+                SERVICE_NO_CHANGE,
+                null(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                null(),
+            )
+        };
+        if changed == 0 {
+            return Err(RecoveryFailureKind::EffectUnknown);
+        }
+    }
+    if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+        return Err(RecoveryFailureKind::EffectUnknown);
+    }
+    let snapshot =
+        read_service_config_snapshot(service).map_err(|_| RecoveryFailureKind::EffectUnknown)?;
+    if !session
+        .images()
+        .matches_old_service_command(&snapshot.binary_path)
+        || matches_fixed_profile_with_start(snapshot.profile, SERVICE_AUTO_START).is_err()
+    {
+        return Err(RecoveryFailureKind::ConfigurationMismatch);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn finalize_old_image_start(
+    session: &ProtectedRecoverySession,
+    service: &Service,
+    peer: &mut Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+    deadline: std::time::Instant,
+    intent_pending: bool,
+    may_issue_start: bool,
+) -> Result<(), RecoveryFailureKind> {
+    if !intent_pending {
+        session
+            .begin(RecoveryAction::FinalizeRestoredOldImageStart)
+            .map_err(|_| RecoveryFailureKind::Journal)?;
+    }
+    let observation = inspect_recovery_service(session, service)?;
+    if observation.image != RecoveryImage::Old || observation.start_mode != RecoveryStartMode::Auto
+    {
+        return Err(RecoveryFailureKind::ConfigurationMismatch);
+    }
+    if observation.service_state == RecoveryServiceState::Stopped {
+        if !may_issue_start || intent_pending {
+            return Err(RecoveryFailureKind::ServiceStateUnknown);
+        }
+        if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+            return Err(RecoveryFailureKind::Cancelled);
+        }
+        session
+            .images()
+            .reverify()
+            .map_err(|_| RecoveryFailureKind::ImageMismatch)?;
+        // SAFETY: this retained fixed service handle was opened with SERVICE_START.
+        let _start_accepted = unsafe { StartServiceW(service.raw_handle(), 0, null()) } != 0;
+        // Never issue a second start from an unresolved intent. If this call is
+        // late, leave the intent pending for state-only reconciliation.
+        if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+            return Err(RecoveryFailureKind::EffectUnknown);
+        }
+        let status =
+            query_owner_status(service).map_err(|_| RecoveryFailureKind::ServiceStateUnknown)?;
+        if !matches!(
+            status.state,
+            OwnerServiceState::Running | OwnerServiceState::StartPending
+        ) {
+            let _ = session.finish(
+                RecoveryAction::FinalizeRestoredOldImageStart,
+                OperationResult::Unknown,
+            );
+            return Err(RecoveryFailureKind::EffectUnknown);
+        }
+    } else if !matches!(
+        observation.service_state,
+        RecoveryServiceState::Running | RecoveryServiceState::StartPending
+    ) {
+        return Err(RecoveryFailureKind::ServiceStateUnknown);
+    }
+    verify_recovery_service_health(session, service, true, peer, deadline)?;
+    finish_recovery_result(session, RecoveryAction::FinalizeRestoredOldImageStart)
+}
+
+#[cfg(feature = "i2-image-stop")]
+fn verify_recovery_service_health(
+    session: &ProtectedRecoverySession,
+    service: &Service,
+    old_image: bool,
+    peer: &mut Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+    deadline: std::time::Instant,
+) -> Result<(), RecoveryFailureKind> {
+    use nextfo_service::windows::pipe_client::connect_owner_stop_pipe_until;
+    use std::time::Duration;
+
+    let image_matches = |command: &[u16]| {
+        if old_image {
+            session.images().matches_old_service_command(command)
+        } else {
+            session.images().matches_new_service_command(command)
+        }
+    };
+    let process_matches = |name: &[u16]| {
+        if old_image {
+            session.images().matches_old_process_native_image_name(name)
+        } else {
+            session.images().matches_new_process_native_image_name(name)
+        }
+    };
+    let mut snapshot = read_service_config_snapshot(service)
+        .map_err(|_| RecoveryFailureKind::ServiceUnavailable)?;
+    if matches_fixed_profile_with_start(snapshot.profile, SERVICE_AUTO_START).is_err()
+        || !image_matches(&snapshot.binary_path)
+    {
+        return Err(RecoveryFailureKind::ConfigurationMismatch);
+    }
+    session
+        .images()
+        .reverify()
+        .map_err(|_| RecoveryFailureKind::ImageMismatch)?;
+    let mut status =
+        query_owner_status(service).map_err(|_| RecoveryFailureKind::ServiceStateUnknown)?;
+    while status.state == OwnerServiceState::StartPending {
+        if session.cancellation_requested() {
+            return Err(RecoveryFailureKind::Cancelled);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(RecoveryFailureKind::DeadlineExpired);
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100)),
+        );
+        status =
+            query_owner_status(service).map_err(|_| RecoveryFailureKind::ServiceStateUnknown)?;
+    }
+    if status.state != OwnerServiceState::Running || !status.own_process || status.process_id == 0 {
+        return Err(RecoveryFailureKind::ServiceNotHealthy);
+    }
+    if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+        return Err(RecoveryFailureKind::DeadlineExpired);
+    }
+    let mut health_peer = connect_owner_stop_pipe_until(deadline)
+        .map_err(|_| RecoveryFailureKind::ServiceNotHealthy)?;
+    if !health_peer.matches_service_process_native_image_name(status.process_id, process_matches) {
+        *peer = Some(health_peer);
+        return Err(RecoveryFailureKind::ServiceNotHealthy);
+    }
+    let after =
+        query_owner_status(service).map_err(|_| RecoveryFailureKind::ServiceStateUnknown)?;
+    if after.state != OwnerServiceState::Running
+        || !after.own_process
+        || after.process_id != status.process_id
+    {
+        *peer = Some(health_peer);
+        return Err(RecoveryFailureKind::ServiceStateUnknown);
+    }
+    snapshot = read_service_config_snapshot(service)
+        .map_err(|_| RecoveryFailureKind::ServiceUnavailable)?;
+    if matches_fixed_profile_with_start(snapshot.profile, SERVICE_AUTO_START).is_err()
+        || !image_matches(&snapshot.binary_path)
+    {
+        *peer = Some(health_peer);
+        return Err(RecoveryFailureKind::ConfigurationMismatch);
+    }
+    session
+        .images()
+        .reverify()
+        .map_err(|_| RecoveryFailureKind::ImageMismatch)?;
+    *peer = Some(health_peer);
+    Ok(())
 }
 
 #[cfg(feature = "i2-image-stop")]
