@@ -22,11 +22,11 @@ pub const LOCAL_BUDGET: Duration = Duration::from_secs(2);
 /// rather than spoken in current-version semantics to an older peer.
 /// Versions outside this range refuse the handshake. This does not relax
 /// pipe-server identity verification, which happens before Hello.
-pub const MIN_HELLO_VERSION: u32 = PROTOCOL_VERSION - 1;
+pub const MIN_HELLO_VERSION: u32 = crate::protocol::MIN_PROTOCOL_VERSION;
 
 /// Whether a Hello reply version is inside the accepted range.
 pub fn hello_version_accepted(version: u32) -> bool {
-    (MIN_HELLO_VERSION..=PROTOCOL_VERSION).contains(&version)
+    crate::protocol::version_accepted(version)
 }
 /// Client wait for operations which include sidecar readiness or HTTP.
 /// This is not a claim that the service operation was cancelled on timeout.

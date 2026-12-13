@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn version_mismatch_closes_the_connection() {
         let c = core();
-        let mut input = "{\"v\":1,\"id\":1,\"request\":{\"type\":\"status\"}}\n".to_string();
+        let mut input = "{\"v\":99,\"id\":1,\"request\":{\"type\":\"status\"}}\n".to_string();
         input += &hello_line();
         let out = run(&c, input.as_bytes());
         assert_eq!(out.len(), 1);

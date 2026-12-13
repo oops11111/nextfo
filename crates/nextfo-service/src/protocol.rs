@@ -50,6 +50,35 @@ pub mod front_quality;
 pub const PIPE_NAME: &str = nextfo_core::SUGGESTED_PIPE_NAME;
 /// Current protocol version.
 pub const PROTOCOL_VERSION: u32 = 2;
+/// Oldest protocol version accepted on the pipe (I-11). Cross-version
+/// upgrade means a client may meet the previous service build and vice
+/// versa: the current and immediately previous versions may speak, but a
+/// downgraded peer is read-only — mutating requests from an older envelope
+/// are refused, never executed in current-version semantics. Versions
+/// outside this range refuse the handshake. This does not relax
+/// pipe-server identity verification, which happens before Hello.
+pub const MIN_PROTOCOL_VERSION: u32 = PROTOCOL_VERSION - 1;
+
+/// Whether a protocol version (envelope, Hello, or reply) is inside the
+/// accepted range.
+pub fn version_accepted(version: u32) -> bool {
+    (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version)
+}
+
+/// Whether a request changes service, guard, or session state. A
+/// downgraded peer may only send requests for which this is false.
+pub fn request_mutates(request: &Request) -> bool {
+    !matches!(
+        request,
+        Request::Hello { .. }
+            | Request::Status
+            | Request::Diagnose
+            | Request::ReadSnapshot
+            | Request::Check { .. }
+            | Request::OpenLogDir
+            | Request::ListFronts
+    )
+}
 /// Longest accepted line, excluding the newline.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// The exact text `unlock.confirm` must carry (the guard's unlock
@@ -736,9 +765,9 @@ pub fn decode_request(line: &[u8]) -> Decoded {
         Err(_) => return reject(0, ErrorCode::BadRequest, "request is not JSON", false),
     };
     let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
-    match value.get("v").and_then(Value::as_u64) {
+    let envelope_v = match value.get("v").and_then(Value::as_u64) {
         None => return reject(id, ErrorCode::BadRequest, "missing protocol version", false),
-        Some(v) if v != u64::from(PROTOCOL_VERSION) => {
+        Some(v) if !u32::try_from(v).is_ok_and(version_accepted) => {
             return reject(
                 id,
                 ErrorCode::VersionMismatch,
@@ -746,7 +775,37 @@ pub fn decode_request(line: &[u8]) -> Decoded {
                 true,
             )
         }
-        Some(_) => {}
+        Some(v) => v,
+    };
+    // I-11: a downgraded (previous-version) peer is read-only. Refuse
+    // mutating request types from an older envelope before decoding them
+    // in current-version semantics.
+    if envelope_v < u64::from(PROTOCOL_VERSION) {
+        let ty = value
+            .get("request")
+            .and_then(|r| r.get("type"))
+            .and_then(Value::as_str);
+        if !matches!(
+            ty,
+            Some(
+                "hello"
+                    | "status"
+                    | "diagnose"
+                    | "read_snapshot"
+                    | "check"
+                    | "open_log_dir"
+                    | "list_fronts"
+            )
+        ) {
+            return reject(
+                id,
+                ErrorCode::VersionMismatch,
+                format!(
+                    "protocol version {envelope_v} is read-only; server speaks {PROTOCOL_VERSION}"
+                ),
+                true,
+            );
+        }
     }
     let request = value.get("request");
     if request.and_then(|r| r.get("type")).and_then(Value::as_str) == Some("unlock") {
@@ -909,7 +968,7 @@ pub fn decode_response(line: &[u8]) -> Result<ResponseLine, String> {
     }
     let resp: ResponseLine =
         serde_json::from_slice(line).map_err(|e| format!("bad reply from service: {e}"))?;
-    if resp.v != PROTOCOL_VERSION {
+    if !version_accepted(resp.v) {
         return Err(format!(
             "service speaks protocol version {}, client speaks {PROTOCOL_VERSION}",
             resp.v
@@ -1196,8 +1255,34 @@ mod tests {
 
     #[test]
     fn version_mismatch_closes() {
-        let d = decode_request(br#"{"v":1,"id":1,"request":{"type":"status"}}"#);
+        let d = decode_request(br#"{"v":99,"id":1,"request":{"type":"status"}}"#);
         assert_eq!(expect_reject(d), (1, ErrorCode::VersionMismatch, true));
+    }
+
+    #[test]
+    fn previous_version_envelope_is_read_only() {
+        // I-11: the previous version may hello and read, never mutate.
+        for body in [
+            r#"{"v":1,"id":1,"request":{"type":"hello","version":1,"client":"x"}}"#,
+            r#"{"v":1,"id":1,"request":{"type":"status"}}"#,
+        ] {
+            assert!(
+                matches!(decode_request(body.as_bytes()), Decoded::Request(_)),
+                "{body}"
+            );
+        }
+        for body in [
+            r#"{"v":1,"id":1,"request":{"type":"disconnect"}}"#,
+            r#"{"v":1,"id":1,"request":{"type":"unlock","confirm":"x"}}"#,
+            r#"{"v":1,"id":1,"request":{"type":"retry"}}"#,
+        ] {
+            let d = decode_request(body.as_bytes());
+            assert_eq!(
+                expect_reject(d),
+                (1, ErrorCode::VersionMismatch, true),
+                "{body}"
+            );
+        }
     }
 
     #[test]
@@ -1255,7 +1340,10 @@ mod tests {
         ));
         assert!(decode_response(err.as_bytes()).unwrap().error.is_some());
         assert!(decode_response(br#"{"v":2,"id":1}"#).is_err());
-        assert!(decode_response(br#"{"v":1,"id":1,"result":{"type":"connected"}}"#).is_err());
+        assert!(decode_response(br#"{"v":99,"id":1,"result":{"type":"connected"}}"#).is_err());
+        // I-11: a previous-version reply decodes; the client stays
+        // read-only against that peer.
+        assert!(decode_response(br#"{"v":1,"id":1,"result":{"type":"connected"}}"#).is_ok());
     }
 
     #[test]

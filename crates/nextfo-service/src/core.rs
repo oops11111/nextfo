@@ -37,10 +37,10 @@ use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, sanitize_sid, CallerIdentity, Op};
 use crate::diagnostics as d;
 use crate::protocol::{
-    confirm_ok, BlockReason, CheckReport, ConnectParams, CountryCode, EgressCheck, ErrorCode,
-    FirstHopCheck, FrontEntry, GuardCheck, GuardSummary, LandingSummary, ProtocolError, Request,
-    RequestLine, Response, ResponseLine, SecretUrl, ServiceCheck, SessionState, StatusReport,
-    UiState, CONFIRM_REQUIRED_MSG, PROTOCOL_VERSION,
+    confirm_ok, request_mutates, version_accepted, BlockReason, CheckReport, ConnectParams,
+    CountryCode, EgressCheck, ErrorCode, FirstHopCheck, FrontEntry, GuardCheck, GuardSummary,
+    LandingSummary, ProtocolError, Request, RequestLine, Response, ResponseLine, SecretUrl,
+    ServiceCheck, SessionState, StatusReport, UiState, CONFIRM_REQUIRED_MSG, PROTOCOL_VERSION,
 };
 
 /// Counts from a subscription update.
@@ -738,7 +738,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             close: false,
         };
 
-        if req.v != PROTOCOL_VERSION {
+        if !version_accepted(req.v) || (req.v < PROTOCOL_VERSION && request_mutates(&req.request)) {
             return Reply {
                 line: ResponseLine::err(
                     id,
@@ -750,7 +750,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
 
         match req.request {
             Request::Hello { version, .. } => {
-                if version != PROTOCOL_VERSION {
+                if !version_accepted(version) {
                     return Reply {
                         line: ResponseLine::err(
                             id,
