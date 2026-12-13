@@ -673,6 +673,9 @@ enum LifecycleError {
     CallbackCountUnderflow,
     CallbackCountOverflow,
     DuplicateWait,
+    /// S-22: a latched terminal observation (job Empty, resource
+    /// Complete) was later contradicted by a weaker observation.
+    ObservationRegression,
 }
 
 struct HelperLifecycle {
@@ -734,9 +737,39 @@ impl HelperLifecycle {
                     }
                     self.waited_exit = Some(code);
                 }
-                HelperEvent::JobObserved(value) => self.job = value,
-                HelperEvent::StreamObserved(value) => self.stream = value,
-                HelperEvent::SessionObserved(value) => self.session = value,
+                // S-22: observations latch monotonically. Progress
+                // (Unknown -> NonEmpty -> Empty, Unknown -> Complete)
+                // is accepted; contradicting a latched terminal fact
+                // is an invalid observation, so a stale or out-of-order
+                // report cannot rewrite cleanup state either way.
+                HelperEvent::JobObserved(value) => {
+                    let regresses = matches!(
+                        (self.job, value),
+                        (JobObservation::Empty, JobObservation::NonEmpty)
+                            | (JobObservation::Empty, JobObservation::Unknown)
+                            | (JobObservation::NonEmpty, JobObservation::Unknown)
+                    );
+                    if regresses {
+                        return Err(LifecycleError::ObservationRegression);
+                    }
+                    self.job = value;
+                }
+                HelperEvent::StreamObserved(value) => {
+                    if self.stream == ResourceObservation::Complete
+                        && value == ResourceObservation::Unknown
+                    {
+                        return Err(LifecycleError::ObservationRegression);
+                    }
+                    self.stream = value;
+                }
+                HelperEvent::SessionObserved(value) => {
+                    if self.session == ResourceObservation::Complete
+                        && value == ResourceObservation::Unknown
+                    {
+                        return Err(LifecycleError::ObservationRegression);
+                    }
+                    self.session = value;
+                }
             }
             Ok(())
         })();
@@ -1042,6 +1075,45 @@ mod tests {
         assert_eq!(
             lifecycle_decision(&failed_helper),
             LifecycleDecision::HelperFailedCleanupComplete
+        );
+    }
+
+    #[test]
+    fn s22_terminal_observations_latch_and_reject_regression() {
+        let mut facts = HelperLifecycle::new();
+        facts.observe(HelperEvent::CloseReturned).unwrap();
+        facts.observe(HelperEvent::WaitReaped(0)).unwrap();
+        facts
+            .observe(HelperEvent::JobObserved(JobObservation::Empty))
+            .unwrap();
+        facts
+            .observe(HelperEvent::StreamObserved(ResourceObservation::Complete))
+            .unwrap();
+        facts
+            .observe(HelperEvent::SessionObserved(ResourceObservation::Complete))
+            .unwrap();
+        assert_eq!(
+            lifecycle_decision(&facts),
+            LifecycleDecision::CompleteSyntheticCleanup
+        );
+        // A later weaker observation cannot rewrite the latched facts;
+        // it invalidates the sequence instead of silently overwriting.
+        assert_eq!(
+            facts.observe(HelperEvent::JobObserved(JobObservation::NonEmpty)),
+            Err(LifecycleError::ObservationRegression)
+        );
+        assert_eq!(
+            lifecycle_decision(&facts),
+            LifecycleDecision::InvalidObservation(LifecycleError::ObservationRegression)
+        );
+
+        let mut resource = HelperLifecycle::new();
+        resource
+            .observe(HelperEvent::StreamObserved(ResourceObservation::Complete))
+            .unwrap();
+        assert_eq!(
+            resource.observe(HelperEvent::StreamObserved(ResourceObservation::Unknown)),
+            Err(LifecycleError::ObservationRegression)
         );
     }
 
