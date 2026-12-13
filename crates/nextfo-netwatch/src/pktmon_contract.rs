@@ -21,6 +21,8 @@ use super::pktmon_capability::{
 };
 
 const MAX_FAKE_BUFFER_BYTES: usize = 64 * 1024;
+/// S-23: row-count cap for one enumeration projection.
+const MAX_ENUM_ROWS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportName {
@@ -290,6 +292,13 @@ enum LayoutError {
     UnexpectedBytesNeeded,
     NoRows,
     InvalidGuidRange,
+    /// S-23: filled_bytes exceeded bytes_needed, or rows exceeded the cap.
+    InconsistentLengths,
+    TooManyRows,
+    DuplicateSourceId,
+    DuplicateGuid,
+    ZeroGuid,
+    OverlappingGuidRanges,
 }
 
 enum EnumReply {
@@ -326,8 +335,37 @@ fn project_rows(
     if bytes_needed > buffer.len() || filled_bytes > buffer.len() {
         return Err(LayoutError::CapacityTooSmall);
     }
+    // S-23: lengths must nest (filled <= needed <= capacity) and the
+    // row count is bounded before any projection work.
+    if filled_bytes > bytes_needed {
+        return Err(LayoutError::InconsistentLengths);
+    }
     if rows.is_empty() {
         return Err(LayoutError::NoRows);
+    }
+    if rows.len() > MAX_ENUM_ROWS {
+        return Err(LayoutError::TooManyRows);
+    }
+    // S-23: source identity must be unambiguous: unique ids, unique
+    // non-zero GUIDs, and non-overlapping GUID ranges.
+    {
+        let mut ids: Vec<u32> = Vec::with_capacity(rows.len());
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for row in &rows {
+            if ids.contains(&row.id) {
+                return Err(LayoutError::DuplicateSourceId);
+            }
+            ids.push(row.id);
+            if let Some(range) = &row.guid_range {
+                if ranges
+                    .iter()
+                    .any(|seen| range.start < seen.end && seen.start < range.end)
+                {
+                    return Err(LayoutError::OverlappingGuidRanges);
+                }
+                ranges.push(range.clone());
+            }
+        }
     }
     rows.into_iter()
         .map(|row| {
@@ -344,6 +382,9 @@ fn project_rows(
                     let bytes: [u8; 16] = buffer[range]
                         .try_into()
                         .map_err(|_| LayoutError::InvalidGuidRange)?;
+                    if bytes == [0_u8; 16] {
+                        return Err(LayoutError::ZeroGuid);
+                    }
                     Some(Guid(bytes))
                 }
             };
@@ -355,7 +396,18 @@ fn project_rows(
             })
         })
         .collect::<Result<Vec<_>, _>>()
-        .map(|sources| EnumResult { sources })
+        .and_then(|sources| {
+            let mut guids: Vec<Guid> = Vec::new();
+            for source in &sources {
+                if let Some(guid) = source.guid {
+                    if guids.contains(&guid) {
+                        return Err(LayoutError::DuplicateGuid);
+                    }
+                    guids.push(guid);
+                }
+            }
+            Ok(EnumResult { sources })
+        })
 }
 
 fn enumerate_owned(api: &mut impl EnumApi) -> Result<EnumResult, EnumerationError> {
@@ -863,6 +915,59 @@ mod tests {
         assert_eq!(rows[0].secondary_id, 8);
         assert_eq!(rows[0].parent_id, 9);
         assert!(rows[0].guid == Some(Guid(GUID_BYTES)));
+    }
+
+    #[test]
+    fn s23_projection_rejects_ambiguous_or_inconsistent_rows() {
+        let buffer = [7_u8; 64];
+        // filled > needed
+        assert!(matches!(
+            project_rows(&buffer, 16, 32, vec![source_layout(Some(0..16))]),
+            Err(LayoutError::InconsistentLengths)
+        ));
+        // duplicate id
+        assert!(matches!(
+            project_rows(
+                &buffer,
+                32,
+                32,
+                vec![source_layout(Some(0..16)), source_layout(Some(16..32))]
+            ),
+            Err(LayoutError::DuplicateSourceId)
+        ));
+        // overlapping GUID ranges (distinct ids)
+        let mut second = source_layout(Some(8..24));
+        second.id = 8;
+        assert!(matches!(
+            project_rows(&buffer, 32, 32, vec![source_layout(Some(0..16)), second]),
+            Err(LayoutError::OverlappingGuidRanges)
+        ));
+        // duplicate GUID bytes at distinct ranges
+        let mut second = source_layout(Some(16..32));
+        second.id = 8;
+        assert!(matches!(
+            project_rows(&buffer, 32, 32, vec![source_layout(Some(0..16)), second]),
+            Err(LayoutError::DuplicateGuid)
+        ));
+        // all-zero GUID
+        let zeros = [0_u8; 64];
+        assert!(matches!(
+            project_rows(&zeros, 16, 16, vec![source_layout(Some(0..16))]),
+            Err(LayoutError::ZeroGuid)
+        ));
+        // row cap
+        let many: Vec<SourceLayout> = (0..=MAX_ENUM_ROWS)
+            .map(|i| SourceLayout {
+                id: i as u32,
+                secondary_id: 0,
+                parent_id: 0,
+                guid_range: None,
+            })
+            .collect();
+        assert!(matches!(
+            project_rows(&buffer, 16, 16, many),
+            Err(LayoutError::TooManyRows)
+        ));
     }
 
     #[test]
