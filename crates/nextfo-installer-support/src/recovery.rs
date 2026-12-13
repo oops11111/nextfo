@@ -41,6 +41,11 @@ pub(crate) enum RecoveryPlan {
     /// Pre-switch abort (I-2): restore automatic start on the old image,
     /// start it if stopped, and verify health. Never switches the image.
     RestorePreSwitch,
+    /// Health check durably failed while the new image is still running
+    /// (I-3): stop the new service under the RestoreOld recovery intent,
+    /// wait for it to stop, then restore the old image. Never planned for
+    /// a health-confirmed or health-unknown running new image.
+    StopNewThenRestoreOld,
     Hold,
 }
 
@@ -71,22 +76,47 @@ pub(crate) fn plan_recovery_with_pending(
         observed.start_mode,
         RecoveryStartMode::Auto | RecoveryStartMode::Disabled
     );
+    let health_failed = checkpoint.operation() == Operation::CheckServiceHealth
+        && checkpoint.result() == Some(OperationResult::Failed);
+
+    // Last recovery step, if any: (action, result). `None` result means the
+    // intent is still pending; Failed/Unknown results are retryable after
+    // live re-verification (I-3).
+    let mut last_step: Option<(RecoveryAction, Option<OperationResult>)> = None;
+    for entry in &history.entries {
+        match *entry {
+            JournalEntry::RecoveryIntent { action, .. } => last_step = Some((action, None)),
+            JournalEntry::RecoveryResult { action, result, .. } => {
+                if last_step.is_some_and(|(pending, _)| pending == action) {
+                    last_step = Some((action, Some(result)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let restore_old_plan = |observed: RecoveryObservation| -> RecoveryPlan {
+        if !known_mode {
+            return RecoveryPlan::Hold;
+        }
+        match (observed.image, observed.service_state) {
+            (
+                RecoveryImage::Old,
+                RecoveryServiceState::Running | RecoveryServiceState::StartPending,
+            ) => RecoveryPlan::VerifyOldThenComplete,
+            (RecoveryImage::Old | RecoveryImage::New, RecoveryServiceState::Stopped) => {
+                RecoveryPlan::RestoreOld
+            }
+            (
+                RecoveryImage::New,
+                RecoveryServiceState::Running | RecoveryServiceState::StartPending,
+            ) if health_failed => RecoveryPlan::StopNewThenRestoreOld,
+            _ => RecoveryPlan::Hold,
+        }
+    };
 
     if let Some(action) = pending_action {
-        let pending_matches = history
-            .entries
-            .iter()
-            .rev()
-            .find(|entry| {
-                matches!(
-                    entry,
-                    JournalEntry::RecoveryIntent { .. } | JournalEntry::RecoveryResult { .. }
-                )
-            })
-            .is_some_and(|entry| {
-                matches!(entry, JournalEntry::RecoveryIntent { action: current, .. } if *current == action)
-            });
-        if !pending_matches {
+        if last_step != Some((action, None)) {
             return RecoveryPlan::Hold;
         }
         return match action {
@@ -97,24 +127,32 @@ pub(crate) fn plan_recovery_with_pending(
             {
                 RecoveryPlan::VerifyNewThenConfirm
             }
-            RecoveryAction::RestoreOldImagePreservingData if known_mode => {
-                match (observed.image, observed.service_state) {
-                    (
-                        RecoveryImage::Old,
-                        RecoveryServiceState::Running | RecoveryServiceState::StartPending,
-                    ) => RecoveryPlan::VerifyOldThenComplete,
-                    (RecoveryImage::Old | RecoveryImage::New, RecoveryServiceState::Stopped) => {
-                        RecoveryPlan::RestoreOld
-                    }
-                    _ => RecoveryPlan::Hold,
-                }
+            // Confirmation can no longer succeed: the new service stopped
+            // after health was confirmed. Supersede with old-image restore
+            // (executor records the confirmation as Failed first).
+            RecoveryAction::ConfirmNewImage
+                if observed.image == RecoveryImage::New
+                    && observed.service_state == RecoveryServiceState::Stopped
+                    && known_mode =>
+            {
+                RecoveryPlan::RestoreOld
             }
+            RecoveryAction::RestoreOldImagePreservingData => restore_old_plan(observed),
             RecoveryAction::FinalizeRestoredOldImageStart
                 if observed.image == RecoveryImage::Old
                     && observed.start_mode == RecoveryStartMode::Auto
                     && active =>
             {
                 RecoveryPlan::VerifyOldThenComplete
+            }
+            // The earlier start did not take effect; re-issue it under the
+            // same finalize intent.
+            RecoveryAction::FinalizeRestoredOldImageStart
+                if observed.image == RecoveryImage::Old
+                    && observed.start_mode == RecoveryStartMode::Auto
+                    && observed.service_state == RecoveryServiceState::Stopped =>
+            {
+                RecoveryPlan::StartOldThenVerify
             }
             RecoveryAction::RestorePreSwitchStartMode
                 if observed.image == RecoveryImage::Old
@@ -127,16 +165,15 @@ pub(crate) fn plan_recovery_with_pending(
         };
     }
 
-    if history.entries.iter().rev().find_map(|entry| match *entry {
-        JournalEntry::RecoveryIntent { action, .. } => Some(action),
-        _ => None,
-    }) == Some(RecoveryAction::RestoreOldImagePreservingData)
-        && history.entries.iter().rev().find_map(|entry| match *entry {
-            JournalEntry::RecoveryResult { action, result, .. } => Some((action, result)),
-            _ => None,
-        }) == Some((
+    // A pending intent the caller did not declare is never planned around.
+    if matches!(last_step, Some((_, None))) {
+        return RecoveryPlan::Hold;
+    }
+
+    if last_step
+        == Some((
             RecoveryAction::RestoreOldImagePreservingData,
-            OperationResult::Confirmed,
+            Some(OperationResult::Confirmed),
         ))
     {
         return match (observed.image, observed.start_mode, observed.service_state) {
@@ -165,15 +202,12 @@ pub(crate) fn plan_recovery_with_pending(
         };
     }
 
-    if history.allows_recovery_action(RecoveryAction::ConfirmNewImage) {
-        return if observed.image == RecoveryImage::New
-            && observed.start_mode == RecoveryStartMode::Auto
-            && active
-        {
-            RecoveryPlan::VerifyNewThenConfirm
-        } else {
-            RecoveryPlan::Hold
-        };
+    if history.allows_recovery_action(RecoveryAction::ConfirmNewImage)
+        && observed.image == RecoveryImage::New
+        && observed.start_mode == RecoveryStartMode::Auto
+        && active
+    {
+        return RecoveryPlan::VerifyNewThenConfirm;
     }
 
     if history.allows_recovery_action(RecoveryAction::RestorePreSwitchStartMode) {
@@ -187,17 +221,33 @@ pub(crate) fn plan_recovery_with_pending(
         };
     }
 
-    if history.allows_recovery_action(RecoveryAction::RestoreOldImagePreservingData) && known_mode {
-        return match (observed.image, observed.service_state) {
+    if history.allows_recovery_action(RecoveryAction::FinalizeRestoredOldImageStart) {
+        return match (observed.image, observed.start_mode, observed.service_state) {
             (
                 RecoveryImage::Old,
+                RecoveryStartMode::Auto,
                 RecoveryServiceState::Running | RecoveryServiceState::StartPending,
             ) => RecoveryPlan::VerifyOldThenComplete,
-            (RecoveryImage::Old | RecoveryImage::New, RecoveryServiceState::Stopped) => {
-                RecoveryPlan::RestoreOld
+            (RecoveryImage::Old, RecoveryStartMode::Auto, RecoveryServiceState::Stopped) => {
+                RecoveryPlan::StartOldThenVerify
             }
             _ => RecoveryPlan::Hold,
         };
+    }
+
+    if history.allows_recovery_action(RecoveryAction::RestoreOldImagePreservingData) {
+        // Health was confirmed but the new service has since stopped:
+        // confirmation is no longer possible, restore the old image.
+        // A health-confirmed running new image is never rolled back here,
+        // and an old image already running in that state is a contradiction
+        // for a human to adjudicate, not an automatic completion.
+        if history.allows_recovery_action(RecoveryAction::ConfirmNewImage)
+            && !(observed.image == RecoveryImage::New
+                && observed.service_state == RecoveryServiceState::Stopped)
+        {
+            return RecoveryPlan::Hold;
+        }
+        return restore_old_plan(observed);
     }
 
     RecoveryPlan::Hold
@@ -407,6 +457,8 @@ mod tests {
             sequence: 101,
             action: RecoveryAction::FinalizeRestoredOldImageStart,
         });
+        // I-3: a pending finalize with the service stopped re-issues the
+        // start under the same intent instead of holding forever.
         assert_eq!(
             plan_recovery_with_pending(
                 &start_pending,
@@ -417,7 +469,7 @@ mod tests {
                 ),
                 Some(RecoveryAction::FinalizeRestoredOldImageStart)
             ),
-            RecoveryPlan::Hold
+            RecoveryPlan::StartOldThenVerify
         );
         assert_eq!(
             plan_recovery_with_pending(
@@ -562,5 +614,199 @@ mod tests {
             ),
             RecoveryPlan::Hold
         );
+    }
+
+    fn with_recovery(
+        mut history: JournalHistory,
+        steps: &[(RecoveryAction, Option<OperationResult>)],
+    ) -> JournalHistory {
+        let mut sequence = 100;
+        for (action, result) in steps {
+            history.entries.push(JournalEntry::RecoveryIntent {
+                sequence,
+                action: *action,
+            });
+            sequence += 1;
+            if let Some(result) = result {
+                history.entries.push(JournalEntry::RecoveryResult {
+                    sequence,
+                    action: *action,
+                    result: *result,
+                });
+                sequence += 1;
+            }
+        }
+        history
+    }
+
+    #[test]
+    fn i3_post_switch_dead_ends_have_reachable_plans() {
+        let mut operations = prefix();
+        operations.push((Operation::RequestServiceStart, OperationResult::Confirmed));
+        operations.push((Operation::CheckServiceHealth, OperationResult::Confirmed));
+        let health_ok = make_history(&operations);
+        // Health confirmed but the new service stopped: restore old.
+        assert_eq!(
+            plan_recovery(
+                &health_ok,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Stopped
+                )
+            ),
+            RecoveryPlan::RestoreOld
+        );
+        // Pending confirmation superseded the same way.
+        let confirm_pending = with_recovery(
+            health_ok.clone(),
+            &[(RecoveryAction::ConfirmNewImage, None)],
+        );
+        assert_eq!(
+            plan_recovery_with_pending(
+                &confirm_pending,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Stopped
+                ),
+                Some(RecoveryAction::ConfirmNewImage)
+            ),
+            RecoveryPlan::RestoreOld
+        );
+        // Failed confirmation retries while healthy, restores once stopped.
+        let confirm_failed = with_recovery(
+            health_ok,
+            &[(
+                RecoveryAction::ConfirmNewImage,
+                Some(OperationResult::Failed),
+            )],
+        );
+        assert_eq!(
+            plan_recovery(
+                &confirm_failed,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Running
+                )
+            ),
+            RecoveryPlan::VerifyNewThenConfirm
+        );
+        assert_eq!(
+            plan_recovery(
+                &confirm_failed,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Stopped
+                )
+            ),
+            RecoveryPlan::RestoreOld
+        );
+
+        // Health failed with the new image still running: stop then restore.
+        let mut operations = prefix();
+        operations.push((Operation::RequestServiceStart, OperationResult::Confirmed));
+        operations.push((Operation::CheckServiceHealth, OperationResult::Failed));
+        let health_failed = make_history(&operations);
+        assert_eq!(
+            plan_recovery(
+                &health_failed,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Running
+                )
+            ),
+            RecoveryPlan::StopNewThenRestoreOld
+        );
+        // Unknown restore outcome retries from live observation.
+        let restore_unknown = with_recovery(
+            health_failed,
+            &[(
+                RecoveryAction::RestoreOldImagePreservingData,
+                Some(OperationResult::Unknown),
+            )],
+        );
+        assert_eq!(
+            plan_recovery(
+                &restore_unknown,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Running
+                )
+            ),
+            RecoveryPlan::StopNewThenRestoreOld
+        );
+        assert_eq!(
+            plan_recovery(
+                &restore_unknown,
+                observed(
+                    RecoveryImage::Old,
+                    RecoveryStartMode::Auto,
+                    RecoveryServiceState::Stopped
+                )
+            ),
+            RecoveryPlan::RestoreOld
+        );
+    }
+
+    #[test]
+    fn i3_planner_invariants_hold_across_observations() {
+        let mut health_ok_ops = prefix();
+        health_ok_ops.push((Operation::RequestServiceStart, OperationResult::Confirmed));
+        health_ok_ops.push((Operation::CheckServiceHealth, OperationResult::Confirmed));
+        let mut health_failed_ops = prefix();
+        health_failed_ops.push((Operation::RequestServiceStart, OperationResult::Confirmed));
+        health_failed_ops.push((Operation::CheckServiceHealth, OperationResult::Failed));
+        let mut health_unknown_ops = prefix();
+        health_unknown_ops.push((Operation::RequestServiceStart, OperationResult::Confirmed));
+        health_unknown_ops.push((Operation::CheckServiceHealth, OperationResult::Unknown));
+        let histories = [
+            make_history(&health_ok_ops),
+            make_history(&health_failed_ops),
+            make_history(&health_unknown_ops),
+            make_history(&prefix()),
+        ];
+        for (index, history) in histories.iter().enumerate() {
+            for image in [RecoveryImage::Old, RecoveryImage::New, RecoveryImage::Other] {
+                for mode in [
+                    RecoveryStartMode::Auto,
+                    RecoveryStartMode::Disabled,
+                    RecoveryStartMode::Other,
+                ] {
+                    for state in [
+                        RecoveryServiceState::Stopped,
+                        RecoveryServiceState::Running,
+                        RecoveryServiceState::StartPending,
+                        RecoveryServiceState::Other,
+                    ] {
+                        let plan = plan_recovery(history, observed(image, mode, state));
+                        let active = matches!(
+                            state,
+                            RecoveryServiceState::Running | RecoveryServiceState::StartPending
+                        );
+                        if plan == RecoveryPlan::StopNewThenRestoreOld {
+                            // Only a durably failed health check may stop a
+                            // running new image.
+                            assert_eq!(index, 1);
+                            assert_eq!(image, RecoveryImage::New);
+                            assert!(active);
+                        }
+                        if plan == RecoveryPlan::VerifyNewThenConfirm {
+                            assert_eq!(index, 0);
+                            assert_eq!(image, RecoveryImage::New);
+                            assert_eq!(mode, RecoveryStartMode::Auto);
+                            assert!(active);
+                        }
+                        if image == RecoveryImage::Other || mode == RecoveryStartMode::Other {
+                            assert_eq!(plan, RecoveryPlan::Hold);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

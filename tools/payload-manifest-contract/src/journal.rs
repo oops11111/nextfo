@@ -895,11 +895,7 @@ impl RecoveryJournal {
         if should_abort() {
             return Err(JournalError::Cancelled);
         }
-        if self.recovery_pending.is_some()
-            || self
-                .recovery_result
-                .is_some_and(|(_, result)| result != OperationResult::Confirmed)
-        {
+        if self.recovery_pending.is_some() {
             return Err(self.fail(JournalError::InvalidTransition));
         }
         if !recovery_action_allowed(&self.entries, action) {
@@ -910,7 +906,11 @@ impl RecoveryJournal {
     }
 
     /// Complete the single recovery action only after same-session readback.
-    /// A non-confirmed result is durably held and returned as unknown.
+    /// `Failed` is a determinate, durably recorded failure: the writer stays
+    /// usable for an allowed retry or superseding action. `Unknown` means
+    /// the effect may or may not have happened; it is returned as unknown
+    /// and this writer is held — retry requires reopening and re-verifying
+    /// live state first (manual adjudication entry, I-3).
     #[cfg(test)]
     pub(crate) fn finish_recovery(
         &mut self,
@@ -934,10 +934,10 @@ impl RecoveryJournal {
             return Err(self.fail(JournalError::WrongReceipt));
         }
         self.append(Event::RecoveryResult(action, result), &mut should_abort)?;
-        if result == OperationResult::Confirmed {
-            Ok(())
-        } else {
+        if result == OperationResult::Unknown {
             Err(self.fail(JournalError::UnknownOutcome))
+        } else {
+            Ok(())
         }
     }
 
@@ -1222,17 +1222,14 @@ fn parse_log_allow_empty(bytes: &[u8]) -> Result<ParsedLog, JournalError> {
                 if record.format != JournalFormat::V3
                     || parsed.record_count == 0
                     || parsed.recovery_pending.is_some()
-                    || parsed
-                        .recovery_result
-                        .is_some_and(|(_, result)| result != OperationResult::Confirmed)
                     || !recovery_action_allowed(&parsed.entries, action)
                 {
                     return Err(JournalError::Corrupt);
                 }
-                // V3 permits one constrained follow-up action only after a
-                // confirmed old-image configuration restoration. The earlier
-                // result remains in `entries`; this field tracks the current
-                // recovery step only.
+                // Constrained follow-ups only: finalize after a confirmed
+                // old-image restoration, or a retry/superseding action after
+                // a failed/unknown recovery result (I-3). Earlier results
+                // remain in `entries`; this field tracks the current step.
                 parsed.recovery_result = None;
                 parsed.recovery_pending = Some(action);
                 parsed.entries.push(JournalEntry::RecoveryIntent {
@@ -1291,23 +1288,47 @@ fn recovery_action_allowed(entries: &[JournalEntry], action: RecoveryAction) -> 
             _ => {}
         }
     }
-    match recovery_steps.as_slice() {
-        [] => match action {
-            RecoveryAction::ConfirmNewImage => prefix.health_confirmed && !prefix.committed,
-            RecoveryAction::RestoreOldImagePreservingData => {
-                prefix.switch_seen && !prefix.committed
-            }
-            RecoveryAction::FinalizeRestoredOldImageStart => false,
-            RecoveryAction::RestorePreSwitchStartMode => {
-                prefix.barrier_seen && !prefix.switch_seen && !prefix.committed
-            }
-        },
-        [(RecoveryAction::RestoreOldImagePreservingData, Some(OperationResult::Confirmed))] => {
+    // Base eligibility from the ordinary-operation prefix alone.
+    let base_allowed = |action: RecoveryAction| match action {
+        RecoveryAction::ConfirmNewImage => prefix.health_confirmed && !prefix.committed,
+        RecoveryAction::RestoreOldImagePreservingData => prefix.switch_seen && !prefix.committed,
+        RecoveryAction::FinalizeRestoredOldImageStart => false,
+        RecoveryAction::RestorePreSwitchStartMode => {
+            prefix.barrier_seen && !prefix.switch_seen && !prefix.committed
+        }
+    };
+    // Earlier steps were each validated when appended; only the last step
+    // decides what may follow.
+    let restore_old_confirmed = recovery_steps.iter().any(|step| {
+        *step
+            == (
+                RecoveryAction::RestoreOldImagePreservingData,
+                Some(OperationResult::Confirmed),
+            )
+    });
+    match recovery_steps.last() {
+        None => base_allowed(action),
+        Some((_, None)) => false,
+        Some((RecoveryAction::RestoreOldImagePreservingData, Some(OperationResult::Confirmed))) => {
             action == RecoveryAction::FinalizeRestoredOldImageStart
                 && prefix.switch_seen
                 && !prefix.committed
         }
-        _ => false,
+        // Retry after a determinate failure or an unknown outcome, or
+        // supersede a failed/unknown confirmation with old-image restore.
+        // The caller must re-verify live state before acting.
+        Some((last, Some(OperationResult::Failed | OperationResult::Unknown))) => {
+            (action == *last
+                && (base_allowed(action)
+                    || (action == RecoveryAction::FinalizeRestoredOldImageStart
+                        && restore_old_confirmed
+                        && prefix.switch_seen
+                        && !prefix.committed)))
+                || (*last == RecoveryAction::ConfirmNewImage
+                    && action == RecoveryAction::RestoreOldImagePreservingData
+                    && base_allowed(action))
+        }
+        Some((_, Some(OperationResult::Confirmed))) => false,
     }
 }
 
@@ -3656,5 +3677,97 @@ pub(crate) mod tests {
         let history = Journal::inspect_history(dir.file()).unwrap();
         assert!(!history.allows_recovery_action(RecoveryAction::RestorePreSwitchStartMode));
         assert!(history.allows_recovery_action(RecoveryAction::RestoreOldImagePreservingData));
+    }
+
+    #[test]
+    fn i3_failed_or_unknown_recovery_can_retry_or_be_superseded() {
+        // Health confirmed, confirmation recorded Failed, then superseded by
+        // old-image restore in the same writer session.
+        let dir = TestDir::new();
+        let attempt_id = attempt(221);
+        let mut writer = create(&dir, attempt_id);
+        for operation in [
+            Operation::StageImage,
+            Operation::AcquireStartBarrier,
+            Operation::StopOldOwner,
+            Operation::SwitchImage,
+            Operation::RestoreStartMode,
+            Operation::RequestServiceStart,
+            Operation::CheckServiceHealth,
+        ] {
+            let receipt = writer.record_intent(operation).unwrap();
+            writer
+                .record_result(receipt, OperationResult::Confirmed)
+                .unwrap();
+        }
+        drop(writer);
+        let manifest = scoped_manifest();
+        let mut recovery =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt_id)).unwrap();
+        recovery
+            .begin_recovery(RecoveryAction::ConfirmNewImage)
+            .unwrap();
+        recovery
+            .finish_recovery(RecoveryAction::ConfirmNewImage, OperationResult::Failed)
+            .unwrap();
+        recovery
+            .begin_recovery(RecoveryAction::RestoreOldImagePreservingData)
+            .unwrap();
+        // Unknown holds this writer; retry requires reopening.
+        assert_eq!(
+            recovery.finish_recovery(
+                RecoveryAction::RestoreOldImagePreservingData,
+                OperationResult::Unknown
+            ),
+            Err(JournalError::UnknownOutcome)
+        );
+        drop(recovery);
+        let mut reopened =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt_id)).unwrap();
+        reopened
+            .begin_recovery(RecoveryAction::RestoreOldImagePreservingData)
+            .unwrap();
+        reopened
+            .finish_recovery(
+                RecoveryAction::RestoreOldImagePreservingData,
+                OperationResult::Confirmed,
+            )
+            .unwrap();
+        reopened
+            .begin_recovery(RecoveryAction::FinalizeRestoredOldImageStart)
+            .unwrap();
+        assert_eq!(
+            reopened.finish_recovery(
+                RecoveryAction::FinalizeRestoredOldImageStart,
+                OperationResult::Unknown
+            ),
+            Err(JournalError::UnknownOutcome)
+        );
+        drop(reopened);
+        let mut finalizing =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt_id)).unwrap();
+        finalizing
+            .begin_recovery(RecoveryAction::FinalizeRestoredOldImageStart)
+            .unwrap();
+        finalizing
+            .finish_recovery(
+                RecoveryAction::FinalizeRestoredOldImageStart,
+                OperationResult::Confirmed,
+            )
+            .unwrap();
+        assert_eq!(
+            finalizing.history().snapshot.recovery,
+            RecoveryStatus::RecoveredOldImage
+        );
+        // A confirmed terminal recovery allows nothing further.
+        assert_eq!(
+            finalizing.begin_recovery(RecoveryAction::RestoreOldImagePreservingData),
+            Err(JournalError::InvalidTransition)
+        );
+        drop(finalizing);
+        assert_eq!(
+            Journal::inspect(dir.file()).unwrap().recovery,
+            RecoveryStatus::RecoveredOldImage
+        );
     }
 }

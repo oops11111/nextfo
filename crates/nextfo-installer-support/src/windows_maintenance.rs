@@ -833,7 +833,10 @@ pub fn recover_interrupted_upgrade(
         ServiceAccess::QUERY_CONFIG
             | ServiceAccess::CHANGE_CONFIG
             | ServiceAccess::QUERY_STATUS
-            | ServiceAccess::START,
+            | ServiceAccess::START
+            // I-3: health-failed rollback stops the new service under the
+            // journaled RestoreOld intent before restoring the old image.
+            | ServiceAccess::STOP,
     ) {
         Ok(service) => service,
         Err(_) => {
@@ -933,9 +936,9 @@ fn reconcile_interrupted_upgrade(
         return Err(RecoveryFailureKind::UnsupportedHistory);
     }
     let (recovery_action, recovery_result) = recovery_record(&history);
-    if recovery_result.is_some_and(|result| result != OperationResult::Confirmed) {
-        return Err(RecoveryFailureKind::EffectUnknown);
-    }
+    // Failed/Unknown recovery results are not terminal (I-3): the planner
+    // decides from live observation whether a retry or superseding action
+    // is safe. Unknown still requires this fresh observation first.
 
     match (recovery_action, recovery_result) {
         (Some(RecoveryAction::ConfirmNewImage), Some(OperationResult::Confirmed)) => {
@@ -967,11 +970,12 @@ fn reconcile_interrupted_upgrade(
         }
         RecoveryPlan::VerifyNewThenConfirm => {
             verify_recovery_service_health(session, service, false, peer, deadline)?;
-            if recovery_action.is_none() {
-                session
-                    .begin(RecoveryAction::ConfirmNewImage)
-                    .map_err(|_| RecoveryFailureKind::Journal)?;
-            }
+            begin_recovery_if_needed(
+                session,
+                RecoveryAction::ConfirmNewImage,
+                recovery_action,
+                recovery_result,
+            )?;
             if session.cancellation_requested() || std::time::Instant::now() >= deadline {
                 return Err(RecoveryFailureKind::EffectUnknown);
             }
@@ -980,7 +984,9 @@ fn reconcile_interrupted_upgrade(
                 .map_err(|_| RecoveryFailureKind::EffectUnknown)?;
             Ok(RecoveryOutcome::RecoveredNewImage)
         }
-        RecoveryPlan::RestoreOld | RecoveryPlan::VerifyOldThenComplete => {
+        RecoveryPlan::RestoreOld
+        | RecoveryPlan::VerifyOldThenComplete
+        | RecoveryPlan::StopNewThenRestoreOld => {
             if recovery_action == Some(RecoveryAction::RestoreOldImagePreservingData)
                 && recovery_result == Some(OperationResult::Confirmed)
             {
@@ -991,19 +997,35 @@ fn reconcile_interrupted_upgrade(
                 finalize_old_image_start(session, service, peer, deadline, false, false)?;
                 return Ok(RecoveryOutcome::RecoveredOldImage);
             }
-            if recovery_action.is_none() {
-                session
-                    .begin(RecoveryAction::RestoreOldImagePreservingData)
-                    .map_err(|_| RecoveryFailureKind::Journal)?;
-            }
             if recovery_action == Some(RecoveryAction::FinalizeRestoredOldImageStart) {
+                // Pending or failed/unknown finalize with the old service
+                // active: (re-)record the finalize intent if needed, then
+                // verify and complete it.
+                begin_recovery_if_needed(
+                    session,
+                    RecoveryAction::FinalizeRestoredOldImageStart,
+                    recovery_action,
+                    recovery_result,
+                )?;
                 verify_recovery_service_health(session, service, true, peer, deadline)?;
                 finish_recovery_result(session, RecoveryAction::FinalizeRestoredOldImageStart)?;
                 return Ok(RecoveryOutcome::RecoveredOldImage);
             }
-            if recovery_action == Some(RecoveryAction::RestoreOldImagePreservingData)
-                && recovery_result.is_none()
-                && observation.image == RecoveryImage::Old
+            if recovery_action == Some(RecoveryAction::ConfirmNewImage) && recovery_result.is_none()
+            {
+                // Supersede a confirmation that can no longer succeed with a
+                // determinate failure record before restoring the old image.
+                session
+                    .finish(RecoveryAction::ConfirmNewImage, OperationResult::Failed)
+                    .map_err(|_| RecoveryFailureKind::Journal)?;
+            }
+            begin_recovery_if_needed(
+                session,
+                RecoveryAction::RestoreOldImagePreservingData,
+                recovery_action,
+                recovery_result,
+            )?;
+            if observation.image == RecoveryImage::Old
                 && matches!(
                     observation.service_state,
                     RecoveryServiceState::Running | RecoveryServiceState::StartPending
@@ -1011,6 +1033,15 @@ fn reconcile_interrupted_upgrade(
             {
                 verify_recovery_service_health(session, service, true, peer, deadline)?;
             } else {
+                if observation.image == RecoveryImage::New
+                    && matches!(
+                        observation.service_state,
+                        RecoveryServiceState::Running | RecoveryServiceState::StartPending
+                    )
+                {
+                    // Only planned when the health check durably failed.
+                    stop_new_service_and_wait(session, service, deadline)?;
+                }
                 restore_old_image_configuration(session, service, deadline)?;
             }
             finish_recovery_result(session, RecoveryAction::RestoreOldImagePreservingData)?;
@@ -1018,20 +1049,99 @@ fn reconcile_interrupted_upgrade(
             Ok(RecoveryOutcome::RecoveredOldImage)
         }
         RecoveryPlan::StartOldThenVerify => {
-            finalize_old_image_start(session, service, peer, deadline, false, true)?;
+            let intent_pending = recovery_action
+                == Some(RecoveryAction::FinalizeRestoredOldImageStart)
+                && recovery_result.is_none();
+            finalize_old_image_start(session, service, peer, deadline, intent_pending, true)?;
             Ok(RecoveryOutcome::RecoveredOldImage)
         }
         RecoveryPlan::RestorePreSwitch => {
-            if recovery_action.is_none() {
-                session
-                    .begin(RecoveryAction::RestorePreSwitchStartMode)
-                    .map_err(|_| RecoveryFailureKind::Journal)?;
-            }
+            begin_recovery_if_needed(
+                session,
+                RecoveryAction::RestorePreSwitchStartMode,
+                recovery_action,
+                recovery_result,
+            )?;
             restore_pre_switch_service(session, service, peer, deadline)?;
             finish_recovery_result(session, RecoveryAction::RestorePreSwitchStartMode)?;
             Ok(RecoveryOutcome::RecoveredPreSwitch)
         }
-        RecoveryPlan::Hold => Err(RecoveryFailureKind::UnsupportedHistory),
+        RecoveryPlan::Hold => Err(if recovery_result == Some(OperationResult::Unknown) {
+            // Manual adjudication entry (I-3): live state does not match
+            // any safe retry, so the unknown effect stays held for a
+            // human instead of being guessed at.
+            RecoveryFailureKind::EffectUnknown
+        } else {
+            RecoveryFailureKind::UnsupportedHistory
+        }),
+    }
+}
+
+/// Begin `action` unless its intent is already pending. A failed/unknown
+/// previous result is retried with a fresh intent (I-3); the journal rules
+/// reject anything else.
+#[cfg(feature = "i2-image-stop")]
+fn begin_recovery_if_needed(
+    session: &ProtectedRecoverySession,
+    action: RecoveryAction,
+    recovery_action: Option<RecoveryAction>,
+    recovery_result: Option<OperationResult>,
+) -> Result<(), RecoveryFailureKind> {
+    if recovery_action == Some(action) && recovery_result.is_none() {
+        return Ok(());
+    }
+    session
+        .begin(action)
+        .map_err(|_| RecoveryFailureKind::Journal)
+}
+
+/// Stop the health-failed new service and wait for a determinate stopped
+/// state. Runs only under a journaled RestoreOld intent (I-3).
+#[cfg(feature = "i2-image-stop")]
+fn stop_new_service_and_wait(
+    session: &ProtectedRecoverySession,
+    service: &Service,
+    deadline: std::time::Instant,
+) -> Result<(), RecoveryFailureKind> {
+    if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+        return Err(RecoveryFailureKind::Cancelled);
+    }
+    stop_service_owner(service).map_err(|_| RecoveryFailureKind::EffectUnknown)?;
+    loop {
+        let status =
+            query_owner_status(service).map_err(|_| RecoveryFailureKind::ServiceStateUnknown)?;
+        match status.state {
+            OwnerServiceState::Stopped => return Ok(()),
+            OwnerServiceState::Running | OwnerServiceState::StartPending => {
+                if session.cancellation_requested() {
+                    return Err(RecoveryFailureKind::Cancelled);
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(RecoveryFailureKind::EffectUnknown);
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(std::time::Duration::from_millis(100)),
+                );
+            }
+            OwnerServiceState::Other => {
+                // Stop-pending and friends: keep waiting within the deadline.
+                if session.cancellation_requested() {
+                    return Err(RecoveryFailureKind::Cancelled);
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(RecoveryFailureKind::EffectUnknown);
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(std::time::Duration::from_millis(100)),
+                );
+            }
+        }
     }
 }
 
@@ -1262,9 +1372,12 @@ fn finalize_old_image_start(
         return Err(RecoveryFailureKind::ConfigurationMismatch);
     }
     if observation.service_state == RecoveryServiceState::Stopped {
-        if !may_issue_start || intent_pending {
+        if !may_issue_start {
             return Err(RecoveryFailureKind::ServiceStateUnknown);
         }
+        // A stopped observation proves any earlier start under this intent
+        // did not take effect, so re-issuing StartService is the defined
+        // finalize retry (I-3), not a blind replay.
         if session.cancellation_requested() || std::time::Instant::now() >= deadline {
             return Err(RecoveryFailureKind::Cancelled);
         }
@@ -1274,8 +1387,8 @@ fn finalize_old_image_start(
             .map_err(|_| RecoveryFailureKind::ImageMismatch)?;
         // SAFETY: this retained fixed service handle was opened with SERVICE_START.
         let _start_accepted = unsafe { StartServiceW(service.raw_handle(), 0, null()) } != 0;
-        // Never issue a second start from an unresolved intent. If this call is
-        // late, leave the intent pending for state-only reconciliation.
+        // If this call is late, leave the intent pending; a later stopped
+        // observation may re-issue the start under the same intent.
         if session.cancellation_requested() || std::time::Instant::now() >= deadline {
             return Err(RecoveryFailureKind::EffectUnknown);
         }
