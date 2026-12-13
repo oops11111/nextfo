@@ -269,6 +269,12 @@ fn starts_with_ignore_ascii(line: &str, prefix: &str) -> bool {
 
 /// Parses a Clash YAML document, honoring only the `proxies:` list.
 pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
+    // P1-28: entries deserialize one at a time from `Value`, so one
+    // entry with a field type mismatch (e.g. `name: [..]`,
+    // `cipher: {..}`) is skipped with a reason instead of aborting
+    // the whole document and discarding every usable node. Only a
+    // structurally invalid document (not YAML, `proxies` not a list)
+    // still fails the parse as a whole.
     let doc: ClashDoc =
         serde_yaml::from_str(text).map_err(|e| SubError::InvalidYaml(e.to_string()))?;
     let Some(proxies) = doc.proxies else {
@@ -278,16 +284,78 @@ pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
         return Err(SubError::TooLarge);
     }
     let mut result = ParseResult::default();
-    for entry in proxies {
-        ingest_clash_entry(entry, &mut result);
+    for mut entry_value in proxies {
+        let (name, type_name) = clash_entry_label(&entry_value);
+        let is_mapping = match &entry_value {
+            serde_yaml::Value::Mapping(_) => true,
+            serde_yaml::Value::Tagged(tagged) => {
+                matches!(tagged.value, serde_yaml::Value::Mapping(_))
+            }
+            _ => false,
+        };
+        if !is_mapping {
+            result.skipped.push(SkippedNode {
+                name,
+                type_name,
+                reason: "invalid proxy entry: not a mapping".to_string(),
+            });
+            continue;
+        }
+        // Anchored common fields (`<<: *anchor`) must merge the same
+        // way they did when the whole document deserialized at once.
+        if entry_value.apply_merge().is_err() {
+            result.skipped.push(SkippedNode {
+                name,
+                type_name,
+                reason: "invalid proxy entry: bad merge key".to_string(),
+            });
+            continue;
+        }
+        match serde_yaml::from_value::<ClashProxy>(entry_value) {
+            Ok(entry) => ingest_clash_entry(entry, &mut result),
+            // The serde error is not echoed: it can quote the offending
+            // value, which may be a password.
+            Err(_) => result.skipped.push(SkippedNode {
+                name,
+                type_name,
+                reason: "invalid proxy entry: field type mismatch".to_string(),
+            }),
+        }
     }
     dedup_nodes(&mut result);
     Ok(result)
 }
 
+/// Best-effort `name` / `type` label for a raw Clash entry, used when
+/// the entry itself cannot be deserialized. Non-string values label
+/// as absent / `unknown` rather than being rendered.
+fn clash_entry_label(entry: &serde_yaml::Value) -> (Option<String>, String) {
+    let mapping = match entry {
+        serde_yaml::Value::Mapping(mapping) => Some(mapping),
+        serde_yaml::Value::Tagged(tagged) => match &tagged.value {
+            serde_yaml::Value::Mapping(mapping) => Some(mapping),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(mapping) = mapping else {
+        return (None, "unknown".to_string());
+    };
+    let string_field = |key: &str| match mapping.get(key) {
+        Some(serde_yaml::Value::String(value)) => Some(value.clone()),
+        _ => None,
+    };
+    let name = string_field("name").filter(|value| !value.is_empty());
+    let type_name = string_field("type")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    (name, type_name)
+}
+
 #[derive(Debug, Deserialize)]
 struct ClashDoc {
-    proxies: Option<Vec<ClashProxy>>,
+    proxies: Option<Vec<serde_yaml::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -457,14 +525,18 @@ fn clash_ss(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
+    // P1-28: store the canonical spelling (trim + lowercase). The
+    // NodeId canon already lowercased the method (C-11), so this does
+    // not change any node id; it only stops `AES-256-GCM` and
+    // `aes-256-gcm` spellings from surviving as distinct stored
+    // methods for downstream consumers.
     let method = entry
         .cipher
         .as_deref()
         .or(entry.method.as_deref())
-        .map(str::trim)
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing method".to_string())?
-        .to_string();
+        .ok_or_else(|| "missing method".to_string())?;
     let password = required_secret_opt(&entry.password, "password")?;
     Ok(proxy_node(
         name,
@@ -951,6 +1023,7 @@ fn parse_ss_link(line: &str) -> Result<ProxyNode, String> {
         }
         let (server, port) = split_host_port(hostport)?;
         let (method, password) = parse_ss_userinfo(userinfo)?;
+        let method = normalize_ss_method(method)?;
         Ok(proxy_node(
             name.unwrap_or_else(|| "ss".into()),
             server,
@@ -974,6 +1047,7 @@ fn parse_ss_link(line: &str) -> Result<ProxyNode, String> {
             .ok_or_else(|| "invalid legacy ss payload".to_string())?;
         let (server, port) = split_host_port(hostport)?;
         let (method, password) = split_method_password(userinfo)?;
+        let method = normalize_ss_method(method)?;
         Ok(proxy_node(
             name.unwrap_or_else(|| "ss".into()),
             server,
@@ -984,6 +1058,15 @@ fn parse_ss_link(line: &str) -> Result<ProxyNode, String> {
             },
         ))
     }
+}
+
+/// Canonical stored SS method spelling (P1-28); see `clash_ss`.
+fn normalize_ss_method(method: String) -> Result<String, String> {
+    let normalized = method.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err("ss userinfo must be method:password".to_string());
+    }
+    Ok(normalized)
 }
 
 fn parse_ss_userinfo(userinfo: &str) -> Result<(String, String), String> {
@@ -2163,6 +2246,119 @@ mod tests {
         let only_bad = parse_share_links("ss://bogus@@@#bad\n").unwrap();
         assert!(only_bad.nodes.is_empty());
         assert_eq!(only_bad.skipped.len(), 1);
+    }
+
+    #[test]
+    fn clash_bad_entries_are_skipped_not_fatal() {
+        // P1-28: one entry with a field type mismatch, a scalar entry
+        // and a bad nested opts block skip individually; the usable
+        // entries around them still parse.
+        let text = concat!(
+            "proxies:\n",
+            "  - name: good-ss\n",
+            "    type: ss\n",
+            "    server: 203.0.113.21\n",
+            "    port: 8388\n",
+            "    cipher: aes-256-gcm\n",
+            "    password: fixture-only\n",
+            "  - name: [not, a, string]\n",
+            "    type: ss\n",
+            "    server: 203.0.113.22\n",
+            "    port: 8388\n",
+            "    cipher: aes-256-gcm\n",
+            "    password: fixture-secret-bad-name\n",
+            "  - name: bad-cipher\n",
+            "    type: ss\n",
+            "    server: 203.0.113.23\n",
+            "    port: 8388\n",
+            "    cipher: {nested: map}\n",
+            "    password: fixture-secret-bad-cipher\n",
+            "  - just-a-scalar\n",
+            "  - name: bad-ws-opts\n",
+            "    type: vless\n",
+            "    server: 203.0.113.24\n",
+            "    port: 443\n",
+            "    uuid: 00000000-0000-4000-8000-000000000001\n",
+            "    ws-opts: not-a-mapping\n",
+            "  - name: good-trojan\n",
+            "    type: trojan\n",
+            "    server: 203.0.113.25\n",
+            "    port: 443\n",
+            "    password: fixture-only\n",
+        );
+        let parsed = parse_clash_yaml(text).unwrap();
+        let names: Vec<&str> = parsed.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["good-ss", "good-trojan"]);
+        assert_eq!(parsed.skipped.len(), 4);
+        assert!(parsed
+            .skipped
+            .iter()
+            .any(|s| s.name.as_deref() == Some("bad-cipher")
+                && s.type_name == "ss"
+                && s.reason.contains("field type mismatch")));
+        assert!(parsed
+            .skipped
+            .iter()
+            .any(|s| s.reason.contains("not a mapping")));
+        for item in &parsed.skipped {
+            assert!(!item.reason.contains("fixture-secret"), "{}", item.reason);
+        }
+        // A structurally invalid document still fails as a whole.
+        assert!(matches!(
+            parse_clash_yaml("proxies: not-a-list\n"),
+            Err(SubError::InvalidYaml(_))
+        ));
+        assert_eq!(parse_clash_yaml("other: 1\n"), Err(SubError::NoProxies));
+    }
+
+    #[test]
+    fn clash_anchored_entry_fields_still_merge() {
+        // P1-28 regression guard: per-entry Value parsing must keep
+        // YAML anchor/merge behaviour for common-field anchors.
+        let text = concat!(
+            "proxies:\n",
+            "  - &common\n",
+            "    type: ss\n",
+            "    server: 203.0.113.21\n",
+            "    port: 8388\n",
+            "    cipher: aes-256-gcm\n",
+            "    password: fixture-only\n",
+            "    name: anchored-one\n",
+            "  - <<: *common\n",
+            "    name: anchored-two\n",
+            "    server: 203.0.113.22\n",
+        );
+        let parsed = parse_clash_yaml(text).unwrap();
+        let names: Vec<&str> = parsed.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["anchored-one", "anchored-two"]);
+        assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    }
+
+    #[test]
+    fn ss_method_case_dedups_and_stores_canonical_spelling() {
+        // P1-28: method case alone must not keep two copies of a node,
+        // in either parse mode, and the stored spelling is canonical.
+        let clash = parse_clash_yaml(
+            "proxies:\n  - name: upper\n    type: ss\n    server: 203.0.113.21\n    port: 8388\n    cipher: AES-256-GCM\n    password: fixture-only\n  - name: lower\n    type: ss\n    server: 203.0.113.21\n    port: 8388\n    cipher: aes-256-gcm\n    password: fixture-only\n",
+        )
+        .unwrap();
+        assert_eq!(clash.nodes.len(), 1);
+        assert_eq!(clash.skipped.len(), 1);
+        assert!(clash.skipped[0].reason.contains("duplicate node id"));
+        match &clash.nodes[0].kind {
+            ProxyKind::Shadowsocks { method, .. } => assert_eq!(method, "aes-256-gcm"),
+            other => panic!("expected ss, got {other:?}"),
+        }
+        let share = parse_share_links(
+            "ss://AES-256-GCM:fixture-only@203.0.113.21:8388#upper\nss://aes-256-gcm:fixture-only@203.0.113.21:8388#lower\n",
+        )
+        .unwrap();
+        assert_eq!(share.nodes.len(), 1);
+        assert_eq!(share.nodes[0].id, clash.nodes[0].id);
+        match &share.nodes[0].kind {
+            ProxyKind::Shadowsocks { method, .. } => assert_eq!(method, "aes-256-gcm"),
+            other => panic!("expected ss, got {other:?}"),
+        }
     }
 
     #[test]
