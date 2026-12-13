@@ -1,6 +1,13 @@
 //! Offline check of generated profiles against a locally built clash-rs binary.
 //!
-//! Ignored by default (CI has no clash-rs binary). Run manually with:
+//! Ignored by default (the binary is not in this repository). The
+//! `.github/workflows/sidecar-profile-check.yml` workflow runs this
+//! suite on manual dispatch and weekly schedule: it downloads the
+//! pinned release asset, verifies its SHA-256, and sets
+//! `NEXTFO_CLASH_BIN`; with no asset configured it fails explicitly
+//! rather than passing without running (P1-32). Dispatching that
+//! workflow green is a release gate for any build that bundles or
+//! pins clash-rs. Run manually with:
 //!
 //! ```text
 //! set NEXTFO_CLASH_BIN=C:\path\to\clash-rs.exe
