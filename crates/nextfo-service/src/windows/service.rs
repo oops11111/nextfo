@@ -123,6 +123,30 @@ fn finish_after_notifier_quiescence(
     true
 }
 
+/// Bounded stop diagnostic (S-9): while stop is pending, one fixed
+/// line per interval naming the phase still being waited on and how
+/// long it has been. The wait itself stays unbounded by design (a
+/// worker/owner is never abandoned or reported Stopped early); this
+/// only makes a stuck stop observable beyond the SCM checkpoint.
+/// Returns the line to emit at `elapsed`, or `None` before the first
+/// interval. Callers throttle to one line per interval.
+fn stop_wait_diagnostic(checkpoint: u32, elapsed: Duration) -> Option<String> {
+    const FIRST: Duration = Duration::from_secs(30);
+    if elapsed < FIRST {
+        return None;
+    }
+    let waiting_on = match checkpoint {
+        1 => "pipe worker join / admitted business operation",
+        2 => "session cleanup / extra core owner release",
+        3 => "network-change notifier quiescence",
+        _ => "stop cleanup",
+    };
+    Some(format!(
+        "nextfo-service: stop still pending after {}s (checkpoint {checkpoint}: waiting on {waiting_on}); the WFP block stays and Stopped is not reported until cleanup actually finishes",
+        elapsed.as_secs()
+    ))
+}
+
 struct StatusUpdates {
     handle: Mutex<Option<ServiceStatusHandle>>,
     stop: StopSignal,
@@ -181,13 +205,29 @@ struct PendingReporter {
 impl PendingReporter {
     fn start(updates: Arc<StatusUpdates>) -> Self {
         let (finish, finished) = mpsc::channel();
-        let thread = std::thread::spawn(move || loop {
-            if updates.stop.is_requested() {
-                updates.pending();
-            }
-            match finished.recv_timeout(Duration::from_secs(1)) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+        let thread = std::thread::spawn(move || {
+            let mut stop_since: Option<Instant> = None;
+            let mut last_diagnostic: Option<Instant> = None;
+            loop {
+                if updates.stop.is_requested() {
+                    updates.pending();
+                    let since = *stop_since.get_or_insert_with(Instant::now);
+                    let due = last_diagnostic
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(30));
+                    if due {
+                        if let Some(line) = stop_wait_diagnostic(
+                            updates.checkpoint.load(Ordering::SeqCst),
+                            since.elapsed(),
+                        ) {
+                            eprintln!("{line}");
+                            last_diagnostic = Some(Instant::now());
+                        }
+                    }
+                }
+                match finished.recv_timeout(Duration::from_secs(1)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
             }
         });
         Self {
@@ -419,8 +459,20 @@ fn run_service() -> windows_service::Result<()> {
         },
     );
     if !notifier_quiescent {
+        // S-9: never report Stopped while the notifier owner has not
+        // confirmed quiescence; say so periodically instead of
+        // parking silently.
+        let since = Instant::now();
+        let mut last_diagnostic: Option<Instant> = None;
         loop {
-            std::thread::park();
+            let due = last_diagnostic.is_none_or(|last| last.elapsed() >= Duration::from_secs(30));
+            if due {
+                if let Some(line) = stop_wait_diagnostic(3, since.elapsed()) {
+                    eprintln!("{line}");
+                    last_diagnostic = Some(Instant::now());
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
     // Stop the observer before publishing Stopped. A worker, cleanup, or
@@ -445,6 +497,23 @@ fn run_service() -> windows_service::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_diagnostic_is_bounded_and_names_the_waited_phase() {
+        // S-9: nothing before the first interval; then one fixed
+        // line per phase, never claiming Stopped.
+        assert!(stop_wait_diagnostic(1, Duration::from_secs(29)).is_none());
+        for (checkpoint, phase) in [
+            (1, "pipe worker join"),
+            (2, "extra core owner"),
+            (3, "notifier quiescence"),
+        ] {
+            let line = stop_wait_diagnostic(checkpoint, Duration::from_secs(95)).unwrap();
+            assert!(line.contains("stop still pending after 95s"), "{line}");
+            assert!(line.contains(phase), "{line}");
+            assert!(line.contains("Stopped is not reported"), "{line}");
+        }
+    }
 
     #[test]
     fn notifier_failure_withholds_phase_three_publication() {
