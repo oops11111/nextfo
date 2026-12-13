@@ -319,9 +319,10 @@ fn e_compat_golden_ss_cipher_case_is_normalized_in_both_contexts() {
         *raw = format!(" {upper_method} ");
         assert!(nextfo_session::front::front_skip_reason(&upper.kind).is_none());
         assert_eq!(render(upper).unwrap(), expected);
-        // Landing is a distinct role: exactly the3 classic lowercase AEADs.
+        // Landing is a distinct role: exactly the 3 classic AEADs, with
+        // the same trim+lowercase normalization as the front (P1-22).
         assert_eq!(nextfo_exitfile::parse_str(&SS_LANDING.replace("aes-256-gcm", method)).is_ok(), index < 3);
-        assert!(nextfo_exitfile::parse_str(&SS_LANDING.replace("aes-256-gcm", &upper_method)).is_err());
+        assert_eq!(nextfo_exitfile::parse_str(&SS_LANDING.replace("aes-256-gcm", &upper_method)).is_ok(), index < 3);
     }
     let unsupported = node("rc4-md5");
     assert!(nextfo_session::front::front_skip_reason(&unsupported.kind).is_some());
@@ -362,7 +363,13 @@ fn e_compat_golden_fixture_output_snapshot() {
             hash.update(serde_json::to_vec(&(&reference, &node.name, nextfo_session::front::kind_type_name(&node.kind), node.kind.front_protocol_or_skip().unwrap())).unwrap());
             for landing in &landings {
                 for inbound in [Inbound::Socks { listen: "127.0.0.1:17890".into() }, Inbound::tun_default()] {
-                    let output = render_clash_rs_config(&ChainConfig { landing: landing.clone(), front: Some(node.clone()), inbound }).unwrap();
+                    // P1-26: TUN chains render only with explicit runtime
+                    // values; the snapshot binds a fixed interface/port.
+                    let chain = ChainConfig { landing: landing.clone(), front: Some(node.clone()), inbound };
+                    let output = match &chain.inbound {
+                        Inbound::Tun { .. } => nextfo_dataplane::clashrs_config::render_with_tun_runtime(&chain, Some(("Ethernet", 17891))).unwrap(),
+                        Inbound::Socks { .. } => render_clash_rs_config(&chain).unwrap(),
+                    };
                     hash.update((output.len() as u64).to_be_bytes());
                     hash.update(output.as_bytes());
                     profiles += 1;
@@ -371,5 +378,8 @@ fn e_compat_golden_fixture_output_snapshot() {
         }
     }
     assert_eq!(profiles, 72);
-    assert_eq!(format!("{:x}", hash.finalize()), "3cf7b1c752a4204a796647d91ccaf7aa3f3350dc443e039d39dcd2e26b45cedd");
+    // Hash updated for P1-26: TUN legs now render with the bound
+    // interface/rules instead of the former unbound profile; SOCKS legs
+    // and profile count (72) are unchanged.
+    assert_eq!(format!("{:x}", hash.finalize()), "f94512767bd6328486c3bc604c14131fba617167feeec3f81eeb73119244fa71");
 }
