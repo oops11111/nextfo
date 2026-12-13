@@ -1,5 +1,23 @@
 //! Source-preparation fixture only. The sole native entry is ignored, dual
 //! opt-in, and needs fresh Root-authored approval/review/release records.
+//!
+//! S-32: records are not accepted from the workspace run root, which any
+//! same-user process can write during the approval wait. Manifest, review
+//! and release must arrive in a pre-provisioned approval directory
+//! (`NEXTFO_P01_PHASE_C_APPROVAL_DIR`, one per run, outside the workspace)
+//! whose ACL denies this process create/write/delete access, verified with
+//! `AccessCheck` before the wait and again after the records are read.
+//! One-shot consumption markers live in a separate pre-provisioned
+//! directory (`NEXTFO_P01_PHASE_C_CONSUMED_DIR`, outside the workspace)
+//! that denies this process delete-child, and each marker is verified
+//! non-deletable by this process after creation, so deleting the run root
+//! or copying the workspace cannot replay a preparation or release.
+//! Preparation, review and release records carry `expires_at_unix` and are
+//! refused when expired or dated beyond the maximum record lifetime.
+//! There is still no signature or author identity: separation depends on
+//! Root provisioning those directories for a different principal and
+//! authoring records as that principal. If provisioning does not exclude
+//! this process, the checks refuse and the run does not start.
 use super::*;
 use nextfo_p01_owner_launcher::SIDECAR_SHA;
 use serde::{Deserialize, Serialize};
@@ -17,14 +35,26 @@ use std::{
     time::Instant,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetHandleInformation, HANDLE_FLAG_INHERIT},
+    Foundation::{CloseHandle, GetHandleInformation, LocalFree, HANDLE_FLAG_INHERIT},
+    Security::{
+        AccessCheck,
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        DuplicateTokenEx, SecurityImpersonation, TokenImpersonation, DACL_SECURITY_INFORMATION,
+        GENERIC_MAPPING, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSECURITY_DESCRIPTOR,
+        TOKEN_DUPLICATE, TOKEN_QUERY,
+    },
+    Storage::FileSystem::{
+        CreateFileW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING,
+    },
     System::{
         JobObjects::{
             IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         },
-        Threading::{GetCurrentProcess, CREATE_NO_WINDOW},
+        Threading::{GetCurrentProcess, OpenProcessToken, CREATE_NO_WINDOW},
     },
 };
 
@@ -34,6 +64,29 @@ const CASE: &str = "p01-production-engine-v1";
 const IO_BUDGET: Duration = Duration::from_secs(4);
 const RUN_BUDGET: Duration = Duration::from_secs(10);
 const APPROVAL_WAIT: Duration = Duration::from_secs(60);
+/// S-32: preparation/review/release records must expire within this window.
+const MAX_RECORD_LIFETIME_SECS: u64 = 3600;
+const APPROVAL_DIR_ENV: &str = "NEXTFO_P01_PHASE_C_APPROVAL_DIR";
+const CONSUMED_DIR_ENV: &str = "NEXTFO_P01_PHASE_C_CONSUMED_DIR";
+// Standard access rights (same literals as fs_trust).
+const ACCESS_DELETE: u32 = 0x0001_0000;
+const ACCESS_READ_CONTROL: u32 = 0x0002_0000;
+const ACCESS_WRITE_DAC: u32 = 0x0004_0000;
+const ACCESS_WRITE_OWNER: u32 = 0x0008_0000;
+/// This process must not be able to author or alter approval records.
+const APPROVAL_DIR_FORBIDDEN: u32 = FILE_ADD_FILE
+    | FILE_ADD_SUBDIRECTORY
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_DELETE_CHILD
+    | ACCESS_DELETE
+    | ACCESS_WRITE_DAC
+    | ACCESS_WRITE_OWNER;
+/// This process may create consumption markers but must not remove them
+/// or the directory entries that hold them.
+const CONSUMED_DIR_FORBIDDEN: u32 =
+    FILE_DELETE_CHILD | ACCESS_DELETE | ACCESS_WRITE_DAC | ACCESS_WRITE_OWNER;
+const CONSUMED_MARKER_FORBIDDEN: u32 = ACCESS_DELETE | ACCESS_WRITE_DAC | ACCESS_WRITE_OWNER;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +108,7 @@ struct Preparation {
     executable: String,
     sidecar: String,
     allowed_preparations: u8,
+    expires_at_unix: u64,
     owner_source: String,
     owner_executable: String,
     workspace_manifest: String,
@@ -74,6 +128,7 @@ struct Review {
     manifest_sha256: String,
     pins: Pins,
     approved: bool,
+    expires_at_unix: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +139,7 @@ struct Release {
     review_sha256: String,
     pins: Pins,
     allowed_invocations: u8,
+    expires_at_unix: u64,
 }
 fn hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -102,10 +158,23 @@ fn run_id(s: &str) -> bool {
 fn opt_in(a: Option<&str>, b: Option<&str>) -> bool {
     a == Some(OPT_IN) && b == Some(FIXTURE_OPT_IN)
 }
-fn preparation_ok(p: &Preparation, observed: &Pins) -> bool {
+fn now_unix() -> Result<u64, ()> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| ())
+}
+/// S-32: a record is fresh only inside a bounded future expiry window.
+/// Expired records and records dated far into the future both refuse, so a
+/// captured record cannot be replayed later or stockpiled in advance.
+fn fresh_record(expires_at_unix: u64, now_unix: u64) -> bool {
+    expires_at_unix > now_unix && expires_at_unix - now_unix <= MAX_RECORD_LIFETIME_SECS
+}
+fn preparation_ok(p: &Preparation, observed: &Pins, now_unix: u64) -> bool {
     p.case == CASE
         && run_id(&p.run_id)
         && p.allowed_preparations == 1
+        && fresh_record(p.expires_at_unix, now_unix)
         && p.owner_source == observed.owner_source
         && p.owner_executable == observed.owner_executable
         && p.workspace_manifest == observed.workspace_manifest
@@ -131,6 +200,7 @@ fn binding_ok(
     manifest_bytes: &[u8],
     review_bytes: &[u8],
     expected: &Manifest,
+    now_unix: u64,
 ) -> bool {
     expected.case == CASE
         && run_id(&expected.run_id)
@@ -146,6 +216,8 @@ fn binding_ok(
         && grant.pins == m.pins
         && r.approved
         && grant.allowed_invocations == 1
+        && fresh_record(r.expires_at_unix, now_unix)
+        && fresh_record(grant.expires_at_unix, now_unix)
         && [
             &m.pins.source,
             &m.pins.executable,
@@ -201,6 +273,169 @@ fn create(path: &Path, bytes: &[u8]) -> Result<(), ()> {
         .map_err(|_| ())?;
     f.write_all(bytes).map_err(|_| ())?;
     f.sync_all().map_err(|_| ())
+}
+
+/// Owned Win32 handle closed on drop (S-32 ACL checks).
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: we own the handle and close it exactly once.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// S-32: true only when `AccessCheck` proves this process's token is
+/// granted none of `forbidden` on `path`. Any failure to open, read the
+/// security descriptor, duplicate the token, or run the check refuses.
+/// The path is opened without following a reparse point.
+fn current_token_lacks(path: &Path, forbidden: u32) -> Result<bool, ()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // FILE_FLAG_OPEN_REPARSE_POINT: inspect the link itself, never follow it.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // SAFETY: NUL-terminated path; no security attributes or template.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            ACCESS_READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(());
+    }
+    let handle = OwnedHandle(handle);
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid handle; owner/DACL pointers stay inside `sd`, which is
+    // freed with LocalFree below on every path after this call.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 || sd.is_null() {
+        if !sd.is_null() {
+            // SAFETY: allocated by GetSecurityInfo.
+            unsafe {
+                LocalFree(sd);
+            }
+        }
+        return Err(());
+    }
+    let result = access_check_lacks(sd, forbidden);
+    // SAFETY: allocated by GetSecurityInfo; no pointers into it survive.
+    unsafe {
+        LocalFree(sd);
+    }
+    result
+}
+
+fn access_check_lacks(sd: PSECURITY_DESCRIPTOR, forbidden: u32) -> Result<bool, ()> {
+    let mut primary = std::ptr::null_mut();
+    // SAFETY: current-process pseudo-handle; `primary` receives the token.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut primary,
+        )
+    } == 0
+    {
+        return Err(());
+    }
+    let primary = OwnedHandle(primary);
+    let mut impersonation = std::ptr::null_mut();
+    // SAFETY: AccessCheck requires an impersonation token; the duplicate
+    // carries this process's identity and group memberships.
+    if unsafe {
+        DuplicateTokenEx(
+            primary.0,
+            TOKEN_QUERY,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut impersonation,
+        )
+    } == 0
+    {
+        return Err(());
+    }
+    let impersonation = OwnedHandle(impersonation);
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+    };
+    // Generous privilege-set buffer; AccessCheck reports the needed size
+    // through `privilege_len` and fails rather than overflowing.
+    let mut privileges = [0u32; 1024];
+    let mut privilege_len = (privileges.len() * 4) as u32;
+    let mut granted: u32 = 0;
+    let mut status: i32 = 0;
+    // SAFETY: `sd` is a valid security descriptor, the token is an
+    // impersonation token, and every out-pointer is writable storage.
+    let ok = unsafe {
+        AccessCheck(
+            sd,
+            impersonation.0,
+            forbidden,
+            &mapping,
+            privileges.as_mut_ptr().cast::<PRIVILEGE_SET>(),
+            &mut privilege_len,
+            &mut granted,
+            &mut status,
+        )
+    };
+    if ok == 0 {
+        return Err(());
+    }
+    // `status` is true only when every desired right was granted; the
+    // granted mask is authoritative either way.
+    Ok(granted & forbidden == 0)
+}
+
+/// S-32: resolve a pre-provisioned directory from the environment. It must
+/// already exist, be a real directory (not a link), sit outside the
+/// workspace, and deny this process every right in `forbidden`. The test
+/// never creates it: provisioning is Root's side of the separation.
+fn provisioned_dir(env_name: &str, workspace: &Path, forbidden: u32) -> Result<PathBuf, ()> {
+    use std::os::windows::fs::MetadataExt;
+    let raw = std::env::var_os(env_name).ok_or(())?;
+    if raw.is_empty() {
+        return Err(());
+    }
+    let path = PathBuf::from(raw);
+    let meta = fs::symlink_metadata(&path).map_err(|_| ())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0 {
+        return Err(());
+    }
+    let canonical = path.canonicalize().map_err(|_| ())?;
+    if canonical.starts_with(workspace) {
+        return Err(());
+    }
+    if !current_token_lacks(&canonical, forbidden)? {
+        return Err(());
+    }
+    Ok(canonical)
 }
 fn source_hash() -> String {
     let mut h = Sha256::new();
@@ -1427,8 +1662,8 @@ fn owned_listener(
     matching_listener(child.id(), expected.port(), relevant)
 }
 fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
-    let approval: Preparation =
-        serde_json::from_slice(&fixed_read(approval_path)?).map_err(|_| ())?;
+    let approval_bytes = fixed_read(approval_path)?;
+    let approval: Preparation = serde_json::from_slice(&approval_bytes).map_err(|_| ())?;
     use std::os::windows::fs::OpenOptionsExt;
     let sidecar_guard = fs::OpenOptions::new()
         .read(true)
@@ -1452,7 +1687,7 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         || std::env::var("NEXTFO_P01_WORKSPACE_MANIFEST").map_err(|_| ())?
             != observed.workspace_manifest
         || observed.sidecar != SIDECAR_SHA
-        || !preparation_ok(&approval, &observed)
+        || !preparation_ok(&approval, &observed, now_unix()?)
     {
         return Err(());
     }
@@ -1486,6 +1721,29 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
             .map_err(|_| ())?
             .starts_with(&workspace)
     {
+        return Err(());
+    }
+    // S-32: approval records and consumption markers live outside the
+    // workspace in Root-provisioned directories this process cannot
+    // author in or delete from. Both are verified before anything is
+    // created; missing or writable provisioning refuses the run.
+    let approval_dir = provisioned_dir(APPROVAL_DIR_ENV, &workspace, APPROVAL_DIR_FORBIDDEN)?;
+    let consumed_dir = provisioned_dir(CONSUMED_DIR_ENV, &workspace, CONSUMED_DIR_FORBIDDEN)?;
+    // Burn the preparation in the consumed store first: replaying it from
+    // a deleted run root or a copied workspace hits this marker.
+    let preparation_marker = consumed_dir.join(format!("{}-preparation.consumed", approval.run_id));
+    create(
+        &preparation_marker,
+        &serde_json::to_vec(&serde_json::json!({
+            "case": CASE,
+            "run_id": approval.run_id,
+            "preparation_sha256": hex(&approval_bytes),
+            "expires_at_unix": approval.expires_at_unix,
+            "consumed_before_fixture": true,
+        }))
+        .map_err(|_| ())?,
+    )?;
+    if !current_token_lacks(&preparation_marker, CONSUMED_MARKER_FORBIDDEN)? {
         return Err(());
     }
     let root = parent.join(format!("p01-phase-c-{}", approval.run_id));
@@ -1534,20 +1792,26 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         &root.join("prepared.json"),
         &serde_json::to_vec(&expected).map_err(|_| ())?,
     )?;
+    // Root authors manifest/review first and release last, as the
+    // principal that owns the approval directory; this process can only
+    // read them. The ACL is re-verified after the read so a directory
+    // made writable during the wait cannot smuggle records in.
     let end = Instant::now() + APPROVAL_WAIT;
-    while !root.join("release.json").is_file() {
+    while !approval_dir.join("release.json").is_file() {
         if Instant::now() >= end {
             return Err(());
         }
         thread::sleep(Duration::from_millis(10));
     }
-    let mb = fixed_read(&root.join("manifest.json"))?;
-    let rb = fixed_read(&root.join("review.json"))?;
+    let mb = fixed_read(&approval_dir.join("manifest.json"))?;
+    let rb = fixed_read(&approval_dir.join("review.json"))?;
     let m: Manifest = serde_json::from_slice(&mb).map_err(|_| ())?;
     let review: Review = serde_json::from_slice(&rb).map_err(|_| ())?;
-    let release_bytes = fixed_read(&root.join("release.json"))?;
+    let release_bytes = fixed_read(&approval_dir.join("release.json"))?;
     let release: Release = serde_json::from_slice(&release_bytes).map_err(|_| ())?;
-    if !binding_ok(&m, &review, &release, &mb, &rb, &expected) {
+    if !current_token_lacks(&approval_dir, APPROVAL_DIR_FORBIDDEN)?
+        || !binding_ok(&m, &review, &release, &mb, &rb, &expected, now_unix()?)
+    {
         return Err(());
     }
     let consumed = serde_json::json!({"case":CASE,"run_id":expected.run_id,"pins":expected.pins,
@@ -1557,6 +1821,16 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
         &root.join("release-consumed"),
         &serde_json::to_vec(&consumed).map_err(|_| ())?,
     )?;
+    // S-32: the binding one-shot marker is the consumed-store copy, which
+    // this process cannot delete; the run-root copy is evidence only.
+    let release_marker = consumed_dir.join(format!("{}-release.consumed", expected.run_id));
+    create(
+        &release_marker,
+        &serde_json::to_vec(&consumed).map_err(|_| ())?,
+    )?;
+    if !current_token_lacks(&release_marker, CONSUMED_MARKER_FORBIDDEN)? {
+        return Err(());
+    }
     let mut fixture = Fixture {
         cleanup_result: None,
         config_owned: false,
@@ -2946,6 +3220,8 @@ mod tests {
         assert!(value["cleanup"]["workers_success"].as_bool().unwrap());
     }
 
+    const TEST_NOW: u64 = 1_700_000_000;
+
     fn fixture_with_sidecar(sidecar: &str) -> (Manifest, Review, Release, Vec<u8>, Vec<u8>) {
         let m = Manifest {
             case: CASE.into(),
@@ -2967,8 +3243,9 @@ mod tests {
             manifest_sha256: hex(&mb),
             pins: m.pins.clone(),
             approved: true,
+            expires_at_unix: TEST_NOW + 600,
         };
-        let rb=serde_json::to_vec(&serde_json::json!({"case":r.case,"run_id":r.run_id,"manifest_sha256":r.manifest_sha256,"pins":r.pins,"approved":true})).unwrap();
+        let rb=serde_json::to_vec(&serde_json::json!({"case":r.case,"run_id":r.run_id,"manifest_sha256":r.manifest_sha256,"pins":r.pins,"approved":true,"expires_at_unix":r.expires_at_unix})).unwrap();
         let grant = Release {
             case: CASE.into(),
             run_id: m.run_id.clone(),
@@ -2976,6 +3253,7 @@ mod tests {
             review_sha256: hex(&rb),
             pins: m.pins.clone(),
             allowed_invocations: 1,
+            expires_at_unix: TEST_NOW + 600,
         };
         (m, r, grant, mb, rb)
     }
@@ -3003,15 +3281,17 @@ mod tests {
         );
 
         let (m, r, g, mb, rb) = fixture();
-        assert!(binding_ok(&m, &r, &g, &mb, &rb, &m));
+        assert!(binding_ok(&m, &r, &g, &mb, &rb, &m, TEST_NOW));
 
         let (old, old_r, old_g, old_mb, old_rb) = fixture_with_sidecar(OLD);
-        assert!(!binding_ok(&old, &old_r, &old_g, &old_mb, &old_rb, &old));
+        assert!(!binding_ok(
+            &old, &old_r, &old_g, &old_mb, &old_rb, &old, TEST_NOW
+        ));
 
         let other_sha = "9".repeat(64);
         let (other, other_r, other_g, other_mb, other_rb) = fixture_with_sidecar(&other_sha);
         assert!(!binding_ok(
-            &other, &other_r, &other_g, &other_mb, &other_rb, &other
+            &other, &other_r, &other_g, &other_mb, &other_rb, &other, TEST_NOW
         ));
 
         let preparation = |sidecar: String| Preparation {
@@ -3021,25 +3301,30 @@ mod tests {
             executable: m.pins.executable.clone(),
             sidecar,
             allowed_preparations: 1,
+            expires_at_unix: TEST_NOW + 600,
             owner_source: m.pins.owner_source.clone(),
             owner_executable: m.pins.owner_executable.clone(),
             workspace_manifest: m.pins.workspace_manifest.clone(),
         };
         let current_preparation = preparation(SIDECAR_SHA.into());
-        assert!(preparation_ok(&current_preparation, &m.pins));
+        assert!(preparation_ok(&current_preparation, &m.pins, TEST_NOW));
         let old_preparation = preparation(OLD.into());
-        assert!(!preparation_ok(&old_preparation, &m.pins));
+        assert!(!preparation_ok(&old_preparation, &m.pins, TEST_NOW));
         let old_observed = Pins {
             sidecar: OLD.into(),
             ..m.pins.clone()
         };
-        assert!(!preparation_ok(&current_preparation, &old_observed));
+        assert!(!preparation_ok(
+            &current_preparation,
+            &old_observed,
+            TEST_NOW
+        ));
     }
 
     #[test]
     fn phase_c_complete_chain_matches_only_same_prepared_case() {
         let (m, r, g, mb, rb) = fixture();
-        assert!(binding_ok(&m, &r, &g, &mb, &rb, &m));
+        assert!(binding_ok(&m, &r, &g, &mb, &rb, &m, TEST_NOW));
     }
     #[test]
     fn phase_c_old_attempt_internal_consistency_does_not_bind_new_preparation() {
@@ -3050,10 +3335,10 @@ mod tests {
             pins: m.pins.clone(),
         };
         new.pins.prepared = "6".repeat(64);
-        assert!(!binding_ok(&m, &r, &g, &mb, &rb, &new));
+        assert!(!binding_ok(&m, &r, &g, &mb, &rb, &new, TEST_NOW));
         new.pins = m.pins.clone();
         new.run_id = "7".repeat(32);
-        assert!(!binding_ok(&m, &r, &g, &mb, &rb, &new));
+        assert!(!binding_ok(&m, &r, &g, &mb, &rb, &new, TEST_NOW));
     }
     #[test]
     fn phase_c_every_identity_and_authorization_mismatch_refuses() {
@@ -3070,7 +3355,7 @@ mod tests {
                 7 => r.approved = false,
                 _ => g.run_id = "7".repeat(32),
             }
-            assert!(!binding_ok(&m, &r, &g, &mb, &rb, &m));
+            assert!(!binding_ok(&m, &r, &g, &mb, &rb, &m, TEST_NOW));
         }
     }
     #[test]
@@ -3089,13 +3374,14 @@ mod tests {
             executable: m.pins.executable.clone(),
             sidecar: m.pins.sidecar.clone(),
             allowed_preparations: 1,
+            expires_at_unix: TEST_NOW + 600,
             owner_source: m.pins.owner_source.clone(),
             owner_executable: m.pins.owner_executable.clone(),
             workspace_manifest: m.pins.workspace_manifest.clone(),
         };
-        assert!(preparation_ok(&p, &m.pins));
+        assert!(preparation_ok(&p, &m.pins, TEST_NOW));
         p.allowed_preparations = 2;
-        assert!(!preparation_ok(&p, &m.pins));
+        assert!(!preparation_ok(&p, &m.pins, TEST_NOW));
     }
     #[test]
     fn phase_c_exact_inherited_kill_on_close_job_is_required() {
@@ -3152,7 +3438,7 @@ mod tests {
                 1 => g.pins.owner_executable = "9".repeat(64),
                 _ => g.pins.workspace_manifest = "9".repeat(64),
             }
-            assert!(!binding_ok(&m, &r, &g, &mb, &rb, &m));
+            assert!(!binding_ok(&m, &r, &g, &mb, &rb, &m, TEST_NOW));
         }
         let (m, _, _, _, _) = fixture();
         for field in ["owner_source", "owner_executable", "workspace_manifest"] {
@@ -3160,5 +3446,39 @@ mod tests {
             value["pins"].as_object_mut().unwrap().remove(field);
             assert!(serde_json::from_value::<Manifest>(value).is_err());
         }
+    }
+    #[test]
+    fn s32_expired_or_far_future_records_refuse() {
+        let (m, mut r, mut g, mb, rb) = fixture();
+        assert!(binding_ok(&m, &r, &g, &mb, &rb, &m, TEST_NOW));
+        // Expired review or release refuses even with a perfect binding.
+        r.expires_at_unix = TEST_NOW;
+        assert!(!binding_ok(&m, &r, &g, &mb, &rb, &m, TEST_NOW));
+        r.expires_at_unix = TEST_NOW + 600;
+        g.expires_at_unix = TEST_NOW - 1;
+        assert!(!binding_ok(&m, &r, &g, &mb, &rb, &m, TEST_NOW));
+        // Stockpiled far-future records refuse too.
+        g.expires_at_unix = TEST_NOW + MAX_RECORD_LIFETIME_SECS + 1;
+        assert!(!binding_ok(&m, &r, &g, &mb, &rb, &m, TEST_NOW));
+        g.expires_at_unix = TEST_NOW + MAX_RECORD_LIFETIME_SECS;
+        assert!(binding_ok(&m, &r, &g, &mb, &rb, &m, TEST_NOW));
+
+        let mut p = Preparation {
+            case: CASE.into(),
+            run_id: m.run_id.clone(),
+            source: m.pins.source.clone(),
+            executable: m.pins.executable.clone(),
+            sidecar: m.pins.sidecar.clone(),
+            allowed_preparations: 1,
+            expires_at_unix: TEST_NOW,
+            owner_source: m.pins.owner_source.clone(),
+            owner_executable: m.pins.owner_executable.clone(),
+            workspace_manifest: m.pins.workspace_manifest.clone(),
+        };
+        assert!(!preparation_ok(&p, &m.pins, TEST_NOW));
+        p.expires_at_unix = TEST_NOW + MAX_RECORD_LIFETIME_SECS + 1;
+        assert!(!preparation_ok(&p, &m.pins, TEST_NOW));
+        p.expires_at_unix = TEST_NOW + 600;
+        assert!(preparation_ok(&p, &m.pins, TEST_NOW));
     }
 }
