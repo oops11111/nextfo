@@ -73,15 +73,14 @@ pub fn observe_old_service_image_command<'journal>(
     }
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|_| OldImageCommandRefusal::ServiceUnavailable)?;
-    // Retain the minimum rights needed by the later same-handle barrier path;
-    // this source-only observation invokes none of the mutating operations.
+    // Read-only observation (I-15): the retained handle is never used for
+    // a mutating operation, so it carries no CHANGE_CONFIG/STOP rights.
+    // The barrier/switch paths open their own handles with the rights
+    // their journaled operations require.
     let service = manager
         .open_service(
             SERVICE_NAME,
-            ServiceAccess::QUERY_CONFIG
-                | ServiceAccess::CHANGE_CONFIG
-                | ServiceAccess::QUERY_STATUS
-                | ServiceAccess::STOP,
+            ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS,
         )
         .map_err(|_| OldImageCommandRefusal::ServiceUnavailable)?;
     let snapshot = read_service_config_snapshot(&service).map_err(|error| match error {
