@@ -83,13 +83,14 @@ pub struct Model {
 
 impl Model {
     /// Only registration reports, never complete source/path qualification.
+    /// S-37: AllReported also requires every source's initial
+    /// notification; registration success alone is not a complete set.
     pub fn registration_reports(&self) -> RegistrationReports {
         if !self.closing
             && !self.rejected
-            && self
-                .slots
-                .iter()
-                .all(|s| s.state == State::Registered && s.callbacks == 0)
+            && self.slots.iter().all(|s| {
+                s.state == State::Registered && s.callbacks == 0 && s.initial_seen
+            })
         {
             RegistrationReports::AllReported
         } else {
@@ -118,17 +119,24 @@ impl Model {
             return Effect::Rejected;
         }
         self.closing = true;
+        let mut abnormal = false;
         for slot in &mut self.slots {
             slot.state = match slot.state {
                 State::Registered => State::Closing,
                 _ => {
                     // Missing/in-flight registration has no known cancellation owner.
                     self.rejected = true;
+                    abnormal = true;
                     State::Closing
                 }
             };
         }
-        Effect::NoChange
+        // S-37: an abnormal close is reported, not hidden as NoChange.
+        if abnormal {
+            Effect::Rejected
+        } else {
+            Effect::NoChange
+        }
     }
 
     pub fn apply(&mut self, source: Source, event: Event) -> Effect {
@@ -155,15 +163,19 @@ impl Model {
                 slot.initial_seen = true;
                 true
             }
-            Event::ChangeObserved
-                if !self.closing
-                    && matches!(slot.state, State::Registering | State::Registered) =>
-            {
-                if self.rejected {
-                    return Effect::Rejected;
+            Event::ChangeObserved => {
+                // S-37: a change signal is never swallowed. It always
+                // invalidates; abnormal context (closing, unavailable,
+                // closed, unobserved, or already rejected) additionally
+                // latches rejection so no report can claim completeness.
+                if self.closing
+                    || self.rejected
+                    || !matches!(slot.state, State::Registering | State::Registered)
+                {
+                    self.rejected = true;
                 }
                 if slot.state == State::Registering {
-                    // Invalidate immediately, but continuity during registration is unknown.
+                    // Continuity during registration is unknown.
                     self.rejected = true;
                 }
                 return Effect::Invalidate;

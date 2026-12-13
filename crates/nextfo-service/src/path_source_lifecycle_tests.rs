@@ -18,6 +18,11 @@ fn registered() -> Model {
             model.apply(source, Event::RegistrationSucceeded),
             Effect::NoChange
         );
+        // S-37: AllReported requires initial notifications too.
+        assert_eq!(
+            model.apply(source, Event::InitialNotification),
+            Effect::NoChange
+        );
     }
     model
 }
@@ -174,11 +179,20 @@ fn callback_during_close_requires_exit_and_is_not_a_complete_source_set() {
 
 #[test]
 fn duplicate_and_out_of_order_events_latch_rejection() {
+    // S-37: ChangeObserved always invalidates, even out of order.
+    let mut model = Model::default();
+    assert_eq!(
+        model.apply(Source::Route, Event::ChangeObserved),
+        Effect::Invalidate
+    );
+    assert_eq!(
+        model.registration_reports(),
+        RegistrationReports::Incomplete
+    );
     for event in [
         Event::RegistrationSucceeded,
         Event::RegistrationFailed,
         Event::InitialNotification,
-        Event::ChangeObserved,
         Event::CallbackEntered,
         Event::CallbackLeft,
         Event::CancellationReturnedSuccess,
@@ -198,7 +212,7 @@ fn duplicate_and_out_of_order_events_latch_rejection() {
         );
     }
     let mut model = registered();
-    model.apply(Source::Route, Event::InitialNotification);
+    // registered() already delivered initial notifications (S-37).
     assert_eq!(
         model.apply(Source::Route, Event::InitialNotification),
         Effect::Rejected
@@ -294,8 +308,13 @@ fn change_during_registration_invalidates_and_latches_unknown_continuity() {
     let mut failed = Model::default();
     failed.apply(Source::Route, Event::BeginRegistration);
     failed.apply(Source::Route, Event::RegistrationFailed);
+    // S-37: change on a failed source still invalidates.
     assert_eq!(
         failed.apply(Source::Route, Event::ChangeObserved),
-        Effect::Rejected
+        Effect::Invalidate
+    );
+    assert_eq!(
+        failed.registration_reports(),
+        RegistrationReports::Incomplete
     );
 }
