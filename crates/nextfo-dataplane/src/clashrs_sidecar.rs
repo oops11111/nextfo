@@ -717,6 +717,48 @@ fn run_version_probe(bin: &Path, args: &[&str], deadline: Instant) -> VersionPro
     }
 }
 
+/// Copies the clash-rs binary into the session directory (C-5).
+///
+/// The destination is created with `create_new`: a pre-existing entry
+/// (planted file, symlink, or leftover) is refused, never overwritten
+/// or followed. After writing, the copy is hashed and compared with
+/// the source; any mismatch (torn write, source swapped mid-copy,
+/// storage corruption) refuses the start before the copy is probed or
+/// any secret is staged. Source permissions are carried over, as
+/// `fs::copy` did, so the copy stays executable on Unix.
+fn copy_tun_sidecar_exe(source: &Path, dest: &Path) -> Result<(), DataplaneError> {
+    use std::io::{Read, Write};
+    let fail = |e: std::io::Error| {
+        DataplaneError::StartFailed(format!(
+            "failed to copy clash-rs into the session directory: {e}"
+        ))
+    };
+    let mut input = fs::File::open(source).map_err(fail)?;
+    let permissions = input.metadata().map_err(fail)?.permissions();
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(fail)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = input.read(&mut buf).map_err(fail)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n]).map_err(fail)?;
+    }
+    output.sync_all().map_err(fail)?;
+    drop(output);
+    fs::set_permissions(dest, permissions).map_err(fail)?;
+    if sha256_file_hex(dest)? != sha256_file_hex(source)? {
+        return Err(DataplaneError::StartFailed(
+            "clash-rs session copy digest does not match the source; refusing to start".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_tun_session(
     clash_bin: &Path,
     wintun_dll: &crate::wintun::VerifiedWintunDll,
@@ -731,11 +773,7 @@ fn prepare_tun_session(
         "clash-rs"
     };
     let dest_exe = workdir.join(exe_name);
-    fs::copy(clash_bin, &dest_exe).map_err(|e| {
-        DataplaneError::StartFailed(format!(
-            "failed to copy clash-rs into the session directory: {e}"
-        ))
-    })?;
+    copy_tun_sidecar_exe(clash_bin, &dest_exe)?;
     // Probe the copy returned for startup before staging any secrets or DLL.
     // The enclosing workdir owner rolls back if preparation fails.
     probe(&dest_exe)?;
@@ -1421,6 +1459,78 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"existing sentinel");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tun_sidecar_copy_never_overwrites_an_existing_destination() {
+        // C-5: create_new semantics for the executable copy, matching
+        // the DLL staging. A planted destination (file or symlink) is
+        // refused untouched, and no config/DLL is staged.
+        let root = startup_fixture_path("exe-collision");
+        fs::create_dir(&root).unwrap();
+        let binary = root.join("synthetic-sidecar");
+        fs::write(&binary, b"synthetic sidecar, never executed").unwrap();
+        let dll = root.join("synthetic-dll");
+        fs::write(&dll, b"synthetic").unwrap();
+        let verified = crate::wintun::read_verified_wintun_dll(
+            &dll,
+            Some(&crate::wintun::sha256_hex(b"synthetic")),
+        )
+        .unwrap();
+        for planted in ["file", "symlink"] {
+            let workdir = root.join(format!("owned-{planted}"));
+            fs::create_dir(&workdir).unwrap();
+            let exe_name = if cfg!(windows) {
+                "clash-rs.exe"
+            } else {
+                "clash-rs"
+            };
+            let destination = workdir.join(exe_name);
+            let sentinel = root.join(format!("sentinel-{planted}"));
+            fs::write(&sentinel, b"existing sentinel").unwrap();
+            if planted == "file" {
+                fs::write(&destination, b"existing sentinel").unwrap();
+            } else {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&sentinel, &destination).unwrap();
+                #[cfg(not(unix))]
+                fs::write(&destination, b"existing sentinel").unwrap();
+            }
+            let mut probed = false;
+            assert!(prepare_tun_session(
+                &binary,
+                &verified,
+                &workdir,
+                true,
+                b"synthetic config",
+                |_| {
+                    probed = true;
+                    Ok(())
+                }
+            )
+            .is_err());
+            assert!(!probed, "planted destination must not be probed");
+            assert_eq!(fs::read(&sentinel).unwrap(), b"existing sentinel");
+            assert!(!workdir.join(CONFIG_FILE).exists());
+            assert!(!workdir.join("wintun.dll").exists());
+        }
+        // Happy path: the copy is digest-equal to the source (C-5).
+        let workdir = root.join("owned-clean");
+        fs::create_dir(&workdir).unwrap();
+        let (exe, _) = prepare_tun_session(
+            &binary,
+            &verified,
+            &workdir,
+            true,
+            b"synthetic config",
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            sha256_file_hex(&exe).unwrap(),
+            sha256_file_hex(&binary).unwrap()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
