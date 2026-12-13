@@ -939,6 +939,31 @@ landing:
     }
 
     #[test]
+    fn ss_method_case_and_whitespace_are_normalized() {
+        // P1-22: landing method accepts the same spellings as a front
+        // cipher (trim + ASCII lowercase); rendering uses as_str(), so
+        // the canonical lowercase form is what reaches any profile.
+        let text = "version: 1\nlanding:\n  name: s\n  protocol: ss-aead\n  server: 203.0.113.10\n  port: 8388\n  method: \" AES-256-GCM \"\n  password: \"example-password-not-real\"\n";
+        let file = parse_str(text).unwrap();
+        match &file.landing.params {
+            LandingParams::SsAead { method, .. } => {
+                assert_eq!(*method, SsMethod::Aes256Gcm);
+                assert_eq!(method.as_str(), "aes-256-gcm");
+            }
+            other => panic!("expected ss-aead, got {other:?}"),
+        }
+        // Normalization does not widen the accepted set.
+        for bad in ["2022-blake3-aes-256-gcm", "RC4-MD5"] {
+            let text = text.replace(" AES-256-GCM ", bad);
+            assert_eq!(
+                parse_str(&text).unwrap_err(),
+                ExitFileError::UnsupportedSsMethod(bad.into()),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn password_spaces_are_preserved() {
         // C-15: quoted leading/trailing spaces are part of the password.
         let parsed = parse_str(

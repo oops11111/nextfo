@@ -21,12 +21,24 @@ pub enum SsMethod {
 
 impl SsMethod {
     /// Parses a conventional method name.
+    ///
+    /// The token is normalized the same way as front SS ciphers
+    /// ([`crate::capability::is_allowed_front_ss_cipher`]): surrounding
+    /// whitespace is trimmed and ASCII case is ignored (P1-22), so a
+    /// landing file and a front node accept the same spellings. The
+    /// accepted set is unchanged — exactly the three classic AEAD
+    /// methods; the 2022-blake3 front ciphers remain landing-rejected.
+    /// Rendering always uses the canonical lowercase [`Self::as_str`].
     pub fn parse_name(name: &str) -> Option<Self> {
-        match name {
-            "aes-128-gcm" => Some(Self::Aes128Gcm),
-            "aes-256-gcm" => Some(Self::Aes256Gcm),
-            "chacha20-ietf-poly1305" => Some(Self::Chacha20IetfPoly1305),
-            _ => None,
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("aes-128-gcm") {
+            Some(Self::Aes128Gcm)
+        } else if name.eq_ignore_ascii_case("aes-256-gcm") {
+            Some(Self::Aes256Gcm)
+        } else if name.eq_ignore_ascii_case("chacha20-ietf-poly1305") {
+            Some(Self::Chacha20IetfPoly1305)
+        } else {
+            None
         }
     }
 
@@ -343,6 +355,19 @@ mod tests {
             assert_eq!(method.as_str(), name);
         }
         assert!(SsMethod::parse_name("rc4-md5").is_none());
+        // P1-22: trim + ASCII case-insensitive, like front ciphers;
+        // the accepted set does not grow.
+        assert_eq!(
+            SsMethod::parse_name(" AES-256-GCM "),
+            Some(SsMethod::Aes256Gcm)
+        );
+        assert_eq!(
+            SsMethod::parse_name("ChaCha20-IETF-Poly1305"),
+            Some(SsMethod::Chacha20IetfPoly1305)
+        );
+        assert!(SsMethod::parse_name("2022-BLAKE3-AES-256-GCM").is_none());
+        assert!(SsMethod::parse_name("aes-256-gcm-extra").is_none());
+        assert!(SsMethod::parse_name("").is_none());
     }
 
     #[test]
