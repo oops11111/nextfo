@@ -428,7 +428,10 @@ fn clash_ss(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
             );
         }
     }
-    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let server = yaml_string(&entry.server)
+        .map(|s| bare_host(&s))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
     let method = entry
         .cipher
@@ -451,7 +454,10 @@ fn clash_ss(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
 }
 
 fn clash_vless(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
-    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let server = yaml_string(&entry.server)
+        .map(|s| bare_host(&s))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
     let uuid = required_opt(&entry.uuid, "uuid")?;
     let network = entry
@@ -526,7 +532,10 @@ fn clash_vless(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
 }
 
 fn clash_hysteria2(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
-    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let server = yaml_string(&entry.server)
+        .map(|s| bare_host(&s))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
     let password = entry
         .password
@@ -582,7 +591,10 @@ fn clash_anytls(entry: &ClashProxy, _name: String) -> Result<ProxyNode, String> 
     if yaml_present(&entry.tls_cert) || yaml_present(&entry.tls_key) {
         return Err("anytls mTLS (tls-cert/tls-key) is not supported in this stage".into());
     }
-    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let server = yaml_string(&entry.server)
+        .map(|s| bare_host(&s))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
     let password = required_opt(&entry.password, "password")?;
     Ok(proxy_node(
@@ -699,7 +711,10 @@ fn clash_uuid_node(
     name: String,
     kind: impl FnOnce(Secret) -> ProxyKind,
 ) -> Result<ProxyNode, String> {
-    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let server = yaml_string(&entry.server)
+        .map(|s| bare_host(&s))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
     let uuid = required_opt(&entry.uuid, "uuid")?;
     Ok(proxy_node(name, server, port, kind(Secret::new(uuid))))
@@ -711,7 +726,10 @@ fn clash_password_node(
     _protocol: &str,
     kind: impl FnOnce(Secret) -> ProxyKind,
 ) -> Result<ProxyNode, String> {
-    let server = yaml_string(&entry.server).ok_or_else(|| "missing server".to_string())?;
+    let server = yaml_string(&entry.server)
+        .map(|s| bare_host(&s))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
     let password = required_opt(&entry.password, "password")?;
     Ok(proxy_node(name, server, port, kind(Secret::new(password))))
@@ -840,6 +858,33 @@ fn fragment_name(line: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Host/port from a parsed share-link URL (C-13): port must be
+/// non-zero, host non-empty, and IPv6 hosts are stored bare (no
+/// brackets), matching Clash YAML and exit-file spellings so identity
+/// and rendering agree. `Url::host_str` returns IPv6 bracketed.
+fn url_host_port(url: &Url, protocol: &str) -> Result<(String, u16), String> {
+    let host = url
+        .host_str()
+        .map(bare_host)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("{protocol} missing host"))?;
+    let port = url
+        .port()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| format!("{protocol} missing or invalid port"))?;
+    Ok((host, port))
+}
+
+/// Strips IPv6 brackets and surrounding whitespace from a host spelling.
+fn bare_host(host: &str) -> String {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
 fn parse_share_link(line: &str) -> Result<ProxyNode, String> {
     let scheme = share_scheme(line).ok_or_else(|| "missing scheme".to_string())?;
     match scheme {
@@ -942,11 +987,7 @@ fn split_method_password(text: &str) -> Result<(String, String), String> {
 
 fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
     let url = Url::parse(line).map_err(|e| format!("invalid vless uri: {e}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| "vless missing host".to_string())?
-        .to_string();
-    let port = url.port().ok_or_else(|| "vless missing port".to_string())?;
+    let (host, port) = url_host_port(&url, "vless")?;
     let uuid = percent_decode(url.username());
     if uuid.is_empty() {
         return Err("vless missing userinfo".into());
@@ -1029,13 +1070,7 @@ fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
 
 fn parse_hysteria2_link(line: &str) -> Result<ProxyNode, String> {
     let url = Url::parse(line).map_err(|e| format!("invalid hysteria2 uri: {e}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| "hysteria2 missing host".to_string())?
-        .to_string();
-    let port = url
-        .port()
-        .ok_or_else(|| "hysteria2 missing port".to_string())?;
+    let (host, port) = url_host_port(&url, "hysteria2")?;
     // The password is `url.password()` when present
     // (scheme://user:password@host); otherwise the username is the
     // password (scheme://password@host). The `url` crate puts the whole
@@ -1105,6 +1140,8 @@ fn parse_vmess_link(line: &str) -> Result<ProxyNode, String> {
     let value: serde_json::Value =
         serde_json::from_str(&json).map_err(|e| format!("invalid vmess json: {e}"))?;
     let server = json_string(&value, &["add", "server"])
+        .map(|s| bare_host(&s))
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| "vmess missing address".to_string())?;
     let port = json_port(&value, "port").ok_or_else(|| "vmess missing port".to_string())?;
     let uuid = json_string(&value, &["id"]).ok_or_else(|| "vmess missing id".to_string())?;
@@ -1127,13 +1164,7 @@ fn parse_uri_link(
     kind: impl FnOnce(String, Option<String>, String) -> Result<ProxyKind, String>,
 ) -> Result<ProxyNode, String> {
     let url = Url::parse(line).map_err(|e| format!("invalid {protocol} uri: {e}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| format!("{protocol} missing host"))?
-        .to_string();
-    let port = url
-        .port()
-        .ok_or_else(|| format!("{protocol} missing port"))?;
+    let (host, port) = url_host_port(&url, protocol)?;
     let userinfo = percent_decode(url.username());
     let password = url.password().map(percent_decode).unwrap_or_default();
     let sni = url
@@ -1252,10 +1283,10 @@ fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
             .split_once("]:")
             .ok_or_else(|| "invalid ipv6 host:port".to_string())?;
         let port: u16 = port_part.parse().map_err(|_| "invalid port".to_string())?;
-        if port == 0 {
-            return Err("invalid port".to_string());
+        if port == 0 || host.trim().is_empty() {
+            return Err("invalid host or port".to_string());
         }
-        return Ok((host.to_string(), port));
+        return Ok((host.trim().to_string(), port));
     }
     let (host, port_part) = hostport
         .rsplit_once(':')
@@ -2133,6 +2164,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.nodes.len(), 1);
+    }
+
+    #[test]
+    fn share_link_host_port_validation_and_bare_ipv6() {
+        // C-13: port 0 and empty IPv6 host skip; IPv6 stored bare.
+        for link in [
+            "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:0#a",
+            "trojan://fixture-only@203.0.113.10:0#a",
+            "hysteria2://fixture-only@203.0.113.10:0#a",
+            "ss://aes-256-gcm:fixture-only@[]:8388#a",
+        ] {
+            let parsed = parse_share_links(&format!("{link}\n")).unwrap();
+            assert!(parsed.nodes.is_empty(), "{link}");
+            assert_eq!(parsed.skipped.len(), 1, "{link}");
+        }
+        let v6 = parse_share_links(
+            "vless://00000000-0000-4000-8000-000000000001@[2001:db8::10]:443?security=tls#a\n",
+        )
+        .unwrap();
+        assert_eq!(v6.nodes[0].server, "2001:db8::10");
+        let clash = parse_clash_yaml(
+            "proxies:\n  - name: v6\n    type: ss\n    server: '[2001:db8::20]'\n    port: 8388\n    cipher: aes-256-gcm\n    password: fixture-only\n",
+        )
+        .unwrap();
+        assert_eq!(clash.nodes[0].server, "2001:db8::20");
     }
 
     #[test]
