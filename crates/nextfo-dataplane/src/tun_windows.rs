@@ -1668,6 +1668,119 @@ fn ipv6_block_nexthop_shapes(runner: &dyn Runner) -> Option<String> {
     ))
 }
 
+/// What [`recover_orphaned_tun_state`] found and cleaned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanRecoveryReport {
+    /// Interface indices whose DNS was reset to DHCP because both
+    /// families exactly matched the hijack targets.
+    pub dns_reset_interfaces: Vec<u32>,
+    /// The split-default cleanup confirmed both destinations gone.
+    pub split_defaults_cleaned: bool,
+    /// The IPv6 block route was removed, or was already absent.
+    pub ipv6_block_cleaned: bool,
+}
+
+/// Independent recovery for TUN state orphaned by process death (G-3):
+/// no [`WindowsTunGuard`] owner or ledger survives, so only leftovers
+/// identifiable by exact match are cleaned, and everything else is
+/// left alone:
+///
+/// - DNS is reset to DHCP only on interfaces whose IPv4 servers are
+///   exactly `[1.1.1.1]` AND whose IPv6 servers are exactly the IPv6
+///   hijack target — the pair this module writes. A user-configured
+///   single-family 1.1.1.1 is not touched. The original static servers
+///   are unrecoverable without the snapshot; DHCP is the documented
+///   fallback.
+/// - Split-default routes go through the same verified exact-key
+///   cleanup as session restore.
+/// - The IPv6 block route is removed only on the exact key with
+///   metric 1 / NetMgmt ownership markers (`RemoveOwned` semantics).
+/// - Landing/front bypass host routes are NOT touched: without the
+///   ledger their ownership cannot be proven, and deleting by shape
+///   could remove a user's own route. They point at the old gateway
+///   and are inert once the block is unlocked; remove them by hand if
+///   the gateway is gone (see the M3 policy doc).
+///
+/// Every step is attempted; failures are aggregated. Wiring point: a
+/// CLI/service recovery command run as Administrator, before or
+/// instead of `guard unlock` (unlock alone never restores DNS/routes).
+pub fn recover_orphaned_tun_state() -> Result<OrphanRecoveryReport, TunSessionError> {
+    recover_orphaned_tun_state_with(&SystemRunner)
+}
+
+fn recover_orphaned_tun_state_with(
+    runner: &dyn Runner,
+) -> Result<OrphanRecoveryReport, TunSessionError> {
+    let _cleanup = crate::windows_helper::enter_cleanup();
+    let mut errors = Vec::new();
+    let mut report = OrphanRecoveryReport {
+        dns_reset_interfaces: Vec::new(),
+        split_defaults_cleaned: false,
+        ipv6_block_cleaned: false,
+    };
+    match orphaned_dns_interfaces(runner) {
+        Ok(indices) => {
+            for index in indices {
+                match set_dns(runner, index, DnsTarget::Dhcp, &[]) {
+                    Ok(()) => report.dns_reset_interfaces.push(index),
+                    Err(detail) => errors.push(format!(
+                        "failed to reset orphaned DNS (interface index {index}): {detail}"
+                    )),
+                }
+            }
+        }
+        Err(e) => errors.push(e.to_string()),
+    }
+    match cleanup_split_defaults(runner) {
+        Ok(()) => report.split_defaults_cleaned = true,
+        Err(e) => errors.push(format!("split-default cleanup failed: {e}")),
+    }
+    let ipv6_block = RouteIdentity {
+        destination: IpAddr::V6(std::net::Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0)),
+        prefix: 3,
+        interface: 1,
+        next_hop: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    match restore_route(runner, &ipv6_block, RouteOwnership::Created) {
+        Ok(()) => report.ipv6_block_cleaned = true,
+        Err(e) => errors.push(format!("IPv6 block route cleanup failed: {e}")),
+    }
+    if errors.is_empty() {
+        Ok(report)
+    } else {
+        Err(TunSessionError::Command(errors.join("; ")))
+    }
+}
+
+/// Interface indices whose DNS exactly matches the hijack pair this
+/// module writes: IPv4 `[1.1.1.1]` and IPv6 `[IPV6_DNS_HIJACK_TARGET]`.
+/// Read-only. Only indices leave PowerShell, never server addresses
+/// beyond the fixed targets already in the script.
+fn orphaned_dns_interfaces(runner: &dyn Runner) -> Result<Vec<u32>, TunSessionError> {
+    let script = format!(
+        "{PS_UTF8}$ErrorActionPreference = 'Stop'\n\
+         # nextfo-orphaned-dns-interfaces\n\
+         $out = @()\n\
+         foreach ($row in @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {{\n\
+           if (@($row.ServerAddresses).Count -eq 1 -and $row.ServerAddresses[0] -eq '1.1.1.1') {{\n\
+             $v6 = Get-DnsClientServerAddress -InterfaceIndex $row.InterfaceIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue\n\
+             if ($v6 -and @($v6.ServerAddresses).Count -eq 1 -and $v6.ServerAddresses[0] -eq '{IPV6_DNS_HIJACK_TARGET}') {{\n\
+               $out += [int]$row.InterfaceIndex\n\
+             }}\n\
+           }}\n\
+         }}\n\
+         ConvertTo-Json -Compress -InputObject @($out)\n\
+         exit 0"
+    );
+    let text = powershell(runner, &script)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<u32>>(trimmed)
+        .map_err(|e| TunSessionError::Command(format!("failed to parse orphaned DNS listing: {e}")))
+}
+
 fn restore_route(
     runner: &dyn Runner,
     route: &RouteIdentity,
@@ -2575,6 +2688,50 @@ mod tests {
         let err = g.add_ipv6_unreachability().unwrap_err().to_string();
         assert!(err.contains("diagnostic unavailable"), "{err}");
         assert!(!err.contains("rows="), "{err}");
+    }
+
+    #[test]
+    fn orphan_recovery_resets_only_exact_hijack_pair_and_exact_routes() {
+        // G-3: no owner survives. Interface 13 carries the exact
+        // hijack pair and is reset; split defaults and the IPv6 block
+        // route go through their exact-key cleanups.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(0, b"[13]", b"");
+        fake.push(0, b"", b"");
+        fake.push(0, br#"{"lower":"removed","upper":"absent"}"#, b"");
+        fake.push(0, br#"{"state":"removed"}"#, b"");
+        let report = recover_orphaned_tun_state_with(fake.as_ref()).unwrap();
+        assert_eq!(report.dns_reset_interfaces, vec![13]);
+        assert!(report.split_defaults_cleaned);
+        assert!(report.ipv6_block_cleaned);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 4);
+        assert!(
+            script_of(&calls[0]).contains("nextfo-orphaned-dns-interfaces")
+                && script_of(&calls[0]).contains("2606:4700:4700::1111"),
+            "both families must match exactly: {}",
+            script_of(&calls[0])
+        );
+        assert!(
+            script_of(&calls[1]).contains("-InterfaceIndex 13 -ResetServerAddresses"),
+            "{}",
+            script_of(&calls[1])
+        );
+
+        // Nothing orphaned: no DNS write at all.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(0, b"[]", b"");
+        fake.push(0, br#"{"lower":"absent","upper":"absent"}"#, b"");
+        fake.push(0, br#"{"state":"absent"}"#, b"");
+        let report = recover_orphaned_tun_state_with(fake.as_ref()).unwrap();
+        assert!(report.dns_reset_interfaces.is_empty());
+        assert_eq!(fake.calls().len(), 3);
+        assert!(
+            !fake.calls().iter().any(|(_, args)| args
+                .iter()
+                .any(|a| a.contains("Set-DnsClientServerAddress"))),
+            "no DNS write when nothing matches"
+        );
     }
 
     #[test]

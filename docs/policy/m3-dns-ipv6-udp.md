@@ -126,8 +126,19 @@ be confirmed (adapter replaced, down, or the probe failed), the DNS
 hijack and bypass routes are retained on purpose and the block stays.
 Recovery: retry stopping with the same adapter present; do not run
 `guard unlock` expecting DNS/routes to be restored, because unlock only
-removes WFP filters. If the adapter is gone for good, reset the DNS
-servers on the affected interface(s) by hand
-(`Set-DnsClientServerAddress -ResetServerAddresses`, or the previously
-snapshotted static servers) and remove the host bypass routes that
-point at the old gateway.
+removes WFP filters. The flow layer exposes an independent
+`retry_restore` entry for a caller that still holds the steps owner
+after a failed stop; a CLI/service retry command is the intended
+wiring and does not exist yet.
+
+If the process died and no owner or ledger survives, the dataplane
+orphan recovery (`recover_orphaned_tun_state`, also not yet wired to a
+command) cleans only exact-match leftovers: DNS reset to DHCP on
+interfaces whose IPv4 and IPv6 servers are exactly the hijack pair,
+the verified split-default cleanup, and the IPv6 block route on its
+exact key. Landing/front bypass host routes are deliberately not
+touched — without the ledger their ownership cannot be proven. If the
+adapter is gone for good, reset the DNS servers on the affected
+interface(s) by hand (`Set-DnsClientServerAddress
+-ResetServerAddresses`, or the previously snapshotted static servers)
+and remove the host bypass routes that point at the old gateway.

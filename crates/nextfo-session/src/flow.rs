@@ -352,13 +352,42 @@ pub fn stop(
         warn,
     };
     stop_with_post_restore(
-        session,
+        Some(session),
         guard,
         steps,
         unlock_on_exit,
         waited,
         &mut callbacks,
     )
+}
+
+/// Independent TUN restore retry entry (G-3): re-runs route/DNS restore
+/// without an [`ActiveSession`], for a caller whose earlier [`stop`]
+/// reported [`Outcome::RestoreFailedBlockKept`] (or whose session
+/// object is already gone) and who still holds the [`TunSteps`] owner
+/// with its recovery ledger. Same fail-closed semantics as [`stop`]:
+/// the block is kept unless `unlock_on_exit` and the restore succeeds;
+/// `guard unlock` alone never restores DNS or routes.
+///
+/// Wiring point: a CLI/service "retry restore" command should call
+/// this with the retained steps owner instead of telling the user to
+/// unlock first. When no owner survives (process death), the ledger
+/// is gone and only the dataplane orphan recovery
+/// (`recover_orphaned_tun_state`) can clean the exact-match leftovers.
+pub fn retry_restore(
+    guard: &mut dyn GuardOps,
+    steps: &mut dyn TunSteps,
+    unlock_on_exit: bool,
+    say: &mut dyn FnMut(String),
+    warn: &mut dyn FnMut(String),
+) -> Outcome {
+    let mut after_restore = |_| Ok(());
+    let mut callbacks = StopCallbacks {
+        after_restore: &mut after_restore,
+        say,
+        warn,
+    };
+    stop_with_post_restore(None, guard, steps, unlock_on_exit, Ok(()), &mut callbacks)
 }
 
 struct StopCallbacks<'a> {
@@ -368,7 +397,7 @@ struct StopCallbacks<'a> {
 }
 
 fn stop_with_post_restore(
-    session: ActiveSession,
+    session: Option<ActiveSession>,
     guard: &mut dyn GuardOps,
     steps: &mut dyn TunSteps,
     unlock_on_exit: bool,
@@ -574,7 +603,7 @@ pub fn run_guarded_with_post_restore(
         warn,
     };
     stop_with_post_restore(
-        session,
+        Some(session),
         guard,
         steps,
         unlock_on_exit && !dataplane_failed,
@@ -770,6 +799,40 @@ mod tests {
             }
         };
         run_with(guard, steps, &mut NoDetector, &mut wait, unlock)
+    }
+
+    #[test]
+    fn retry_restore_is_independent_of_the_session_object() {
+        // G-3: after a failed stop the caller still holds the steps
+        // owner; retry_restore re-runs restore without an
+        // ActiveSession and keeps the block until restore succeeds.
+        let mut guard = FakeGuard::default();
+        let mut steps = FakeSteps {
+            fail: Some("restore"),
+            ..Default::default()
+        };
+        let mut lines = Vec::new();
+        let mut errs = Vec::new();
+        let out = retry_restore(
+            &mut guard,
+            &mut steps,
+            true,
+            &mut |s| lines.push(s),
+            &mut |s| errs.push(s),
+        );
+        assert_eq!(out, Outcome::RestoreFailedBlockKept);
+        assert_eq!(guard.cleanups, 0, "no unlock while restore fails");
+
+        steps.fail = None;
+        let out = retry_restore(
+            &mut guard,
+            &mut steps,
+            true,
+            &mut |s| lines.push(s),
+            &mut |s| errs.push(s),
+        );
+        assert_eq!(out, Outcome::StoppedUnlocked);
+        assert_eq!(guard.cleanups, 1);
     }
 
     fn run_with(
