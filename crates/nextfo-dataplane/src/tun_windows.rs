@@ -1392,35 +1392,51 @@ exit 0"#
 /// Removes clash-rs split-default routes (`0.0.0.0/1`, `128.0.0.0/1`)
 /// left on the Nextfo TUN adapter. A row is deleted only when it matches
 /// the exact key: the split destination, the TUN adapter's interface
-/// index, and the TUN gateway as next hop. A missing adapter means the
-/// routes are already gone; duplicates or conflicting rows are left
-/// alone and the cleanup reports an error (fail-closed: the caller
-/// keeps the block). The script never interprets localized helper
-/// text: only the JSON states it emits count as evidence.
+/// index, and the TUN gateway as next hop. Adapter identity must be
+/// unambiguous, exactly as in the LUID and readiness probes: precisely
+/// one same-named adapter. With zero or duplicate same-named adapters
+/// (renamed or stale adapter), nothing is deleted and the routes are
+/// queried independently: `absent` is reported only when no
+/// split-destination row via the TUN gateway exists on any interface,
+/// otherwise `conflict`. The same independent check applies when the
+/// single adapter has no exact-key row but such a row sits on another
+/// interface. Duplicates or conflicting rows are left alone and the
+/// cleanup reports an error (fail-closed: the caller keeps the block).
+/// The script never interprets localized helper text: only the JSON
+/// states it emits count as evidence.
 fn cleanup_split_defaults(runner: &dyn Runner) -> Result<(), String> {
     use crate::clashrs_config::{TUN_ADAPTER_NAME, TUN_GATEWAY};
     let (gateway, _) = TUN_GATEWAY.split_once('/').expect("fixed TUN prefix");
     let script = format!(
         "{PS_UTF8}$ErrorActionPreference = 'Stop'\n\
          # nextfo-split-default-cleanup\n\
-         $adapter = Get-NetAdapter -Name '{TUN_ADAPTER_NAME}' -IncludeHidden -ErrorAction SilentlyContinue\n\
+         $adapters = @(Get-NetAdapter -Name '{TUN_ADAPTER_NAME}' -IncludeHidden -ErrorAction SilentlyContinue)\n\
+         function Get-SplitRows {{\n\
+           param([string]$destination)\n\
+           @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |\n\
+             Where-Object {{ $_.DestinationPrefix -eq $destination -and $_.NextHop -eq '{gateway}' }})\n\
+         }}\n\
          function Remove-SplitDefault {{\n\
            param([string]$destination)\n\
-           $rows = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |\n\
-             Where-Object {{ $_.DestinationPrefix -eq $destination -and $_.InterfaceIndex -eq $adapter.ifIndex -and $_.NextHop -eq '{gateway}' }})\n\
-           if ($rows.Count -eq 0) {{ return 'absent' }}\n\
+           if ($adapters.Count -ne 1) {{\n\
+             if (@(Get-SplitRows $destination).Count -eq 0) {{ return 'absent' }}\n\
+             return 'conflict'\n\
+           }}\n\
+           $rows = @(Get-SplitRows $destination |\n\
+             Where-Object {{ $_.InterfaceIndex -eq $adapters[0].ifIndex }})\n\
+           if ($rows.Count -eq 0) {{\n\
+             if (@(Get-SplitRows $destination).Count -eq 0) {{ return 'absent' }}\n\
+             return 'conflict'\n\
+           }}\n\
            if ($rows.Count -ne 1) {{ return 'conflict' }}\n\
            $rows[0] | Remove-NetRoute -Confirm:$false -ErrorAction Stop\n\
-           $left = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |\n\
-             Where-Object {{ $_.DestinationPrefix -eq $destination -and $_.InterfaceIndex -eq $adapter.ifIndex -and $_.NextHop -eq '{gateway}' }})\n\
+           $left = @(Get-SplitRows $destination |\n\
+             Where-Object {{ $_.InterfaceIndex -eq $adapters[0].ifIndex }})\n\
            if ($left.Count -eq 0) {{ return 'removed' }}\n\
            return 'conflict'\n\
          }}\n\
-         $lower = 'absent'; $upper = 'absent'\n\
-         if ($adapter) {{\n\
-           $lower = Remove-SplitDefault '0.0.0.0/1'\n\
-           $upper = Remove-SplitDefault '128.0.0.0/1'\n\
-         }}\n\
+         $lower = Remove-SplitDefault '0.0.0.0/1'\n\
+         $upper = Remove-SplitDefault '128.0.0.0/1'\n\
          @{{ lower = $lower; upper = $upper }} | ConvertTo-Json -Compress\n\
          exit 0"
     );
@@ -2206,9 +2222,22 @@ mod tests {
         assert!(script.contains("Remove-NetRoute"), "{script}");
         assert!(
             script.contains("$_.DestinationPrefix -eq $destination")
-                && script.contains("$_.InterfaceIndex -eq $adapter.ifIndex")
+                && script.contains("$_.InterfaceIndex -eq $adapters[0].ifIndex")
                 && script.contains("$_.NextHop -eq"),
             "deletion is gated on the exact key: {script}"
+        );
+        // G-5: adapter identity must be unambiguous (exactly one
+        // same-named adapter, as in the LUID/readiness probes), and the
+        // split routes are queried independently of the adapter lookup,
+        // so a renamed/stale adapter cannot fake an absent report.
+        assert!(
+            script.contains("$adapters = @(Get-NetAdapter -Name 'nextfo'")
+                && script.contains("if ($adapters.Count -ne 1)"),
+            "cleanup requires exactly one same-named adapter: {script}"
+        );
+        assert!(
+            script.contains("function Get-SplitRows") && !script.contains("if ($adapter)"),
+            "routes are queried even when the adapter lookup fails: {script}"
         );
         // Retry: both destinations absent now, restore succeeds.
         fake.push(0, br#"{"lower":"absent","upper":"absent"}"#, b"");
