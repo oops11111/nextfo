@@ -318,6 +318,13 @@ pub fn build_from_spec(
     let new_path = resolve_input_path(base, &spec.new_staged_member_path);
     let old = hash_staged_file(&old_path)?;
     let new = hash_staged_file(&new_path)?;
+    // C-26: old and new are hashed sequentially, not as one snapshot;
+    // re-hash old after new so a change to old during the new read is
+    // detected instead of binding a pair that never coexisted.
+    let old_again = hash_staged_file(&old_path)?;
+    if old_again.sha256 != old.sha256 || old_again.length != old.length {
+        return Err(PackageInputError::InputChanged);
+    }
     let bundle = PackageInputBundle {
         bundle_kind: BUNDLE_KIND.to_owned(),
         schema_version: BUNDLE_VERSION,
@@ -725,6 +732,35 @@ fn hash_staged_file(path: &Path) -> Result<HashedInput, PackageInputError> {
         return Err(PackageInputError::InputTooLarge);
     }
 
+    // C-26: hash twice from the same handle and require identical
+    // digest, length and mtime. A same-length in-place rewrite during
+    // the first pass previously produced a digest of bytes that never
+    // existed as one version; the second pass and the mtime check
+    // detect it unless the file is restored byte- and time-identical,
+    // and verify() re-hashes fail-closed regardless.
+    let first = hash_open_file(&mut file)?;
+    let middle = file
+        .metadata()
+        .map_err(|_| PackageInputError::InputUnavailable)?;
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| PackageInputError::InputUnavailable)?;
+    let second = hash_open_file(&mut file)?;
+    let after = file
+        .metadata()
+        .map_err(|_| PackageInputError::InputUnavailable)?;
+    if first != second
+        || before.len() != first.length
+        || middle.len() != first.length
+        || after.len() != first.length
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err(PackageInputError::InputChanged);
+    }
+    Ok(first)
+}
+
+fn hash_open_file(file: &mut File) -> Result<HashedInput, PackageInputError> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; HASH_BUFFER_BYTES];
     let mut length = 0u64;
@@ -743,12 +779,6 @@ fn hash_staged_file(path: &Path) -> Result<HashedInput, PackageInputError> {
         }
         hasher.update(&buffer[..count]);
     }
-    let after = file
-        .metadata()
-        .map_err(|_| PackageInputError::InputUnavailable)?;
-    if before.len() != length || after.len() != length {
-        return Err(PackageInputError::InputChanged);
-    }
     let digest = hasher.finalize();
     let mut sha256 = String::with_capacity(64);
     for byte in digest {
@@ -758,6 +788,7 @@ fn hash_staged_file(path: &Path) -> Result<HashedInput, PackageInputError> {
     Ok(HashedInput { sha256, length })
 }
 
+#[derive(PartialEq, Eq)]
 struct HashedInput {
     sha256: String,
     length: u64,
