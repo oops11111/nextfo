@@ -294,12 +294,39 @@ fn subscription_store_confirmed_commit_cleanup_failure_is_success_not_failed() {
     seed(&s);
     s.inject_subscription_faults(&[Fault::Cleanup]);
     assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_ok());
+    // The committed journal survives the failed save cleanup...
+    assert!(load(&s, SID).unwrap().is_some());
+    // ...but the first read that verifies the committed pair removes
+    // it (C-3) instead of retaining the old pair in the clear until
+    // the next save; the verified pair stays readable afterwards.
     new_view(&s);
+    assert!(load(&s, SID).unwrap().is_none());
     let restarted = t.store();
     new_view(&restarted);
-    assert!(load(&restarted, SID).unwrap().is_some());
     assert!(checked_save(&restarted, SID, b"new-copy", Some(b"new-url")).is_ok());
     new_view(&restarted);
+}
+
+#[cfg(unix)]
+#[test]
+fn subscription_store_next_record_is_restricted_from_creation() {
+    // C-3: the empty .next record is 0600 from creation, before any
+    // journal bytes (the old pair in the clear) are written into it,
+    // even under a permissive umask inherited mode.
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    let (_, next) = paths(&s, SID, true).unwrap();
+    let file = create_next_record(&next).unwrap();
+    assert_eq!(fs::metadata(&next).unwrap().len(), 0);
+    let mode = fs::metadata(&next).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(file);
+    // create_new: a second create refuses instead of truncating.
+    assert!(create_next_record(&next).is_err());
+    fs::remove_file(&next).unwrap();
+    old_view(&s);
 }
 #[test]
 fn subscription_store_settle_failures_report_the_actual_pair() {
@@ -369,18 +396,21 @@ fn subscription_store_unknown_post_commit_read_is_not_confirmed_rollback() {
         checked_save(&s, SID, b"new-copy", Some(b"new-url")),
         Err(Error::Unconfirmed)
     );
-    // Once the committed marker is readable, only the complete verified new pair is visible.
+    // While the committed journal is present, a tampered legacy pair
+    // is refused: only the complete verified new pair is visible.
     let restarted = t.store();
-    new_view(&restarted);
-    fs::write(
-        restarted
-            .item_path(SID, StoreItem::SubscriptionCopy, false)
-            .unwrap(),
-        b"partial",
-    )
-    .unwrap();
+    let copy_path = restarted
+        .item_path(SID, StoreItem::SubscriptionCopy, false)
+        .unwrap();
+    fs::write(&copy_path, b"partial").unwrap();
     assert!(restarted.read(SID, StoreItem::SubscriptionUrl).is_err());
     assert!(restarted.read(SID, StoreItem::SubscriptionCopy).is_err());
+    assert!(load(&restarted, SID).unwrap().is_some());
+    // Restoring the verified pair lets the read succeed and cleans
+    // the journal up (C-3).
+    fs::write(&copy_path, b"new-copy").unwrap();
+    new_view(&restarted);
+    assert!(load(&restarted, SID).unwrap().is_none());
 }
 #[test]
 fn subscription_store_corruption_size_and_wrong_caller_never_fall_back() {

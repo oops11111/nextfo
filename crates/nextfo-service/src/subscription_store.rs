@@ -310,24 +310,28 @@ fn publish(store: &ConfigStore, sid: &str, journal: Journal) -> Result<String, E
     if bytes.len() as u64 > JOURNAL_LIMIT {
         return Err(Error::Unconfirmed);
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&next)
-        .map_err(|_| Error::Unconfirmed)?;
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| Error::Unconfirmed)?;
-    drop(file);
+    let mut file = create_next_record(&next)?;
     // The journal carries the old pair in the clear: the hex encoding
     // is not encryption, and rollback needs the bytes, so storing only
-    // hashes cannot replace them. Tighten the record before it is
-    // renamed into place, so the published journal never sits with
-    // inherited permissions. On failure the record is deleted and the
-    // publish fails instead of leaving a readable copy behind. The
-    // trust domain is the store directory itself
-    // (SYSTEM/Administrators); the file must never leave it.
+    // hashes cannot replace them. Restrict the record before any of
+    // those bytes are written (C-3): unix creates it 0600 outright,
+    // Windows resets the empty file to the SYSTEM/Administrators-only
+    // descriptor first, so the record never sits readable with
+    // inherited permissions while it is written and synced. On failure
+    // the record is deleted and the publish fails instead of leaving a
+    // readable copy behind. The trust domain is the store directory
+    // itself (SYSTEM/Administrators); the file must never leave it.
     if let Err(error) = tighten_journal_record(&next) {
+        drop(file);
+        let _ = remove_if_present(&next);
+        return Err(error);
+    }
+    let written = file
+        .write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| Error::Unconfirmed);
+    drop(file);
+    if let Err(error) = written {
         let _ = remove_if_present(&next);
         return Err(error);
     }
@@ -342,7 +346,24 @@ fn publish(store: &ConfigStore, sid: &str, journal: Journal) -> Result<String, E
     fs::rename(next, path).map_err(|_| Error::Unconfirmed)?;
     Ok(digest)
 }
-/// Restricts a freshly written `.next` journal record before publish.
+/// Creates the empty `.next` record with `create_new` (a pre-planted
+/// file or link is never followed or truncated). On unix the mode is
+/// 0600 from creation, before [`tighten_journal_record`] and before any
+/// journal bytes are written (C-3); on Windows the caller resets the
+/// ACL of the still-empty file before writing.
+#[cfg(any(windows, test))]
+fn create_next_record(next: &Path) -> Result<fs::File, Error> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(next).map_err(|_| Error::Unconfirmed)
+}
+
+/// Restricts a freshly created `.next` journal record before publish.
 /// Production Windows resets it to the SYSTEM/Administrators-only
 /// descriptor used for log files; unix test builds set 0600 instead.
 /// Windows test builds skip the reset: the test process may not hold
@@ -388,7 +409,6 @@ fn expected_new(store: &ConfigStore, sid: &str, j: &Journal) -> Result<Pair, Err
     }
     Ok((Some(copy), url))
 }
-#[cfg(any(windows, test))]
 fn remove_if_present(path: &std::path::Path) -> Result<(), Error> {
     refuse_link(path).map_err(|_| Error::Unconfirmed)?;
     match fs::remove_file(path) {
@@ -397,8 +417,8 @@ fn remove_if_present(path: &std::path::Path) -> Result<(), Error> {
         Err(_) => Err(Error::Unconfirmed),
     }
 }
-#[cfg(any(windows, test))]
 fn cleanup(store: &ConfigStore, sid: &str) -> Result<(), Error> {
+    #[cfg(any(windows, test))]
     fault(store, Fault::Cleanup)?;
     let (path, next) = paths(store, sid, false)?;
     // Never remove the trusted view before an incomplete next record is removed.
@@ -502,6 +522,19 @@ pub(super) fn read_view(
         })),
         Phase::Committed => {
             let (copy, url) = expected_new(store, sid, &j)?;
+            // C-3: the legacy pair is hash-verified as the committed
+            // pair, so the journal (which still carries the old pair
+            // in the clear) has nothing left to protect: remove it on
+            // the read path instead of retaining it until the next
+            // save. Best-effort: a failed removal keeps the journal
+            // for the next read/save to retry and does not change the
+            // verified pair being returned. Crash safety: cleanup
+            // runs only after verification, removes `.next` before
+            // the journal, and a crash in between just re-verifies
+            // and retries on the next read. Callers are serialized
+            // by the ServiceCore lock (see module docs), so no save
+            // can be publishing while this runs.
+            let _ = cleanup(store, sid);
             Ok(Some(match item {
                 StoreItem::SubscriptionCopy => copy,
                 StoreItem::SubscriptionUrl => url,
