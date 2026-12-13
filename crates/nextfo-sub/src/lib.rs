@@ -98,15 +98,21 @@ impl SubscriptionCache {
     }
 }
 
-/// Masks query-parameter values (and a URL password, if any) in a subscription
-/// URL. Scheme, host, and path are left unchanged.
+/// Masks everything in a subscription URL that could carry a token:
+/// username, password, path segments, query values and the fragment.
+/// Only scheme, host, port and query keys survive, which is enough to
+/// identify the endpoint in a log line (C-9).
 ///
 /// Example: `https://sub.example.com/path?token=secret-value`
-/// becomes `https://sub.example.com/path?token=•••`.
+/// becomes `https://sub.example.com/•••?token=•••`.
+///
+/// Input that does not parse as a URL is reduced to a scheme/host
+/// skeleton when one is recognizable, and to `•••` otherwise; it is
+/// never echoed back verbatim.
 pub fn mask_subscription_url(raw: &str) -> String {
     match Url::parse(raw) {
         Ok(url) => reconstruct_masked(&url),
-        Err(_) => mask_query_fallback(raw),
+        Err(_) => mask_unparsed_skeleton(raw),
     }
 }
 
@@ -115,7 +121,7 @@ fn reconstruct_masked(url: &Url) -> String {
     out.push_str(url.scheme());
     out.push_str("://");
     if !url.username().is_empty() {
-        out.push_str(url.username());
+        out.push_str("•••");
         if url.password().is_some() {
             out.push_str(":•••");
         }
@@ -128,43 +134,60 @@ fn reconstruct_masked(url: &Url) -> String {
         out.push(':');
         out.push_str(&port.to_string());
     }
-    out.push_str(url.path());
+    // Path segments routinely embed subscription tokens
+    // (`/sub/<token>`), so no segment survives.
+    for segment in url.path().split('/') {
+        if !segment.is_empty() {
+            out.push_str("/•••");
+        }
+    }
     if url.query().is_some() {
         let masked = url
             .query_pairs()
-            .map(|(key, _)| format!("{key}=•••"))
+            .map(|(key, value)| {
+                if value.is_empty() {
+                    // A bare pair may itself be the token.
+                    "•••".to_string()
+                } else {
+                    format!("{key}=•••")
+                }
+            })
             .collect::<Vec<_>>()
             .join("&");
         out.push('?');
         out.push_str(&masked);
     }
-    if let Some(fragment) = url.fragment() {
-        out.push('#');
-        out.push_str(fragment);
-    }
+    // The fragment is dropped entirely: it is a common token carrier
+    // and never identifies the endpoint.
     out
 }
 
-fn mask_query_fallback(raw: &str) -> String {
-    let Some((head, query)) = raw.split_once('?') else {
-        return raw.to_string();
+/// Best-effort scheme/host skeleton for input `Url::parse` rejected.
+/// Anything beyond the authority (userinfo, path, query, fragment) is
+/// discarded; unrecognizable input collapses to `•••`.
+fn mask_unparsed_skeleton(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return "•••".to_string();
     };
-    let (query, fragment) = match query.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (query, None),
-    };
-    let masked = query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((key, _)) => format!("{key}=•••"),
-            None => pair.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("&");
-    match fragment {
-        Some(fragment) => format!("{head}?{masked}#{fragment}"),
-        None => format!("{head}?{masked}"),
+    let scheme_ok = !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    if !scheme_ok {
+        return "•••".to_string();
     }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // Strip any userinfo: only the host[:port] tail may survive.
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host_ok = !host_port.is_empty()
+        && host_port
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    if !host_ok {
+        return "•••".to_string();
+    }
+    format!("{}://{}", scheme.to_ascii_lowercase(), host_port)
 }
 
 /// Parses a subscription file from a path, auto-detecting Clash YAML vs share links.
@@ -1629,10 +1652,48 @@ mod tests {
     }
 
     #[test]
-    fn mask_subscription_url_keeps_host_and_path() {
+    fn mask_subscription_url_keeps_only_scheme_host_and_query_keys() {
+        // C-9: path segments are masked too; they routinely embed the
+        // subscription token.
         let masked = mask_subscription_url("https://sub.example.com/path?token=secret-value");
-        assert_eq!(masked, "https://sub.example.com/path?token=•••");
+        assert_eq!(masked, "https://sub.example.com/•••?token=•••");
         assert!(!masked.contains("secret-value"));
+    }
+
+    #[test]
+    fn mask_subscription_url_hides_username_fragment_and_bare_pairs() {
+        // C-9: username, fragment and value-less query pairs can each
+        // be the token.
+        let masked = mask_subscription_url(
+            "https://token-user:secret-pass@sub.example.com/sub/secret-path?secret-bare#secret-frag",
+        );
+        for leaked in [
+            "token-user",
+            "secret-pass",
+            "secret-path",
+            "secret-bare",
+            "secret-frag",
+        ] {
+            assert!(!masked.contains(leaked), "{leaked} in {masked}");
+        }
+        assert!(
+            masked.starts_with("https://•••:•••@sub.example.com/"),
+            "{masked}"
+        );
+    }
+
+    #[test]
+    fn mask_subscription_url_unparsed_input_never_echoes_verbatim() {
+        // C-9: unparseable input collapses to a scheme/host skeleton
+        // or to the mask alone.
+        assert_eq!(
+            mask_subscription_url(
+                "https://user:secret@sub.example.com:99999/sub/secret?token=secret#secret"
+            ),
+            "https://sub.example.com:99999"
+        );
+        assert_eq!(mask_subscription_url("not a url secret-value"), "•••");
+        assert_eq!(mask_subscription_url("secret-value"), "•••");
     }
 
     #[test]
@@ -1642,7 +1703,7 @@ mod tests {
         assert!(rendered.contains("•••"));
         assert!(!rendered.contains("secret-value"));
         assert!(rendered.contains("sub.example.com"));
-        assert!(rendered.contains("/path"));
+        assert!(!rendered.contains("/path"));
     }
 
     #[test]
