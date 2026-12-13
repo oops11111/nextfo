@@ -112,6 +112,7 @@ pub fn parse_str(text: &str) -> Result<ExitFile, ExitFileError> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawFile {
     version: Option<u32>,
     landing: Option<RawLandingField>,
@@ -127,6 +128,7 @@ enum RawLandingField {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawLanding {
     name: Option<String>,
     protocol: Option<String>,
@@ -153,6 +155,7 @@ struct RawLanding {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawReality {
     public_key: Option<String>,
     short_id: Option<String>,
@@ -264,6 +267,40 @@ impl RawLanding {
             .map(str::to_owned);
         if protocol != "hysteria2" && sni.is_some() {
             return Err(ExitFileError::UnsupportedField("sni"));
+        }
+        // Per-protocol field whitelist (C-7): a field belonging to another
+        // protocol must fail loudly instead of being silently dropped, so a
+        // misplaced `method`/`uuid`/`reality` cannot render as a different
+        // landing than the file describes. Empty strings count as absent,
+        // matching the `network`/`sni` handling above.
+        let present = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        };
+        let foreign: &[(&str, bool)] = match protocol.as_str() {
+            "vless-reality" => &[
+                ("method", present(&self.method)),
+                ("password", present(&self.password)),
+            ],
+            "ss-aead" => &[
+                ("uuid", present(&self.uuid)),
+                ("flow", present(&self.flow)),
+                ("reality", self.reality.is_some()),
+            ],
+            "hysteria2" => &[
+                ("uuid", present(&self.uuid)),
+                ("flow", present(&self.flow)),
+                ("reality", self.reality.is_some()),
+                ("method", present(&self.method)),
+            ],
+            _ => &[],
+        };
+        for (field, is_present) in foreign {
+            if *is_present {
+                return Err(ExitFileError::UnsupportedField(field));
+            }
         }
 
         let params = match protocol.as_str() {
@@ -632,5 +669,81 @@ landing:
 check_url: "not-a-url"
 "#;
         assert_eq!(parse_str(text).unwrap_err(), ExitFileError::InvalidCheckUrl);
+    }
+
+    #[test]
+    fn unknown_and_cross_protocol_fields_are_rejected() {
+        // C-7: a misspelled top-level `check-url` must not silently
+        // disable exit checking; the correct spelling still parses.
+        let ss = r#"
+version: 1
+landing:
+  name: "ss-vps"
+  protocol: ss-aead
+  server: "203.0.113.10"
+  port: 8388
+  method: aes-256-gcm
+  password: "example-password-not-real"
+"#;
+        assert!(parse_str(&format!("{ss}check_url: \"https://check.example.com/ip\"\n")).is_ok());
+        assert!(parse_str(&format!("{ss}check-url: \"https://check.example.com/ip\"\n")).is_err());
+        // Unknown landing fields, including transport variants that used
+        // to be silently dropped.
+        for field in [
+            "plugin-opts:\n    mode: websocket",
+            "ws_opts:\n    path: /ws",
+            "transport: ws",
+            "check_url: \"https://check.example.com/ip\"",
+        ] {
+            let text = format!("{ss}  {field}\n");
+            assert!(parse_str(&text).is_err(), "{field}");
+        }
+        // Unknown reality sub-field.
+        let vless = r#"
+version: 1
+landing:
+  name: "my-vps"
+  protocol: vless-reality
+  server: "203.0.113.10"
+  port: 443
+  uuid: "00000000-0000-4000-8000-000000000001"
+  reality:
+    public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    short_id: "aabbccdd"
+    server_name: "example.com"
+    fingerprint: chrome
+"#;
+        assert!(parse_str(vless).is_err());
+        // Cross-protocol fields are rejected by name.
+        let err = parse_str(&format!("{ss}  uuid: \"00000000-0000-4000-8000-000000000001\"\n"))
+            .unwrap_err();
+        assert_eq!(err, ExitFileError::UnsupportedField("uuid"));
+        let err = parse_str(&vless.replace(
+            "    fingerprint: chrome\n",
+            "  method: aes-256-gcm\n",
+        ))
+        .unwrap_err();
+        assert_eq!(err, ExitFileError::UnsupportedField("method"));
+        let hy2 = r#"
+version: 1
+landing:
+  name: "hy2-vps"
+  protocol: hysteria2
+  server: "2001:db8::10"
+  port: 443
+  password: "example-password-not-real"
+  sni: "example.com"
+  reality:
+    public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    short_id: "aabbccdd"
+    server_name: "example.com"
+"#;
+        assert_eq!(
+            parse_str(hy2).unwrap_err(),
+            ExitFileError::UnsupportedField("reality")
+        );
+        // JSON path rejects unknown fields too.
+        let json = r#"{"version":1,"landing":{"name":"ss-vps","protocol":"ss-aead","server":"203.0.113.10","port":8388,"method":"aes-256-gcm","password":"example-password-not-real"},"check-url":"https://check.example.com/ip"}"#;
+        assert!(parse_str(json).is_err());
     }
 }
