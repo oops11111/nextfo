@@ -1,6 +1,15 @@
 # Local tun-rs removal review checkpoint
 
-## Current status: fork merged, consumer pin unchanged (2026-12-06)
+## Current status: notice-follow-up candidate 8b9148b (2026-12-07)
+
+The consumer candidate now pins `8b9148b4891c4b4676c7467d1a265b29b2f42527`
+(merged fork PR #2), a notice-only follow-up to `670271e`; the consumer
+manifest records the fresh locked/offline graph and build evidence. The
+patches in this directory reproduce only up to `796bc56`; the notice
+changes in 670..8b9148b are not in them. R2/R4 HOLD remains; this is not
+provenance or legal clearance. The 670 checkpoint below is historical.
+
+## Historical checkpoint: fork merged, consumer pin unchanged (2026-12-06)
 
 [oops11111/tun-rs PR #1](https://github.com/oops11111/tun-rs/pull/1) is merged as squash commit [`670271e3302e735089ac867912d8747be8ca3c67`](https://github.com/oops11111/tun-rs/commit/670271e3302e735089ac867912d8747be8ca3c67). Its [final PR workflow run](https://github.com/oops11111/tun-rs/actions/runs/47646313177) completed successfully, **18/18 jobs**, on the final PR head; that head and the squash commit have the same tree. The merged tree removes `src/platform/windows/tun/adapter.rs` and `adapter_win7.rs` and retains `create_retry.rs`. These are source-tree/CI facts, not a provenance or legal clearance.
 

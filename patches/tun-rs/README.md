@@ -1,14 +1,22 @@
 # tun-rs 2.8.16 helper-removal candidate (not release-cleared)
 
-## Current status: merged pin statically staged (2026-12-07)
+## Current status: notice-follow-up candidate 8b9148b (2026-12-07)
 
-The [consumer candidate](../clash-rs/tun-rs-git-manifest.json) now stages merged
-revision `670271e3302e735089ac867912d8747be8ca3c67` by static source/lock/hash
-rebinding only. Cargo remains BLOCKED by the previously confirmed missing
-bitrs 0.11.0 archive; tests/build are NOT_RUN and no new executable was produced.
-The old resolved graph and successful 796 build are explicitly historical,
-not merged-pin validation. No product integration, license or release clearance;
-R2/R4 HOLD remains. No archive fetch, Cargo or runtime occurred in this update.
+The [consumer candidate](../clash-rs/tun-rs-git-manifest.json) now pins
+revision `8b9148b4891c4b4676c7467d1a265b29b2f42527` (merged fork PR #2), a
+notice-only follow-up to merged revision
+`670271e3302e735089ac867912d8747be8ca3c67`: runtime code and manifest
+semantics match 670 after removing only the new notices. The consumer
+manifest records the fresh locked/offline graph and build evidence for this
+revision; see [the clash-rs candidate notes](../clash-rs/README.md). The
+670/796 checkpoints below are historical and do not describe the current
+pin. No product integration, license or release clearance; R2/R4 HOLD
+remains.
+
+Patch reproduction scope: the two patches in this directory reproduce only
+up to `796bc563fb94b683763189f91d03d4db76749a6c`. The notice changes in
+670..8b9148b (five file notices and `NEXTFO-MODIFICATIONS.md`) are not in
+these patches and are bound only by the consumer manifest hashes.
 
 ## Historical checkpoint: fork merged, consumer pin unchanged (2026-12-06)
 
@@ -99,8 +107,8 @@ HOLD. This candidate neither proves GPL derivation nor clears source licensing.
 Original [319409c](https://github.com/tun-rs/tun-rs/commit/319409c70675d889505d067b840036d3bc852166)
 changed six paths. Every original hunk is accounted for below. A real local
 git revert completed with conflict resolution; the separate follow-up adds v3
-retry/fmt. Both commits are now published on the fixed fork branch above;
-the fork PR is still unmerged.
+retry/fmt. Both commits were published on the fixed fork branch above;
+the fork PR has since merged (see Current status).
 
 | Original path/hunk | Later dependency or overlap | Candidate resolution |
 | --- | --- | --- |
@@ -129,12 +137,13 @@ retry, not restoration of the old generic loop.
 - The original manifest file hashes remain v2 hashes; they are not relabeled
   as v3 source or artifact hashes. Final v3 validation is recorded separately.
 
-## External workflow status
+## External workflow status (historical)
 
-The public fork now exists at <https://github.com/oops11111/tun-rs>;
-PR #1 is OPEN at the exact head above, with no checks/statuses/reviews observed.
-This supersedes the earlier fork-creation/authentication blocker, not the
-source/license, DLL terms, product-integration or R2/R4 release gates.
+At the pre-merge checkpoint the public fork existed at
+<https://github.com/oops11111/tun-rs> with PR #1 OPEN and no
+checks/statuses/reviews observed. PR #1 has since merged as `670271e` and
+PR #2 as `8b9148b` (see Current status); this section is retained history
+only and does not describe the current fork state.
 
 Historical evidence remains: local gh authentication was invalid; Chrome
 showed Sign in / Sign up, and the CUA kernel-assets/takeover attempt failed.
