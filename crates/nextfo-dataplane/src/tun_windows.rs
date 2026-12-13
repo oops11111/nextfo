@@ -141,6 +141,13 @@ fn command_detail(output: &Output, redact: &[String], max: usize) -> String {
     out
 }
 
+/// IPv6 DNS hijack target: Cloudflare anycast, the IPv6 counterpart of
+/// the IPv4 target 1.1.1.1. Inside `2000::/3`, so queries to it are
+/// unreachable while the session's IPv6 block route is installed.
+const IPV6_DNS_HIJACK_TARGET: IpAddr = IpAddr::V6(std::net::Ipv6Addr::new(
+    0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111,
+));
+
 /// Prefix that makes Windows PowerShell write its output as UTF-8.
 const PS_UTF8: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n";
 
@@ -166,6 +173,10 @@ pub struct PhysicalNic {
     pub dns_v4: Vec<IpAddr>,
     /// True when IPv4 DNS was DHCP-assigned.
     pub dns_v4_dhcp: bool,
+    /// IPv6 DNS servers, or empty when the NIC uses DHCPv6/RA DNS.
+    pub dns_v6: Vec<IpAddr>,
+    /// True when IPv6 DNS was DHCPv6/RA-assigned.
+    pub dns_v6_dhcp: bool,
 }
 
 /// Live default-route row used for preflight.
@@ -815,17 +826,15 @@ impl WindowsTunGuard {
         &mut self,
         policy: crate::TunnelDnsPolicy,
     ) -> Result<(), TunSessionError> {
-        if self.dns_applied {
-            return Ok(());
-        }
         // Snapshot every other physical NIC holding an IPv4 default route
         // BEFORE mutating anything: with two live NICs, hijacking only
         // the primary NIC leaves the second NIC's DNS resolvable
         // off-tunnel (in the unguarded mode the WFP block does not cover
         // it). A snapshot failure refuses visibly instead of starting
-        // with a known DNS leak. Bypass routes and LAN exceptions still
-        // use the primary NIC only; a NIC appearing mid-session is not
-        // picked up.
+        // with a known DNS leak. Bypass routes stay on the primary NIC
+        // only: host bypass needs the one egress gateway, and every
+        // NIC's LAN prefixes already have interface routes (the WFP LAN
+        // permit is policy-side, not route-side).
         //
         // The snapshot is recorded in `extra_dns_nics` before the first
         // hijack write (G-4): if a later NIC's write fails, the NICs
@@ -834,9 +843,27 @@ impl WindowsTunGuard {
         // A retry after a partial failure reuses the recorded snapshot
         // instead of re-reading it, so an already-hijacked NIC's current
         // hijack target is never mistaken for its original DNS.
-        if self.extra_dns_nics.is_empty() {
+        //
+        // Re-invoking after a successful hijack picks up a NIC that
+        // appeared mid-session (P1-6): newly seen default-route NICs
+        // are snapshotted, recorded, and hijacked the same way. The
+        // session refresh path is the intended caller; until it calls
+        // this, a mid-session NIC is covered only on the next apply.
+        let mut fresh: Vec<PhysicalNic> = Vec::new();
+        if self.extra_dns_nics.is_empty() && !self.dns_applied {
             self.extra_dns_nics =
                 snapshot_other_default_nics(self.runner.as_ref(), self.nic.index)?;
+        } else {
+            for nic in snapshot_other_default_nics(self.runner.as_ref(), self.nic.index)? {
+                if !self.extra_dns_nics.iter().any(|n| n.index == nic.index) {
+                    fresh.push(nic);
+                }
+            }
+            // Record before any hijack write, as in the first apply.
+            self.extra_dns_nics.extend(fresh.iter().cloned());
+        }
+        if self.dns_applied && fresh.is_empty() {
+            return Ok(());
         }
         // A failed helper may already have changed DNS. Keep the original
         // snapshot recoverable even if no success reply is received.
@@ -845,19 +872,38 @@ impl WindowsTunGuard {
         // By interface index, never by alias: a non-ASCII alias such as
         // 「以太网」 broke the netsh name= form.
         let hijack = policy.physical_target();
-        self.set_nic_dns(self.nic.index, DnsTarget::Static(&[hijack]))?;
-        for i in 0..self.extra_dns_nics.len() {
-            let index = self.extra_dns_nics[i].index;
-            self.set_nic_dns(index, DnsTarget::Static(&[hijack]))?;
+        if !self.dns_applied {
+            self.hijack_one_dns(self.nic.index, hijack)?;
+            for i in 0..self.extra_dns_nics.len() {
+                let index = self.extra_dns_nics[i].index;
+                self.hijack_one_dns(index, hijack)?;
+            }
+        } else {
+            for nic in &fresh {
+                self.hijack_one_dns(nic.index, hijack)?;
+            }
         }
         self.dns_applied = true;
         Ok(())
     }
 
+    /// Points one NIC's IPv4 and IPv6 DNS at the hijack targets. The
+    /// IPv6 target is a public anycast address inside `2000::/3`, so
+    /// IPv6 DNS queries hit the loopback unreachability route (and the
+    /// WFP port-53 block when the guard is on) instead of a LAN
+    /// resolver; resolution falls back to the hijacked IPv4 path.
+    /// Whether `Set-DnsClientServerAddress` scopes a static write to
+    /// the address family of the given servers is unverified on a live
+    /// machine (P1-6).
+    fn hijack_one_dns(&self, index: u32, hijack_v4: IpAddr) -> Result<(), TunSessionError> {
+        self.set_nic_dns(index, DnsTarget::Static(&[hijack_v4]))?;
+        self.set_nic_dns(index, DnsTarget::Static(&[IPV6_DNS_HIJACK_TARGET]))
+    }
+
     fn set_nic_dns(&self, index: u32, target: DnsTarget<'_>) -> Result<(), TunSessionError> {
-        set_dns(self.runner.as_ref(), index, target).map_err(|detail| {
+        set_dns(self.runner.as_ref(), index, target, &[]).map_err(|detail| {
             TunSessionError::Command(format!(
-                "failed to set physical NIC DNS to the hijack target 1.1.1.1 (interface index {index}): {detail}"
+                "failed to set physical NIC DNS to the hijack target (interface index {index}): {detail}"
             ))
         })
     }
@@ -1071,24 +1117,47 @@ impl WindowsTunGuard {
     }
 }
 
-/// Restores one NIC's DNS from its own snapshot.
+/// Restores one NIC's DNS from its own snapshot, both families.
+///
+/// `Set-DnsClientServerAddress -ResetServerAddresses` is treated as
+/// resetting both families (unverified on a live machine, P1-6), so
+/// when either family was DHCP-assigned the reset runs first and any
+/// static family is written back after it; two static families are
+/// written without a reset. The NIC's own static servers are redacted
+/// from helper output either way.
 fn restore_one_dns(runner: &dyn Runner, nic: &PhysicalNic) -> Result<(), TunSessionError> {
     let idx = nic.index;
-    if nic.dns_v4_dhcp || nic.dns_v4.is_empty() {
-        return set_dns(runner, idx, DnsTarget::Dhcp).map_err(|detail| {
-            TunSessionError::Command(format!(
-                "failed to restore physical NIC DNS to DHCP (interface index {idx}): {detail}"
-            ))
-        });
-    }
-    set_dns(runner, idx, DnsTarget::Static(&nic.dns_v4)).map_err(|detail| {
+    let redact: Vec<IpAddr> = nic
+        .dns_v4
+        .iter()
+        .chain(nic.dns_v6.iter())
+        .copied()
+        .collect();
+    let fail = |detail: String| {
         TunSessionError::Command(format!(
             "failed to restore physical NIC DNS (interface index {idx}): {detail}"
         ))
-    })
+    };
+    let v4_dhcp = nic.dns_v4_dhcp || nic.dns_v4.is_empty();
+    let v6_dhcp = nic.dns_v6_dhcp || nic.dns_v6.is_empty();
+    if v4_dhcp || v6_dhcp {
+        set_dns(runner, idx, DnsTarget::Dhcp, &redact).map_err(|detail| {
+            TunSessionError::Command(format!(
+                "failed to restore physical NIC DNS to DHCP (interface index {idx}): {detail}"
+            ))
+        })?;
+    }
+    if !v4_dhcp {
+        set_dns(runner, idx, DnsTarget::Static(&nic.dns_v4), &redact).map_err(fail)?;
+    }
+    if !v6_dhcp {
+        set_dns(runner, idx, DnsTarget::Static(&nic.dns_v6), &redact).map_err(fail)?;
+    }
+    Ok(())
 }
 
-/// What to set the IPv4 DNS servers of an interface to.
+/// What to set the DNS servers of an interface to (one family per
+/// static write; the family follows the given addresses).
 enum DnsTarget<'a> {
     /// Back to DHCP-assigned servers.
     Dhcp,
@@ -1121,10 +1190,15 @@ fn dns_script(if_index: u32, target: &DnsTarget<'_>) -> String {
     )
 }
 
-/// Sets the IPv4 DNS servers of interface `if_index`. On failure returns
-/// the decoded command output (static server addresses other than 1.1.1.1
-/// redacted).
-fn set_dns(runner: &dyn Runner, if_index: u32, target: DnsTarget<'_>) -> Result<(), String> {
+/// Sets the DNS servers of interface `if_index`. On failure returns the
+/// decoded command output (static server addresses other than the two
+/// hijack targets, plus `redact_extra`, redacted).
+fn set_dns(
+    runner: &dyn Runner,
+    if_index: u32,
+    target: DnsTarget<'_>,
+    redact_extra: &[IpAddr],
+) -> Result<(), String> {
     let script = dns_script(if_index, &target);
     let output = runner
         .run("powershell", &ps_args(&script))
@@ -1132,14 +1206,15 @@ fn set_dns(runner: &dyn Runner, if_index: u32, target: DnsTarget<'_>) -> Result<
     if output.status.success() {
         return Ok(());
     }
-    let redact: Vec<String> = match target {
+    let mut redact: Vec<String> = match target {
         DnsTarget::Static(servers) => servers
             .iter()
-            .filter(|s| **s != IpAddr::from([1, 1, 1, 1]))
+            .filter(|s| **s != IpAddr::from([1, 1, 1, 1]) && **s != IPV6_DNS_HIJACK_TARGET)
             .map(|s| s.to_string())
             .collect(),
         DnsTarget::Dhcp => Vec::new(),
     };
+    redact.extend(redact_extra.iter().map(|s| s.to_string()));
     Err(command_detail(&output, &redact, 300))
 }
 
@@ -1280,6 +1355,16 @@ if ($dns) {{
     $dhcp = ($if.Dhcp -eq 'Enabled')
   }} catch {{}}
 }}
+$dns6 = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue
+$dns6Addrs = @()
+$dhcp6 = $true
+if ($dns6) {{
+  $dns6Addrs = @($dns6.ServerAddresses)
+  try {{
+    $if6 = Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6
+    $dhcp6 = ($if6.Dhcp -eq 'Enabled')
+  }} catch {{}}
+}}
 [pscustomobject]@{{
   identity = [string]$adapter.InterfaceGuid
   alias = [string]$adapter.Name
@@ -1287,6 +1372,8 @@ if ($dns) {{
   subnets = @($addrs)
   dns = @($dnsAddrs)
   dhcpDns = $dhcp
+  dns6 = @($dns6Addrs)
+  dhcpDns6 = $dhcp6
 }} | ConvertTo-Json -Compress
 # Explicit success: silenced lookups above must not leak into the exit code.
 exit 0
@@ -1306,6 +1393,10 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
         subnets: Vec<String>,
         dns: Vec<String>,
         dhcp_dns: Option<bool>,
+        #[serde(default)]
+        dns6: Vec<String>,
+        #[serde(default)]
+        dhcp_dns6: Option<bool>,
     }
     let nic: Nic = serde_json::from_str(trimmed).map_err(|e| {
         TunSessionError::Command(format!("failed to parse physical NIC snapshot: {e}"))
@@ -1347,8 +1438,15 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
             dns_v4.push(ip);
         }
     }
+    let mut dns_v6 = Vec::new();
+    for d in nic.dns6 {
+        if let Ok(ip) = d.parse::<IpAddr>() {
+            dns_v6.push(ip);
+        }
+    }
     // If DHCP is enabled we always restore via DHCP, even if servers were listed.
     let dns_v4_dhcp = nic.dhcp_dns.unwrap_or(true);
+    let dns_v6_dhcp = nic.dhcp_dns6.unwrap_or(true);
     subnets.sort();
     subnets.dedup();
     Ok(PhysicalNic {
@@ -1359,6 +1457,8 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
         subnets,
         dns_v4,
         dns_v4_dhcp,
+        dns_v6,
+        dns_v6_dhcp,
     })
 }
 
@@ -2079,6 +2179,8 @@ mod tests {
             subnets: vec![("192.168.1.20".parse().unwrap(), 24)],
             dns_v4: dns,
             dns_v4_dhcp: dhcp,
+            dns_v6: Vec::new(),
+            dns_v6_dhcp: true,
         }
     }
 
@@ -2101,7 +2203,14 @@ mod tests {
             ),
             "{apply}"
         );
-        let restore = script_of(&calls[2]);
+        let apply6 = script_of(&calls[2]);
+        assert!(
+            apply6.contains(
+                "Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses @('2606:4700:4700::1111')"
+            ),
+            "IPv6 DNS hijacked too: {apply6}"
+        );
+        let restore = script_of(&calls[3]);
         assert!(
             restore.contains("Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses"),
             "{restore}"
@@ -2112,7 +2221,11 @@ mod tests {
                 assert!(!a.contains("name="), "{prog} {a}: no netsh name= form");
             }
         }
-        assert_eq!(calls.len(), 3, "route inventory plus DNS apply/restore");
+        assert_eq!(
+            calls.len(),
+            4,
+            "route inventory plus IPv4/IPv6 DNS apply and one DHCP reset"
+        );
     }
 
     #[test]
@@ -2126,7 +2239,14 @@ mod tests {
         g.apply_physical_dns_hijack_target().unwrap();
         g.restore().unwrap();
         let calls = fake.calls();
-        let restore = script_of(&calls[2]);
+        // IPv6 was DHCP: one reset first (treated as both families),
+        // then the static IPv4 servers are written back.
+        assert!(
+            script_of(&calls[3]).contains("-InterfaceIndex 12 -ResetServerAddresses"),
+            "{}",
+            script_of(&calls[3])
+        );
+        let restore = script_of(&calls[4]);
         assert!(
             restore.contains("-InterfaceIndex 12 -ServerAddresses @('192.168.1.1','192.168.1.2')"),
             "{restore}"
@@ -2153,7 +2273,7 @@ mod tests {
         g.apply_physical_dns_hijack_target().unwrap();
         g.restore().unwrap();
         let calls = fake.calls();
-        assert_eq!(calls.len(), 6, "list + snapshot + 2 hijacks + 2 restores");
+        assert_eq!(calls.len(), 8, "list + snapshot + 2x2 hijacks + 2 restores");
         let apply12 = script_of(&calls[2]);
         assert!(
             apply12.contains(
@@ -2161,7 +2281,11 @@ mod tests {
             ),
             "{apply12}"
         );
-        let apply13 = script_of(&calls[3]);
+        assert!(
+            script_of(&calls[3]).contains("2606:4700:4700::1111"),
+            "primary IPv6 DNS hijacked"
+        );
+        let apply13 = script_of(&calls[4]);
         assert!(
             apply13.contains(
                 "Set-DnsClientServerAddress -InterfaceIndex 13 -ServerAddresses @('1.1.1.1')"
@@ -2169,12 +2293,16 @@ mod tests {
             "{apply13}"
         );
         assert!(
-            script_of(&calls[4])
+            script_of(&calls[5]).contains("2606:4700:4700::1111"),
+            "second NIC IPv6 DNS hijacked"
+        );
+        assert!(
+            script_of(&calls[6])
                 .contains("Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses"),
             "primary DNS restored"
         );
         assert!(
-            script_of(&calls[5])
+            script_of(&calls[7])
                 .contains("Set-DnsClientServerAddress -InterfaceIndex 13 -ResetServerAddresses"),
             "second NIC DNS restored"
         );
@@ -2183,6 +2311,84 @@ mod tests {
                 assert!(!a.contains("Wi-Fi"), "no alias in any command: {a}");
             }
         }
+    }
+
+    #[test]
+    fn reapply_hijacks_a_nic_that_appeared_mid_session() {
+        // P1-6: first apply sees only the primary NIC. A second
+        // default-route NIC appears; re-invoking apply snapshots,
+        // records, and hijacks it (both families), and restore covers
+        // it. A further re-apply with no new NIC writes nothing.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(0, b"[]", b"");
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        g.apply_physical_dns_hijack_target().unwrap();
+        assert!(g.extra_dns_nics.is_empty());
+
+        fake.push(
+            0,
+            br#"[{"physical":true,"metric":20,"destination":"0.0.0.0/0","ifIndex":13,"alias":"Wi-Fi","description":"Intel Wireless","mediaType":"802.11"}]"#,
+            b"",
+        );
+        fake.push(
+            0,
+            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":[],"dns":[],"dhcpDns":true,"dns6":["fd00::53"],"dhcpDns6":false}"#,
+            b"",
+        );
+        g.apply_physical_dns_hijack_target().unwrap();
+        let recorded: Vec<u32> = g.extra_dns_nics.iter().map(|n| n.index).collect();
+        assert_eq!(recorded, vec![13]);
+        let calls = fake.calls();
+        // list, 12 v4, 12 v6, list, snapshot, 13 v4, 13 v6.
+        assert_eq!(calls.len(), 7);
+        assert!(
+            script_of(&calls[5]).contains(
+                "Set-DnsClientServerAddress -InterfaceIndex 13 -ServerAddresses @('1.1.1.1')"
+            ),
+            "{}",
+            script_of(&calls[5])
+        );
+        assert!(
+            script_of(&calls[6]).contains("2606:4700:4700::1111"),
+            "{}",
+            script_of(&calls[6])
+        );
+
+        // No new NIC: inventory plus a discarded re-snapshot of the
+        // recorded NIC, but no DNS write and no ledger change.
+        fake.push(
+            0,
+            br#"[{"physical":true,"metric":20,"destination":"0.0.0.0/0","ifIndex":13,"alias":"Wi-Fi","description":"Intel Wireless","mediaType":"802.11"}]"#,
+            b"",
+        );
+        fake.push(
+            0,
+            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":[],"dns":["1.1.1.1"],"dhcpDns":false,"dns6":["2606:4700:4700::1111"],"dhcpDns6":false}"#,
+            b"",
+        );
+        g.apply_physical_dns_hijack_target().unwrap();
+        assert_eq!(fake.calls().len(), 9, "inventory only, no writes");
+        assert_eq!(
+            g.extra_dns_nics[0].dns_v6,
+            vec!["fd00::53".parse::<IpAddr>().unwrap()],
+            "recorded snapshot is not overwritten by the hijacked state"
+        );
+
+        // Restore: primary reset; second NIC reset (IPv4 DHCP) then its
+        // static IPv6 server written back.
+        g.restore().unwrap();
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 12);
+        assert!(
+            script_of(&calls[10]).contains("-InterfaceIndex 13 -ResetServerAddresses"),
+            "{}",
+            script_of(&calls[10])
+        );
+        assert!(
+            script_of(&calls[11]).contains("-InterfaceIndex 13 -ServerAddresses @('fd00::53')"),
+            "{}",
+            script_of(&calls[11])
+        );
     }
 
     #[test]
@@ -2229,7 +2435,9 @@ mod tests {
             br#"{"identity":"third-guid","alias":"USB LAN","gateway":"192.168.3.1","subnets":["192.168.3.5/24"],"dns":[],"dhcpDns":true}"#,
             b"",
         );
-        // Hijack writes: 12 ok, 13 ok, 14 fails.
+        // Hijack writes (IPv4 then IPv6 per NIC): 12 ok, 13 ok, 14 fails.
+        fake.push(0, b"", b"");
+        fake.push(0, b"", b"");
         fake.push(0, b"", b"");
         fake.push(0, b"", b"");
         fake.push(1, b"", b"access denied");
@@ -2257,7 +2465,7 @@ mod tests {
         assert!(!g.restored);
         assert!(g.dns_changed, "failed restore stays retryable");
         let calls = fake.calls();
-        let restores: Vec<&str> = calls[6..].iter().map(|call| script_of(call)).collect();
+        let restores: Vec<&str> = calls[8..].iter().map(|call| script_of(call)).collect();
         assert_eq!(restores.len(), 3, "restore attempts all three NICs");
         assert!(
             restores[0]
@@ -2474,7 +2682,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("interface index 12"), "{err}");
-        assert!(err.contains("1.1.1.1"), "{err}");
+        assert!(err.contains("hijack target"), "{err}");
         assert!(err.contains("找不到 InterfaceIndex"), "{err}");
         assert!(
             g.dns_changed,
@@ -2490,7 +2698,7 @@ mod tests {
         fake.push(1, b"", "cannot set 192.168.1.53 on interface".as_bytes());
         let err = g.restore().unwrap_err().to_string();
         assert!(
-            err.contains("failed to restore physical NIC DNS (interface index 12)"),
+            err.contains("failed to restore physical NIC DNS to DHCP (interface index 12)"),
             "{err}"
         );
         assert!(err.contains("<redacted>"), "{err}");

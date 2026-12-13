@@ -33,9 +33,21 @@ All application DNS must go through the tunnel.
 - Every physical NIC holding an IPv4 default route gets the same
   treatment: the DNS hijack/restore covers all of them, snapshotted
   before any DNS change (a snapshot failure refuses the connection
-  instead of starting with a DNS leak on one NIC). Bypass routes and
-  LAN exceptions still use the primary (lowest-metric) NIC only, and a
-  NIC that appears mid-session is not picked up.
+  instead of starting with a DNS leak on one NIC). IPv6 DNS is
+  hijacked too, to a public anycast address inside `2000::/3`
+  (`2606:4700:4700::1111`), so IPv6 queries hit the unreachability
+  route instead of a LAN resolver and resolution falls back to the
+  hijacked IPv4 path; both families are snapshotted and restored.
+  Bypass routes still use the primary (lowest-metric) NIC only: host
+  bypass needs the one egress gateway, and every NIC's LAN prefixes
+  already have interface routes (the WFP LAN permit is policy-side).
+  A NIC that appears mid-session is picked up when the DNS apply is
+  re-invoked (the session refresh path is the intended caller; until
+  it calls it, coverage starts at the next apply). Unverified on a
+  live machine: whether `Set-DnsClientServerAddress` scopes a static
+  write to the address family of the given servers, and whether
+  `-ResetServerAddresses` resets both families (restore assumes it
+  does and writes static families back after a reset).
 - Landing and front hostnames are resolved **before** TUN is up, using the
   system resolver. After TUN is up, nextfo never falls back to system DNS
   for those hosts.

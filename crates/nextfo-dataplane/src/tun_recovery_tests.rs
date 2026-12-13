@@ -203,6 +203,8 @@ fn guard(runner: Arc<FixtureRunner>) -> WindowsTunGuard {
             subnets: Vec::new(),
             dns_v4: Vec::new(),
             dns_v4_dhcp: true,
+            dns_v6: Vec::new(),
+            dns_v6_dhcp: true,
         },
         extra_dns_nics: Vec::new(),
         added: Vec::new(),

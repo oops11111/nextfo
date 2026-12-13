@@ -447,6 +447,8 @@ mod tests {
             subnets: Vec::new(),
             dns_v4: Vec::new(),
             dns_v4_dhcp: true,
+            dns_v6: Vec::new(),
+            dns_v6_dhcp: true,
         };
         let revision = SourceRevision {
             landing: [1; 32],
