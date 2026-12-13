@@ -12,21 +12,6 @@ evidence or a waiver. The default profile performs no filesystem, network,
 process, signing, or MSI operation. It is deliberately separate from the MSI
 audit root and its synthetic authoring tests.
 
-The `transaction` module is also an in-memory decision model. It calls the
-manifest validator itself, then requires fixed synthetic old/new package and
-installed-image records with distinct observed byte identities. Its typed
-phases record intent before returning a requested action; callers must not
-interpret those returned decisions or caller-supplied synthetic observations as
-real owner-wait, service-switch, compatibility, recovery, or installer proof.
-The model has no persistence or side effects. Within one retained instance,
-missing, pending, corrupt, unsupported, or otherwise unknown recovery state is
-`HOLD`, and a held intent is not replayed. `FreshSyntheticAttempt` is an
-explicit model input, not proof that a real installation is new or exclusively
-owned; separate model instances do not provide a lease or durable replay
-protection. Synthetic commit and compensation results are not release
-acceptance or proof of a clean install/rollback, and establish no actual
-filesystem, service, or user-data behavior.
-
 Destinations carry an opaque symbolic root claim separately from a canonical
 relative path. The symbol is not mapped to a real product directory or layout:
 an unknown root remains `HOLD`, and an explicitly unsupported or malformed root
@@ -54,9 +39,8 @@ the selected old/new package and installed-file identities, then performs
 bounded create/write/`sync_all`/read-back checks through one retained read/write
 file handle. A nonblocking per-file lock is held for the writer lifetime;
 inspection takes its own short lock after the writer is dropped and returns the
-fixed `Busy` result while a writer holds the file. The feature does not change
-the in-memory `transaction` model or provide installer, MSI, service, or
-filesystem replacement operations. A journal receipt is evidence that the
+fixed `Busy` result while a writer holds the file. The feature does not
+provide installer, MSI, service, or filesystem replacement operations. A journal receipt is evidence that the
 component observed the specified bytes on read-back; it grants no permission
 to execute an operation and does not prove a real owner or system state.
 
@@ -100,10 +84,10 @@ The operation tags are caller-supplied claims; the journal does not enforce a
 complete service or installer schedule. In particular, `RestoreStartMode` may
 itself cause a service start and therefore has its own explicit intent/result.
 `RequestServiceStart` confirmation is not a health observation; callers record
-`CheckServiceHealth` separately. The existing transaction model retains its
-switch, health-check, then final-commit order. This format change does not
-require committing before restoring a service's start mode and does not define
-coordinator ordering between these tags.
+`CheckServiceHealth` separately. The protected writer enforces the canonical
+operation order (I-12); the recovery planner in installer-support is the
+single recovery decision logic. The former offline synthetic transaction
+model was removed (I-20) so the two cannot drift.
 
 The component uses a cooperative per-file lock and a caller-owned trusted
 directory. The lock does not provide global single-install or cross-attempt
@@ -134,7 +118,6 @@ overflowing sequences; (J8) an independently fixed v1 intent/result vector
 that remains readable without rewriting; (J9) v2 writes for all nine operation
 tags while v1 rejects the five new tags; and (J10) mixed-format chains, mismatched
 magic/version pairs, wrong digest domains, and checksum-valid unknown tags.
-Existing transaction-model assertions remain intact.
 
 These checks establish only the bounded component behavior. They do not prove
 ACL/security policy, directory durability, power-loss or process-kill recovery,

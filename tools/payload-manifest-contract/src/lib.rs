@@ -10,8 +10,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub mod transaction;
-
 #[cfg(feature = "fs-journal")]
 pub mod journal;
 
