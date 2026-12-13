@@ -355,6 +355,18 @@ handle cursors. If an error follows a possible namespace or byte effect, the
 component records/retains an unknown outcome and does not delete or retry the
 partial generation.
 
+Generation retention (I-18): the generation name binds attempt and candidate
+bytes, so each upgrade attempt stages one new `images/<generation>` directory
+holding one executable; directories are never deleted by staging, recovery,
+or transaction close-out, and accumulate one per attempt until reclaimed.
+Reclamation is owned by the R4/R5 uninstall/upgrade contract, not this
+component. Its preconditions: the transaction that staged the generation is
+terminal and closed out, the stored SCM binary path no longer references
+that generation, and no running service process maps it. Until that
+contract is implemented, generations are retained; hosts must not blindly
+delete them, because a retained generation may be the rollback target or
+the currently registered image.
+
 This feature performs no SCM query or mutation, service stop/start, image
 switch, installer action, signature check, or release operation. Tests use
 owned temporary files/directories and fake ordering seams; they do not call the
