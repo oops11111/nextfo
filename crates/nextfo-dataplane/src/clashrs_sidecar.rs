@@ -518,6 +518,28 @@ fn verify_clash_rs_version_with_timeout(
     )))
 }
 
+/// Whether probe output names the pinned release as whole tokens
+/// (C-17): substring matching accepted adjacent versions such as
+/// `0.10.120` or `10.10.12`. Tokens are split on characters other
+/// than alphanumerics, `-` and `.`; the banner must contain the
+/// `clash-rs` token and the exact version token (`0.10.12` or
+/// `v0.10.12`).
+fn banner_matches_pinned_release(text: &str) -> bool {
+    let version = CLASH_RS_TAG.strip_prefix('v').unwrap_or(CLASH_RS_TAG);
+    let mut name = false;
+    let mut exact = false;
+    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.')) {
+        let token = token.trim_matches('.');
+        if token == "clash-rs" {
+            name = true;
+        }
+        if token == version || token.strip_prefix('v') == Some(version) {
+            exact = true;
+        }
+    }
+    name && exact
+}
+
 #[cfg(windows)]
 fn run_version_probe(bin: &Path, args: &[&str], deadline: Instant) -> VersionProbe {
     match crate::windows_helper::run_version_probe(bin, args, deadline) {
@@ -535,8 +557,7 @@ fn classify_windows_version_output(output: std::process::Output) -> VersionProbe
     }
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-    let version = CLASH_RS_TAG.strip_prefix('v').unwrap_or(CLASH_RS_TAG);
-    if text.contains("clash-rs") && text.contains(version) {
+    if banner_matches_pinned_release(&text) {
         VersionProbe::Verified
     } else {
         VersionProbe::WrongBanner
@@ -575,8 +596,7 @@ fn run_version_probe(bin: &Path, args: &[&str], deadline: Instant) -> VersionPro
                 }
                 let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
                 text.push_str(&String::from_utf8_lossy(&output.stderr));
-                let version = CLASH_RS_TAG.strip_prefix('v').unwrap_or(CLASH_RS_TAG);
-                if text.contains("clash-rs") && text.contains(version) {
+                if banner_matches_pinned_release(&text) {
                     return VersionProbe::Verified;
                 }
                 return VersionProbe::WrongBanner;
@@ -1614,6 +1634,11 @@ mod tests {
         for text in [
             &b""[..],
             &b"clash-rs 0.0.0"[..],
+            // C-17: adjacent versions must not substring-match.
+            &b"clash-rs 0.10.120"[..],
+            &b"clash-rs 10.10.12"[..],
+            &b"clash-rs v0.10.120"[..],
+            &b"notclash-rs 0.10.12"[..],
             &b"unrelated output"[..],
             &b"\xff\xfe"[..],
         ] {
@@ -1621,6 +1646,26 @@ mod tests {
                 super::classify_windows_version_output(output(0, text, b"")),
                 super::VersionProbe::WrongBanner
             ));
+        }
+    }
+
+    #[test]
+    fn banner_matching_requires_exact_version_token() {
+        for good in [
+            "clash-rs 0.10.12",
+            "clash-rs v0.10.12 (commit fixture)",
+            "clash-rs/0.10.12",
+        ] {
+            assert!(super::banner_matches_pinned_release(good), "{good}");
+        }
+        for bad in [
+            "clash-rs 0.10.120",
+            "clash-rs 10.10.12",
+            "clash-rs 0.10.1",
+            "other 0.10.12",
+            "clash-rs",
+        ] {
+            assert!(!super::banner_matches_pinned_release(bad), "{bad}");
         }
     }
 
