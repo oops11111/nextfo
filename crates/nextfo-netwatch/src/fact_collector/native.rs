@@ -24,8 +24,23 @@ fn success_pointer<T>(
     rc: u32,
     ptr: *mut T,
     prior: Option<NonNull<c_void>>,
+    release: unsafe fn(*const c_void),
 ) -> Result<NonNull<T>, Unknown> {
-    status(rc)?;
+    // S-27: a non-null table pointer written by the API is an owned
+    // allocation even when the call reports failure; release it
+    // instead of leaking. The one exception is an alias of `prior`:
+    // that allocation is already owned elsewhere and must not be
+    // freed twice.
+    if let Err(error) = status(rc) {
+        if let Some(ptr) = NonNull::new(ptr) {
+            if prior != Some(ptr.cast()) {
+                // SAFETY: API-written non-null table pointer, distinct
+                // from the prior owned allocation.
+                unsafe { release(ptr.as_ptr().cast()) };
+            }
+        }
+        return Err(error);
+    }
     let ptr = NonNull::new(ptr).ok_or(Unknown::Malformed)?;
     if prior == Some(ptr.cast()) {
         return Err(Unknown::Malformed);
@@ -172,7 +187,7 @@ impl Api for NativeApi {
         // SAFETY: fixed read-only query, valid output pointer, no borrowed table.
         let rc = unsafe { GetIfTable2Ex(MibIfTableNormal, &mut ptr) };
         // Process captured rc before any other API/logging or ownership transfer.
-        let ptr = success_pointer(rc, ptr, None)?;
+        let ptr = success_pointer(rc, ptr, None, free_mib)?;
         self.interface_allocation = Some(ptr.cast());
         // SAFETY: successful nonnull result transfers one API-owned allocation.
         Ok(Interfaces(unsafe { Owned::new(ptr, free_mib) }))
@@ -182,7 +197,7 @@ impl Api for NativeApi {
         // SAFETY: fixed AF_UNSPEC read-only query, valid output pointer.
         let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut ptr) };
         // An aliased allocation is malformed, never create two owners for it.
-        let ptr = success_pointer(rc, ptr, self.interface_allocation)?;
+        let ptr = success_pointer(rc, ptr, self.interface_allocation, free_mib)?;
         // SAFETY: distinct successful nonnull API allocation.
         Ok(Routes(unsafe { Owned::new(ptr, free_mib) }))
     }

@@ -114,22 +114,39 @@ fn direct_return_codes_map_without_last_error_or_retries() {
     }
 }
 
+thread_local! {
+    static SUCCESS_POINTER_RELEASES: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe fn count_release(_ptr: *const c_void) {
+    SUCCESS_POINTER_RELEASES.with(|count| count.set(count.get() + 1));
+}
+
 #[test]
 fn null_alias_and_overflow_are_rejected_before_any_owner_is_created() {
     assert!(matches!(
-        success_pointer::<MIB_IF_TABLE2>(0, ptr::null_mut(), None),
+        success_pointer::<MIB_IF_TABLE2>(0, ptr::null_mut(), None, count_release),
         Err(Unknown::Malformed)
     ));
     let pointer = NonNull::<MIB_IF_TABLE2>::dangling();
     assert!(matches!(
-        success_pointer(0, pointer.as_ptr(), Some(pointer.cast())),
+        success_pointer(0, pointer.as_ptr(), Some(pointer.cast()), count_release),
         Err(Unknown::Malformed)
     ));
+    // S-27: failure with a non-null distinct pointer releases it once;
+    // an alias of the prior allocation is never freed here.
+    let before = SUCCESS_POINTER_RELEASES.with(Cell::get);
     assert!(matches!(
-        success_pointer(5, pointer.as_ptr(), None),
+        success_pointer(5, pointer.as_ptr(), None, count_release),
         Err(Unknown::AccessDenied)
     ));
-    assert!(success_pointer(0, pointer.as_ptr(), None).is_ok()); // not dereferenced or owned
+    assert_eq!(SUCCESS_POINTER_RELEASES.with(Cell::get), before + 1);
+    assert!(matches!(
+        success_pointer(5, pointer.as_ptr(), Some(pointer.cast()), count_release),
+        Err(Unknown::AccessDenied)
+    ));
+    assert_eq!(SUCCESS_POINTER_RELEASES.with(Cell::get), before + 1);
+    assert!(success_pointer(0, pointer.as_ptr(), None, count_release).is_ok()); // not dereferenced or owned
     assert_eq!(
         valid_span::<MIB_IF_ROW2>(usize::MAX, 8),
         Err(Unknown::Malformed)
