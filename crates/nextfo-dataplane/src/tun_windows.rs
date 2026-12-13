@@ -792,7 +792,18 @@ impl WindowsTunGuard {
         // with a known DNS leak. Bypass routes and LAN exceptions still
         // use the primary NIC only; a NIC appearing mid-session is not
         // picked up.
-        let extras = snapshot_other_default_nics(self.runner.as_ref(), self.nic.index)?;
+        //
+        // The snapshot is recorded in `extra_dns_nics` before the first
+        // hijack write (G-4): if a later NIC's write fails, the NICs
+        // already hijacked must still be in the restore ledger, or
+        // restore() would report success while leaving them hijacked.
+        // A retry after a partial failure reuses the recorded snapshot
+        // instead of re-reading it, so an already-hijacked NIC's current
+        // hijack target is never mistaken for its original DNS.
+        if self.extra_dns_nics.is_empty() {
+            self.extra_dns_nics =
+                snapshot_other_default_nics(self.runner.as_ref(), self.nic.index)?;
+        }
         // A failed helper may already have changed DNS. Keep the original
         // snapshot recoverable even if no success reply is received.
         self.dns_changed = true;
@@ -801,10 +812,10 @@ impl WindowsTunGuard {
         // 「以太网」 broke the netsh name= form.
         let hijack = policy.physical_target();
         self.set_nic_dns(self.nic.index, DnsTarget::Static(&[hijack]))?;
-        for extra in &extras {
-            self.set_nic_dns(extra.index, DnsTarget::Static(&[hijack]))?;
+        for i in 0..self.extra_dns_nics.len() {
+            let index = self.extra_dns_nics[i].index;
+            self.set_nic_dns(index, DnsTarget::Static(&[hijack]))?;
         }
-        self.extra_dns_nics = extras;
         self.dns_applied = true;
         Ok(())
     }
@@ -2075,6 +2086,83 @@ mod tests {
                 .any(|a| a.contains("Set-DnsClientServerAddress"))),
             "no DNS write happened"
         );
+    }
+
+    #[test]
+    fn partial_extra_nic_hijack_failure_still_restores_every_recorded_nic() {
+        // G-4: primary (12) plus two extra default-route NICs (13, 14).
+        // The hijack write for 14 fails after 13 already succeeded; 13
+        // must be in the restore ledger, and restore must not report
+        // success while any recorded NIC is still hijacked.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(
+            0,
+            br#"[{"physical":true,"metric":10,"destination":"0.0.0.0/0","ifIndex":12,"alias":"Ethernet","description":"Realtek","mediaType":"802.3"},{"physical":true,"metric":20,"destination":"0.0.0.0/0","ifIndex":13,"alias":"Wi-Fi","description":"Intel Wireless","mediaType":"802.11"},{"physical":true,"metric":30,"destination":"0.0.0.0/0","ifIndex":14,"alias":"USB LAN","description":"USB Ethernet","mediaType":"802.3"}]"#,
+            b"",
+        );
+        fake.push(
+            0,
+            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dhcpDns":true}"#,
+            b"",
+        );
+        fake.push(
+            0,
+            br#"{"identity":"third-guid","alias":"USB LAN","gateway":"192.168.3.1","subnets":["192.168.3.5/24"],"dns":[],"dhcpDns":true}"#,
+            b"",
+        );
+        // Hijack writes: 12 ok, 13 ok, 14 fails.
+        fake.push(0, b"", b"");
+        fake.push(0, b"", b"");
+        fake.push(1, b"", b"access denied");
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        let err = g
+            .apply_physical_dns_hijack_target()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("interface index 14"), "{err}");
+        assert!(g.dns_changed, "partial hijack still needs restore");
+        assert!(!g.dns_applied);
+        let recorded: Vec<u32> = g.extra_dns_nics.iter().map(|n| n.index).collect();
+        assert_eq!(
+            recorded,
+            vec![13, 14],
+            "every snapshotted extra NIC is recorded before any hijack write"
+        );
+
+        // Restore: 12 ok, 13 fails, 14 ok. Restore must attempt every
+        // recorded NIC and report failure, not success.
+        fake.push(0, b"", b"");
+        fake.push(1, b"", b"access denied");
+        fake.push(0, b"", b"");
+        assert!(g.restore().is_err(), "restore must not fake success");
+        assert!(!g.restored);
+        assert!(g.dns_changed, "failed restore stays retryable");
+        let calls = fake.calls();
+        let restores: Vec<&str> = calls[6..].iter().map(|call| script_of(call)).collect();
+        assert_eq!(restores.len(), 3, "restore attempts all three NICs");
+        assert!(
+            restores[0]
+                .contains("Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses"),
+            "{}",
+            restores[0]
+        );
+        assert!(
+            restores[1]
+                .contains("Set-DnsClientServerAddress -InterfaceIndex 13 -ResetServerAddresses"),
+            "the already-hijacked extra NIC is restored: {}",
+            restores[1]
+        );
+        assert!(
+            restores[2]
+                .contains("Set-DnsClientServerAddress -InterfaceIndex 14 -ResetServerAddresses"),
+            "{}",
+            restores[2]
+        );
+
+        // Retry with every write succeeding: now success is truthful.
+        g.restore().unwrap();
+        assert!(g.restored);
+        assert!(!g.dns_changed);
     }
 
     #[test]
