@@ -192,3 +192,7 @@ service observations and owned temporary journal files. No production journal
 factory, SCM mutation, service start, Program Files access, installer host,
 rollback, Windows VM, signing, or release validation was run. These results do
 not establish live recovery behavior or release readiness.
+
+## Uninstall disposition (I-9 minimal contract)
+
+Close-out deletes only a terminal transaction's lease, journal, and empty transactions leaf. A non-terminal journal is recovery evidence and must not be deleted by uninstall; recover or adjudicate it first. Generation image directories are not deleted by close-out; whether uninstall retains them for rollback or removes them is an R4/R5 decision, retained until then. Per-caller data, Meta, and marker bytes/ACLs are never touched by this crate, and default uninstall does not clear user data. MSI layout, ARP, Start Menu entries, and UI/CLI adjacency (R1 decision 6) are R4/R5 engineering and are not implemented here.

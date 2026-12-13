@@ -57,6 +57,8 @@ sidecar/DLL来源与许可材料、签名实际核验结果。服务由实际 CL
 | 升级/迁移 | 经审版本对、原数据/ACL、原子替换/journal、服务/guard状态、完成后实际版本及产物摘要 | 未知journal不降级；禁止旧/新混用或用换包重试筛绿 |
 | 回滚/中断 | 仅经审故障点和恢复路径；恢复产物、数据/ACL、服务及安全状态各自核对 | 不发明回滚实现；恢复失败/未知保留证据与owner，不继续业务步骤 |
 | 卸载/数据保留 | 实际卸载exit、SCM删除/标删分支、guard结果、残留与约定保留数据/ACL | 保留数据不等于泄漏；清除数据须有明确合同，禁止盲删未知文件 |
+| 卸载时事务/代际目录（I-9 最小合同） | transactions leaf 仅经 close-out 删除：journal 终态（committed/恢复确认/pre-switch abort/无 durable intent）才删 lease、journal 与空 leaf；非终态 journal 是恢复证据，卸载不得删除，先恢复或人工裁决。generation 镜像目录不由 close-out 删除，其去留（保留供回滚或随卸载清除）由 R4/R5 卸载合同定，未定前保留。per-caller 数据/Meta/marker 字节与 ACL 不被 installer-support 触碰，默认卸载不清用户数据（决定 9） | 不得为卸载干净而销毁未决恢复证据；不得盲删 generation 目录或用户数据 |
+| 布局/入口（决定 6，未实现） | per-machine 保护版本目录、相邻 UI/CLI、固定服务入口、ARP 与 Start Menu 入口、无 PATH/开机自启，属 R4/R5 实施工程；本轮仅记录合同，代码未实现 | 不得以原型/无快捷方式宣称入口已实现；布局/标识另审 |
 | 关闭/独立收尾 | 区分窗口关闭/UI退出/helper终态与服务持续owner；核本轮actors/请求/端口/临时文件及原状态恢复 | 不从同名进程缺席推归属，不以强杀或VM还原冒充正常闭合通过 |
 
 ## 私有证据、安全收尾与验收
