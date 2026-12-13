@@ -1012,13 +1012,45 @@ impl WindowsTunGuard {
             purpose,
             ownership: RouteOwnership::Uncertain,
         });
-        match route_receipt(self.runner.as_ref(), &route_script(&identity, RouteAction::Ensure)) {
+        match route_receipt(
+            self.runner.as_ref(),
+            &route_script(&identity, RouteAction::Ensure),
+        ) {
             Ok(RouteReceipt::Created) => {
                 self.added.last_mut().expect("pending route").ownership = RouteOwnership::Created;
                 Ok(())
             }
-            Ok(RouteReceipt::Preexisting) => { self.added.pop(); Ok(()) }
-            _ => Err(TunSessionError::Command("route setup result is unconfirmed; no ownership inferred from presence or helper error text".into())),
+            Ok(RouteReceipt::Preexisting) => {
+                self.added.pop();
+                Ok(())
+            }
+            _ => Err(TunSessionError::Command(
+                self.unconfirmed_route_detail(purpose),
+            )),
+        }
+    }
+
+    /// Error detail for an unconfirmed route setup. For the IPv6 block
+    /// route this appends a NextHop shape diagnostic (G-2): the
+    /// exact-key receipt compares NextHop against `::`, a form never
+    /// confirmed on a live machine, so a shape mismatch must be
+    /// distinguishable from a helper failure in the reported error
+    /// instead of hiding behind the generic unconfirmed message. The
+    /// comparison itself is NOT loosened: only the observed shapes
+    /// (counts of `::`, `::1`, and anything else) are reported, never
+    /// an address, and ownership is still never inferred.
+    fn unconfirmed_route_detail(&self, purpose: RoutePurpose) -> String {
+        let base = "route setup result is unconfirmed; no ownership inferred from presence or helper error text";
+        if !matches!(purpose, RoutePurpose::Ipv6Block) {
+            return base.into();
+        }
+        match ipv6_block_nexthop_shapes(self.runner.as_ref()) {
+            Some(shapes) => format!(
+                "{base}; IPv6 block diagnostic: {shapes} (NextHop form for the                  loopback route is unverified on a live machine, G-2; the                  exact-key comparison was not loosened)"
+            ),
+            None => format!(
+                "{base}; IPv6 block diagnostic unavailable (NextHop form for                  the loopback route is unverified on a live machine, G-2)"
+            ),
         }
     }
 
@@ -1500,6 +1532,40 @@ fn cleanup_split_defaults(runner: &dyn Runner) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Counts the NextHop shapes of `2000::/3` rows on the loopback
+/// interface (index 1): how many report `::`, how many `::1`, how many
+/// anything else. Read-only; `None` when the probe itself fails. Only
+/// shape counts leave PowerShell, never an address.
+fn ipv6_block_nexthop_shapes(runner: &dyn Runner) -> Option<String> {
+    let script = format!(
+        "{PS_UTF8}$ErrorActionPreference = 'Stop'\n\
+         # nextfo-ipv6-block-nexthop-shapes\n\
+         $rows = @(Get-NetRoute -AddressFamily IPv6 -PolicyStore ActiveStore -ErrorAction Stop |\n\
+           Where-Object {{ $_.DestinationPrefix -eq '2000::/3' -and $_.InterfaceIndex -eq 1 }})\n\
+         $unspecified = @($rows | Where-Object {{ $_.NextHop -eq '::' }}).Count\n\
+         $loopback = @($rows | Where-Object {{ $_.NextHop -eq '::1' }}).Count\n\
+         $other = $rows.Count - $unspecified - $loopback\n\
+         @{{ rows = $rows.Count; unspecified = $unspecified; loopback = $loopback; other = $other }} | ConvertTo-Json -Compress\n\
+         exit 0"
+    );
+    let output = runner.run("powershell", &ps_args(&script)).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Shapes {
+        rows: u32,
+        unspecified: u32,
+        loopback: u32,
+        other: u32,
+    }
+    let shapes: Shapes = serde_json::from_slice(&output.stdout).ok()?;
+    Some(format!(
+        "2000::/3 loopback rows={}, NextHop '::'={}, '::1'={}, other={}",
+        shapes.rows, shapes.unspecified, shapes.loopback, shapes.other
+    ))
 }
 
 fn restore_route(
@@ -2261,6 +2327,46 @@ mod tests {
         };
         assert!(err.contains("unconfirmed"), "{err}");
         assert!(!err.contains("rollback restore also failed"), "{err}");
+    }
+
+    #[test]
+    fn ipv6_block_setup_failure_reports_nexthop_shapes_without_loosening() {
+        // G-2: the IPv6-block ensure result is unconfirmed and a
+        // 2000::/3 loopback row exists with NextHop '::1' instead of
+        // the compared '::'. The error must name the observed shape
+        // counts so the mismatch is diagnosable, while ownership is
+        // still not inferred and the route stays in the ledger.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(1, b"", b"duplicate route");
+        fake.push(
+            0,
+            br#"{"rows":1,"unspecified":0,"loopback":1,"other":0}"#,
+            b"",
+        );
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        let err = g.add_ipv6_unreachability().unwrap_err().to_string();
+        assert!(err.contains("unconfirmed"), "{err}");
+        assert!(err.contains("NextHop '::'=0, '::1'=1, other=0"), "{err}");
+        assert!(err.contains("G-2"), "{err}");
+        assert_eq!(g.added.len(), 1, "uncertain entry kept for restore");
+        assert_eq!(g.added[0].ownership, RouteOwnership::Uncertain);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "ensure plus one read-only shape probe");
+        assert!(
+            script_of(&calls[1]).contains("nextfo-ipv6-block-nexthop-shapes"),
+            "{}",
+            script_of(&calls[1])
+        );
+
+        // Probe failure: generic detail plus the unverified note, no
+        // fabricated shape counts.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(1, b"", b"helper failed");
+        fake.push(1, b"", b"probe failed");
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        let err = g.add_ipv6_unreachability().unwrap_err().to_string();
+        assert!(err.contains("diagnostic unavailable"), "{err}");
+        assert!(!err.contains("rows="), "{err}");
     }
 
     #[test]
