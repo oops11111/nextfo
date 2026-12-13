@@ -11,6 +11,10 @@ impl Backend for ExplicitUnlockBackend {
                 filters_deleted: 0,
                 was_noop: true,
             })
+        } else if matches!(request, Request::Status) {
+            Ok(Response::Status {
+                status: status(UiState::Unprotected, 2),
+            })
         } else {
             Err(Failure::Unreachable)
         }
@@ -54,6 +58,63 @@ fn confirmed_unlock_dispatch_never_uses_ordinary_pipe() {
         "confirmed Unlock must use the privileged dispatch"
     );
     assert_eq!(backend.elevated, 1);
+}
+
+#[test]
+fn elevated_unlock_exit_zero_is_verified_against_service_status() {
+    // P1-41: exit 0 from the elevated CLI is not success by itself;
+    // the service must report Unprotected with a clean guard.
+    struct VerifyBackend {
+        status_reply: Result<Response, Failure>,
+    }
+    impl Backend for VerifyBackend {
+        fn call(&mut self, request: Request) -> Result<Response, Failure> {
+            assert!(matches!(request, Request::Status));
+            self.status_reply.clone()
+        }
+        fn unlock(&mut self) -> Result<(), Failure> {
+            Ok(())
+        }
+    }
+    let mut dirty = status(UiState::Unprotected, 2);
+    dirty.guard = Some(nextfo_service::protocol::GuardSummary {
+        provider_present: true,
+        sublayer_present: true,
+        permit_filters: 0,
+        block_filters: 3,
+    });
+    for (reply, expected) in [
+        (
+            Ok(Response::Status {
+                status: status(UiState::Unprotected, 2),
+            }),
+            Outcome::Done(Command::Unlock),
+        ),
+        (
+            Ok(Response::Status {
+                status: status(
+                    UiState::Blocked {
+                        reason: BlockReason::KeptAfterDisconnect,
+                    },
+                    2,
+                ),
+            }),
+            Outcome::Failed(Command::Unlock, Failure::Unknown),
+        ),
+        (
+            Ok(Response::Status { status: dirty }),
+            Outcome::Failed(Command::Unlock, Failure::Unknown),
+        ),
+        (
+            Err(Failure::Unreachable),
+            Outcome::Failed(Command::Unlock, Failure::Unknown),
+        ),
+    ] {
+        let mut backend = VerifyBackend {
+            status_reply: reply,
+        };
+        assert_eq!(run_command(&mut backend, Command::Unlock, None), expected);
+    }
 }
 
 #[test]

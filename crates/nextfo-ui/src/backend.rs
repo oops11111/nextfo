@@ -207,7 +207,21 @@ fn run_command_observed(
 ) -> Outcome {
     if cmd == Command::Unlock {
         return match backend.unlock() {
-            Ok(()) => Outcome::Done(cmd),
+            // P1-41: the elevated CLI's exit code alone does not prove
+            // the guard is gone (a replaced or broken CLI can exit 0
+            // having deleted nothing). Verify against the service:
+            // success requires an Unprotected status with a clean (or
+            // unreadable-but-absent) guard summary; anything else goes
+            // through the finite recheck as Unknown, never Done.
+            Ok(()) => match poll_status(backend) {
+                Ok(status)
+                    if status.ui == nextfo_service::protocol::UiState::Unprotected
+                        && status.guard.as_ref().is_none_or(|g| g.is_clean()) =>
+                {
+                    Outcome::Done(cmd)
+                }
+                _ => Outcome::Failed(cmd, Failure::Unknown),
+            },
             Err(f) => Outcome::Failed(cmd, f),
         };
     }
@@ -664,6 +678,8 @@ mod tests {
                     was_noop: noop,
                 })]
                 .into(),
+                // P1-41 verification poll after a successful unlock.
+                status: Some(status(UiState::Unprotected, 2)),
                 ..Default::default()
             };
             assert_eq!(run_command(&mut fake, Command::Unlock, None), expected);
