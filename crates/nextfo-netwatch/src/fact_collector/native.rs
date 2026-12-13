@@ -2,6 +2,7 @@
 use super::*;
 use std::ffi::c_void;
 use std::marker::PhantomData;
+use std::rc::Rc;
 use std::ptr::{self, NonNull};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2Ex, GetIpForwardTable2, MibIfTableNormal, MIB_IF_ROW2, MIB_IF_TABLE2,
@@ -65,8 +66,10 @@ unsafe fn free_mib(ptr: *const c_void) {
 struct Owned<T> {
     ptr: NonNull<T>,
     release: unsafe fn(*const c_void),
-    // No Send/Sync: allocation and release stay on the owning caller.
-    _local: PhantomData<*mut ()>,
+    // S-28: !Send/!Sync for real. PhantomData<*mut ()> would not do
+    // it (raw pointers are Send+Sync); Rc<()> is neither, so
+    // allocation and release stay on the owning caller thread.
+    _local: PhantomData<Rc<()>>,
 }
 
 impl<T> Owned<T> {

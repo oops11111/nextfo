@@ -114,6 +114,24 @@ fn direct_return_codes_map_without_last_error_or_retries() {
     }
 }
 
+// S-28: Owned must be neither Send nor Sync. Ambiguity-based
+// static assertions: each check only compiles while the negative
+// bound holds.
+trait AmbiguousIfSend<A> {
+    fn check() {}
+}
+impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+trait AmbiguousIfSync<A> {
+    fn check() {}
+}
+impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+const _: fn() = || {
+    let _ = <Owned<MIB_IF_TABLE2> as AmbiguousIfSend<_>>::check;
+    let _ = <Owned<MIB_IF_TABLE2> as AmbiguousIfSync<_>>::check;
+};
+
 thread_local! {
     static SUCCESS_POINTER_RELEASES: Cell<usize> = const { Cell::new(0) };
 }
