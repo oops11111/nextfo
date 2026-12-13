@@ -270,3 +270,48 @@ fn enum_tokens_and_existing_fronts_contract_are_stable() {
         Decoded::Request(_)
     ));
 }
+
+#[test]
+fn s35_cross_field_inconsistencies_are_rejected() {
+    // Row level: stale age/tier mismatch, unmeasured with rounds,
+    // measured with zero rounds.
+    for row in [
+        json!({"tier":"good","age":"stale","rounds":1}),
+        json!({"tier":"stale","previous_tier":"good","age":"fresh","rounds":1}),
+        json!({"tier":"unmeasured","rounds":1}),
+        json!({"tier":"unmeasured","age":"fresh"}),
+        json!({"tier":"good","age":"fresh","rounds":0}),
+    ] {
+        assert!(
+            serde_json::from_value::<DirectQuality>(row).is_err(),
+            "row must reject"
+        );
+    }
+    // Response level: done > planned, done job incomplete, idle with
+    // progress, front from another revision, duplicate rank.
+    for mutate in [
+        |v: &mut Value| v["done"] = json!(3),
+        |v: &mut Value| v["done"] = json!(1),
+        |v: &mut Value| v["job"] = json!("idle"),
+        |v: &mut Value| v["fronts"][0]["id"] = json!("ffffffffffff-0"),
+        |v: &mut Value| {
+            v["fronts"][1] = json!({"id":"0a1b2c3d4e5f-1","tier":"poor","rank":1,"age":"fresh","rounds":1})
+        },
+        |v: &mut Value| {
+            v["fronts"][1] = json!({"id":"0a1b2c3d4e5f-1","tier":"poor","rank":3,"age":"fresh","rounds":1})
+        },
+    ] {
+        let mut value = sample();
+        mutate(&mut value);
+        assert!(
+            serde_json::from_value::<QualityResponse>(value).is_err(),
+            "response must reject"
+        );
+    }
+    assert!(serde_json::from_value::<QualityResponse>(
+        json!({"type":"measure_started","revision":"0a1b2c3d4e5f","planned":0})
+    )
+    .is_err());
+    // The valid sample still round-trips.
+    assert!(serde_json::from_value::<QualityResponse>(sample()).is_ok());
+}
