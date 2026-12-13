@@ -294,9 +294,16 @@ impl SessionHost for WindowsHost {
         let _operation = nextfo_dataplane::windows_helper::enter_context(
             nextfo_core::operation::OperationContext::setup(self.cancelled.clone()),
         );
-        if running.steps.begin_refresh().is_err() {
-            let _ = self.stop(running);
-            return Err("connection plan invalidated; cleanup required and block kept".into());
+        if let Err(reason) = running.steps.begin_refresh() {
+            // S-7: a transient snapshot/source failure keeps the session
+            // and the previously installed policy; only an invalidated
+            // plan is torn down here. The candidate policy was not
+            // applied either way.
+            if running.steps.invalidated() {
+                let _ = self.stop(running);
+                return Err("connection plan invalidated; cleanup required and block kept".into());
+            }
+            return Err(reason);
         }
         let session = running
             .session

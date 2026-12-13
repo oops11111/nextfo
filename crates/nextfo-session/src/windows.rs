@@ -18,7 +18,10 @@ use nextfo_guard::{ApplyReport, CleanupReport, FirstHopInput, GuardError, GuardP
 
 use crate::first_hop_cache::{resolution_failed_hint, resolve_with_cache, BlockPresence, HopCache};
 use crate::flow::{GuardOps, TunSteps};
-use crate::lan::{select_lan, AdapterDetector, AdapterLan, LanSelection, StaticLan};
+use crate::lan::{
+    classify_refresh_failure, select_lan, AdapterDetector, AdapterLan, LanSelection,
+    RefreshDisposition, RefreshFailureKind, StaticLan,
+};
 use crate::plan::{ConnectionPlan, PhysicalEgress, PlanTicket, SourceRevision};
 
 /// The real engine.
@@ -172,6 +175,9 @@ pub struct WindowsTunSteps {
     source_check: Box<dyn Fn() -> Result<SourceRevision, String> + Send>,
     refresh_ticket: Option<PlanTicket>,
     invalidated: bool,
+    /// Consecutive transient LAN-refresh failures (S-7); reset by any
+    /// successful refresh validation.
+    transient_refresh_failures: u32,
     #[cfg(test)]
     physical_fixture: Option<PhysicalEgress>,
     dataplane: ClashRsSidecar,
@@ -192,33 +198,58 @@ pub struct PassiveTunObservation {
 
 impl WindowsTunSteps {
     fn validate_refresh_input(&mut self, policy: Option<&GuardPolicy>) -> Result<(), String> {
-        let result = (|| {
+        // S-7: a failure to *observe* (NIC snapshot / source re-read) or a
+        // detector-vs-validation snapshot disagreement keeps the session
+        // and the previously installed policy for a bounded retry; only an
+        // observed mismatch against the plan invalidates. Either way the
+        // candidate policy is refused here, so an unvalidated plan is
+        // never applied while the session is kept.
+        let result: Result<(), (RefreshFailureKind, String)> = (|| {
             let selected = self.plan.egress();
             let current = nextfo_dataplane::tun_windows::read_selected_physical_nic(
                 selected.index,
                 &selected.alias,
             )
-            .map_err(|_| "connection plan physical adapter unavailable".to_string())?;
-            self.plan
-                .validate_refresh(
-                    &(self.source_check)()?,
-                    &egress(&current),
-                    self.refresh_ticket
-                        .as_ref()
-                        .ok_or("connection plan refresh unavailable")?,
+            .map_err(|_| {
+                (
+                    RefreshFailureKind::SnapshotUnavailable,
+                    "connection plan physical adapter unavailable".to_string(),
                 )
-                .map_err(|e| e.to_string())?;
+            })?;
+            let revision =
+                (self.source_check)().map_err(|e| (RefreshFailureKind::SourceUnavailable, e))?;
+            let ticket = self.refresh_ticket.as_ref().ok_or((
+                RefreshFailureKind::MissingTicket,
+                "connection plan refresh unavailable".to_string(),
+            ))?;
+            self.plan
+                .validate_refresh(&revision, &egress(&current), ticket)
+                .map_err(|e| (RefreshFailureKind::Plan(e), e.to_string()))?;
             if let Some(policy) = policy {
                 self.plan
                     .validate_refreshed_lan(policy, &egress(&current))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| (RefreshFailureKind::Plan(e), e.to_string()))?;
             }
             Ok(())
         })();
-        if result.is_err() {
-            self.invalidated = true;
+        match result {
+            Ok(()) => {
+                self.transient_refresh_failures = 0;
+                Ok(())
+            }
+            Err((kind, message)) => {
+                self.transient_refresh_failures = self.transient_refresh_failures.saturating_add(1);
+                match classify_refresh_failure(kind, self.transient_refresh_failures) {
+                    RefreshDisposition::RetryKeepingSession => Err(format!(
+                        "{message}; previous policy kept, refresh will retry on the next network change"
+                    )),
+                    RefreshDisposition::InvalidateSession => {
+                        self.invalidated = true;
+                        Err(message)
+                    }
+                }
+            }
         }
-        result
     }
     /// Same route/sidecar owner for the explicitly unguarded CLI mode.
     /// Does not apply WFP or invent a TUN permit/LUID.
@@ -268,6 +299,7 @@ impl WindowsTunSteps {
                 source_check,
                 refresh_ticket: None,
                 invalidated: false,
+                transient_refresh_failures: 0,
                 #[cfg(test)]
                 physical_fixture: None,
                 plan: prepared.plan,
@@ -345,7 +377,13 @@ impl TunSteps for WindowsTunSteps {
         self.plan.network_event();
     }
     fn begin_refresh(&mut self) -> Result<(), String> {
-        self.refresh_ticket = Some(self.plan.refresh_ticket().map_err(|e| e.to_string())?);
+        // A ticket that cannot be minted means the session generation moved
+        // on (or is exhausted): a definite plan mismatch, not a transient
+        // observation failure, so invalidate rather than retry (S-7).
+        self.refresh_ticket = Some(self.plan.refresh_ticket().map_err(|e| {
+            self.invalidated = true;
+            e.to_string()
+        })?);
         self.validate_refresh()
     }
     fn validate_refresh(&mut self) -> Result<(), String> {

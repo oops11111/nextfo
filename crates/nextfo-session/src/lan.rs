@@ -5,6 +5,74 @@ use std::net::IpAddr;
 
 use nextfo_netwatch::LanDetector;
 
+use crate::plan::PlanError;
+
+/// Why one LAN-refresh validation failed (S-7). The Windows steps map each
+/// failure site onto one variant; [`classify_refresh_failure`] then decides
+/// whether the session may be kept for a retry on the next network event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshFailureKind {
+    /// The physical-NIC snapshot could not be read at all (adapter query /
+    /// default-route read failed). Nothing was observed, so nothing about
+    /// the plan is disproved: transient.
+    SnapshotUnavailable,
+    /// The plan's source files could not be re-read / re-verified (e.g. a
+    /// client file briefly locked or missing mid-write). Their contents
+    /// were not observed to differ: transient, but bounded (see
+    /// [`MAX_TRANSIENT_REFRESH_FAILURES`]) so a permanently deleted source
+    /// still tears the session down.
+    SourceUnavailable,
+    /// Validation observed a definite mismatch against the immutable plan
+    /// (or a stale ticket): not transient. The one exception is
+    /// [`PlanError::PolicyMismatch`] from the refreshed-LAN check, which
+    /// only proves the detector snapshot and the validation snapshot
+    /// disagree (DHCP/address churn between the two enumerations); the
+    /// candidate policy is still refused, so keeping the previous policy
+    /// and retrying cannot widen anything.
+    Plan(PlanError),
+    /// No refresh ticket was minted before validation: an internal
+    /// sequencing error, never a transient OS condition.
+    MissingTicket,
+}
+
+/// What a failed LAN refresh does to the running session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshDisposition {
+    /// Keep the session and the previously installed policy; the failed
+    /// candidate policy was not applied. Retry on the next network event.
+    RetryKeepingSession,
+    /// Invalidate the plan: cleanup required, block kept (fail-closed).
+    InvalidateSession,
+}
+
+/// Consecutive transient refresh failures tolerated before the session is
+/// invalidated anyway. Bounds the limbo where a permanent change (adapter
+/// removed, source deleted) would otherwise be retried forever while the
+/// stale session lingers; a DHCP flap settles well within this many
+/// debounced network events.
+pub const MAX_TRANSIENT_REFRESH_FAILURES: u32 = 3;
+
+/// S-7 decision layer: transient snapshot/source failures keep the session
+/// for a bounded retry; an observed plan mismatch invalidates at once.
+/// `consecutive_transient` counts the current failure (1 for the first).
+/// Keeping the session never approves the unvalidated candidate policy:
+/// callers must still refuse to apply it (the checked applier does).
+pub fn classify_refresh_failure(
+    kind: RefreshFailureKind,
+    consecutive_transient: u32,
+) -> RefreshDisposition {
+    let transient = match kind {
+        RefreshFailureKind::SnapshotUnavailable | RefreshFailureKind::SourceUnavailable => true,
+        RefreshFailureKind::Plan(PlanError::PolicyMismatch) => true,
+        RefreshFailureKind::Plan(_) | RefreshFailureKind::MissingTicket => false,
+    };
+    if transient && consecutive_transient <= MAX_TRANSIENT_REFRESH_FAILURES {
+        RefreshDisposition::RetryKeepingSession
+    } else {
+        RefreshDisposition::InvalidateSession
+    }
+}
+
 /// Source of the current physical NIC's subnets (real: preflight snapshot).
 pub trait LanSource {
     fn nic_subnets(&self) -> Vec<(IpAddr, u8)>;
@@ -215,5 +283,45 @@ mod tests {
             only_if_index: Some(3),
         };
         assert!(broken.detect().is_err());
+    }
+
+    // ---------- S-7: transient refresh failures keep the session ----------
+
+    #[test]
+    fn transient_refresh_failures_retry_then_invalidate_after_the_bound() {
+        use RefreshDisposition::{InvalidateSession, RetryKeepingSession};
+        for kind in [
+            RefreshFailureKind::SnapshotUnavailable,
+            RefreshFailureKind::SourceUnavailable,
+            RefreshFailureKind::Plan(PlanError::PolicyMismatch),
+        ] {
+            for n in 1..=MAX_TRANSIENT_REFRESH_FAILURES {
+                assert_eq!(classify_refresh_failure(kind, n), RetryKeepingSession);
+            }
+            assert_eq!(
+                classify_refresh_failure(kind, MAX_TRANSIENT_REFRESH_FAILURES + 1),
+                InvalidateSession,
+                "a permanent change must not be retried forever: {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn observed_plan_mismatch_invalidates_at_once() {
+        for kind in [
+            RefreshFailureKind::Plan(PlanError::Stale),
+            RefreshFailureKind::Plan(PlanError::SourcesChanged),
+            RefreshFailureKind::Plan(PlanError::EgressChanged),
+            RefreshFailureKind::Plan(PlanError::NoPhysicalEgress),
+            RefreshFailureKind::Plan(PlanError::Unsupported),
+            RefreshFailureKind::Plan(PlanError::Ipv6OnlyFirstHop),
+            RefreshFailureKind::MissingTicket,
+        ] {
+            assert_eq!(
+                classify_refresh_failure(kind, 1),
+                RefreshDisposition::InvalidateSession,
+                "{kind:?}"
+            );
+        }
     }
 }
