@@ -100,6 +100,10 @@ pub enum ConfigGenError {
     /// YAML serialization failed.
     #[error("yaml serialization failed: {0}")]
     Serialize(String),
+    /// TUN runtime values were missing, mismatched with the inbound
+    /// kind, or carried a zero DNS port (C-21).
+    #[error("invalid tun runtime values")]
+    InvalidTunRuntime,
 }
 
 /// Renders a clash-rs YAML profile for `chain`.
@@ -133,6 +137,20 @@ pub fn render_with_plan_runtime(
     dns_policy: crate::TunnelDnsPolicy,
 ) -> Result<String, ConfigGenError> {
     let port = socks_port(&chain.inbound)?;
+    // C-21: runtime values belong to TUN chains only, and a TUN DNS
+    // port of 0 would render `listen: <addr>:0`. Neither is silently
+    // ignored or defaulted here.
+    match (&chain.inbound, runtime) {
+        (Inbound::Tun { .. }, Some((_, dns_port))) => {
+            if dns_port == 0 {
+                return Err(ConfigGenError::InvalidTunRuntime);
+            }
+        }
+        (Inbound::Socks { .. }, Some(_)) => {
+            return Err(ConfigGenError::InvalidTunRuntime);
+        }
+        _ => {}
+    }
     if !chain.landing.enabled_for_connect() {
         return Err(ConfigGenError::LandingNotConnectReady);
     }
@@ -299,7 +317,7 @@ fn landing_proxy(
             insert(&mut m, "tls", Value::Bool(caps.tls));
             insert(&mut m, "server-name", s(&reality.server_name));
             insert(&mut m, "network", s("tcp"));
-            insert(&mut m, "flow", s(flow));
+            insert(&mut m, "flow", s(flow.trim()));
             let mut opts = Mapping::new();
             insert(&mut opts, "public-key", s(reality.public_key.expose()));
             insert(&mut opts, "short-id", s(&reality.short_id));
@@ -410,7 +428,7 @@ fn front_vless(
         insert(&mut m, "server-name", s(name));
     }
     if let Some(flow) = flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        insert(&mut m, "flow", s(flow));
+        insert(&mut m, "flow", s(flow.trim()));
     }
     if let Some(reality) = reality {
         let mut opts = Mapping::new();
@@ -652,6 +670,34 @@ mod tests {
                 "unsupported or no-op tun field emitted: {banned}"
             );
         }
+    }
+
+    #[test]
+    fn tun_runtime_values_are_validated() {
+        // C-21: zero DNS port and SOCKS+runtime are refused, and the
+        // landing flow is written trimmed.
+        let mut c = chain(exit_fixture("vless-reality-vision.yaml"), None);
+        c.inbound = Inbound::tun_default();
+        assert_eq!(
+            render_with_tun_runtime(&c, Some(("Ethernet", 0))),
+            Err(ConfigGenError::InvalidTunRuntime)
+        );
+        assert_eq!(
+            render_with_tun_runtime(&c, Some(("  ", 49152))),
+            Err(ConfigGenError::InvalidOutboundInterface)
+        );
+        let socks = chain(exit_fixture("vless-reality-vision.yaml"), None);
+        assert_eq!(
+            render_with_tun_runtime(&socks, Some(("Ethernet", 49152))),
+            Err(ConfigGenError::InvalidTunRuntime)
+        );
+        if let LandingParams::VlessReality { flow, .. } = &mut c.landing.params {
+            *flow = format!(" {DEFAULT_VLESS_FLOW} ");
+        }
+        let text = render_with_tun_runtime(&c, Some(("Ethernet", 49152))).unwrap();
+        let doc = parse(&text);
+        let proxies = doc["proxies"].as_sequence().unwrap();
+        assert_eq!(get(&proxies[0], "flow").as_str(), Some(DEFAULT_VLESS_FLOW));
     }
 
     #[test]
