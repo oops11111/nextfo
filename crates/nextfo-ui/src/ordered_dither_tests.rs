@@ -73,7 +73,7 @@ fn production_shader_wires_the_expected_tile_formula_and_rgb_call() {
         "floatrank=cell.y<1.0?(cell.x<1.0?ORDERED_DITHER_RANKS.x:ORDERED_DITHER_RANKS.y):(cell.x<1.0?ORDERED_DITHER_RANKS.z:ORDERED_DITHER_RANKS.w);"
     ));
     assert!(shader.contains("floatoffset=((rank+0.5)/4.0-0.5)/(levels-1.0);"));
-    assert!(shader.contains("returnrgb+vec3(offset);"));
+    assert!(shader.contains("returnrgb+vec3(offset*alpha);"));
 
     let enabled_block = FRAGMENT_SHADER
         .split_once("#if DITHERING")
@@ -81,7 +81,7 @@ fn production_shader_wires_the_expected_tile_formula_and_rgb_call() {
         .map(|(block, _)| compact(block))
         .expect("the production RGB update must remain behind DITHERING");
     assert!(enabled_block.contains(
-        "frag_color_gamma.rgb=ordered_dither(frag_color_gamma.rgb,gl_FragCoord.xy,ORDERED_DITHER_LEVELS);"
+        "frag_color_gamma.rgb=ordered_dither(frag_color_gamma.rgb,gl_FragCoord.xy,ORDERED_DITHER_LEVELS,frag_color_gamma.a);"
     ));
     assert!(FRAGMENT_SHADER.contains("gl_FragColor = frag_color_gamma;"));
     assert!(FRAGMENT_SHADER.contains("#endif\n    gl_FragColor = frag_color_gamma;"));

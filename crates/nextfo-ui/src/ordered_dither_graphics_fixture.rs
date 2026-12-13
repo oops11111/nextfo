@@ -431,7 +431,18 @@ fn render_and_check(gl: &Arc<glow::Context>, dithering: bool) {
         &framebuffer,
         vec![transparent_alpha_primitive(white_id)],
     );
-    assert_eq!(image_pixel(&alpha, 2, 1), [64, 32, 16, 128]);
+    // The whole 2x2 dither tile (and the full 4x4 quad): the offset is
+    // scaled by alpha (U-8), so no tile position may push a channel
+    // across a rounding boundary or break premultiplication.
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(
+                image_pixel(&alpha, x, y),
+                [64, 32, 16, 128],
+                "at ({x}, {y})"
+            );
+        }
+    }
 
     // SAFETY: painter resources are explicitly destroyed while this context is current.
     painter.destroy();
