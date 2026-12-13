@@ -2,8 +2,8 @@
 use super::*;
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::rc::Rc;
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2Ex, GetIpForwardTable2, MibIfTableNormal, MIB_IF_ROW2, MIB_IF_TABLE2,
     MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,

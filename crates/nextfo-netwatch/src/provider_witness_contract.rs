@@ -365,7 +365,8 @@ struct ReadyAcknowledgement {
     socket: SocketId,
     epoch: Epoch,
     filter: FlowFilter,
-    stream: StreamReadiness,    observed_tick: u64,
+    stream: StreamReadiness,
+    observed_tick: u64,
 }
 
 fn valid_reservation(reservation: &SocketReservation) -> bool {
@@ -397,7 +398,8 @@ struct PostIoSocketObservation {
     socket: SocketId,
     challenge: ChallengeId,
     epoch: Epoch,
-    flow: FlowTuple,    observed_tick: u64,
+    flow: FlowTuple,
+    observed_tick: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,7 +417,8 @@ struct IndependentServerReceipt {
     intended_transport: Transport,
     intended_remote: Endpoint,
     server_observed_peer: Endpoint,
-    status: ReceiptStatus,    observed_tick: u64,
+    status: ReceiptStatus,
+    observed_tick: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,7 +482,8 @@ struct CorrelatedFlowBoundary {
     epoch: Epoch,
     flow: FlowTuple,
     boundary: BoundaryKind,
-    samples: Vec<FlowCounterSample>,    observed_tick: u64,
+    samples: Vec<FlowCounterSample>,
+    observed_tick: u64,
 }
 
 enum BoundaryObservation {

@@ -295,10 +295,12 @@ fn s35_cross_field_inconsistencies_are_rejected() {
         |v: &mut Value| v["job"] = json!("idle"),
         |v: &mut Value| v["fronts"][0]["id"] = json!("ffffffffffff-0"),
         |v: &mut Value| {
-            v["fronts"][1] = json!({"id":"0a1b2c3d4e5f-1","tier":"poor","rank":1,"age":"fresh","rounds":1})
+            v["fronts"][1] =
+                json!({"id":"0a1b2c3d4e5f-1","tier":"poor","rank":1,"age":"fresh","rounds":1})
         },
         |v: &mut Value| {
-            v["fronts"][1] = json!({"id":"0a1b2c3d4e5f-1","tier":"poor","rank":3,"age":"fresh","rounds":1})
+            v["fronts"][1] =
+                json!({"id":"0a1b2c3d4e5f-1","tier":"poor","rank":3,"age":"fresh","rounds":1})
         },
     ] {
         let mut value = sample();

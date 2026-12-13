@@ -618,7 +618,10 @@ fn connect_waits_for_every_owner_io_and_cleanup_within_single_round_limit() {
     four.observe_terminal(four_key, final_owner);
     four.begin_cleanup(four_key, final_owner, 70, 8);
     four.complete_cleanup(four_key, final_owner, 9);
-    assert_eq!(four.prepare(PrepareKey(4), 90, 10), Decision::PrepareAllowed);
+    assert_eq!(
+        four.prepare(PrepareKey(4), 90, 10),
+        Decision::PrepareAllowed
+    );
 
     let mut too_many = Harness::default();
     assert_eq!(

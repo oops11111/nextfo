@@ -88,9 +88,10 @@ impl Model {
     pub fn registration_reports(&self) -> RegistrationReports {
         if !self.closing
             && !self.rejected
-            && self.slots.iter().all(|s| {
-                s.state == State::Registered && s.callbacks == 0 && s.initial_seen
-            })
+            && self
+                .slots
+                .iter()
+                .all(|s| s.state == State::Registered && s.callbacks == 0 && s.initial_seen)
         {
             RegistrationReports::AllReported
         } else {
