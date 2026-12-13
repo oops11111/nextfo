@@ -15,6 +15,9 @@ pub mod transaction;
 #[cfg(feature = "fs-journal")]
 pub mod journal;
 
+#[cfg(feature = "manifest-inputs")]
+pub mod package_inputs;
+
 #[cfg(all(windows, feature = "windows-handle-facts"))]
 pub mod windows_handle_facts;
 

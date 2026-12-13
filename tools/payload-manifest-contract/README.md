@@ -364,3 +364,64 @@ the retained namespace handles, checks its bytes, EOF, and single-link
 identity, and keeps the file and ancestry handles alive. This specialized
 check does not narrow the general manifest or journal model. It performs no
 SCM query and does not establish which bytes a running process mapped.
+
+## Optional offline package-input producer
+
+The default-off `manifest-inputs` feature enables the
+`nextfo-package-inputs` binary. It reads two caller-supplied expanded service
+image package-member files and streams their actual bytes into SHA-256 and
+length identities. Its input and output use a bounded fixed-order UTF-8
+`key=value` format so this standalone tool adds no dependency or lockfile
+entry. The input spec has exactly these eight lines, in this order:
+
+```text
+schema_version=1
+old_package_member_id=old-package
+old_installed_file_id=old-installed
+new_package_member_id=new-package
+new_installed_file_id=new-installed
+destination_root_symbol=ProgramFilesNextfo
+old_staged_member_path=<local staged file path>
+new_staged_member_path=<local staged file path>
+```
+
+Use concrete local paths in the spec. Relative paths resolve beside the spec;
+absolute paths are used as supplied. LF and CRLF line endings are accepted,
+but mixed line endings are rejected. The tool never copies paths into its
+output or error text. Unknown, repeated, reordered, empty, malformed, or
+oversized fields are rejected. Generation validates and hashes both files
+before creating output and refuses to overwrite an existing output. It writes
+and syncs a unique sibling temporary file, then hard-links complete bytes to
+the final path; filesystems that do not support same-directory hard links
+fail closed without creating a partial final artifact.
+
+```text
+cargo run --locked --offline --manifest-path tools/payload-manifest-contract/Cargo.toml --features manifest-inputs --bin nextfo-package-inputs -- generate <spec.txt> <inputs.txt>
+cargo run --locked --offline --manifest-path tools/payload-manifest-contract/Cargo.toml --features manifest-inputs --bin nextfo-package-inputs -- verify <spec.txt> <inputs.txt>
+```
+
+The generated bundle is deterministic for the same IDs and staged bytes. It
+contains observed package-member hashes, selected package/installed record
+IDs, and the fixed `attempt-bound-service-image-v1` destination strategy. It
+does not contain an attempt ID or a concrete generation path. The accessor
+`PackageInputBundle::planned_new_destination_path(attempt)` computes the
+relative generation path through the same helper used by the journal. The
+opaque bundle's `read_verified` entry point returns a value only after
+re-reading the supplied files and checking exact canonical output bytes.
+
+`bind_journal_scope` matches the bundle against the caller's complete validated
+Manifest, including the installed records and `Installs` relations, and
+requires copy-as-is byte identity for the old/new expanded executable members.
+The caller still gives the returned scope and its original attempt to the
+existing journal API, which remains the transaction-binding authority. A
+trusted host must independently observe the old installed file; this tool does
+not claim that the staged old member is installed. Actual post-install
+observation is always absent. The bundle is not a complete release manifest,
+signature authorization, installer execution, installed-file observation, or
+release acceptance. Reentry must use the original attempt from verified
+journal history; if the trusted host cannot supply it, it must hold.
+
+The producer performs ordinary local file reads only; it does not open the
+SCM, inspect Program Files, execute staged images, access a network, author or
+run an MSI, or modify system state. Input files must remain quiescent while
+being read. This feature has no product or installer-support wiring.
