@@ -1298,35 +1298,64 @@ fn proxy_node(name: String, server: String, port: u16, kind: ProxyKind) -> Proxy
 /// identity fields (`method` / `uuid` / `password`). The display name is
 /// not included, so renaming a node does not change its id.
 pub fn compute_node_id(protocol: &str, server: &str, port: u16, kind: &ProxyKind) -> NodeId {
+    // C-11: every field is length-prefixed (`key=<byte_len>:<value>`), so
+    // a value containing newlines or `key=` text cannot forge another
+    // field and collide with a different node. Values are normalized to
+    // the capability rules (method/host/flow lowercased, server brackets
+    // and trailing dot removed, IPv6 canonicalized) so the same node
+    // spelled differently keeps one id. This changed every NodeId
+    // relative to the pre-C-11 newline-joined canon: a stored front
+    // selection by id no longer matches and falls back to re-selection,
+    // while dedup inside one parse stays consistent.
     let mut canon = String::new();
-    canon.push_str(&protocol.trim().to_ascii_lowercase());
-    canon.push('\n');
-    canon.push_str(&server.trim().to_ascii_lowercase());
-    canon.push('\n');
-    canon.push_str(&port.to_string());
+    canon_field(&mut canon, "protocol", &protocol.trim().to_ascii_lowercase());
+    canon_field(&mut canon, "server", &normalize_server(server));
+    canon_field(&mut canon, "port", &port.to_string());
 
     let (method, uuid, password) = identity_fields(kind);
     if let Some(method) = method {
-        canon.push_str("\nmethod=");
-        canon.push_str(&method);
+        canon_field(&mut canon, "method", &method.trim().to_ascii_lowercase());
     }
     if let Some(uuid) = uuid {
-        canon.push_str("\nuuid=");
-        canon.push_str(&uuid.trim().to_ascii_lowercase());
+        canon_field(&mut canon, "uuid", &uuid.trim().to_ascii_lowercase());
     }
     if let Some(password) = password {
-        canon.push_str("\npassword=");
-        canon.push_str(password);
+        canon_field(&mut canon, "password", password);
     }
     append_kind_identity(&mut canon, kind);
 
     // Hash first, then wipe the canonical buffer before it leaves scope:
     // it concatenates passwords, UUIDs, and Reality keys in the clear.
-    // The hash input bytes are unchanged by the wipe, so existing NodeIds
-    // are stable (see ss_node_id_stays_stable_and_vless_ids_depend_on_transport).
     let hex = sha256::sha256_hex_prefix16(canon.as_bytes());
     nextfo_core::secret::zero_string(&mut canon);
     NodeId::from_hex(hex)
+}
+
+/// Appends one length-prefixed identity field (C-11).
+fn canon_field(canon: &mut String, key: &str, value: &str) {
+    canon.push_str(key);
+    canon.push('=');
+    canon.push_str(&value.len().to_string());
+    canon.push(':');
+    canon.push_str(value);
+    canon.push('\n');
+}
+
+/// Canonical server spelling for identity: trimmed, lowercased, IPv6
+/// brackets removed and address canonicalized, hostname trailing dot
+/// removed.
+fn normalize_server(server: &str) -> String {
+    let trimmed = server.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    unbracketed
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
@@ -1348,55 +1377,57 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
             } else {
                 network.trim()
             };
-            canon.push_str("\nnetwork=");
-            canon.push_str(&network.to_ascii_lowercase());
-            canon.push_str("\ntls=");
-            canon.push_str(if *tls || reality.is_some() {
-                "true"
-            } else {
-                "false"
-            });
+            canon_field(canon, "network", &network.to_ascii_lowercase());
+            canon_field(
+                canon,
+                "tls",
+                if *tls || reality.is_some() {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
             if let Some(flag) = skip_cert_verify {
-                canon.push_str("\nskip_cert_verify=");
-                canon.push_str(if *flag { "true" } else { "false" });
+                canon_field(
+                    canon,
+                    "skip_cert_verify",
+                    if *flag { "true" } else { "false" },
+                );
             }
             if let Some(name) = server_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                canon.push_str("\nserver_name=");
-                canon.push_str(&name.to_ascii_lowercase());
+                canon_field(canon, "server_name", &name.to_ascii_lowercase());
             }
             if let Some(flow) = flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon.push_str("\nflow=");
-                canon.push_str(flow);
+                canon_field(canon, "flow", &flow.to_ascii_lowercase());
             }
             if let Some(reality) = reality {
-                canon.push_str("\nreality_public_key=");
-                canon.push_str(reality.public_key.expose());
-                canon.push_str("\nreality_short_id=");
-                canon.push_str(&reality.short_id);
+                canon_field(
+                    canon,
+                    "reality_public_key",
+                    reality.public_key.expose().trim(),
+                );
+                canon_field(
+                    canon,
+                    "reality_short_id",
+                    &reality.short_id.trim().to_ascii_lowercase(),
+                );
             }
             if let Some(ws) = ws {
-                canon.push_str("\nws_path=");
-                canon.push_str(&ws.path);
-                if let Some((_, host)) = ws
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-                {
-                    canon.push_str("\nws_host=");
-                    canon.push_str(host);
-                }
+                canon_field(canon, "ws_path", &ws.path);
                 for (k, v) in &ws.headers {
                     if k.eq_ignore_ascii_case("host") {
-                        continue;
+                        canon_field(canon, "ws_host", &v.trim().to_ascii_lowercase());
+                    } else {
+                        canon_field(
+                            canon,
+                            "ws_header",
+                            &format!("{}={}", k.trim().to_ascii_lowercase(), v),
+                        );
                     }
-                    canon.push_str("\nws_header_");
-                    canon.push_str(&k.to_ascii_lowercase());
-                    canon.push('=');
-                    canon.push_str(v);
                 }
             }
             if let Some(svc) = grpc_service_name
@@ -1404,8 +1435,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                canon.push_str("\ngrpc_service_name=");
-                canon.push_str(svc);
+                canon_field(canon, "grpc_service_name", svc);
             }
         }
         ProxyKind::Hysteria2 {
@@ -1420,65 +1450,62 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
             ..
         } => {
             if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon.push_str("\nsni=");
-                canon.push_str(&sni.to_ascii_lowercase());
+                canon_field(canon, "sni", &sni.to_ascii_lowercase());
             }
             if let Some(flag) = skip_cert_verify {
-                canon.push_str("\nskip_cert_verify=");
-                canon.push_str(if *flag { "true" } else { "false" });
+                canon_field(
+                    canon,
+                    "skip_cert_verify",
+                    if *flag { "true" } else { "false" },
+                );
             }
             if let Some(obfs) = obfs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon.push_str("\nobfs=");
-                canon.push_str(&obfs.to_ascii_lowercase());
+                canon_field(canon, "obfs", &obfs.to_ascii_lowercase());
             }
             if let Some(pw) = obfs_password {
-                canon.push_str("\nobfs_password=");
-                canon.push_str(pw.expose());
+                canon_field(canon, "obfs_password", pw.expose());
             }
             if let Some(ports) = ports.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon.push_str("\nports=");
-                canon.push_str(ports);
+                canon_field(canon, "ports", ports);
             }
             if let Some(hop) = hop_interval
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                canon.push_str("\nhop_interval=");
-                canon.push_str(hop);
+                canon_field(canon, "hop_interval", hop);
             }
             if let Some(up) = up.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon.push_str("\nup=");
-                canon.push_str(up);
+                canon_field(canon, "up", up);
             }
             if let Some(down) = down.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon.push_str("\ndown=");
-                canon.push_str(down);
+                canon_field(canon, "down", down);
             }
         }
         ProxyKind::Anytls {
             sni,
             skip_cert_verify,
             alpn,
-            udp,
             ..
         } => {
             if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon.push_str("\nsni=");
-                canon.push_str(&sni.to_ascii_lowercase());
+                canon_field(canon, "sni", &sni.to_ascii_lowercase());
             }
             if let Some(flag) = skip_cert_verify {
-                canon.push_str("\nskip_cert_verify=");
-                canon.push_str(if *flag { "true" } else { "false" });
+                canon_field(
+                    canon,
+                    "skip_cert_verify",
+                    if *flag { "true" } else { "false" },
+                );
             }
             if let Some(alpn) = alpn.as_ref().filter(|v| !v.is_empty()) {
-                canon.push_str("\nalpn=");
-                canon.push_str(&alpn.join(","));
+                for item in alpn {
+                    canon_field(canon, "alpn", &item.trim().to_ascii_lowercase());
+                }
             }
-            if let Some(flag) = udp {
-                canon.push_str("\nudp=");
-                canon.push_str(if *flag { "true" } else { "false" });
-            }
+            // Stored AnyTLS `udp` is not identity: capability clamps it
+            // to false for every generated profile (C-6), so two
+            // spellings differing only in stored udp are the same node.
         }
     }
 }
@@ -1997,7 +2024,9 @@ mod tests {
             "ss://aes-256-gcm:example-password-not-real@203.0.113.21:8388#first\n",
         )
         .unwrap();
-        assert_eq!(a.nodes[0].id.as_str(), "ffca09f6d626afa579702bb08b56823e");
+        // Pin updated for the C-11 length-prefixed canon; every NodeId
+        // changed, stored selections by id must be re-made.
+        assert_eq!(a.nodes[0].id.as_str(), "c64634c02f3e958e32062b2886d893b9");
 
         let tcp = parse_share_links(
             "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=tls&sni=example.com#a\n",
@@ -2014,6 +2043,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tcp.nodes[0].id, renamed.nodes[0].id);
+    }
+
+    #[test]
+    fn node_id_canon_cannot_be_forged_and_normalizes_spelling() {
+        // C-11: a password embedding a forged field line must not
+        // collide with a node whose real fields spell that line.
+        let forged = compute_node_id(
+            "ss",
+            "203.0.113.21",
+            8388,
+            &ProxyKind::Shadowsocks {
+                method: "aes-256-gcm".into(),
+                password: Secret::new("x\nmethod=aes-128-gcm"),
+            },
+        );
+        let plain = compute_node_id(
+            "ss",
+            "203.0.113.21",
+            8388,
+            &ProxyKind::Shadowsocks {
+                method: "aes-128-gcm".into(),
+                password: Secret::new("x"),
+            },
+        );
+        assert_ne!(forged, plain);
+        // Same node, different spelling: method case, host case and
+        // trailing dot, IPv6 brackets and expansion.
+        let a = parse_share_links(
+            "ss://AES-256-GCM:example-password-not-real@Example.COM.:8388#a\n",
+        )
+        .unwrap();
+        let b = parse_share_links(
+            "ss://aes-256-gcm:example-password-not-real@example.com:8388#b\n",
+        )
+        .unwrap();
+        assert_eq!(a.nodes[0].id, b.nodes[0].id);
+        let v6a = compute_node_id(
+            "ss",
+            "[2001:0db8:0000:0000:0000:0000:0000:0020]",
+            8388,
+            &ProxyKind::Shadowsocks {
+                method: "aes-256-gcm".into(),
+                password: Secret::new("fixture-only"),
+            },
+        );
+        let v6b = compute_node_id(
+            "ss",
+            "2001:db8::20",
+            8388,
+            &ProxyKind::Shadowsocks {
+                method: "aes-256-gcm".into(),
+                password: Secret::new("fixture-only"),
+            },
+        );
+        assert_eq!(v6a, v6b);
     }
 
     #[test]
