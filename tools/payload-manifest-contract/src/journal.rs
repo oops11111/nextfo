@@ -113,6 +113,29 @@ pub struct JournalScope<'a> {
     pub attempt: AttemptId,
 }
 
+/// Derive the per-attempt service-image generation name from the candidate
+/// bytes. Package-input artifacts deliberately carry only the strategy; this
+/// function keeps the eventual directory name tied to the actual attempt.
+#[cfg(any(feature = "protected-image-staging", feature = "manifest-inputs"))]
+pub(crate) fn service_image_generation(
+    attempt: AttemptId,
+    sha256: [u8; 32],
+    length: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nextfo-service-image-generation-v1\0");
+    hasher.update(attempt.0);
+    hasher.update(sha256);
+    hasher.update(length.to_le_bytes());
+    let generation_digest: [u8; 32] = hasher.finalize().into();
+    let mut generation = String::with_capacity(64);
+    for byte in generation_digest {
+        use std::fmt::Write as _;
+        write!(&mut generation, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    generation
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Operation {
@@ -1633,7 +1656,10 @@ fn read_bounded(file: &mut File) -> Result<Vec<u8>, JournalError> {
     Ok(bytes)
 }
 
-fn validate_scope(manifest: &Manifest, scope: &JournalScope<'_>) -> Result<[u8; 32], JournalError> {
+pub(crate) fn validate_scope(
+    manifest: &Manifest,
+    scope: &JournalScope<'_>,
+) -> Result<[u8; 32], JournalError> {
     let old_package = observed_record(manifest, scope.old_package, Role::PackageMember)?;
     let new_package = observed_record(manifest, scope.new_package, Role::PackageMember)?;
     let old_installed = observed_record(manifest, scope.old_installed, Role::InstalledFile)?;
@@ -1683,17 +1709,7 @@ fn service_image_binding_for(
     if package_sha != installed_sha || package_len != installed_len {
         return Err(JournalError::InvalidScope);
     }
-    let mut hasher = Sha256::new();
-    hasher.update(b"nextfo-service-image-generation-v1\0");
-    hasher.update(attempt.0);
-    hasher.update(installed_sha);
-    hasher.update(installed_len.to_le_bytes());
-    let generation_digest: [u8; 32] = hasher.finalize().into();
-    let mut generation = String::with_capacity(64);
-    for byte in generation_digest {
-        use std::fmt::Write as _;
-        write!(&mut generation, "{byte:02x}").expect("writing to String cannot fail");
-    }
+    let generation = service_image_generation(attempt, installed_sha, installed_len);
     let destination_path = format!("images/{generation}/nextfo-cli.exe");
     let destination = installed
         .destination
