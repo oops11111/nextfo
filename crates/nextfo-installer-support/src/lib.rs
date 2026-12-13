@@ -21,9 +21,6 @@ mod windows_maintenance;
 #[cfg(all(windows, feature = "i2-start-barrier"))]
 pub use maintenance::{BarrierCause, JournalFailureKind, StartBarrierFailure};
 
-#[cfg(all(windows, feature = "i2-start-barrier"))]
-pub use windows_maintenance::{acquire_start_barrier, StartBarrier};
-
 /// Transaction close-out (I-1): delete a terminal transaction's lease,
 /// journal, and transactions leaf so a later upgrade can start fresh.
 /// Refused while the journal is still recovery evidence.
@@ -40,11 +37,6 @@ pub use maintenance::{
     CommitImageFailureKind, ImageSwitchFailureKind, ServiceHealthFailureKind,
     ServiceStartDisposition, ServiceStartRequestFailureKind, ServiceStartState,
     StartModeRestoreFailureKind,
-};
-
-#[cfg(all(windows, feature = "i2-owner-stop"))]
-pub use windows_maintenance::{
-    acquire_owner_stop_barrier, OwnerStopBarrier, OwnerStopFailure, StoppedOwnerBarrier,
 };
 
 #[cfg(all(windows, feature = "i2-image-stop"))]

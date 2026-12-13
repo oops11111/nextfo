@@ -15,12 +15,12 @@ use nextfo_payload_manifest_contract::protected_storage::{
     bind_old_service_image, reverify_staged_service_image, BoundOldServiceImage,
     StagedImageTransitionJournal, StagedServiceImage,
 };
-use nextfo_payload_manifest_contract::protected_storage::{
-    create_fresh_system_journal, CancellationToken, ProtectedJournal, ProtectedStorageError,
-};
 #[cfg(feature = "i2-image-stop")]
 use nextfo_payload_manifest_contract::protected_storage::{
     open_existing_system_recovery_session, ProtectedRecoverySession,
+};
+use nextfo_payload_manifest_contract::protected_storage::{
+    CancellationToken, ProtectedJournal, ProtectedStorageError,
 };
 use nextfo_payload_manifest_contract::Manifest;
 use windows_service::service::{Service, ServiceAccess};
@@ -37,12 +37,6 @@ use crate::config_profile::{matches_fixed_profile_with_start, SERVICE_AUTO_START
 #[cfg(feature = "i2-image-stop")]
 use crate::maintenance::{
     drop_owner_only_after_success, execute_staged_image_commit, CommitImageFailureKind,
-};
-#[cfg(feature = "i2-owner-stop")]
-use crate::maintenance::{
-    execute_owner_stop, open_owner_pipe_if_active, OwnerServiceSnapshot, OwnerServiceState,
-    OwnerStopFailureKind, OwnerStopOutcomeFailure, OwnerStopPeerPort, OwnerStopServicePort,
-    PeerWait, OWNER_STOP_WAIT_MS,
 };
 #[cfg(feature = "i2-image-stop")]
 use crate::maintenance::{execute_staged_image_stop, StagedImageStopFailureKind};
@@ -61,8 +55,12 @@ use crate::maintenance::{
     StartModeRestoreFailureKind, StartModeRestoreServicePort, StartServiceCall,
 };
 use crate::maintenance::{
-    execute_start_barrier, JournalFailureKind, JournalPort, ServiceConfigPort, ServiceReadFailure,
-    StartBarrierFailure,
+    JournalFailureKind, JournalPort, ServiceConfigPort, ServiceReadFailure, StartBarrierFailure,
+};
+#[cfg(feature = "i2-owner-stop")]
+use crate::maintenance::{
+    OwnerServiceSnapshot, OwnerServiceState, OwnerStopFailureKind, OwnerStopPeerPort,
+    OwnerStopServicePort, PeerWait,
 };
 #[cfg(feature = "i2-image-stop")]
 use crate::recovery::{
@@ -77,25 +75,6 @@ use crate::OldImageCommandRefusal;
 use crate::PreflightRefusal;
 
 const SERVICE_NAME: &str = "NextfoGuard";
-
-/// Opaque, live ownership returned only after a real protected journal records
-/// the barrier and the retained service handle reads back `SERVICE_DISABLED`.
-/// Dropping it does not restore the start mode or certify external cleanup.
-pub struct StartBarrier {
-    _manager: ServiceManager,
-    _service: Service,
-    _journal: ProtectedJournal,
-    #[cfg(feature = "i2-owner-stop")]
-    cancellation: CancellationToken,
-}
-
-/// Opaque retained ownership after the same pipe peer process signaled,
-/// SCM reported a normal STOPPED exit, and the fixed service remained disabled.
-#[cfg(feature = "i2-owner-stop")]
-pub struct StoppedOwnerBarrier {
-    _barrier: StartBarrier,
-    _peer: nextfo_service::windows::pipe_client::OwnerStopPipe,
-}
 
 /// Fixed stage for a failed bound-image stop transaction. It never contains
 /// service names, paths, command text, or operating-system error strings.
@@ -1790,174 +1769,6 @@ impl ServiceStartRequestPort for NativeServiceStartRequest<'_, '_> {
     }
 }
 
-/// Stop-capable barrier minted only by the acquisition path that requested
-/// SCM STOP rights. The ordinary I2B `StartBarrier` has no stop method.
-#[cfg(feature = "i2-owner-stop")]
-pub struct OwnerStopBarrier {
-    barrier: StartBarrier,
-}
-
-/// A failed stop attempt retains its barrier and any acquired peer process.
-/// It has no retry or start-mode restoration API.
-#[cfg(feature = "i2-owner-stop")]
-pub struct OwnerStopFailure {
-    kind: OwnerStopFailureKind,
-    journal_error: Option<JournalFailureKind>,
-    _barrier: StartBarrier,
-    _peer: Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
-}
-
-#[cfg(feature = "i2-owner-stop")]
-impl OwnerStopFailure {
-    pub fn kind(&self) -> OwnerStopFailureKind {
-        self.kind
-    }
-
-    pub fn journal_error(&self) -> Option<JournalFailureKind> {
-        self.journal_error
-    }
-}
-
-/// Persist the barrier intent and disable only the fixed service start mode.
-///
-/// The caller must be a trusted, non-impersonating LocalSystem installer host
-/// executing the documented maintenance phase. This function is not exposed
-/// as a CLI command, proves no MSI origin, and does not establish owner exit,
-/// image selection, candidate health, or permission to switch files.
-pub fn acquire_start_barrier(
-    manifest: &Manifest,
-    scope: JournalScope<'_>,
-    cancellation: CancellationToken,
-) -> Result<StartBarrier, StartBarrierFailure> {
-    acquire_start_barrier_with_access(
-        manifest,
-        scope,
-        cancellation,
-        ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG,
-    )
-}
-
-/// I2C's stop-capable barrier is separate from I2B's access mask. It opens
-/// the same fixed service once with the additional status/stop rights needed
-/// by the consuming owner-stop action.
-#[cfg(feature = "i2-owner-stop")]
-pub fn acquire_owner_stop_barrier(
-    manifest: &Manifest,
-    scope: JournalScope<'_>,
-    cancellation: CancellationToken,
-) -> Result<OwnerStopBarrier, StartBarrierFailure> {
-    acquire_start_barrier_with_access(
-        manifest,
-        scope,
-        cancellation,
-        ServiceAccess::QUERY_CONFIG
-            | ServiceAccess::CHANGE_CONFIG
-            | ServiceAccess::QUERY_STATUS
-            | ServiceAccess::STOP,
-    )
-    .map(|barrier| OwnerStopBarrier { barrier })
-}
-
-fn acquire_start_barrier_with_access(
-    manifest: &Manifest,
-    scope: JournalScope<'_>,
-    cancellation: CancellationToken,
-    access: ServiceAccess,
-) -> Result<StartBarrier, StartBarrierFailure> {
-    if cancellation.is_cancelled() {
-        return Err(StartBarrierFailure::Cancelled);
-    }
-
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .map_err(|_| StartBarrierFailure::ServiceUnavailable)?;
-    let service = manager
-        .open_service(SERVICE_NAME, access)
-        .map_err(|_| StartBarrierFailure::ServiceUnavailable)?;
-    let mut native_service = NativeService {
-        service: &service,
-        #[cfg(feature = "i2-image-stage")]
-        bound_old_image: None,
-        #[cfg(feature = "i2-image-stage")]
-        pending_binary_path: None,
-        _image_marker: PhantomData,
-    };
-
-    let writer_cancellation = cancellation.clone();
-    let journal_factory = move || {
-        create_fresh_system_journal(manifest, scope, writer_cancellation)
-            .map_err(map_storage_failure)
-    };
-    let journal = execute_start_barrier(&mut native_service, journal_factory, || {
-        cancellation.is_cancelled()
-    })?;
-
-    Ok(StartBarrier {
-        _manager: manager,
-        _service: service,
-        _journal: journal,
-        #[cfg(feature = "i2-owner-stop")]
-        cancellation,
-    })
-}
-
-#[cfg(feature = "i2-owner-stop")]
-impl OwnerStopBarrier {
-    pub fn stop_old_owner(self) -> Result<StoppedOwnerBarrier, OwnerStopFailure> {
-        self.barrier.stop_old_owner_inner()
-    }
-}
-
-#[cfg(feature = "i2-owner-stop")]
-impl StartBarrier {
-    /// Connects to the fixed service pipe, performs only its read-only Hello,
-    /// journals one StopOldOwner intent, then issues one SCM STOP and waits on
-    /// the same verified process. Every failure returns the retained owners;
-    /// there is no retry, restart, or image-switch method.
-    fn stop_old_owner_inner(mut self) -> Result<StoppedOwnerBarrier, OwnerStopFailure> {
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_millis(u64::from(OWNER_STOP_WAIT_MS));
-        let mut peer = match open_owner_pipe_if_active(self.cancellation.is_cancelled(), || {
-            nextfo_service::windows::pipe_client::connect_owner_stop_pipe().map_err(|_| ())
-        }) {
-            Ok(peer) => peer,
-            Err(kind) => {
-                return Err(OwnerStopFailure {
-                    kind,
-                    journal_error: None,
-                    _barrier: self,
-                    _peer: None,
-                });
-            }
-        };
-        let mut service = StopService {
-            service: &self._service,
-        };
-        let result = execute_owner_stop(
-            &mut self._journal,
-            &mut service,
-            &mut peer,
-            || self.cancellation.is_cancelled(),
-            deadline,
-            std::time::Instant::now,
-        );
-        match result {
-            Ok(()) => Ok(StoppedOwnerBarrier {
-                _barrier: self,
-                _peer: peer,
-            }),
-            Err(OwnerStopOutcomeFailure {
-                cause,
-                journal_error,
-            }) => Err(OwnerStopFailure {
-                kind: cause,
-                journal_error,
-                _barrier: self,
-                _peer: Some(peer),
-            }),
-        }
-    }
-}
-
 struct NativeService<'service, 'image, 'journal> {
     service: &'service Service,
     #[cfg(feature = "i2-image-stage")]
@@ -2006,8 +1817,10 @@ impl ServiceConfigPort for NativeService<'_, '_, '_> {
 
     #[cfg(feature = "i2-image-stage")]
     fn verify_bound_old_image_command(&mut self) -> Result<bool, ServiceReadFailure> {
+        // Fail closed: no bound old image means the registered command was
+        // never verified against the manifest-bound old bytes (I-4).
         let Some(old_image) = self.bound_old_image else {
-            return Ok(true);
+            return Ok(false);
         };
         let command = self
             .pending_binary_path
@@ -2076,38 +1889,6 @@ fn stop_service_owner(service: &Service) -> Result<(), ()> {
 
 #[cfg(feature = "i2-owner-stop")]
 impl OwnerStopServicePort for NativeService<'_, '_, '_> {
-    fn query_owner_status(&mut self) -> Result<OwnerServiceSnapshot, ()> {
-        query_owner_status(self.service)
-    }
-
-    fn stop_owner(&mut self) -> Result<(), ()> {
-        stop_service_owner(self.service)
-    }
-}
-
-#[cfg(feature = "i2-owner-stop")]
-struct StopService<'a> {
-    service: &'a Service,
-}
-
-#[cfg(feature = "i2-owner-stop")]
-impl ServiceConfigPort for StopService<'_> {
-    fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure> {
-        read_profile_fields(self.service).map_err(|error| match error {
-            PreflightRefusal::MalformedConfiguration => ServiceReadFailure::Malformed,
-            PreflightRefusal::UnsupportedPlatform
-            | PreflightRefusal::Unavailable
-            | PreflightRefusal::ConfigurationMismatch => ServiceReadFailure::Unavailable,
-        })
-    }
-
-    fn disable_start_mode(&mut self) -> Result<(), ()> {
-        Err(())
-    }
-}
-
-#[cfg(feature = "i2-owner-stop")]
-impl OwnerStopServicePort for StopService<'_> {
     fn query_owner_status(&mut self) -> Result<OwnerServiceSnapshot, ()> {
         query_owner_status(self.service)
     }
