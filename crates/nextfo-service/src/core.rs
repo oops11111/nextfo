@@ -313,18 +313,35 @@ pub struct StopReport {
     pub block_kept: bool,
 }
 
+/// Who started the current session (P1-16). `Unknown` is distinct from
+/// `None`: a session started by a caller whose identity could not be
+/// read (or whose SID was not well-formed) must not become
+/// disconnectable / retryable by anybody.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionOwner {
+    /// No session owner recorded (no session, or the session ended).
+    None,
+    /// Well-formed SID of the caller that started the session.
+    Known(String),
+    /// The session was started by an unknown caller. Only an elevated
+    /// administrator may disconnect / retry it. Trade-off: the standard
+    /// user who started it cannot disconnect it themselves if their
+    /// identity was unreadable at connect time; they must elevate (or
+    /// stop the service, which keeps the block). Fail-closed wins over
+    /// convenience here, and on the production pipe an unreadable
+    /// identity already refuses the connection (S-10), so this state is
+    /// defense in depth for other transports.
+    Unknown,
+}
+
 /// The service-side state machine.
 pub struct ServiceCore<G, S> {
     guard: G,
     session: S,
     state: SessionState,
     unlock_on_exit: bool,
-    /// SID of the caller that started the current session, when known.
-    /// Recorded on a successful connect / retry; a Disconnect / Retry
-    /// from a different non-elevated caller is refused (P1-16). Only
-    /// well-formed SIDs are stored (`sanitize_sid`); an unknown connecting
-    /// caller records no owner and restricts nobody.
-    session_owner: Option<String>,
+    /// Owner of the current session; see [`SessionOwner`].
+    session_owner: SessionOwner,
     audit: Box<dyn AuditSink>,
     /// Parameters of the last authorized connect / retry attempt.
     last_params: Option<ConnectParams>,
@@ -412,7 +429,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             session,
             state: SessionState::Idle,
             unlock_on_exit: false,
-            session_owner: None,
+            session_owner: SessionOwner::None,
             audit: Box::new(NullSink),
             last_params: None,
             connecting: false,
@@ -608,17 +625,23 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
     /// (P1-16). Runs after the existing `authorize` tier check, so the
     /// privilege-tier error semantics are unchanged; reuses
     /// `ForbiddenNotElevatedAdmin` with an owner-specific message, so no
-    /// wire error code changes. No recorded owner (the connecting caller
-    /// was unknown) means no restriction, and an unknown caller against a
-    /// recorded owner is refused.
+    /// wire error code changes. A session whose owner is unknown (the
+    /// connecting caller could not be identified) may be disconnected /
+    /// retried only by an elevated administrator — never by anybody who
+    /// happens to ask (see [`SessionOwner::Unknown`] for the trade-off).
+    /// `SessionOwner::None` (no session recorded) imposes no restriction,
+    /// preserving the existing retry-after-failed-connect semantics.
     fn check_session_owner(&self, caller: Option<&CallerIdentity>) -> Result<(), ProtocolError> {
-        let Some(owner) = &self.session_owner else {
-            return Ok(());
-        };
-        let allowed = match caller {
-            Some(c) if c.sid == *owner => true,
-            Some(c) if c.is_elevated_admin() => true,
-            _ => false,
+        let allowed = match &self.session_owner {
+            SessionOwner::None => true,
+            SessionOwner::Known(owner) => match caller {
+                Some(c) if c.sid == *owner => true,
+                Some(c) if c.is_elevated_admin() => true,
+                _ => false,
+            },
+            SessionOwner::Unknown => {
+                matches!(caller, Some(c) if c.is_elevated_admin())
+            }
         };
         if allowed {
             Ok(())
@@ -652,9 +675,13 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             Ok(()) => {
                 self.state = SessionState::Connected;
                 self.unlock_on_exit = params.unlock_on_exit;
-                self.session_owner = caller
-                    .map(|c| sanitize_sid(&c.sid))
-                    .filter(|sid| sid != "unknown");
+                self.session_owner = match caller.map(|c| sanitize_sid(&c.sid)) {
+                    Some(sid) if sid != "unknown" => SessionOwner::Known(sid),
+                    // Unknown caller or malformed SID: record Unknown,
+                    // not None, so Disconnect / Retry stay restricted
+                    // to an elevated administrator (P1-16).
+                    _ => SessionOwner::Unknown,
+                };
                 self.block_reason = None;
                 Ok(())
             }
@@ -883,7 +910,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         Ok(()) => {
                             self.state = SessionState::Idle;
                             self.unlock_on_exit = false;
-                            self.session_owner = None;
+                            self.session_owner = SessionOwner::None;
                             self.bump();
                         }
                         Err(SessionError::Failed(m) | SessionError::Unsupported(m)) => {
@@ -1036,7 +1063,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 match self.session.disconnect() {
                     Ok(()) => {
                         self.state = SessionState::Idle;
-                        self.session_owner = None;
+                        self.session_owner = SessionOwner::None;
                         self.bump();
                         self.block_reason = Some(BlockReason::KeptAfterDisconnect);
                         let unlock = std::mem::take(&mut self.unlock_on_exit);
@@ -1139,7 +1166,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             }
             self.state = SessionState::Idle;
             self.unlock_on_exit = false;
-            self.session_owner = None;
+            self.session_owner = SessionOwner::None;
             self.bump();
         }
         report
@@ -1478,6 +1505,105 @@ mod tests {
         let r = send(&mut core, &mut owner, Request::Disconnect);
         assert!(r.line.result.is_some(), "{r:?}");
         assert_eq!(core.state(), SessionState::Idle);
+    }
+
+    #[test]
+    fn unknown_owner_session_disconnect_needs_elevated_admin() {
+        let mut core = core_with_block();
+        // Session started by a caller whose identity could not be read.
+        let mut anon = hello_as(&mut core, None);
+        let r = send(
+            &mut core,
+            &mut anon,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert!(r.line.result.is_some(), "{r:?}");
+        // Neither an unknown caller nor a standard user may disconnect
+        // it (P1-16 residual: unknown owner must not mean unrestricted).
+        for caller in [None, Some(standard_user()), Some(filtered_admin())] {
+            let mut other = hello_as(&mut core, caller);
+            let r = send(&mut core, &mut other, Request::Disconnect);
+            assert_eq!(code(&r), ErrorCode::ForbiddenNotElevatedAdmin);
+            assert_eq!(core.state(), SessionState::Connected);
+            assert_eq!(core.session().disconnects, 0);
+        }
+        // An elevated administrator may.
+        let mut admin = hello_as(&mut core, Some(elevated_admin()));
+        let r = send(&mut core, &mut admin, Request::Disconnect);
+        assert!(r.line.result.is_some(), "{r:?}");
+        assert_eq!(core.state(), SessionState::Idle);
+    }
+
+    #[test]
+    fn malformed_sid_owner_is_treated_as_unknown() {
+        let mut core = core_with_block();
+        let malformed = CallerIdentity {
+            sid: "not-a-sid".into(),
+            is_admin_member: false,
+            is_elevated: false,
+        };
+        let mut owner = hello_as(&mut core, Some(malformed));
+        let r = send(
+            &mut core,
+            &mut owner,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert!(r.line.result.is_some(), "{r:?}");
+        let mut other = hello_as(&mut core, Some(standard_user()));
+        assert_eq!(
+            code(&send(&mut core, &mut other, Request::Disconnect)),
+            ErrorCode::ForbiddenNotElevatedAdmin
+        );
+        assert_eq!(core.state(), SessionState::Connected);
+    }
+
+    #[test]
+    fn unknown_owner_retry_needs_elevated_admin_while_cleanup_pends() {
+        let mut core = ServiceCore::new(
+            FakeGuard::default(),
+            FakeSession {
+                fail_disconnect: true,
+                retain_failed_cleanup: true,
+                ..Default::default()
+            },
+        );
+        let mut anon = hello_as(&mut core, None);
+        let r = send(
+            &mut core,
+            &mut anon,
+            Request::Connect {
+                params: params(false),
+            },
+        );
+        assert!(r.line.result.is_some(), "{r:?}");
+        // Elevated admin disconnect attempt fails; cleanup pends and the
+        // unknown owner is retained.
+        let mut admin = hello_as(&mut core, Some(elevated_admin()));
+        assert_eq!(
+            code(&send(&mut core, &mut admin, Request::Disconnect)),
+            ErrorCode::Failed
+        );
+        assert!(core.session().cleanup_pending());
+        assert_eq!(core.session().disconnects, 1);
+        for caller in [None, Some(standard_user())] {
+            let mut other = hello_as(&mut core, caller);
+            assert_eq!(
+                code(&send(&mut core, &mut other, Request::Retry)),
+                ErrorCode::ForbiddenNotElevatedAdmin
+            );
+            // The refused retry never touched the retained session.
+            assert_eq!(core.session().disconnects, 1);
+        }
+        // The elevated administrator may retry (cleanup runs, fails again).
+        assert_eq!(
+            code(&send(&mut core, &mut admin, Request::Retry)),
+            ErrorCode::Failed
+        );
+        assert_eq!(core.session().disconnects, 2);
     }
 
     #[test]
