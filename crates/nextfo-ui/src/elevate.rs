@@ -115,15 +115,35 @@ where
     start(work).map_err(|_| InstallError::WorkerNotStarted)
 }
 
-/// Whether `path` looks like a Windows executable: a regular file
-/// whose first bytes are a DOS header (`MZ`) with a PE signature
-/// (`PE\0\0`) at the `e_lfanew` offset. This rejects a planted
-/// script, text file, or other non-executable dropped next to the UI
-/// before it is ever elevated. It does not authenticate the binary:
-/// no signature or hash pin exists yet, so a replaced `nextfo-cli.exe`
-/// with a valid PE header still runs (see the report's U-1 residual).
+/// Whether `path` looks like the shipped Windows executable: a
+/// regular, non-link file whose DOS header (`MZ`) points at a PE
+/// signature (`PE\0\0`) with an AMD64 COFF machine type and a PE32+
+/// optional header. This rejects a planted script, text file, link,
+/// or wrong-architecture binary dropped next to the UI before it is
+/// ever elevated. It does not authenticate the binary: no signature
+/// or hash pin exists yet (the signing identity is undecided), so a
+/// replaced `nextfo-cli.exe` that is a valid AMD64 PE still runs —
+/// see the report's U-1 residual. `ShellRunas` additionally holds a
+/// deny-write/delete handle across the elevation to narrow the
+/// check-to-exec window.
 pub fn cli_looks_valid(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
+    // A link next to the UI must never redirect elevation elsewhere.
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: junctions and other reparse
+        // points are links by another name.
+        if link_meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
@@ -142,14 +162,21 @@ pub fn cli_looks_valid(path: &Path) -> bool {
     }
     let pe_at = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]);
     let pe_at = u64::from(pe_at);
-    if pe_at.checked_add(4).is_none_or(|end| end > meta.len()) {
+    // Signature (4) + COFF header (20) + optional-header magic (2).
+    if pe_at.checked_add(26).is_none_or(|end| end > meta.len()) {
         return false;
     }
     if file.seek(SeekFrom::Start(pe_at)).is_err() {
         return false;
     }
-    let mut sig = [0u8; 4];
-    file.read_exact(&mut sig).is_ok() && &sig == b"PE\0\0"
+    let mut head = [0u8; 26];
+    if file.read_exact(&mut head).is_err() || &head[0..4] != b"PE\0\0" {
+        return false;
+    }
+    // COFF Machine must be AMD64 (0x8664); optional header PE32+ (0x20b).
+    let machine = u16::from_le_bytes([head[4], head[5]]);
+    let magic = u16::from_le_bytes([head[24], head[25]]);
+    machine == 0x8664 && magic == 0x20b
 }
 
 /// `nextfo-cli.exe` in the directory of `ui_exe`.
@@ -252,6 +279,22 @@ impl Elevator for ShellRunas {
         fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
             s.encode_wide().chain(std::iter::once(0)).collect()
         }
+        // U-1: hold the validated file open with deny-write/delete
+        // sharing across the elevation, so it cannot be swapped
+        // between the header check and ShellExecuteExW. The handle
+        // lives until the child exits (end of this function).
+        let _pin = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ only: no write or delete sharing.
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1)
+                .open(program)
+            {
+                Ok(f) => f,
+                Err(e) => return Err(ElevateError::Os(e.raw_os_error().unwrap_or(0) as u32)),
+            }
+        };
         let verb = wide("runas".as_ref());
         let file = wide(program.as_os_str());
         let params = wide(parameters.as_ref());
@@ -553,13 +596,28 @@ mod tests {
             std::fs::write(&p, bytes).unwrap();
             p
         };
-        // A minimal valid header: MZ, e_lfanew = 64, PE signature at 64.
-        let mut valid = vec![0u8; 68];
+        // A minimal valid header: MZ, e_lfanew = 64, PE signature at
+        // 64, AMD64 COFF machine, PE32+ optional-header magic.
+        let mut valid = vec![0u8; 90];
         valid[0] = b'M';
         valid[1] = b'Z';
         valid[0x3c] = 64;
         valid[64..68].copy_from_slice(b"PE\0\0");
+        valid[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        valid[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
         assert!(cli_looks_valid(&write("valid.exe", &valid)));
+        let mut wrong_machine = valid.clone();
+        wrong_machine[68..70].copy_from_slice(&0x14cu16.to_le_bytes());
+        assert!(!cli_looks_valid(&write("x86.exe", &wrong_machine)));
+        let mut wrong_magic = valid.clone();
+        wrong_magic[88..90].copy_from_slice(&0x10bu16.to_le_bytes());
+        assert!(!cli_looks_valid(&write("pe32.exe", &wrong_magic)));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.exe");
+            std::os::unix::fs::symlink(dir.join("valid.exe"), &link).unwrap();
+            assert!(!cli_looks_valid(&link), "a link is never elevated");
+        }
         assert!(!cli_looks_valid(&write(
             "text.exe",
             b"#!/bin/sh\necho hi\n"
