@@ -12,6 +12,9 @@ mod windows_preflight;
 #[cfg(all(feature = "i2-start-barrier", any(windows, test)))]
 mod maintenance;
 
+#[cfg(all(feature = "i2-image-stop", any(windows, test)))]
+mod recovery;
+
 #[cfg(all(windows, feature = "i2-start-barrier"))]
 mod windows_maintenance;
 
@@ -34,6 +37,11 @@ pub use maintenance::{
 #[cfg(all(windows, feature = "i2-owner-stop"))]
 pub use windows_maintenance::{
     acquire_owner_stop_barrier, OwnerStopBarrier, OwnerStopFailure, StoppedOwnerBarrier,
+};
+
+#[cfg(all(windows, feature = "i2-image-stop"))]
+pub use windows_maintenance::{
+    recover_interrupted_upgrade, RecoveryFailure, RecoveryFailureKind, RecoveryOutcome,
 };
 
 #[cfg(all(windows, feature = "i2-image-stage"))]

@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex, TryLockError};
 use sha2::{Digest, Sha256};
 
 use crate::journal::{
-    IntentReceipt, Journal, JournalError, JournalScope, JournalSnapshot, Operation, OperationResult,
+    IntentReceipt, Journal, JournalError, JournalHistory, JournalScope, JournalSnapshot, Operation,
+    OperationResult, RecoveryAction, RecoveryJournal,
 };
 use crate::windows_handle_facts::{observe_handle, HandleFacts};
 use crate::windows_handle_security_facts::{
@@ -626,6 +627,21 @@ struct ProtectedState {
     _context: ProtectedContext,
 }
 
+#[cfg(feature = "protected-transaction-storage")]
+struct ProtectedRecoveryState {
+    journal: RecoveryJournal,
+    _context: ExistingSystemJournalContext,
+}
+
+/// Live recovery-only writer opened from the existing fixed journal under an
+/// exclusive protected namespace lease. It cannot create a new transaction
+/// or produce ordinary operation receipts.
+#[cfg(feature = "protected-transaction-storage")]
+pub struct ProtectedRecoveryJournal {
+    state: Rc<Mutex<ProtectedRecoveryState>>,
+    cancellation: CancellationToken,
+}
+
 /// A live writer created only from a fresh transactions leaf and an exclusive
 /// lease. It does not issue installer/service operations and has no raw-file
 /// accessor. Dropping it releases this process's handles without claiming a
@@ -687,6 +703,67 @@ pub struct BoundOldServiceImage<'journal> {
     _lease: File,
     _program_files_path: PathBuf,
     _journal: &'journal ProtectedJournal,
+}
+
+/// Existing, manifest-bound old and candidate service images held beneath the
+/// retained Program Files namespace during recovery. This does not prove any
+/// process mapping or signing property.
+#[cfg(feature = "protected-image-staging")]
+pub struct RecoveryServiceImages {
+    old: RecoveryImageFile,
+    new: RecoveryImageFile,
+    _volume_root: File,
+    _program_files: File,
+    _nextfo: File,
+    _images: File,
+    _lease: File,
+    _program_files_path: PathBuf,
+    cancellation: CancellationToken,
+}
+
+/// An owned existing recovery journal and its manifest-bound old/new image
+/// observations. Keeping this value alive retains both the journal lease and
+/// the file/namespace handles needed for reconciliation.
+#[cfg(feature = "protected-image-staging")]
+pub struct ProtectedRecoverySession {
+    journal: ProtectedRecoveryJournal,
+    images: RecoveryServiceImages,
+}
+
+#[cfg(feature = "protected-image-staging")]
+impl ProtectedRecoverySession {
+    pub fn history(&self) -> Result<JournalHistory, ProtectedStorageError> {
+        self.journal.history()
+    }
+
+    pub fn images(&self) -> &RecoveryServiceImages {
+        &self.images
+    }
+
+    pub fn begin(&self, action: RecoveryAction) -> Result<(), ProtectedStorageError> {
+        self.journal.begin_recovery(action)
+    }
+
+    pub fn finish(
+        &self,
+        action: RecoveryAction,
+        result: OperationResult,
+    ) -> Result<(), ProtectedStorageError> {
+        self.journal.finish_recovery(action, result)
+    }
+
+    pub fn cancellation_requested(&self) -> bool {
+        self.journal.cancellation.is_cancelled()
+    }
+}
+
+#[cfg(feature = "protected-image-staging")]
+struct RecoveryImageFile {
+    sha256: [u8; 32],
+    length: u64,
+    destination_path: String,
+    file: File,
+    _generation: Option<File>,
 }
 
 #[cfg(feature = "protected-image-staging")]
@@ -1282,16 +1359,400 @@ pub fn inspect_existing_system_journal() -> Result<ExistingJournalInspection, Pr
 
 fn inspect_existing_after_actor() -> Result<ExistingJournalInspection, ProtectedStorageError> {
     let cancellation = CancellationToken::new();
-    let anchor_path = program_data_path(&cancellation)?;
-    let volume_root = open_volume_root(&anchor_path, &cancellation)?;
-    let program_data = open_program_data_relative(&volume_root, &anchor_path, &cancellation)?;
+    let (journal_file, context) = open_existing_system_journal_files(
+        &cancellation,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+    )?;
+    let snapshot =
+        Journal::inspect_readonly_file(journal_file).map_err(ProtectedStorageError::Journal)?;
+    drop(context);
+    Ok(ExistingJournalInspection {
+        snapshot,
+        disposition: ExistingStateDisposition::ReconciliationRequired,
+    })
+}
+
+/// Open the fixed existing journal for an authenticated LocalSystem recovery
+/// session. This does not create or repair any object. The manifest binding,
+/// caller scope, and full event stream are validated before a writable
+/// recovery handle is returned. The caller must still verify actual service
+/// and image state before choosing a recovery action.
+#[cfg(feature = "protected-transaction-storage")]
+pub fn open_existing_system_recovery(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    cancellation: CancellationToken,
+) -> Result<ProtectedRecoveryJournal, ProtectedStorageError> {
+    let actor = require_current_system_actor()?;
+    with_system_actor(actor, || {
+        cancellation.check()?;
+        let (journal_file, context) = open_existing_system_journal_files(
+            &cancellation,
+            FILE_READ_DATA
+                | FILE_WRITE_DATA
+                | FILE_APPEND_DATA
+                | FILE_READ_ATTRIBUTES
+                | READ_CONTROL
+                | SYNCHRONIZE,
+        )?;
+        cancellation.check()?;
+        let journal = RecoveryJournal::from_existing_file(journal_file, manifest, scope)
+            .map_err(ProtectedStorageError::Journal)?;
+        cancellation.check()?;
+        Ok(ProtectedRecoveryJournal {
+            state: Rc::new(Mutex::new(ProtectedRecoveryState {
+                journal,
+                _context: context,
+            })),
+            cancellation,
+        })
+    })
+}
+
+#[cfg(feature = "protected-transaction-storage")]
+impl ProtectedRecoveryJournal {
+    pub fn history(&self) -> Result<JournalHistory, ProtectedStorageError> {
+        self.cancellation.check()?;
+        let state = self.state.try_lock().map_err(map_state_lock)?;
+        Ok(state.journal.history())
+    }
+
+    pub fn begin_recovery(&self, action: RecoveryAction) -> Result<(), ProtectedStorageError> {
+        self.recovery_write(|journal, should_abort| {
+            journal.begin_recovery_with_check(action, should_abort)
+        })
+    }
+
+    pub fn finish_recovery(
+        &self,
+        action: RecoveryAction,
+        result: OperationResult,
+    ) -> Result<(), ProtectedStorageError> {
+        self.recovery_write(|journal, should_abort| {
+            journal.finish_recovery_with_check(action, result, should_abort)
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    fn recovery_write(
+        &self,
+        operation: impl FnOnce(
+            &mut RecoveryJournal,
+            &mut dyn FnMut() -> bool,
+        ) -> Result<(), JournalError>,
+    ) -> Result<(), ProtectedStorageError> {
+        self.cancellation.check()?;
+        let mut admission = NATIVE_ADMISSION.try_enter().map_err(map_admission)?;
+        if PROTECTED_MUTATION_UNKNOWN.load(Ordering::SeqCst) {
+            return Err(ProtectedStorageError::PendingUnknown);
+        }
+        let mut state = self.state.try_lock().map_err(map_state_lock)?;
+        let cancellation = self.cancellation.clone();
+        let mut should_abort = || cancellation.is_cancelled();
+        let result = operation(&mut state.journal, &mut should_abort);
+        map_recovery_write_result(result, &self.state, &mut admission)
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    pub fn bind_service_images(
+        &self,
+        manifest: &Manifest,
+        scope: JournalScope<'_>,
+    ) -> Result<RecoveryServiceImages, ProtectedStorageError> {
+        self.cancellation.check()?;
+        let (old_binding, new_binding, volume_root, lease) = {
+            let state = self.state.try_lock().map_err(map_state_lock)?;
+            let old = state
+                .journal
+                .old_service_image_binding(manifest, &scope)
+                .map_err(ProtectedStorageError::Journal)?;
+            let new = state
+                .journal
+                .service_image_binding(manifest, &scope)
+                .map_err(ProtectedStorageError::Journal)?;
+            (
+                old,
+                new,
+                state._context._volume_root.try_clone().map_err(map_io)?,
+                state._context._lease.try_clone().map_err(map_io)?,
+            )
+        };
+        let program_files_path = program_files_path(&self.cancellation)?;
+        let program_files = open_program_files_relative(
+            &volume_root,
+            &program_files_path,
+            std::slice::from_ref(&volume_root),
+            &self.cancellation,
+        )?;
+        let nextfo = open_checked_image_directory(
+            &program_files,
+            "Nextfo",
+            &volume_root,
+            &[volume_root.try_clone().map_err(map_io)?],
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )?;
+        let images = open_checked_image_directory(
+            &nextfo,
+            "images",
+            &volume_root,
+            &[
+                volume_root.try_clone().map_err(map_io)?,
+                program_files.try_clone().map_err(map_io)?,
+                nextfo.try_clone().map_err(map_io)?,
+            ],
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )?;
+        let namespace = RecoveryImageNamespace {
+            volume_root: &volume_root,
+            program_files: &program_files,
+            nextfo: &nextfo,
+            images: &images,
+            lease: &lease,
+            cancellation: &self.cancellation,
+        };
+        let old = open_recovery_image_file(
+            &old_binding.sha256,
+            old_binding.length,
+            &old_binding.destination_path,
+            &namespace,
+        )?;
+        let new_path = format!("images/{}/nextfo-cli.exe", new_binding.generation);
+        let new = open_recovery_image_file(
+            &new_binding.sha256,
+            new_binding.length,
+            &new_path,
+            &namespace,
+        )?;
+        let result = RecoveryServiceImages {
+            old,
+            new,
+            _volume_root: volume_root,
+            _program_files: program_files,
+            _nextfo: nextfo,
+            _images: images,
+            _lease: lease,
+            _program_files_path: program_files_path,
+            cancellation: self.cancellation.clone(),
+        };
+        result.reverify()?;
+        Ok(result)
+    }
+}
+
+#[cfg(feature = "protected-image-staging")]
+pub fn open_existing_system_recovery_session(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    cancellation: CancellationToken,
+) -> Result<ProtectedRecoverySession, ProtectedStorageError> {
+    let journal = open_existing_system_recovery(
+        manifest,
+        JournalScope {
+            old_package: scope.old_package,
+            new_package: scope.new_package,
+            old_installed: scope.old_installed,
+            new_installed: scope.new_installed,
+            attempt: scope.attempt,
+        },
+        cancellation,
+    )?;
+    let images = journal.bind_service_images(manifest, scope)?;
+    Ok(ProtectedRecoverySession { journal, images })
+}
+
+#[cfg(feature = "protected-image-staging")]
+impl RecoveryServiceImages {
+    pub fn old_sha256(&self) -> &[u8; 32] {
+        &self.old.sha256
+    }
+
+    pub fn old_length(&self) -> u64 {
+        self.old.length
+    }
+
+    pub fn new_sha256(&self) -> &[u8; 32] {
+        &self.new.sha256
+    }
+
+    pub fn new_length(&self) -> u64 {
+        self.new.length
+    }
+
+    pub fn matches_old_service_command(&self, observed: &[u16]) -> bool {
+        self.old
+            .matches_registered_command(&self._program_files_path, observed)
+    }
+
+    pub fn matches_new_service_command(&self, observed: &[u16]) -> bool {
+        self.new
+            .matches_registered_command(&self._program_files_path, observed)
+    }
+
+    pub fn matches_new_process_native_image_name(&self, observed: &[u16]) -> bool {
+        matches_file_native_name(&self.new.file, observed)
+    }
+
+    pub fn matches_old_process_native_image_name(&self, observed: &[u16]) -> bool {
+        matches_file_native_name(&self.old.file, observed)
+    }
+
+    pub fn old_registered_service_command(&self) -> Option<Vec<u16>> {
+        registered_service_command(&self._program_files_path, &self.old.destination_path)
+    }
+
+    pub fn reverify(&self) -> Result<(), ProtectedStorageError> {
+        self.cancellation.check()?;
+        verify_recovery_image_file(&self.old, &self._volume_root, &self.cancellation)?;
+        verify_recovery_image_file(&self.new, &self._volume_root, &self.cancellation)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "protected-image-staging")]
+impl RecoveryImageFile {
+    fn matches_registered_command(&self, program_files: &Path, observed: &[u16]) -> bool {
+        registered_service_command(program_files, &self.destination_path)
+            .is_some_and(|expected| expected == observed)
+    }
+}
+
+#[cfg(feature = "protected-image-staging")]
+fn registered_service_command(program_files: &Path, destination_path: &str) -> Option<Vec<u16>> {
+    let relative = destination_path.replace('/', "\\");
+    let executable = program_files.join("Nextfo").join(relative);
+    serialize_service_command(executable.as_os_str())
+}
+
+#[cfg(feature = "protected-image-staging")]
+struct RecoveryImageNamespace<'a> {
+    volume_root: &'a File,
+    program_files: &'a File,
+    nextfo: &'a File,
+    images: &'a File,
+    lease: &'a File,
+    cancellation: &'a CancellationToken,
+}
+
+#[cfg(feature = "protected-image-staging")]
+fn open_recovery_image_file(
+    sha256: &[u8; 32],
+    length: u64,
+    destination_path: &str,
+    namespace: &RecoveryImageNamespace<'_>,
+) -> Result<RecoveryImageFile, ProtectedStorageError> {
+    namespace.cancellation.check()?;
+    let (parent, component, generation) = if destination_path == "nextfo-cli.exe" {
+        (namespace.nextfo, "nextfo-cli.exe", None)
+    } else if let Some(generation) = destination_path
+        .strip_prefix("images/")
+        .and_then(|rest| rest.strip_suffix("/nextfo-cli.exe"))
+    {
+        if generation.len() != 64
+            || !generation
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ProtectedStorageError::UnsafeNamespace);
+        }
+        let retained = [
+            namespace.volume_root.try_clone().map_err(map_io)?,
+            namespace.program_files.try_clone().map_err(map_io)?,
+            namespace.nextfo.try_clone().map_err(map_io)?,
+            namespace.images.try_clone().map_err(map_io)?,
+            namespace.lease.try_clone().map_err(map_io)?,
+        ];
+        let directory = open_checked_image_directory(
+            namespace.images,
+            generation,
+            namespace.volume_root,
+            &retained,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )?;
+        (namespace.images, "nextfo-cli.exe", Some(directory))
+    } else {
+        return Err(ProtectedStorageError::UnsafeNamespace);
+    };
+    let retained = [
+        namespace.volume_root.try_clone().map_err(map_io)?,
+        namespace.program_files.try_clone().map_err(map_io)?,
+        namespace.nextfo.try_clone().map_err(map_io)?,
+        namespace.images.try_clone().map_err(map_io)?,
+        namespace.lease.try_clone().map_err(map_io)?,
+    ];
+    let actual_parent = generation.as_ref().unwrap_or(parent);
+    let file = open_existing_file_with_access(
+        actual_parent,
+        std::ffi::OsStr::new(component),
+        ExpectedChildKind::File,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ,
+        &retained,
+    )
+    .map_err(map_open_child)?;
+    validate_existing_regular_file(&file, namespace.volume_root, NamespaceRole::RegularFile)?;
+    if file.metadata().map_err(map_io)?.len() != length
+        || hash_file_at_offsets(&file, length, namespace.cancellation)
+            .map_err(|_| ProtectedStorageError::UnsupportedObservation)?
+            != *sha256
+    {
+        return Err(ProtectedStorageError::ExistingStateRequiresReview);
+    }
+    Ok(RecoveryImageFile {
+        sha256: *sha256,
+        length,
+        destination_path: destination_path.to_owned(),
+        file,
+        _generation: generation,
+    })
+}
+
+#[cfg(feature = "protected-image-staging")]
+fn verify_recovery_image_file(
+    image: &RecoveryImageFile,
+    volume_root: &File,
+    cancellation: &CancellationToken,
+) -> Result<(), ProtectedStorageError> {
+    cancellation.check()?;
+    validate_existing_regular_file(&image.file, volume_root, NamespaceRole::RegularFile)?;
+    if image.file.metadata().map_err(map_io)?.len() != image.length
+        || hash_file_at_offsets(&image.file, image.length, cancellation)
+            .map_err(|_| ProtectedStorageError::UnsupportedObservation)?
+            != image.sha256
+    {
+        return Err(ProtectedStorageError::ExistingStateRequiresReview);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "protected-transaction-storage")]
+struct ExistingSystemJournalContext {
+    _volume_root: File,
+    _program_data: File,
+    _nextfo: File,
+    _installer: File,
+    _transactions: File,
+    _lease: File,
+}
+
+#[cfg(feature = "protected-transaction-storage")]
+fn open_existing_system_journal_files(
+    cancellation: &CancellationToken,
+    journal_access: u32,
+) -> Result<(File, ExistingSystemJournalContext), ProtectedStorageError> {
+    cancellation.check()?;
+    let anchor_path = program_data_path(cancellation)?;
+    let volume_root = open_volume_root(&anchor_path, cancellation)?;
+    let program_data = open_program_data_relative(&volume_root, &anchor_path, cancellation)?;
     let nextfo = open_existing_directory(
         &program_data,
         std::ffi::OsStr::new("Nextfo"),
         std::slice::from_ref(&volume_root),
         &program_data,
         NamespaceRole::ApplicationDirectory,
-        &cancellation,
+        cancellation,
     )?;
     let installer = open_existing_directory(
         &nextfo,
@@ -1302,7 +1763,7 @@ fn inspect_existing_after_actor() -> Result<ExistingJournalInspection, Protected
         ],
         &program_data,
         NamespaceRole::ApplicationDirectory,
-        &cancellation,
+        cancellation,
     )?;
     let transactions = open_existing_directory(
         &installer,
@@ -1314,7 +1775,7 @@ fn inspect_existing_after_actor() -> Result<ExistingJournalInspection, Protected
         ],
         &program_data,
         NamespaceRole::TransactionsLeaf,
-        &cancellation,
+        cancellation,
     )?;
     let ancestry = [
         volume_root.try_clone().map_err(map_io)?,
@@ -1339,7 +1800,7 @@ fn inspect_existing_after_actor() -> Result<ExistingJournalInspection, Protected
         &transactions,
         std::ffi::OsStr::new("transaction.journal"),
         ExpectedChildKind::File,
-        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        journal_access,
         FILE_SHARE_READ,
         &[
             ancestry[0].try_clone().map_err(map_io)?,
@@ -1351,12 +1812,17 @@ fn inspect_existing_after_actor() -> Result<ExistingJournalInspection, Protected
     )
     .map_err(map_open_child)?;
     validate_existing_regular_file(&journal_file, &program_data, NamespaceRole::RegularFile)?;
-    let snapshot =
-        Journal::inspect_readonly_file(journal_file).map_err(ProtectedStorageError::Journal)?;
-    Ok(ExistingJournalInspection {
-        snapshot,
-        disposition: ExistingStateDisposition::ReconciliationRequired,
-    })
+    Ok((
+        journal_file,
+        ExistingSystemJournalContext {
+            _volume_root: volume_root,
+            _program_data: program_data,
+            _nextfo: nextfo,
+            _installer: installer,
+            _transactions: transactions,
+            _lease: lease,
+        },
+    ))
 }
 
 impl ProtectedJournal {
@@ -2591,6 +3057,25 @@ fn stage_image_files(
 fn map_write_result<T>(
     result: Result<T, JournalError>,
     state: &Rc<Mutex<ProtectedState>>,
+    admission: &mut crate::windows_nt_request::Admission<'_>,
+) -> Result<T, ProtectedStorageError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(JournalError::UnknownOutcome) => {
+            PROTECTED_MUTATION_UNKNOWN.store(true, Ordering::SeqCst);
+            admission.mark_pending();
+            let _retained_state = Box::into_raw(Box::new(Rc::clone(state)));
+            Err(ProtectedStorageError::PendingUnknown)
+        }
+        Err(JournalError::Cancelled) => Err(ProtectedStorageError::Cancelled),
+        Err(error) => Err(ProtectedStorageError::Journal(error)),
+    }
+}
+
+#[cfg(feature = "protected-transaction-storage")]
+fn map_recovery_write_result<T>(
+    result: Result<T, JournalError>,
+    state: &Rc<Mutex<ProtectedRecoveryState>>,
     admission: &mut crate::windows_nt_request::Admission<'_>,
 ) -> Result<T, ProtectedStorageError> {
     match result {
@@ -4110,6 +4595,29 @@ mod tests {
                 Some(with_extra_argument)
             );
         }
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn recovery_commands_are_derived_from_program_files_not_program_data() {
+        let generation = "a".repeat(64);
+        let destination = format!("images/{generation}/nextfo-cli.exe");
+        let expected: Vec<u16> =
+            format!(r#""C:\Program Files\Nextfo\images\{generation}\nextfo-cli.exe" service run"#)
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+        let program_files = Path::new(r"C:\Program Files");
+        let program_data = Path::new(r"C:\ProgramData");
+
+        assert_eq!(
+            registered_service_command(program_files, &destination),
+            Some(expected.clone())
+        );
+        assert_ne!(
+            registered_service_command(program_data, &destination),
+            Some(expected)
+        );
     }
 
     #[cfg(feature = "protected-image-staging")]
