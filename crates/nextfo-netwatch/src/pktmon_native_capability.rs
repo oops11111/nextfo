@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null_mut, NonNull};
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
@@ -41,6 +41,11 @@ use super::pktmon_capability::{
     BorrowedModule, LookupResult, ModuleOperations, OwnedModule, PendingOwnedModule,
     INITIALIZE_EXPORT,
 };
+
+// Win32 error codes distinguished by S-26 (values from winerror.h).
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 const SYSTEM_DIRECTORY_CAPACITY: usize = 32_768;
 const PKTMON_DLL_NAME: &str = "Pktmonapi.dll";
@@ -95,9 +100,14 @@ impl ModuleOperations for NativeModuleReference {
             .is_some()
         };
         if found {
-            LookupResult::Present
-        } else {
-            LookupResult::Missing
+            return LookupResult::Present;
+        }
+        // S-26: only ERROR_PROC_NOT_FOUND proves the export is absent;
+        // access denied and anything else stay Unknown.
+        match unsafe { GetLastError() } {
+            ERROR_PROC_NOT_FOUND => LookupResult::Missing,
+            ERROR_ACCESS_DENIED => LookupResult::AccessDenied,
+            _ => LookupResult::Unknown,
         }
     }
 
@@ -126,9 +136,15 @@ impl PktmonModuleOwner {
         let module =
             unsafe { LoadLibraryExW(path.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         let Some(module) = NonNull::new(module) else {
-            return Err(super::pktmon_capability::classify_initialize_lookup(
-                LookupResult::ModuleUnavailable,
-            ));
+            // S-26: only ERROR_MOD_NOT_FOUND proves absence; access
+            // denied and other loader failures are Unknown, not
+            // "API unavailable".
+            let result = match unsafe { GetLastError() } {
+                ERROR_MOD_NOT_FOUND => LookupResult::ModuleUnavailable,
+                ERROR_ACCESS_DENIED => LookupResult::AccessDenied,
+                _ => LookupResult::Unknown,
+            };
+            return Err(super::pktmon_capability::classify_initialize_lookup(result));
         };
 
         Ok(Self {

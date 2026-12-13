@@ -21,6 +21,8 @@ pub(crate) enum LookupResult {
     Present,
     Missing,
     ModuleUnavailable,
+    /// S-26: the OS refused access; not evidence the API is absent.
+    AccessDenied,
     Unknown,
 }
 
@@ -30,7 +32,9 @@ pub(crate) fn classify_initialize_lookup(result: LookupResult) -> PktmonCapabili
         LookupResult::Missing | LookupResult::ModuleUnavailable => {
             PktmonCapability::PktmonNewApiUnavailable
         }
-        LookupResult::Unknown => PktmonCapability::Unknown,
+        // S-26: access denied / unclassified failures must not be
+        // reported as "API unavailable"; they are Unknown.
+        LookupResult::AccessDenied | LookupResult::Unknown => PktmonCapability::Unknown,
     }
 }
 
@@ -113,6 +117,10 @@ mod tests {
         );
         assert_eq!(
             classify_initialize_lookup(LookupResult::Unknown),
+            PktmonCapability::Unknown
+        );
+        assert_eq!(
+            classify_initialize_lookup(LookupResult::AccessDenied),
             PktmonCapability::Unknown
         );
     }
