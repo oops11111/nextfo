@@ -446,6 +446,35 @@ pub fn check_admin_file(facts: &ObjectFacts) -> Result<(), BinRefusal> {
     Ok(())
 }
 
+/// Decision for a directory holding the admin-owned service config
+/// (C-18): not a reparse point, a directory, owned by SYSTEM /
+/// Administrators / TrustedInstaller, non-NULL DACL, and no dangerous
+/// write-type right for non-admin trustees (the binary-directory mask:
+/// adding or deleting a child there replaces the config).
+pub fn check_admin_dir(facts: &ObjectFacts) -> Result<(), BinRefusal> {
+    if facts.is_reparse_point {
+        return Err(BinRefusal::ReparsePoint);
+    }
+    if !facts.is_directory {
+        return Err(BinRefusal::NotAFile);
+    }
+    if !is_admin_owner(&facts.owner_sid) {
+        return Err(BinRefusal::OwnerNotAdmin);
+    }
+    if facts.null_dacl {
+        return Err(BinRefusal::NullDacl);
+    }
+    let bad = dangerous_mask(ComponentRole::BinaryDir);
+    if facts
+        .allow_aces
+        .iter()
+        .any(|(sid, mask)| mask & bad != 0 && !is_admin_trustee(sid))
+    {
+        return Err(BinRefusal::WritableByNonAdmin);
+    }
+    Ok(())
+}
+
 /// `FILE_SHARE_READ`.
 pub const FILE_SHARE_READ: u32 = 0x1;
 /// `FILE_SHARE_WRITE`.
@@ -547,6 +576,25 @@ mod tests {
         for (p, want) in cases {
             assert_eq!(check_path_text(p), Err(want), "{p:?}");
         }
+    }
+
+    #[test]
+    fn admin_dir_dacl_matrix() {
+        // C-18: config directory DACL, not only ownership.
+        let mut dir = file(SID_ADMINISTRATORS);
+        dir.is_directory = true;
+        assert_eq!(check_admin_dir(&dir), Ok(()));
+        dir.allow_aces = vec![(USERS.into(), FILE_WRITE_DATA)];
+        assert_eq!(check_admin_dir(&dir), Err(BinRefusal::WritableByNonAdmin));
+        dir.allow_aces = vec![(USERS.into(), FILE_DELETE_CHILD)];
+        assert_eq!(check_admin_dir(&dir), Err(BinRefusal::WritableByNonAdmin));
+        dir.allow_aces = vec![(USERS.into(), READ_EXECUTE), (SID_SYSTEM.into(), FULL)];
+        assert_eq!(check_admin_dir(&dir), Ok(()));
+        dir.null_dacl = true;
+        assert_eq!(check_admin_dir(&dir), Err(BinRefusal::NullDacl));
+        let mut user_dir = file(USER);
+        user_dir.is_directory = true;
+        assert_eq!(check_admin_dir(&user_dir), Err(BinRefusal::OwnerNotAdmin));
     }
 
     #[test]

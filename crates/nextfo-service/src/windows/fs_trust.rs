@@ -24,7 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use super::pipe::sid_string;
 use crate::audit::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
 use crate::fs_trust::{
-    check_admin_file, check_clash_bin, check_client_file, check_path_text, component_prefixes,
+    check_admin_dir, check_admin_file, check_clash_bin, check_client_file, check_path_text,
+    component_prefixes,
     parse_registered, pin_trusted_binary, BinRefusal, FileRefusal, ObjectFacts, PinOps, TrustRoots,
     PIN_SHARE_MODE,
 };
@@ -221,14 +222,36 @@ pub fn trust_roots(config_path: &str) -> Result<TrustRoots, String> {
         Err(BinRefusal::Unreadable) if !std::path::Path::new(config_path).exists() => Vec::new(),
         Err(e) => return Err(format!("service config refused: {e}")),
         Ok(components) => {
-            let (file, dirs) = components.split_last().ok_or("service config refused")?;
+            let (_file, dirs) = components.split_last().ok_or("service config refused")?;
+            // C-18: directory DACLs are checked, not only ownership,
+            // and the config is read from the same handle whose facts
+            // were checked, so it cannot be swapped between check and
+            // read.
             for d in dirs.iter().skip(1) {
-                if d.is_reparse_point || !crate::fs_trust::is_admin_owner(&d.owner_sid) {
-                    return Err("service config directory is not admin-owned".into());
-                }
+                check_admin_dir(d)
+                    .map_err(|_| "service config directory is not admin-only writable")?;
             }
-            check_admin_file(file).map_err(|e| format!("service config refused: {e}"))?;
-            let text = std::fs::read_to_string(config_path)
+            let handle = open_no_follow(
+                config_path,
+                GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            )
+            .map_err(|_| "service config could not be read".to_string())?;
+            let facts =
+                handle_facts(&handle).map_err(|_| "service config could not be read".to_string())?;
+            check_admin_file(&facts).map_err(|e| format!("service config refused: {e}"))?;
+            if facts.size > crate::fs_trust::MAX_CLIENT_FILE_BYTES {
+                return Err("service config refused: file is too large".into());
+            }
+            let mut bytes = Vec::new();
+            handle
+                .into_file()
+                .take(crate::fs_trust::MAX_CLIENT_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "service config could not be read".to_string())?;
+            if bytes.len() as u64 > crate::fs_trust::MAX_CLIENT_FILE_BYTES {
+                return Err("service config refused: file is too large".into());
+            }
+            let text = String::from_utf8(bytes)
                 .map_err(|_| "service config could not be read".to_string())?;
             parse_registered(&text)?
         }
