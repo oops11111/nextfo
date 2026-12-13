@@ -80,6 +80,21 @@ pub(crate) enum ServiceCommand {
         #[arg(long)]
         url_stdin: bool,
     },
+    /// Quarantine a damaged subscription journal for one user SID
+    /// (S-8): renames `subscription.transaction[.next]` to a
+    /// timestamped quarantine name, never deletes anything. Stop the
+    /// service first (stopping does not unlock). Administrator.
+    /// Requires --i-understand. Afterwards run
+    /// `service update-subscription` before using the stored
+    /// subscription: the legacy copy/URL pair may be stale.
+    RepairSubscriptionJournal {
+        /// The user SID whose journal is damaged (S-1-...).
+        #[arg(long)]
+        sid: String,
+        /// Acknowledge the repair (quarantine, not deletion).
+        #[arg(long)]
+        i_understand: bool,
+    },
     /// Print the service's audit log directory.
     LogDir {
         /// Also open it in Explorer.
@@ -98,6 +113,97 @@ pub(crate) fn service_ack(i_understand: bool) -> Result<(), &'static str> {
     } else {
         Err(SERVICE_ACK_HINT)
     }
+}
+
+/// Acknowledgement gate for the journal repair, checked before any
+/// filesystem or SCM access.
+pub(crate) fn repair_ack(i_understand: bool) -> Result<(), &'static str> {
+    if i_understand {
+        Ok(())
+    } else {
+        Err("service repair-subscription-journal quarantines (renames, never deletes) a damaged subscription journal so stored values become readable again. Stop the NextfoGuard service first (stopping does NOT unlock the WFP guard), then re-run with --i-understand, and run `service update-subscription` afterwards before using the stored subscription.")
+    }
+}
+
+/// Journal file names in a per-SID config directory (kept in sync with
+/// `nextfo-service`'s subscription store).
+const JOURNAL_NAMES: [&str; 2] = ["subscription.transaction", "subscription.transaction.next"];
+
+fn refuse_repair_link(path: &std::path::Path, what: &str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{what} is a link or reparse point; refused"))
+        }
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(format!("{what} could not be inspected; refused")),
+    }
+}
+
+/// Quarantines the subscription journal under `config_base/<sid>/`
+/// (S-8): each journal file is renamed to
+/// `<name>.quarantine-<stamp>` (with a numeric suffix if that name is
+/// taken; an existing file is never overwritten) and the quarantined
+/// paths are returned. Nothing is deleted and the legacy copy/URL
+/// pair is not touched. Refuses a malformed SID, links at any level,
+/// and a directory with no journal (nothing to repair).
+pub(crate) fn quarantine_subscription_journal(
+    config_base: &std::path::Path,
+    sid: &str,
+    stamp: u64,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let dir_name = nextfo_service::service_session::store_dir_name(sid)
+        .ok_or("the SID is not a well-formed user SID (S-1-...); refused")?;
+    if !refuse_repair_link(config_base, "the service config directory")? {
+        return Err("the service config directory does not exist; no journal to repair".into());
+    }
+    let dir = config_base.join(dir_name);
+    if !refuse_repair_link(&dir, "the per-user config directory")? {
+        return Err("no per-user config directory for that SID; no journal to repair".into());
+    }
+    let mut present = Vec::new();
+    for name in JOURNAL_NAMES {
+        let path = dir.join(name);
+        if refuse_repair_link(&path, "a subscription journal file")? {
+            if !path.is_file() {
+                return Err("a subscription journal entry is not a regular file; refused".into());
+            }
+            present.push(path);
+        }
+    }
+    if present.is_empty() {
+        return Err(
+            "no subscription journal found for that SID; nothing was changed. If stored values are still unavailable, the cause is not a damaged journal."
+                .into(),
+        );
+    }
+    let mut quarantined = Vec::new();
+    for path in present {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut target = dir.join(format!("{name}.quarantine-{stamp}"));
+        let mut suffix = 1u32;
+        while refuse_repair_link(&target, "a quarantine target")? {
+            suffix += 1;
+            target = dir.join(format!("{name}.quarantine-{stamp}-{suffix}"));
+        }
+        if std::fs::rename(&path, &target).is_err() {
+            let done: Vec<String> = quarantined
+                .iter()
+                .filter_map(|p: &std::path::PathBuf| {
+                    p.file_name().map(|n| n.to_string_lossy().into_owned())
+                })
+                .collect();
+            return Err(format!(
+                "could not quarantine {name} (Administrator required, and the service must be stopped). Already quarantined: {}. Nothing was deleted.",
+                if done.is_empty() { "none".into() } else { done.join(", ") }
+            ));
+        }
+        quarantined.push(target);
+    }
+    Ok(quarantined)
 }
 
 pub(crate) fn run(cmd: ServiceCommand) -> ExitCode {
@@ -123,6 +229,13 @@ pub(crate) fn run(cmd: ServiceCommand) -> ExitCode {
         ServiceCommand::ImportLanding { path } => via_import_landing(&path),
         ServiceCommand::Check { egress } => via_check(egress),
         ServiceCommand::UpdateSubscription { url_stdin } => via_update_subscription(url_stdin),
+        ServiceCommand::RepairSubscriptionJournal { sid, i_understand } => {
+            if let Err(msg) = repair_ack(i_understand) {
+                eprintln!("nextfo-cli: {msg}");
+                return ExitCode::from(2);
+            }
+            imp::repair_subscription_journal(&sid)
+        }
         ServiceCommand::LogDir { open } => via_log_dir(open),
         ServiceCommand::Run => imp::run_service(),
     }
@@ -225,6 +338,54 @@ mod imp {
         }
     }
 
+    pub(super) fn repair_subscription_journal(sid: &str) -> ExitCode {
+        // The journal is only safe to move while no service process can
+        // be settling it. Stopping the service does not unlock.
+        match scm::query() {
+            Ok(state) if state.is_stopped_or_absent() => {}
+            Ok(state) => {
+                let state = match state {
+                    InstalledState::Installed(state) => state,
+                    InstalledState::NotInstalled => {
+                        unreachable!("stopped-or-absent handled above")
+                    }
+                };
+                eprintln!(
+                    "nextfo-cli: the NextfoGuard service is {state:?}; stop it first (stopping does NOT unlock the WFP guard), then re-run the repair."
+                );
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!(
+                    "nextfo-cli: cannot confirm the service is stopped ({e}); repair refused."
+                );
+                return ExitCode::from(1);
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let base = nextfo_service::windows::session_host::config_dir();
+        match super::quarantine_subscription_journal(&base, sid, stamp) {
+            Ok(paths) => {
+                for path in &paths {
+                    if let Some(name) = path.file_name() {
+                        println!("quarantined: {}", name.to_string_lossy());
+                    }
+                }
+                println!(
+                    "the damaged journal was renamed, not deleted; keep the quarantined file(s) until a subscription update succeeds. The stored copy/URL pair may now be stale or mismatched: start the service and run `nextfo-cli service update-subscription` before connecting with the stored subscription."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                eprintln!("nextfo-cli: journal repair failed: {msg}");
+                ExitCode::from(1)
+            }
+        }
+    }
+
     pub(super) fn run_service() -> ExitCode {
         match nextfo_service::windows::service::run_dispatcher() {
             Ok(()) => ExitCode::SUCCESS,
@@ -256,6 +417,10 @@ mod imp {
     }
 
     pub(super) fn status() -> ExitCode {
+        windows_only()
+    }
+
+    pub(super) fn repair_subscription_journal(_sid: &str) -> ExitCode {
         windows_only()
     }
 
@@ -904,6 +1069,74 @@ mod tests {
             egress_text(EgressCheck::DiffersFromLanding),
             "egress is NOT the landing"
         );
+    }
+
+    #[test]
+    fn journal_repair_quarantines_without_deleting() {
+        // S-8: both journal files are renamed to timestamped
+        // quarantine names with contents preserved; the legacy pair
+        // is untouched and nothing is deleted.
+        let base =
+            std::env::temp_dir().join(format!("nextfo-journal-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sid = "S-1-5-21-1000";
+        let dir = base.join(sid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("subscription.transaction"), b"damaged").unwrap();
+        std::fs::write(dir.join("subscription.transaction.next"), b"partial").unwrap();
+        std::fs::write(dir.join("subscription.yaml"), b"legacy-copy").unwrap();
+        // A pre-existing quarantine name is never overwritten.
+        std::fs::write(
+            dir.join("subscription.transaction.quarantine-42"),
+            b"earlier",
+        )
+        .unwrap();
+
+        let done = quarantine_subscription_journal(&base, sid, 42).unwrap();
+        assert_eq!(done.len(), 2);
+        assert!(!dir.join("subscription.transaction").exists());
+        assert!(!dir.join("subscription.transaction.next").exists());
+        assert_eq!(
+            std::fs::read(dir.join("subscription.transaction.quarantine-42")).unwrap(),
+            b"earlier"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("subscription.transaction.quarantine-42-2")).unwrap(),
+            b"damaged"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("subscription.transaction.next.quarantine-42")).unwrap(),
+            b"partial"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("subscription.yaml")).unwrap(),
+            b"legacy-copy"
+        );
+        // Second run: no journal left, explicit refusal, no change.
+        assert!(quarantine_subscription_journal(&base, sid, 43).is_err());
+        // Malformed SID and missing directory are refused.
+        assert!(quarantine_subscription_journal(&base, "..\\evil", 42).is_err());
+        assert!(quarantine_subscription_journal(&base, "S-1-5-21-9999", 42).is_err());
+        assert!(repair_ack(false).is_err());
+        assert!(repair_ack(true).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_repair_refuses_a_symlinked_journal() {
+        let base =
+            std::env::temp_dir().join(format!("nextfo-journal-repair-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sid = "S-1-5-21-1000";
+        let dir = base.join(sid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(base.join("outside"), b"outside").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), dir.join("subscription.transaction"))
+            .unwrap();
+        assert!(quarantine_subscription_journal(&base, sid, 42).is_err());
+        assert_eq!(std::fs::read(base.join("outside")).unwrap(), b"outside");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

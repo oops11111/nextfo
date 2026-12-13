@@ -30,6 +30,17 @@ pub enum InstalledState {
     Installed(ServiceState),
 }
 
+impl InstalledState {
+    /// Whether no service process can be running: not installed, or
+    /// installed and stopped. Used by the journal repair gate (S-8).
+    pub fn is_stopped_or_absent(&self) -> bool {
+        matches!(
+            self,
+            Self::NotInstalled | Self::Installed(ServiceState::Stopped)
+        )
+    }
+}
+
 /// The service registration (pure; no SCM call).
 pub fn service_info(executable: &Path) -> ServiceInfo {
     ServiceInfo {

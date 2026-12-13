@@ -1,13 +1,15 @@
 //! Subscription-only journal. Secret bytes never implement Debug or enter error text.
 //! Serialized by the existing ServiceCore lock; not a general concurrent store/ACID API.
 //!
-//! Recovery from a damaged journal (S-8, manual): if reads report the
-//! storage outcome as unconfirmed and no update settles it, stop the
-//! service, delete `subscription.transaction` and
-//! `subscription.transaction.next` under
-//! `%ProgramData%\Nextfo\config\<caller-SID>\`, restart, and run one
-//! subscription update. Until then, do not trust the stored values:
-//! the journal, not the legacy files, decides which pair is current.
+//! Recovery from a damaged journal (S-8): if reads report the storage
+//! outcome as unconfirmed and no update settles it, stop the service
+//! and run `nextfo-cli service repair-subscription-journal --sid
+//! <caller-SID> --i-understand` as Administrator: it quarantines
+//! (renames, never deletes) `subscription.transaction[.next]` under
+//! `%ProgramData%\Nextfo\config\<caller-SID>\`. Then restart and run
+//! one subscription update before trusting the stored values: until
+//! then the journal, not the legacy files, decides which pair is
+//! current, and after quarantine the legacy pair may be stale.
 use super::{open_no_follow_regular, refuse_link, ConfigStore};
 use crate::fs_trust::MAX_CLIENT_FILE_BYTES;
 use crate::service_session::StoreItem;
@@ -46,7 +48,7 @@ impl Error {
                 "subscription update failed; the previously committed copy and URL remain current"
             }
             Self::Unconfirmed => {
-                "subscription storage outcome unconfirmed; stored values unavailable"
+                "subscription storage outcome unconfirmed; stored values unavailable; if this persists, stop the service and run `nextfo-cli service repair-subscription-journal --sid <SID> --i-understand` as Administrator"
             }
         }
     }
