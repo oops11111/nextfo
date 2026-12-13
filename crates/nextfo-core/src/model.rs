@@ -159,6 +159,92 @@ impl LandingConfig {
     pub fn enabled_for_connect(&self) -> bool {
         matches!(self.support, LandingSupport::ConnectReady)
     }
+
+    /// Redaction-only view of this landing's secret values (P1-20).
+    ///
+    /// The returned set can only answer whether a text mentions one of
+    /// the values (plain or percent-encoded); it exposes no accessor,
+    /// iterator or formatting of the values themselves, so it cannot be
+    /// used to log, return or otherwise carry a secret out. Its only
+    /// intended caller is an error-redaction path.
+    pub fn redaction_secrets(&self) -> RedactionSecrets {
+        let mut values = Vec::new();
+        match &self.params {
+            LandingParams::VlessReality { uuid, reality, .. } => {
+                values.push(uuid.expose().to_string());
+                values.push(reality.public_key.expose().to_string());
+                values.push(reality.short_id.clone());
+                values.push(reality.server_name.clone());
+            }
+            LandingParams::SsAead { password, .. } => {
+                values.push(password.expose().to_string());
+            }
+            LandingParams::Hysteria2 { password, sni } => {
+                values.push(password.expose().to_string());
+                values.extend(sni.iter().cloned());
+            }
+        }
+        RedactionSecrets { values }
+    }
+}
+
+/// Opaque set of secret values for error redaction only (P1-20).
+///
+/// Constructed by [`LandingConfig::redaction_secrets`] and
+/// [`ProxyNode::redaction_secrets`]. The values are never exposed:
+/// there is no accessor, `Debug` is fixed text, and dropping the set
+/// zeroes its buffers. The single operation is [`Self::mentioned_in`],
+/// which returns only a boolean.
+pub struct RedactionSecrets {
+    values: Vec<String>,
+}
+
+impl RedactionSecrets {
+    /// Whether `text` mentions any value in the set, plain or
+    /// percent-encoded (RFC 3986 form and fully-encoded form),
+    /// case-insensitively. Values shorter than three characters are
+    /// ignored, matching the service redaction rule.
+    pub fn mentioned_in(&self, text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        self.values.iter().filter(|v| v.len() >= 3).any(|v| {
+            lower.contains(&v.to_ascii_lowercase())
+                || redaction_encoded_forms(v)
+                    .iter()
+                    .any(|f| lower.contains(&f.to_ascii_lowercase()))
+        })
+    }
+}
+
+impl fmt::Debug for RedactionSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedactionSecrets(<redacted>)")
+    }
+}
+
+impl Drop for RedactionSecrets {
+    fn drop(&mut self) {
+        for value in &mut self.values {
+            crate::secret::zero_string(value);
+        }
+    }
+}
+
+/// Percent-encoded forms of `value`: RFC 3986 (unreserved characters
+/// left bare) and fully encoded (every byte `%XX`, upper-case hex).
+fn redaction_encoded_forms(value: &str) -> [String; 2] {
+    fn encode(value: &str, all: bool) -> String {
+        let mut out = String::new();
+        for b in value.bytes() {
+            let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+            if !all && unreserved {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+    [encode(value, false), encode(value, true)]
 }
 
 /// Stable identifier for an accelerator node (hex of the first 16 SHA-256 bytes).
@@ -344,6 +430,58 @@ pub struct ProxyNode {
     pub kind: ProxyKind,
 }
 
+impl ProxyNode {
+    /// Redaction-only view of this node's secret values (P1-20); see
+    /// [`LandingConfig::redaction_secrets`] for the contract.
+    pub fn redaction_secrets(&self) -> RedactionSecrets {
+        let mut values = Vec::new();
+        match &self.kind {
+            ProxyKind::Shadowsocks { password, .. }
+            | ProxyKind::Trojan { password }
+            | ProxyKind::Anytls { password, .. } => {
+                values.push(password.expose().to_string());
+            }
+            ProxyKind::Vmess { uuid } => values.push(uuid.expose().to_string()),
+            ProxyKind::Vless {
+                uuid,
+                server_name,
+                reality,
+                ws,
+                grpc_service_name,
+                ..
+            } => {
+                values.push(uuid.expose().to_string());
+                values.extend(server_name.iter().cloned());
+                if let Some(reality) = reality {
+                    values.push(reality.public_key.expose().to_string());
+                    values.push(reality.short_id.clone());
+                }
+                if let Some(ws) = ws {
+                    values.push(ws.path.clone());
+                    values.extend(ws.headers.values().cloned());
+                }
+                values.extend(grpc_service_name.iter().cloned());
+            }
+            ProxyKind::Hysteria2 {
+                password,
+                sni,
+                obfs_password,
+                ..
+            } => {
+                values.push(password.expose().to_string());
+                values.extend(sni.iter().cloned());
+                if let Some(obfs_password) = obfs_password {
+                    values.push(obfs_password.expose().to_string());
+                }
+            }
+        }
+        if let ProxyKind::Anytls { sni, .. } = &self.kind {
+            values.extend(sni.iter().cloned());
+        }
+        RedactionSecrets { values }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,5 +647,56 @@ mod tests {
         assert_eq!(ok.front_protocol_or_skip().unwrap(), "anytls");
         assert_eq!(ok.protocol_key(), "anytls");
         assert!(!format!("{ok:?}").contains("example-password-not-real"));
+    }
+
+    #[test]
+    fn redaction_secrets_match_secret_values_without_exposing_them() {
+        // P1-20: the true Secret values (password / UUID / REALITY key)
+        // are in the set, plain and percent-encoded, while the set
+        // itself formats as fixed text and offers no value accessor.
+        let landing = LandingConfig {
+            name: "landing".into(),
+            server: "example.com".into(),
+            port: 443,
+            params: LandingParams::VlessReality {
+                uuid: Secret::new("00000000-0000-4000-8000-000000000001"),
+                flow: DEFAULT_VLESS_FLOW.into(),
+                reality: RealityParams {
+                    public_key: Secret::new("example-reality-public-key"),
+                    short_id: "aabbccdd".into(),
+                    server_name: "sni.example.com".into(),
+                },
+            },
+            support: LandingSupport::ConnectReady,
+        };
+        let set = landing.redaction_secrets();
+        assert!(set.mentioned_in("host echoed 00000000-0000-4000-8000-000000000001"));
+        assert!(set.mentioned_in("key example-reality-public-key refused"));
+        assert!(set.mentioned_in("sni sni.example.com refused"));
+        assert!(!set.mentioned_in("guard phase 1 failed"));
+        assert_eq!(format!("{set:?}"), "RedactionSecrets(<redacted>)");
+
+        let front = ProxyNode {
+            id: NodeId::from_hex("0123456789abcdef0123456789abcdef"),
+            name: "front".into(),
+            server: "front.example.com".into(),
+            port: 443,
+            kind: ProxyKind::Hysteria2 {
+                password: Secret::new("p@ss w0rd-front"),
+                sni: None,
+                skip_cert_verify: None,
+                obfs: Some("salamander".into()),
+                obfs_password: Some(Secret::new("obfs-secret-value")),
+                ports: None,
+                hop_interval: None,
+                up: None,
+                down: None,
+            },
+        };
+        let set = front.redaction_secrets();
+        assert!(set.mentioned_in("echo p@ss w0rd-front"));
+        assert!(set.mentioned_in("echo p%40ss%20w0rd-front"));
+        assert!(set.mentioned_in("echo obfs-secret-value"));
+        assert!(!format!("{set:?}").contains("p@ss"));
     }
 }

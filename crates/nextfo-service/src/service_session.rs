@@ -334,13 +334,11 @@ pub trait SessionHost {
 /// the fully-encoded form (every byte `%XX`). Matching is
 /// case-insensitive, so upper- and lower-case hex digits both match.
 ///
-/// Partial: the `Secret` values themselves (passwords, UUIDs) are still
-/// not in the set — their fields are private in `nextfo-core` and no
-/// public accessor exists, so the service crate cannot reach them. The
-/// follow-up is a redaction-only `secrets()` accessor in
-/// `nextfo-core/src/model.rs` (outside this partition); until then, a
-/// host error that echoes a bare password or UUID is not withheld by
-/// this function.
+/// The `Secret` values themselves (passwords, UUIDs, REALITY keys)
+/// are covered through the opaque
+/// [`nextfo_core::model::RedactionSecrets`] sets in [`RedactContext`]
+/// (P1-20); this plain-string form covers names, servers, ids and
+/// URLs. Neither form ever returns or logs a secret value.
 pub fn redact(msg: &str, secrets: &[String]) -> String {
     let lower = msg.to_ascii_lowercase();
     let leaks = secrets.iter().filter(|s| s.len() >= 3).any(|s| {
@@ -375,14 +373,35 @@ fn encoded_forms(secret: &str) -> [String; 2] {
     [encode(secret, false), encode(secret, true)]
 }
 
-fn node_strings(landing: &LandingConfig, front: Option<&ProxyNode>) -> Vec<String> {
-    let mut v = vec![landing.name.clone(), landing.server.clone()];
-    if let Some(f) = front {
-        v.push(f.name.clone());
-        v.push(f.server.clone());
-        v.push(f.id.as_str().to_string());
+/// Redaction context retained for a running (or cleanup-pending)
+/// session: plain identifiers (names, servers, ids, check_url) plus
+/// the opaque secret sets of the landing and front (P1-20). The sets
+/// expose no values; they only withhold a message that mentions one.
+struct RedactContext {
+    plain: Vec<String>,
+    secret_sets: Vec<nextfo_core::model::RedactionSecrets>,
+}
+
+impl RedactContext {
+    fn redact_msg(&self, msg: &str) -> String {
+        if self.secret_sets.iter().any(|set| set.mentioned_in(msg)) {
+            "details withheld (they mention node information)".into()
+        } else {
+            redact(msg, &self.plain)
+        }
     }
-    v
+}
+
+fn redact_context(landing: &LandingConfig, front: Option<&ProxyNode>) -> RedactContext {
+    let mut plain = vec![landing.name.clone(), landing.server.clone()];
+    let mut secret_sets = vec![landing.redaction_secrets()];
+    if let Some(f) = front {
+        plain.push(f.name.clone());
+        plain.push(f.server.clone());
+        plain.push(f.id.as_str().to_string());
+        secret_sets.push(f.redaction_secrets());
+    }
+    RedactContext { plain, secret_sets }
 }
 
 /// First 12 hex digits of SHA-256 over a stored subscription copy.
@@ -452,7 +471,7 @@ pub struct ServiceSession<H: SessionHost> {
     owner: Option<crate::diagnostics::OwnerKey>,
     setup_context: Option<crate::diagnostics::ObservationContext>,
     host: H,
-    running: Option<(H::Running, Vec<String>)>,
+    running: Option<(H::Running, RedactContext)>,
     cleanup_pending: bool,
     /// `(check_url, landing server)` of the running session.
     probe_target: Option<(Option<String>, String)>,
@@ -736,11 +755,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         self.plan_authority.session_changed();
         let plan = self.plan(params, caller)?;
-        let mut secrets = node_strings(&plan.landing, plan.front.as_ref());
+        let mut secrets = redact_context(&plan.landing, plan.front.as_ref());
         // P1-20: the exit file's check_url can carry a token; an error
         // echoing it (plain or percent-encoded) must be withheld too.
         if let Some(url) = &plan.check_url {
-            secrets.push(url.clone());
+            secrets.plain.push(url.clone());
         }
         let target = (plan.check_url.clone(), plan.landing.server.clone());
         self.owner = Some(crate::diagnostics::OwnerKey::default());
@@ -752,7 +771,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 Ok(())
             }
             Err(StartFailure { message, cleanup }) => {
-                let detail = redact(&message, &secrets);
+                let detail = secrets.redact_msg(&message);
                 if let Some(owner) = cleanup {
                     self.running = Some((owner, secrets));
                     self.cleanup_pending = true;
@@ -777,7 +796,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         self.host.stop(running).map_err(|e| {
             failed(format!(
                 "session stopped with errors: {}; the Nextfo block stays",
-                redact(&e, secrets)
+                secrets.redact_msg(&e)
             ))
         })?;
         self.running.take();
@@ -806,7 +825,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             self.cleanup_pending = true;
             self.probe_target = None;
         }
-        result.map_err(|e| failed(redact(&e, secrets)))
+        result.map_err(|e| failed(secrets.redact_msg(&e)))
     }
 
     fn import_landing(
@@ -2298,6 +2317,47 @@ mod tests {
             &secrets
         )
         .contains("withheld"));
+    }
+
+    #[test]
+    fn redact_context_withholds_secret_true_values() {
+        // P1-20: a host error echoing the landing password or the
+        // front UUID (plain or percent-encoded) is withheld, while an
+        // unrelated error passes through unchanged.
+        use nextfo_core::{LandingParams, ProxyKind, Secret, SsMethod};
+        let landing = LandingConfig {
+            name: "landing".into(),
+            server: "example.com".into(),
+            port: 443,
+            params: LandingParams::SsAead {
+                method: SsMethod::Aes256Gcm,
+                password: Secret::new("landing-p@ss-value"),
+            },
+            support: nextfo_core::LandingSupport::ConnectReady,
+        };
+        let front = ProxyNode {
+            id: nextfo_core::NodeId::from_hex("0123456789abcdef0123456789abcdef"),
+            name: "front".into(),
+            server: "front.example.com".into(),
+            port: 443,
+            kind: ProxyKind::Vmess {
+                uuid: Secret::new("00000000-0000-4000-8000-000000000002"),
+            },
+        };
+        let context = redact_context(&landing, Some(&front));
+        assert!(context
+            .redact_msg("clash-rs refused landing-p@ss-value")
+            .contains("withheld"));
+        assert!(context
+            .redact_msg("clash-rs refused landing-p%40ss-value")
+            .contains("withheld"));
+        assert!(context
+            .redact_msg("uuid 00000000-0000-4000-8000-000000000002 rejected")
+            .contains("withheld"));
+        assert_eq!(
+            context.redact_msg("guard phase 1 failed"),
+            "guard phase 1 failed"
+        );
     }
 
     const SUB_URL: &str = "https://sub.example.com/link?token=s3cret-token";
