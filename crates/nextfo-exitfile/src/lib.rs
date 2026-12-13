@@ -11,6 +11,7 @@
 //! decision.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use nextfo_core::{
@@ -80,22 +81,39 @@ pub enum ExitFileError {
     /// A transport/plugin field this format does not support was present.
     #[error("unsupported field: {0}")]
     UnsupportedField(&'static str),
+    /// The file exceeded the size limit (C-16).
+    #[error("exit file too large")]
+    TooLarge,
 }
+
+/// Largest exit file accepted (C-16). A landing file is one node;
+/// this is generous headroom, not a format expectation.
+pub const MAX_EXIT_FILE_BYTES: usize = 1024 * 1024;
 
 /// Parses a landing file from a filesystem path.
 pub fn parse_path(path: &Path) -> Result<ExitFile, ExitFileError> {
-    let bytes = fs::read(path).map_err(|e| ExitFileError::Io(e.to_string()))?;
+    let file = fs::File::open(path).map_err(|e| ExitFileError::Io(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_EXIT_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ExitFileError::Io(e.to_string()))?;
     parse_bytes(&bytes)
 }
 
 /// Parses a landing file from raw bytes.
 pub fn parse_bytes(bytes: &[u8]) -> Result<ExitFile, ExitFileError> {
+    if bytes.len() > MAX_EXIT_FILE_BYTES {
+        return Err(ExitFileError::TooLarge);
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| ExitFileError::InvalidUtf8)?;
     parse_str(text)
 }
 
 /// Parses a landing file from a UTF-8 string (YAML or JSON).
 pub fn parse_str(text: &str) -> Result<ExitFile, ExitFileError> {
+    if text.len() > MAX_EXIT_FILE_BYTES {
+        return Err(ExitFileError::TooLarge);
+    }
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(ExitFileError::EmptyFile);
@@ -825,6 +843,12 @@ landing:
             }
             other => panic!("expected ss-aead, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn oversized_exit_file_is_refused() {
+        let big = vec![b'x'; MAX_EXIT_FILE_BYTES + 1];
+        assert_eq!(parse_bytes(&big), Err(ExitFileError::TooLarge));
     }
 
     #[test]

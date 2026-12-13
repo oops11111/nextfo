@@ -18,6 +18,7 @@ mod base64;
 mod sha256;
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -45,7 +46,16 @@ pub enum SubError {
     /// The file could not be read or was not UTF-8.
     #[error("io error: {0}")]
     Io(String),
+    /// The input exceeded the size or node-count limit (C-16).
+    #[error("subscription too large")]
+    TooLarge,
 }
+
+/// Largest subscription body accepted, aligned with the service's
+/// client-file cap (C-16).
+pub const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
+/// Largest number of entries (nodes + skipped) accepted (C-16).
+pub const MAX_SUBSCRIPTION_ENTRIES: usize = 4096;
 
 /// A proxy type that was recognized but is not a supported front-hop node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,12 +213,23 @@ fn mask_unparsed_skeleton(raw: &str) -> String {
 
 /// Parses a subscription file from a path, auto-detecting Clash YAML vs share links.
 pub fn parse_path(path: &Path) -> Result<ParseResult, SubError> {
-    let text = fs::read_to_string(path).map_err(|e| SubError::Io(e.to_string()))?;
+    let file = fs::File::open(path).map_err(|e| SubError::Io(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SUBSCRIPTION_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| SubError::Io(e.to_string()))?;
+    if bytes.len() > MAX_SUBSCRIPTION_BYTES {
+        return Err(SubError::TooLarge);
+    }
+    let text = String::from_utf8(bytes).map_err(|e| SubError::Io(e.to_string()))?;
     parse_subscription(&text)
 }
 
 /// Auto-detects Clash YAML (`proxies:`) versus share-link text.
 pub fn parse_subscription(text: &str) -> Result<ParseResult, SubError> {
+    if text.len() > MAX_SUBSCRIPTION_BYTES {
+        return Err(SubError::TooLarge);
+    }
     if looks_like_share_links(text) {
         parse_share_links(text)
     } else {
@@ -253,6 +274,9 @@ pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
     let Some(proxies) = doc.proxies else {
         return Err(SubError::NoProxies);
     };
+    if proxies.len() > MAX_SUBSCRIPTION_ENTRIES {
+        return Err(SubError::TooLarge);
+    }
     let mut result = ParseResult::default();
     for entry in proxies {
         ingest_clash_entry(entry, &mut result);
@@ -791,6 +815,9 @@ pub fn parse_share_links(text: &str) -> Result<ParseResult, SubError> {
             continue;
         }
         saw_any = true;
+        if result.nodes.len() + result.skipped.len() >= MAX_SUBSCRIPTION_ENTRIES {
+            return Err(SubError::TooLarge);
+        }
         match share_scheme(line) {
             Some("wireguard://") | Some("ssh://") | Some("ssr://") => {
                 let type_name = line.split("://").next().unwrap_or("unknown").to_string();
@@ -2237,6 +2264,15 @@ mod tests {
                 other => panic!("unexpected kind {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn oversized_subscription_is_refused() {
+        // C-16: byte cap and entry cap both fail closed.
+        let big = "x".repeat(MAX_SUBSCRIPTION_BYTES + 1);
+        assert_eq!(parse_subscription(&big), Err(SubError::TooLarge));
+        let many = "ss://bogus@@@#bad\n".repeat(MAX_SUBSCRIPTION_ENTRIES + 1);
+        assert_eq!(parse_share_links(&many), Err(SubError::TooLarge));
     }
 
     #[test]
