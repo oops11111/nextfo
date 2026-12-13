@@ -110,9 +110,14 @@ pub fn evaluate(
     if matching.is_empty() {
         return aggregate(&[]);
     }
+    // S-34: previous_tier must describe one coherent past state, not
+    // a blend across network generations and ages. Aggregate only
+    // the most recent generation present in history.
+    let latest_generation = matching[0].network_generation;
     let old = aggregate(
         &matching
             .into_iter()
+            .filter(|r| r.network_generation == latest_generation)
             .take(HISTORY_ROUNDS)
             .collect::<Vec<_>>(),
     );

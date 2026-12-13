@@ -122,6 +122,21 @@ fn expiration_and_network_change_keep_previous_tier_without_ranking_score() {
 }
 
 #[test]
+fn s34_stale_previous_tier_uses_only_the_latest_generation() {
+    // Older generation measured Good; newest generation measured Poor.
+    // Blending them would report a misleading previous tier.
+    let mut history = vec![round(10, [Some(100); 3]), round(11, [Some(100); 3])];
+    let mut newest = round(12, [Some(900); 3]);
+    newest.network_generation = 8;
+    history.push(newest);
+    let result = evaluate(&revision(), 9, 13, &history);
+    assert_eq!(result.tier, QualityTier::Stale);
+    assert_eq!(result.previous_tier, Some(QualityTier::Poor));
+    assert_eq!(result.rounds, 1);
+    assert_eq!(result.score(), None);
+}
+
+#[test]
 fn stable_ranking_threshold_and_under_sampled_pairs() {
     let good = QualityTier::Good;
     for (fast, rounds, expected) in [
