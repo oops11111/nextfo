@@ -19,7 +19,7 @@ mod subscription;
 #[cfg(test)]
 pub(crate) use subscription::Fault as SubscriptionFault;
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::audit::is_link;
@@ -50,6 +50,46 @@ fn refuse_link(p: &Path) -> Result<(), String> {
         Ok(true) => Err("the config store contains a reparse point; refused".into()),
         Err(_) => Err("the config store could not be inspected".into()),
     }
+}
+
+/// Creates a fresh temporary file next to `path` with an unpredictable
+/// name (C-24). Existing names are never reused or followed.
+fn create_temp_item(path: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    static NEXT_TEMP_ITEM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path.parent().ok_or("could not write the config item")?;
+    let stem = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".to_string());
+    for _ in 0..64 {
+        let counter = NEXT_TEMP_ITEM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut state = (nanos as u64)
+            ^ ((nanos >> 64) as u64)
+            ^ u64::from(std::process::id()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ counter.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        // xorshift64*: enough to make the name unguessable in practice;
+        // create_new is the actual safety property.
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let token = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let tmp = parent.join(format!(".{stem}.{token:016x}.tmp"));
+        refuse_link(&tmp)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("could not write the config item".into()),
+        }
+    }
+    Err("could not write the config item".into())
 }
 
 impl ConfigStore {
@@ -95,10 +135,22 @@ impl ConfigStore {
             return Err("item too large".into());
         }
         let path = self.item_path(sid, item, true)?;
-        let tmp = path.with_extension("tmp");
-        refuse_link(&tmp)?;
-        let _ = std::fs::remove_file(&tmp);
-        std::fs::write(&tmp, bytes).map_err(|_| "could not write the config item")?;
+        // C-24: the temporary name is unpredictable and created with
+        // create_new, so a pre-planted file or link at a guessed name
+        // is never followed or truncated; a failed cleanup of our own
+        // temporary is reported instead of swallowed.
+        let (tmp, mut file) = create_temp_item(&path)?;
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "could not write the config item".to_string());
+        drop(file);
+        if let Err(error) = written {
+            return match std::fs::remove_file(&tmp) {
+                Ok(()) => Err(error),
+                Err(_) => Err("could not write the config item or remove its temporary".into()),
+            };
+        }
         std::fs::rename(&tmp, &path).map_err(|_| {
             let _ = std::fs::remove_file(&tmp);
             "could not replace the config item".to_string()
@@ -145,15 +197,21 @@ impl ConfigStore {
 
     fn read_legacy(&self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
         let path = self.item_path(sid, item, false)?;
-        match std::fs::metadata(&path) {
+        // C-24: bounded take from the opened file; a size check on a
+        // separate metadata call cannot bound a swapped-in larger file.
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err("could not read the config item".into()),
-            Ok(m) if m.len() > MAX_CLIENT_FILE_BYTES => return Err("config item too large".into()),
-            Ok(_) => {}
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_CLIENT_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "could not read the config item".to_string())?;
+        if bytes.len() as u64 > MAX_CLIENT_FILE_BYTES {
+            return Err("config item too large".into());
         }
-        std::fs::read(&path)
-            .map(Some)
-            .map_err(|_| "could not read the config item".into())
+        Ok(Some(bytes))
     }
 }
 
@@ -211,6 +269,29 @@ mod tests {
         let s = ConfigStore::new(base.clone(), plain_dir);
         let big = vec![b'a'; MAX_CLIENT_FILE_BYTES as usize + 1];
         assert!(s.write(SID_A, StoreItem::Landing, &big).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_stored_item_read_is_bounded_and_no_temp_left() {
+        // C-24: a swapped-in oversized file is refused by the bounded
+        // read, and writes leave no temporary behind.
+        let base = temp_base("bounded");
+        let s = ConfigStore::new(base.clone(), plain_dir);
+        s.write(SID_A, StoreItem::Landing, b"landing-a").unwrap();
+        let dir = base.join(SID_A);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::write(
+            dir.join("landing.yaml"),
+            vec![b'a'; MAX_CLIENT_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(s.read(SID_A, StoreItem::Landing).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
