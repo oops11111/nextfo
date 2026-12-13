@@ -258,13 +258,24 @@ fn load_meta(path: Option<&Path>) -> Meta {
 }
 
 /// Best effort; the meta rows only lose detail when this fails.
+/// Written to a sibling temporary file and renamed over the target
+/// (U-12), so a crash or a second instance can never leave a torn
+/// meta file behind: readers see the old text or the new text.
 fn save_meta(path: Option<&Path>, meta: &Meta) {
-    if let Some(p) = path {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(p, meta.to_text());
+    let Some(p) = path else { return };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
+    let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(meta.to_text().as_bytes())?;
+        f.sync_all()
+    });
+    if written.is_ok() && std::fs::rename(&tmp, p).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 /// Remembers that first run was completed (best effort: without the file,
@@ -2993,6 +3004,27 @@ mod ordinary_list_queue_tests {
         assert!(app.first_run.is_none() && app.backend_started);
         assert!(app.meta_path.is_none() && app.marker.is_none() && app.tray.is_none());
         app
+    }
+
+    #[test]
+    fn save_meta_replaces_atomically_and_leaves_no_temporary() {
+        // U-12: readers see the old text or the new text, never a torn
+        // file, and no temporary is left behind.
+        let dir = std::env::temp_dir().join(format!("nextfo-meta-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("meta.txt");
+        let mut meta = Meta::default();
+        save_meta(Some(&path), &meta);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), meta.to_text());
+        meta.check_url_present = Some(false);
+        save_meta(Some(&path), &meta);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), meta.to_text());
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["meta.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
