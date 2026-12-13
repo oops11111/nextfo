@@ -40,7 +40,7 @@ const ZERO_DIGEST: [u8; 32] = [0; 32];
 const RECORD_DOMAIN_V1: &[u8] = b"nextfo-payload-journal-record-v1\0";
 const RECORD_DOMAIN_V2: &[u8] = b"nextfo-payload-journal-record-v2\0";
 const RECORD_DOMAIN_V3: &[u8] = b"nextfo-payload-journal-record-v3\0";
-const MANIFEST_DOMAIN: &[u8] = b"nextfo-payload-journal-manifest-v1\0";
+const MANIFEST_DOMAIN: &[u8] = b"nextfo-payload-journal-manifest-v2\0";
 const SCOPE_DOMAIN: &[u8] = b"nextfo-payload-journal-scope-v1\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2003,89 +2003,122 @@ fn has_install_relation(manifest: &Manifest, package: &str, installed: &str) -> 
     })
 }
 
+/// Canonical manifest digest (I-17): each record/relation/obligation is
+/// hashed independently and the sub-digests are sorted before combining,
+/// so field order in the host-supplied manifest cannot change the binding.
+/// Duplicates are preserved as a multiset. Domain bumped to v2: journals
+/// bound under the order-sensitive v1 digest refuse recovery binding
+/// checks and hold, rather than silently matching a different manifest.
 fn manifest_digest(manifest: &Manifest) -> [u8; 32] {
+    fn sorted_subdigests(items: impl Iterator<Item = [u8; 32]>) -> Vec<[u8; 32]> {
+        let mut digests: Vec<[u8; 32]> = items.collect();
+        digests.sort_unstable();
+        digests
+    }
+    fn hash_sorted(hasher: &mut Sha256, digests: &[[u8; 32]]) {
+        hasher.update((digests.len() as u64).to_le_bytes());
+        for digest in digests {
+            hasher.update(digest);
+        }
+    }
+
     let mut hasher = Sha256::new();
     hasher.update(MANIFEST_DOMAIN);
     hasher.update(manifest.schema_version.to_le_bytes());
-    hasher.update((manifest.records.len() as u64).to_le_bytes());
-    for record in &manifest.records {
-        hash_bytes(&mut hasher, record.id.as_bytes());
-        hasher.update([role_tag(record.role)]);
-        match &record.bytes {
-            ByteClaim::Observed(identity) => {
-                hasher.update([1]);
-                hash_bytes(&mut hasher, identity.object_id.as_bytes());
-                hash_bytes(&mut hasher, identity.sha256.as_bytes());
-                hasher.update(identity.length.to_le_bytes());
-            }
-            ByteClaim::Unknown => hasher.update([2]),
-            ByteClaim::NotApplicable {
-                scope,
-                evidence_ref,
-            } => {
-                hasher.update([3, role_tag(*scope)]);
-                hash_bytes(&mut hasher, evidence_ref.as_bytes());
-            }
-        }
-        match &record.destination {
-            Some(destination) => {
-                hasher.update([1]);
-                match &destination.root {
-                    RootClaim::ApprovedSymbol(symbol) => {
-                        hasher.update([1]);
-                        hash_bytes(&mut hasher, symbol.as_bytes());
-                    }
-                    RootClaim::Unknown => hasher.update([2]),
-                    RootClaim::Unsupported => hasher.update([3]),
+    hash_sorted(
+        &mut hasher,
+        &sorted_subdigests(manifest.records.iter().map(|record| {
+            let mut item = Sha256::new();
+            item.update(b"record\0");
+            hash_bytes(&mut item, record.id.as_bytes());
+            item.update([role_tag(record.role)]);
+            match &record.bytes {
+                ByteClaim::Observed(identity) => {
+                    item.update([1]);
+                    hash_bytes(&mut item, identity.object_id.as_bytes());
+                    hash_bytes(&mut item, identity.sha256.as_bytes());
+                    item.update(identity.length.to_le_bytes());
                 }
-                hash_bytes(&mut hasher, destination.path.as_bytes());
-                hash_bytes(&mut hasher, destination.evidence_ref.as_bytes());
+                ByteClaim::Unknown => item.update([2]),
+                ByteClaim::NotApplicable {
+                    scope,
+                    evidence_ref,
+                } => {
+                    item.update([3, role_tag(*scope)]);
+                    hash_bytes(&mut item, evidence_ref.as_bytes());
+                }
             }
-            None => hasher.update([0]),
-        }
-        hash_optional_string(&mut hasher, record.byte_evidence_ref.as_deref());
-    }
-    hasher.update((manifest.relations.len() as u64).to_le_bytes());
-    for relation in &manifest.relations {
-        hasher.update([relation_tag(relation.kind)]);
-        hash_bytes(&mut hasher, relation.from.as_bytes());
-        match &relation.to {
-            RelationTarget::Record(id) => {
-                hasher.update([1]);
-                hash_bytes(&mut hasher, id.as_bytes());
+            match &record.destination {
+                Some(destination) => {
+                    item.update([1]);
+                    match &destination.root {
+                        RootClaim::ApprovedSymbol(symbol) => {
+                            item.update([1]);
+                            hash_bytes(&mut item, symbol.as_bytes());
+                        }
+                        RootClaim::Unknown => item.update([2]),
+                        RootClaim::Unsupported => item.update([3]),
+                    }
+                    hash_bytes(&mut item, destination.path.as_bytes());
+                    hash_bytes(&mut item, destination.evidence_ref.as_bytes());
+                }
+                None => item.update([0]),
             }
-            RelationTarget::Unknown => hasher.update([2]),
-            RelationTarget::NotApplicable {
-                scope,
-                evidence_ref,
-            } => {
-                hasher.update([3, role_tag(*scope)]);
-                hash_bytes(&mut hasher, evidence_ref.as_bytes());
+            hash_optional_string(&mut item, record.byte_evidence_ref.as_deref());
+            item.finalize().into()
+        })),
+    );
+    hash_sorted(
+        &mut hasher,
+        &sorted_subdigests(manifest.relations.iter().map(|relation| {
+            let mut item = Sha256::new();
+            item.update(b"relation\0");
+            item.update([relation_tag(relation.kind)]);
+            hash_bytes(&mut item, relation.from.as_bytes());
+            match &relation.to {
+                RelationTarget::Record(id) => {
+                    item.update([1]);
+                    hash_bytes(&mut item, id.as_bytes());
+                }
+                RelationTarget::Unknown => item.update([2]),
+                RelationTarget::NotApplicable {
+                    scope,
+                    evidence_ref,
+                } => {
+                    item.update([3, role_tag(*scope)]);
+                    hash_bytes(&mut item, evidence_ref.as_bytes());
+                }
             }
-        }
-        hash_optional_string(&mut hasher, relation.evidence_ref.as_deref());
-        hasher.update([match relation.coverage_scope {
-            None => 0,
-            Some(CoverageScope::SpecificComponent) => 1,
-            Some(CoverageScope::BroadProduct) => 2,
-        }]);
-    }
-    hasher.update((manifest.obligations.len() as u64).to_le_bytes());
-    for obligation in &manifest.obligations {
-        hash_bytes(&mut hasher, obligation.subject.as_bytes());
-        hasher.update([obligation_tag(obligation.kind)]);
-        match &obligation.applicability {
-            Applicability::Required => hasher.update([1]),
-            Applicability::Unknown => hasher.update([2]),
-            Applicability::NotApplicable {
-                scope,
-                evidence_ref,
-            } => {
-                hasher.update([3, role_tag(*scope)]);
-                hash_bytes(&mut hasher, evidence_ref.as_bytes());
+            hash_optional_string(&mut item, relation.evidence_ref.as_deref());
+            item.update([match relation.coverage_scope {
+                None => 0,
+                Some(CoverageScope::SpecificComponent) => 1,
+                Some(CoverageScope::BroadProduct) => 2,
+            }]);
+            item.finalize().into()
+        })),
+    );
+    hash_sorted(
+        &mut hasher,
+        &sorted_subdigests(manifest.obligations.iter().map(|obligation| {
+            let mut item = Sha256::new();
+            item.update(b"obligation\0");
+            hash_bytes(&mut item, obligation.subject.as_bytes());
+            item.update([obligation_tag(obligation.kind)]);
+            match &obligation.applicability {
+                Applicability::Required => item.update([1]),
+                Applicability::Unknown => item.update([2]),
+                Applicability::NotApplicable {
+                    scope,
+                    evidence_ref,
+                } => {
+                    item.update([3, role_tag(*scope)]);
+                    hash_bytes(&mut item, evidence_ref.as_bytes());
+                }
             }
-        }
-    }
+            item.finalize().into()
+        })),
+    );
     hasher.finalize().into()
 }
 
@@ -3356,6 +3389,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn manifest_binding_is_insensitive_to_field_order() {
+        // I-17: recovery re-supplying the same manifest with records,
+        // relations, or obligations in another order must bind identically;
+        // any content change must not.
+        let attempt = attempt(17);
+        let manifest = scoped_manifest();
+        let binding = validate_scope(&manifest, &scope(attempt)).unwrap();
+
+        let mut shuffled = scoped_manifest();
+        shuffled.records.reverse();
+        shuffled.relations.reverse();
+        shuffled.obligations.reverse();
+        assert_eq!(validate_scope(&shuffled, &scope(attempt)).unwrap(), binding);
+
+        let mut changed = scoped_manifest();
+        changed.records[0].id = "renamed-record".into();
+        assert_ne!(manifest_digest(&changed), manifest_digest(&manifest));
+        let mut duplicated = scoped_manifest();
+        let extra = scoped_manifest().obligations.into_iter().next().unwrap();
+        duplicated.obligations.push(extra);
+        assert_ne!(manifest_digest(&duplicated), manifest_digest(&manifest));
+    }
+
+    #[test]
     fn v1_journal_is_inspection_only_and_recovery_refuses_it() {
         // I-14: a V1 journal with the correct manifest binding and attempt
         // still cannot enter recovery; recovery records (V3) are appended
@@ -3647,18 +3704,27 @@ pub(crate) mod tests {
         first.record_intent(Operation::StopOldOwner).unwrap();
         drop(first);
         let first_digest = Journal::inspect(first_dir.file()).unwrap().manifest_binding;
+        // I-17: field order alone must not change the binding.
         let second_dir = TestDir::new();
-        let mut changed_manifest = scoped_manifest();
-        changed_manifest.obligations.reverse();
+        let mut reordered_manifest = scoped_manifest();
+        reordered_manifest.obligations.reverse();
+        reordered_manifest.records.reverse();
         let mut second =
-            Journal::create(second_dir.file(), &changed_manifest, scope(attempt(18))).unwrap();
+            Journal::create(second_dir.file(), &reordered_manifest, scope(attempt(17))).unwrap();
         second.record_intent(Operation::StopOldOwner).unwrap();
         drop(second);
         let second_digest = Journal::inspect(second_dir.file())
             .unwrap()
             .manifest_binding;
         assert_ne!(first_digest, ZERO_DIGEST);
-        assert_ne!(first_digest, second_digest);
+        assert_eq!(first_digest, second_digest);
+        // Content change still changes the digest.
+        let mut changed_manifest = scoped_manifest();
+        changed_manifest.records[0].id = "renamed-record".into();
+        assert_ne!(
+            manifest_digest(&changed_manifest),
+            manifest_digest(&scoped_manifest())
+        );
     }
 
     #[test]
