@@ -795,6 +795,7 @@ mod tests {
         let mut fake = FakeBackend::default();
         fake.replies.push_back(Ok(Response::Imported {
             landing: LandingSummary {
+                check_url_present: None,
                 protocol: "ss-aead".into(),
                 connect_ready: true,
             },
@@ -811,6 +812,7 @@ mod tests {
         assert_eq!(
             run_data_call(&mut fake, DataCall::Import(path.clone())),
             DataReply::Imported(Ok(LandingSummary {
+                check_url_present: None,
                 protocol: "ss-aead".into(),
                 connect_ready: true
             }))
@@ -861,6 +863,7 @@ mod tests {
         };
         fake.replies.push_back(Ok(Response::Imported {
             landing: LandingSummary {
+                check_url_present: None,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             },

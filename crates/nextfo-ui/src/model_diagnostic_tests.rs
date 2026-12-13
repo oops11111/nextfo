@@ -129,7 +129,7 @@ fn new_control_explicitly_ends_old_data_busy_and_old_reply_cannot_end_new_work()
         vm.apply_ticketed_outcome(current, Outcome::Done(Command::Unlock), 0);
         vm.panel_busy = Some(PanelBusy::Import); vm.pending_file = Some("new.yaml".into());
         // App dispatch uses this same ticket guard before handling DataReply.
-        if vm.accepts_ticket(old) { vm.panel_imported(Ok(LandingSummary { protocol: "vless-reality".into(), connect_ready: true }), 0); }
+        if vm.accepts_ticket(old) { vm.panel_imported(Ok(LandingSummary { check_url_present: None, protocol: "vless-reality".into(), connect_ready: true }), 0); }
         assert_eq!(vm.panel_busy(), Some(PanelBusy::Import));
         assert_eq!(vm.pending_file.as_deref(), Some("new.yaml"));
         if vm.accepts_ticket(current) { vm.panel_imported(Err(Failure::Unconfirmed), 0); }

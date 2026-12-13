@@ -26,7 +26,7 @@ fn recorded_and_current_do_not_claim_live_health_or_print_identity() {
 
 #[test]
 fn fallback_discards_raw_guard_error_in_helper_debug_and_cli_output() {
-    let status: SafeStatus = StatusReport { session: SessionState::Idle, guard: Some(nextfo_service::protocol::GuardSummary { provider_present: false, sublayer_present: false, permit_filters: 0, block_filters: 0 }), guard_error: Some("SENSITIVE_NODE_URL_UUID_PATH".into()), audit_degraded: false, ui: UiState::Unprotected, revision: 2 }.into();
+    let status: SafeStatus = StatusReport { check_url_present: None, session: SessionState::Idle, guard: Some(nextfo_service::protocol::GuardSummary { provider_present: false, sublayer_present: false, permit_filters: 0, block_filters: 0 }), guard_error: Some("SENSITIVE_NODE_URL_UUID_PATH".into()), audit_degraded: false, ui: UiState::Unprotected, revision: 2 }.into();
     assert_eq!(status.guard, d::GuardObservation::Unreadable);
     for compatibility in [Compatibility::Unconfirmed, Compatibility::ExplicitUnsupported] {
         let read = DiagnosticRead::Fallback { compatibility, diagnostic_failure: ReadFailure::Rejected(ErrorCode::BadRequest), status: Ok(status.clone()) };

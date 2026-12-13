@@ -83,6 +83,7 @@ fn first_exit() -> FirstRun {
     let path = std::env::temp_dir().join(long_file_name());
     assert!(fr.file_picked(Some(path)).is_some());
     fr.import_finished(Ok(LandingSummary {
+        check_url_present: None,
         protocol: "vless-reality".into(),
         connect_ready: true,
     }));

@@ -122,6 +122,7 @@ fn classification_keeps_fixed_stages_kinds_and_unknown() {
 fn response_and_rejection_private_strings_never_enter_sample_output() {
     let result = Ok(Response::Status {
         status: StatusReport {
+            check_url_present: None,
             session: SessionState::Idle,
             guard: None,
             guard_error: Some("SENSITIVE_RAW_STATUS".into()),

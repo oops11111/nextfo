@@ -961,6 +961,14 @@ impl ViewModel {
         let changed = match poll {
             Some(status) => {
                 let status = crate::backend::sanitize_status(status);
+                // P0-3: the service reports whether the running
+                // session's landing carries a check address; that is
+                // authoritative over anything a past check learned.
+                // `None` (idle, or a service predating the field)
+                // leaves the learned/persisted value alone.
+                if status.check_url_present.is_some() {
+                    self.meta.check_url_present = status.check_url_present;
+                }
                 if status.ui != UiState::Protected {
                     self.check = None;
                     self.check_report = None;
@@ -1257,9 +1265,11 @@ impl ViewModel {
         self.meta.landing_file = file_name;
         self.meta.landing_protocol = Some(s.protocol.clone());
         self.meta.landing_imported_at = Some(now);
-        // A new file may carry a check address even if the old one did
-        // not: what a past check learned no longer applies.
-        self.meta.check_url_present = None;
+        // P0-3: the import reply says whether this file carries a
+        // check address, so the check greys out immediately. `None`
+        // (a service predating the field) falls back to learning it
+        // from the first check that runs.
+        self.meta.check_url_present = s.check_url_present;
     }
 
     /// 「更新订阅」 in the accel panel. An empty box updates from the stored
@@ -1920,6 +1930,7 @@ pub(crate) mod tests {
     }
     pub(crate) fn status(ui: UiState, revision: u64) -> StatusReport {
         StatusReport {
+            check_url_present: None,
             session: match ui {
                 UiState::Protected => SessionState::Connected,
                 _ => SessionState::Idle,
@@ -2543,6 +2554,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn check_url_presence_comes_from_import_and_status_without_a_check() {
+        // P0-3: the import reply greys the check out immediately.
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.record_import(
+            Some("exit.yaml".into()),
+            &LandingSummary {
+                check_url_present: Some(false),
+                protocol: "vless-reality".into(),
+                connect_ready: true,
+            },
+            9,
+        );
+        assert!(vm.check_url_absent());
+        // Entering the protected state arms no automatic check.
+        vm.apply_status(Some(status(UiState::Protected, 2)));
+        assert!(!vm.take_auto_check());
+        // A status that reports presence overrides a stale learned
+        // absence, and the automatic check is owed again on entry.
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.meta.check_url_present = Some(false);
+        let mut s = status(UiState::Protected, 2);
+        s.check_url_present = Some(true);
+        vm.apply_status(Some(s));
+        assert_eq!(vm.meta.check_url_present, Some(true));
+        assert!(vm.take_auto_check());
+        // A status without the field (idle, or an older service)
+        // leaves the learned value alone.
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.meta.check_url_present = Some(false);
+        vm.apply_status(Some(status(UiState::Protected, 2)));
+        assert_eq!(vm.meta.check_url_present, Some(false));
+    }
+
+    #[test]
     fn check_url_absence_is_learned_from_a_finished_check() {
         let mut vm = vm_in(UiState::Protected);
         assert!(!vm.check_url_absent());
@@ -2592,6 +2637,7 @@ pub(crate) mod tests {
         vm.record_import(
             Some("other.yaml".into()),
             &LandingSummary {
+                check_url_present: None,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             },
@@ -2742,6 +2788,7 @@ pub(crate) mod tests {
         vm.panel_picked(Some(abs("vps-exit.yaml")));
         vm.panel_imported(
             Ok(LandingSummary {
+                check_url_present: None,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             }),

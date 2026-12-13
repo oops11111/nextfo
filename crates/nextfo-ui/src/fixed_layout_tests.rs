@@ -37,7 +37,7 @@ fn painted_texts(
             assert!(fr
                 .file_picked(Some(std::env::temp_dir().join(filename)))
                 .is_some());
-            fr.import_finished(Ok(LandingSummary {
+            fr.import_finished(Ok(LandingSummary { check_url_present: None,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             }));

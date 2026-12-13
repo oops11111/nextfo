@@ -637,6 +637,7 @@ pub fn needs_first_run(
 #[cfg(test)]
 pub(crate) fn blocking_status() -> StatusReport {
     StatusReport {
+        check_url_present: None,
         session: nextfo_service::protocol::SessionState::Idle,
         guard: Some(GuardSummary {
             provider_present: true,
@@ -711,6 +712,7 @@ mod tests {
 
     fn landing(ready: bool) -> LandingSummary {
         LandingSummary {
+            check_url_present: None,
             protocol: "vless-reality".into(),
             connect_ready: ready,
         }
@@ -901,11 +903,13 @@ mod tests {
         assert_eq!(fr.step(), Step::Guard);
         assert_eq!(fr.guard_line(), Some(Key::FrWaitingService));
         fr.on_service(Some(&StatusReport {
+            check_url_present: None,
             guard: None,
             ..blocking_status()
         }));
         assert_eq!(fr.step(), Step::Guard);
         fr.on_service(Some(&StatusReport {
+            check_url_present: None,
             guard: Some(GuardSummary {
                 block_filters: 0,
                 ..blocking_status().guard.unwrap()
@@ -914,12 +918,14 @@ mod tests {
         }));
         assert_eq!(fr.step(), Step::Guard);
         fr.on_service(Some(&StatusReport {
+            check_url_present: None,
             guard_error: Some("read failed".into()),
             ..blocking_status()
         }));
         assert_eq!(fr.step(), Step::Guard);
         // A degraded audit log does not gate: the guard is blocking.
         fr.on_service(Some(&StatusReport {
+            check_url_present: None,
             audit_degraded: true,
             ..blocking_status()
         }));
@@ -1034,6 +1040,7 @@ mod tests {
         assert_eq!(fr.step(), Step::Exit);
         assert!(!fr.exit_can_continue());
         let late = Ok(LandingSummary {
+            check_url_present: None,
             protocol: "vless-reality".into(),
             connect_ready: true,
         });
@@ -1047,6 +1054,7 @@ mod tests {
         fr.file_picked(Some(abs("new.yaml")));
         if vm.accepts_ticket(old) {
             fr.import_finished(Ok(LandingSummary {
+                check_url_present: None,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             }));

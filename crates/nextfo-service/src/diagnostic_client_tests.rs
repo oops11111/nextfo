@@ -42,7 +42,7 @@ fn fixture(scripts: Vec<Script>) -> Factory {
     Factory { scripts: scripts.into(), log: Default::default(), clock: TestClock(Rc::new(Cell::new(Instant::now()))), count: 0 }
 }
 fn status() -> Response {
-    Response::Status { status: StatusReport { session: SessionState::Idle, guard: None, guard_error: Some("SENSITIVE_HOST_KEY_PATH".into()), audit_degraded: false, ui: UiState::Unprotected, revision: 4 } }
+    Response::Status { status: StatusReport { check_url_present: None, session: SessionState::Idle, guard: None, guard_error: Some("SENSITIVE_HOST_KEY_PATH".into()), audit_degraded: false, ui: UiState::Unprotected, revision: 4 } }
 }
 fn report() -> d::DiagnosticReport {
     d::DiagnosticReport { service: ServiceCheck::Ok, stamp: Some(d::SnapshotStamp { instance: d::InstanceId::from_bytes([9; 16]), generation: 1 }), freshness: d::Freshness::Current,

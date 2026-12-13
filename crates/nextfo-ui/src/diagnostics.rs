@@ -281,6 +281,7 @@ mod tests {
         };
         let read = crate::model::tests::diagnostic(9, 7);
         let safe: SafeStatus = StatusReport {
+            check_url_present: None,
             session: SessionState::Idle,
             guard: None,
             guard_error: Some("SENSITIVE_UUID_HOST_KEY_PATH".into()),

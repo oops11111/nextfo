@@ -301,6 +301,14 @@ impl From<&GuardStatus> for GuardSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusReport {
+    /// Whether the running session's landing carries a `check_url`
+    /// (P0-3): `Some(true)` / `Some(false)` when a session runs,
+    /// `None` when no session runs or the service predates this field
+    /// (missing on the wire decodes as `None`, never as absent, so an
+    /// old service cannot grey out the check by omission). The URL
+    /// itself is never reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_url_present: Option<bool>,
     /// Session state.
     pub session: SessionState,
     /// Guard state, when it could be read.
@@ -490,6 +498,12 @@ pub enum EgressCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LandingSummary {
+    /// Whether the imported exit file carries a `check_url` (P0-3),
+    /// so the UI can grey out the check immediately after import
+    /// instead of learning it from a first check. `None` only from a
+    /// service predating this field; the URL itself is never reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_url_present: Option<bool>,
     /// Protocol family, e.g. `vless-reality`, `ss-aead`, `hysteria2`.
     pub protocol: String,
     /// Whether the landing can be used for `connect`.
@@ -935,6 +949,7 @@ mod tests {
     #[test]
     fn status_v2_always_carries_ui_and_revision() {
         let healthy = StatusReport {
+            check_url_present: None,
             session: SessionState::Idle,
             guard: None,
             guard_error: None,
@@ -948,6 +963,7 @@ mod tests {
             r#"{"session":"idle","ui":{"state":"unprotected"},"revision":3}"#
         );
         let blocked = StatusReport {
+            check_url_present: None,
             audit_degraded: true,
             ui: UiState::Blocked {
                 reason: BlockReason::KeptAfterDisconnect,
@@ -983,6 +999,7 @@ mod tests {
         );
         let r = Response::Imported {
             landing: LandingSummary {
+                check_url_present: None,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             },
@@ -991,6 +1008,32 @@ mod tests {
             serde_json::to_string(&r).unwrap(),
             r#"{"type":"imported","landing":{"protocol":"vless-reality","connect_ready":true}}"#
         );
+    }
+
+    #[test]
+    fn check_url_presence_is_additive_and_unknown_when_missing() {
+        // P0-3: a reply from a service predating the field decodes as
+        // unknown (`None`), never as absent.
+        let old: StatusReport = serde_json::from_str(
+            r#"{"session":"connected","ui":{"state":"protected"},"revision":3}"#,
+        )
+        .unwrap();
+        assert_eq!(old.check_url_present, None);
+        let old: LandingSummary =
+            serde_json::from_str(r#"{"protocol":"vless-reality","connect_ready":true}"#).unwrap();
+        assert_eq!(old.check_url_present, None);
+        // Unknown serializes exactly like the pre-field wire shape.
+        let text = serde_json::to_string(&old).unwrap();
+        assert_eq!(text, r#"{"protocol":"vless-reality","connect_ready":true}"#);
+        // A reported absence is on the wire and round-trips.
+        let mut s = old;
+        s.check_url_present = Some(false);
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(
+            text,
+            r#"{"check_url_present":false,"protocol":"vless-reality","connect_ready":true}"#
+        );
+        assert_eq!(serde_json::from_str::<LandingSummary>(&text).unwrap(), s);
     }
 
     #[test]

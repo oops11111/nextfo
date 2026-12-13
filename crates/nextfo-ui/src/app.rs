@@ -2756,6 +2756,7 @@ mod first_run_data_queue_tests {
         fr.file_picked(Some(PathBuf::from(r"Z:\previous.yaml")))
             .unwrap();
         fr.import_finished(Ok(LandingSummary {
+            check_url_present: None,
             protocol: "vless-reality".into(),
             connect_ready: true,
         }));
@@ -2885,6 +2886,7 @@ mod first_run_data_queue_tests {
                 let reply = match case {
                     Case::Import => DataReply::Imported(if success {
                         Ok(LandingSummary {
+                            check_url_present: None,
                             protocol: "vless-reality".into(),
                             connect_ready: true,
                         })
@@ -3275,6 +3277,7 @@ mod panel_import_queue_tests {
                 &ctx,
                 DataReply::Imported(if success {
                     Ok(LandingSummary {
+                        check_url_present: None,
                         protocol: "vless-reality".into(),
                         connect_ready: true,
                     })
@@ -3702,6 +3705,7 @@ mod first_run_connect_queue_tests {
         fr.file_picked(Some(PathBuf::from(r"Z:\synthetic.yaml")))
             .unwrap();
         fr.import_finished(Ok(LandingSummary {
+            check_url_present: None,
             protocol: "vless-reality".into(),
             connect_ready: true,
         }));
@@ -4106,6 +4110,7 @@ mod cleanup_queue_tests {
                         .unwrap();
                     if case == 1 {
                         fr.import_finished(Ok(LandingSummary {
+                            check_url_present: None,
                             protocol: "vless-reality".into(),
                             connect_ready: true,
                         }));

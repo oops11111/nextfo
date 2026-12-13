@@ -764,6 +764,7 @@ mod tests {
     #[test]
     fn status_text_never_says_protected() {
         let s = StatusReport {
+            check_url_present: None,
             session: SessionState::Connected,
             guard: Some(GuardSummary {
                 provider_present: true,
@@ -782,6 +783,7 @@ mod tests {
         assert!(text.starts_with("session: connected"));
         assert!(text.contains("not proof"));
         let idle = StatusReport {
+            check_url_present: None,
             session: SessionState::Idle,
             guard: Some(GuardSummary::default()),
             guard_error: None,
@@ -792,6 +794,7 @@ mod tests {
         assert!(format_status(&idle).contains("audit: DEGRADED"));
         assert!(format_status(&idle).contains("guard off"));
         let err = StatusReport {
+            check_url_present: None,
             session: SessionState::Idle,
             guard: None,
             guard_error: Some("access denied".into()),
@@ -842,6 +845,7 @@ mod tests {
     #[test]
     fn import_text_has_no_node_details() {
         let t = import_text(&nextfo_service::LandingSummary {
+            check_url_present: None,
             protocol: "vless-reality".into(),
             connect_ready: true,
         });
@@ -850,6 +854,7 @@ mod tests {
             "{t}"
         );
         let t = import_text(&nextfo_service::LandingSummary {
+            check_url_present: None,
             protocol: "hysteria2".into(),
             connect_ready: false,
         });

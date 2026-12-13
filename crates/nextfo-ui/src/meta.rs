@@ -33,12 +33,11 @@ pub struct Meta {
     /// Opaque front id from `list_fronts`; `None` = no acceleration
     /// (straight to the VPS, the default).
     pub front_ref: Option<String>,
-    /// Whether the imported exit is known to carry a check address,
-    /// learned from a check that already ran: `Some(false)` means a
-    /// check returned `NoCheckUrl`, `Some(true)` means a check ran
-    /// against an address, `None` means no check has run since the
-    /// last import. The service does not report `check_url`, so the
-    /// UI learns it this way until the protocol carries it.
+    /// Whether the imported exit is known to carry a check address:
+    /// reported by the service in the import reply and in `status`
+    /// while a session runs (P0-3); `None` means unknown (no import
+    /// yet, or a service predating the field), in which case a check
+    /// that runs still teaches it (`NoCheckUrl` / a probe outcome).
     pub check_url_present: Option<bool>,
 }
 

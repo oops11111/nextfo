@@ -155,6 +155,12 @@ pub trait SessionBackend {
             "subscription update is not available in this build".into(),
         ))
     }
+    /// Whether the running session's landing carries a `check_url`
+    /// (P0-3). `None` when no session runs or the backend does not know.
+    /// Default: unknown.
+    fn check_url_present(&self) -> Option<bool> {
+        None
+    }
     /// Egress probe through the running session's tunnel. Called only while
     /// the session runs behind the Nextfo block. Default: not available.
     fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
@@ -564,6 +570,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             },
         );
         StatusReport {
+            check_url_present: self.session.check_url_present(),
             session: self.effective_session(),
             guard,
             guard_error,
@@ -1300,6 +1307,7 @@ pub(crate) mod fakes {
                 ));
             }
             Ok(LandingSummary {
+                check_url_present: None,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             })

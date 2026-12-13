@@ -17,6 +17,7 @@ fn skipped_ready() -> FirstRun {
         Some(Action::Import(_))
     ));
     fr.import_finished(Ok(LandingSummary {
+        check_url_present: None,
         protocol: "vless-reality".into(),
         connect_ready: true,
     }));

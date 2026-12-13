@@ -39,6 +39,7 @@ fn input(role: Role) -> Cursor<Vec<u8>> {
 fn status() -> Response {
     Response::Status {
         status: StatusReport {
+            check_url_present: None,
             session: SessionState::Idle,
             guard: None,
             guard_error: Some("PRIVATE_STATUS".into()),

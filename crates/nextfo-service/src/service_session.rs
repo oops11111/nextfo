@@ -824,6 +824,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             .store_write(dir, StoreItem::Landing, &bytes)
             .map_err(|e| failed(format!("could not store the landing: {e}")))?;
         Ok(LandingSummary {
+            check_url_present: Some(file.check_url.is_some()),
             protocol: landing_protocol(&file.landing).into(),
             connect_ready: file.landing.enabled_for_connect(),
         })
@@ -902,6 +903,15 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             skipped: skipped.len(),
             unlisted: usable.len().saturating_sub(MAX_FRONTS_LISTED),
         })
+    }
+
+    fn check_url_present(&self) -> Option<bool> {
+        if self.cleanup_pending {
+            return None;
+        }
+        self.probe_target
+            .as_ref()
+            .map(|(check_url, _server)| check_url.is_some())
     }
 
     fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
@@ -1397,6 +1407,9 @@ mod tests {
         assert_eq!(
             summary,
             LandingSummary {
+                // The fixture exit file carries a check_url; only its
+                // presence is reported, never the URL.
+                check_url_present: Some(true),
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             }

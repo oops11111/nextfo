@@ -17,6 +17,7 @@ fn at_accel() -> FirstRun {
     fr.file_picked(Some(PathBuf::from(r"Z:\synthetic-exit.yaml")))
         .unwrap();
     fr.import_finished(Ok(LandingSummary {
+        check_url_present: None,
         protocol: "vless-reality".into(),
         connect_ready: true,
     }));
