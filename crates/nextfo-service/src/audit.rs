@@ -53,6 +53,12 @@ pub enum AuditOp {
     UpdateSubscription,
     /// `list_fronts` (M6 PR-c). Only the count is recorded, never names or ids.
     ListFronts,
+    /// An over-long line whose request type could not be recovered from
+    /// its first 512 bytes (S-4). Fixed category only: no line content,
+    /// length beyond the limit, or guessed type is recorded, so a
+    /// rejected over-long privilege attempt still leaves an audit record
+    /// instead of none.
+    OversizedLine,
 }
 
 /// Outcome of an audited request.

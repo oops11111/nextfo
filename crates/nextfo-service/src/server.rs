@@ -225,11 +225,15 @@ where
                 }
                 let d = decode_request(&buf);
                 if let Decoded::Reject { id, error, .. } = d {
-                    if let Some(op) = audit_op_of(&buf) {
-                        with_running_core(core, &stopping, |guard| {
-                            guard.audit_rejected(&conn, op, error.code)
-                        })?;
-                    }
+                    // S-4 residual: when the request type is not in the
+                    // first 512 bytes, audit_op_of finds nothing and the
+                    // rejection used to leave zero audit records. Audit
+                    // the fixed OversizedLine category instead (no line
+                    // content is recorded).
+                    let op = audit_op_of(&buf).unwrap_or(crate::audit::AuditOp::OversizedLine);
+                    with_running_core(core, &stopping, |guard| {
+                        guard.audit_rejected(&conn, op, error.code)
+                    })?;
                     send(&mut writer, &ResponseLine::err(id, error))?;
                 }
                 return Ok(());
@@ -514,6 +518,53 @@ mod tests {
                 code: ErrorCode::LineTooLong
             }
         );
+    }
+
+    #[test]
+    fn overlong_line_with_type_beyond_prefix_is_audited_as_fixed_category() {
+        let sink = MemorySink::default();
+        let c = Mutex::new(
+            ServiceCore::new(
+                FakeGuard {
+                    installed: true,
+                    ..Default::default()
+                },
+                FakeSession::default(),
+            )
+            .with_audit(sink.clone()),
+        );
+        // The request type sits past the 512-byte audit prefix, behind a
+        // padding field; the line is over-long, so it is rejected before
+        // decoding. Previously this left zero audit records (S-4).
+        let mut input = br#"{"v":2,"id":1,"pad":""#.to_vec();
+        input.extend(std::iter::repeat_n(b'p', 600));
+        input.extend_from_slice(br#"","request":{"type":"unlock","confirm":""#);
+        input.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES));
+        input.extend_from_slice(b"\"}}\n");
+        assert_eq!(
+            crate::protocol::audit_op_of(&input[..MAX_LINE_BYTES + 2]),
+            None,
+            "precondition: type is not recoverable from the prefix"
+        );
+        let out = run_as(&c, &input, Some(standard_user()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].error.as_ref().unwrap().code, ErrorCode::LineTooLong);
+        let recs = sink.records();
+        assert_eq!(recs.len(), 1, "over-long rejection must be audited");
+        assert_eq!(recs[0].op, AuditOp::OversizedLine);
+        assert_eq!(recs[0].sid, standard_user().sid);
+        assert_eq!(
+            recs[0].outcome,
+            AuditOutcome::Error {
+                code: ErrorCode::LineTooLong
+            }
+        );
+        // Fixed category only: no line content reaches the record.
+        let line = recs[0].to_line();
+        assert!(line.contains("\"op\":\"oversized_line\""), "{line}");
+        assert!(!line.contains("unlock"), "{line}");
+        assert!(!line.contains("pppp"), "{line}");
+        assert_eq!(c.lock().unwrap().guard().unlock_calls, 0);
     }
 
     #[test]
