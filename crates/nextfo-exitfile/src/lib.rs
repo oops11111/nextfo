@@ -22,7 +22,7 @@ use thiserror::Error;
 use url::Url;
 
 /// A fully parsed landing file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExitFile {
     /// Format version. Currently `1`.
     pub version: u32,
@@ -219,8 +219,55 @@ fn normalize_check_url(raw: Option<String>) -> Result<Option<String>, ExitFileEr
     }
     let parsed = Url::parse(trimmed).map_err(|_| ExitFileError::InvalidCheckUrl)?;
     match parsed.scheme() {
-        "http" | "https" => Ok(Some(trimmed.to_string())),
-        _ => Err(ExitFileError::InvalidCheckUrl),
+        "http" | "https" => {}
+        _ => return Err(ExitFileError::InvalidCheckUrl),
+    }
+    // C-14: credentials and fragments have no place in a check address;
+    // either could carry a token into logs and diagnostics.
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(ExitFileError::InvalidCheckUrl);
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Mask a check URL for Debug output: scheme, host, port and path stay,
+/// query values and any fragment are hidden (C-14). Parse-time validation
+/// already rejects credentials/fragments, but `ExitFile` fields are
+/// public, so Debug must not trust them.
+fn mask_check_url(raw: &str) -> String {
+    let Ok(url) = Url::parse(raw) else {
+        return "•••".to_string();
+    };
+    let mut out = String::new();
+    out.push_str(url.scheme());
+    out.push_str("://");
+    if let Some(host) = url.host_str() {
+        out.push_str(host);
+    }
+    if let Some(port) = url.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    out.push_str(url.path());
+    if url.query().is_some() {
+        let masked = url
+            .query_pairs()
+            .map(|(key, _)| format!("{key}=•••"))
+            .collect::<Vec<_>>()
+            .join("&");
+        out.push('?');
+        out.push_str(&masked);
+    }
+    out
+}
+
+impl std::fmt::Debug for ExitFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExitFile")
+            .field("version", &self.version)
+            .field("landing", &self.landing)
+            .field("check_url", &self.check_url.as_deref().map(mask_check_url))
+            .finish()
     }
 }
 
@@ -685,8 +732,14 @@ landing:
   method: aes-256-gcm
   password: "example-password-not-real"
 "#;
-        assert!(parse_str(&format!("{ss}check_url: \"https://check.example.com/ip\"\n")).is_ok());
-        assert!(parse_str(&format!("{ss}check-url: \"https://check.example.com/ip\"\n")).is_err());
+        assert!(parse_str(&format!(
+            "{ss}check_url: \"https://check.example.com/ip\"\n"
+        ))
+        .is_ok());
+        assert!(parse_str(&format!(
+            "{ss}check-url: \"https://check.example.com/ip\"\n"
+        ))
+        .is_err());
         // Unknown landing fields, including transport variants that used
         // to be silently dropped.
         for field in [
@@ -715,14 +768,13 @@ landing:
 "#;
         assert!(parse_str(vless).is_err());
         // Cross-protocol fields are rejected by name.
-        let err = parse_str(&format!("{ss}  uuid: \"00000000-0000-4000-8000-000000000001\"\n"))
-            .unwrap_err();
-        assert_eq!(err, ExitFileError::UnsupportedField("uuid"));
-        let err = parse_str(&vless.replace(
-            "    fingerprint: chrome\n",
-            "  method: aes-256-gcm\n",
+        let err = parse_str(&format!(
+            "{ss}  uuid: \"00000000-0000-4000-8000-000000000001\"\n"
         ))
         .unwrap_err();
+        assert_eq!(err, ExitFileError::UnsupportedField("uuid"));
+        let err = parse_str(&vless.replace("    fingerprint: chrome\n", "  method: aes-256-gcm\n"))
+            .unwrap_err();
         assert_eq!(err, ExitFileError::UnsupportedField("method"));
         let hy2 = r#"
 version: 1
@@ -745,5 +797,39 @@ landing:
         // JSON path rejects unknown fields too.
         let json = r#"{"version":1,"landing":{"name":"ss-vps","protocol":"ss-aead","server":"203.0.113.10","port":8388,"method":"aes-256-gcm","password":"example-password-not-real"},"check-url":"https://check.example.com/ip"}"#;
         assert!(parse_str(json).is_err());
+    }
+
+    #[test]
+    fn check_url_rejects_credentials_and_fragment_and_debug_masks_query() {
+        // C-14.
+        let ss = r#"
+version: 1
+landing:
+  name: "ss-vps"
+  protocol: ss-aead
+  server: "203.0.113.10"
+  port: 8388
+  method: aes-256-gcm
+  password: "example-password-not-real"
+"#;
+        for bad in [
+            "https://user:secret@check.example.com/ip",
+            "https://user@check.example.com/ip",
+            "https://check.example.com/ip#token-value",
+        ] {
+            let text = format!("{ss}check_url: \"{bad}\"\n");
+            assert_eq!(
+                parse_str(&text).unwrap_err(),
+                ExitFileError::InvalidCheckUrl,
+                "{bad}"
+            );
+        }
+        // A query token is accepted at parse time but never shown by Debug.
+        let text = format!("{ss}check_url: \"https://check.example.com/ip?token=secret-value\"\n");
+        let file = parse_str(&text).unwrap();
+        let debug = format!("{file:?}");
+        assert!(!debug.contains("secret-value"), "{debug}");
+        assert!(debug.contains("check.example.com"), "{debug}");
+        assert!(debug.contains("token=•••"), "{debug}");
     }
 }
