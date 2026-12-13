@@ -3,9 +3,10 @@
 use std::marker::PhantomData;
 use std::ptr::{null, null_mut};
 
+#[cfg(feature = "i2-image-stop")]
+use nextfo_payload_manifest_contract::journal::{JournalEntry, JournalHistory, RecoveryAction};
 use nextfo_payload_manifest_contract::journal::{
-    JournalEntry, JournalError, JournalHistory, JournalScope, Operation, OperationResult,
-    RecoveryAction,
+    JournalError, JournalScope, Operation, OperationResult,
 };
 #[cfg(feature = "i2-image-stop")]
 use nextfo_payload_manifest_contract::protected_storage::seal_staged_service_image_for_switch;

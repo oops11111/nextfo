@@ -2622,6 +2622,85 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
+    fn recovery_journal_bindings_keep_old_and_new_images_on_the_same_attempt() {
+        let id = attempt(91);
+        let mut manifest = scoped_manifest();
+        let old_installed = manifest
+            .records
+            .iter()
+            .find(|record| record.id == "old-installed")
+            .unwrap()
+            .clone();
+        manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == "old-package")
+            .unwrap()
+            .bytes = old_installed.bytes.clone();
+        let new_installed = manifest
+            .records
+            .iter()
+            .find(|record| record.id == "new-installed")
+            .unwrap()
+            .clone();
+        manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == "new-package")
+            .unwrap()
+            .bytes = new_installed.bytes.clone();
+
+        let old_destination = manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == "old-installed")
+            .unwrap()
+            .destination
+            .as_mut()
+            .unwrap();
+        old_destination.root = RootClaim::ApprovedSymbol("ProgramFilesNextfo".into());
+        old_destination.path = "nextfo-cli.exe".into();
+
+        let (new_sha, new_length) = observed_identity(&new_installed).unwrap();
+        let generation = "15337f906e00ced945ec8ff7981e94886820ae086e55e6ceae84bbec682837c2";
+        let new_destination = manifest
+            .records
+            .iter_mut()
+            .find(|record| record.id == "new-installed")
+            .unwrap()
+            .destination
+            .as_mut()
+            .unwrap();
+        new_destination.root = RootClaim::ApprovedSymbol("ProgramFilesNextfo".into());
+        new_destination.path = format!("images/{generation}/nextfo-cli.exe");
+        assert_eq!(validate(&manifest).verdict, Verdict::ContractConsistent);
+
+        let dir = TestDir::new();
+        let mut writer = Journal::create(dir.file(), &manifest, scope(id)).unwrap();
+        let receipt = writer.record_intent(Operation::StageImage).unwrap();
+        writer
+            .record_result(receipt, OperationResult::Confirmed)
+            .unwrap();
+        drop(writer);
+
+        let recovery =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(id)).unwrap();
+        let old = recovery
+            .old_service_image_binding(&manifest, &scope(id))
+            .unwrap();
+        let new = recovery
+            .service_image_binding(&manifest, &scope(id))
+            .unwrap();
+        assert_eq!(old.sha256, observed_identity(&old_installed).unwrap().0);
+        assert_eq!(old.length, observed_identity(&old_installed).unwrap().1);
+        assert_eq!(old.destination_path, "nextfo-cli.exe");
+        assert_eq!(new.sha256, new_sha);
+        assert_eq!(new.length, new_length);
+        assert_eq!(new.generation, generation);
+    }
+
     fn replace_bytes_on_handle(journal: &mut Journal, bytes: &[u8]) {
         journal.file.set_len(0).unwrap();
         journal.file.seek(SeekFrom::Start(0)).unwrap();
