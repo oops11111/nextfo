@@ -494,7 +494,7 @@ and by the service's `SessionBackend` since PR-d2 (no copy):
 | Item | Role |
 | --- | --- |
 | `start(guard, steps, first_hop, lan, debouncer, …)` | phase 1 (block all but the first hop) → TUN up → phase 2 (TUN LUID) → finish setup (DNS). Any failure restores TUN / routes / DNS and keeps the block. Returns `ActiveSession` or the failure `Outcome`. |
-| `ActiveSession::refresh_checked` (service) / live-session `network_event` + `poll` (CLI) | PR-c `LanReapplier`: re-detect the LAN, re-apply the whole policy with only `lan` replaced (first hop, TUN LUID unchanged) in one transaction; re-detect / policy / apply failure keeps the previous policy and never unlocks, plan-validation failure invalidates (see above). `poll_network` / `refresh_now` still exist in `nextfo-session` at this baseline but neither the service nor the CLI calls them. |
+| `ActiveSession::refresh_checked` (service) / live-session `network_event` + `poll` (CLI) | PR-c `LanReapplier`: re-detect the LAN, re-apply the whole policy with only `lan` replaced (first hop, TUN LUID unchanged) in one transaction; re-detect / policy / apply failure keeps the previous policy and never unlocks, plan-validation failure invalidates (see above). The former unvalidated `poll_network` / `refresh_now` entry points were removed (S-14); only the validated refresh path remains. |
 | `stop(session, guard, steps, unlock_on_exit, waited, …)` | restore TUN / routes / DNS; then unlock (guard cleanup) only if `unlock_on_exit` and the session ended normally. |
 | `run_guarded(…)` | `start` → caller's wait (Ctrl+C, network events) → `stop`; what the CLI uses. |
 | `GuardOps` / `TunSteps` / `LanDetector` | traits; fakes in the unit tests, `windows::{RealGuard, WindowsTunSteps, adapter_detector}` for real. |
