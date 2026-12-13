@@ -42,7 +42,10 @@ pub fn service_info(executable: &Path) -> ServiceInfo {
         launch_arguments: SERVICE_RUN_ARGS.iter().map(OsString::from).collect(),
         // Base Filtering Engine: WFP must be up before the guard service.
         dependencies: vec![ServiceDependency::Service(OsString::from("BFE"))],
-        account_name: None, // LocalSystem
+        // Explicit LocalSystem (I-7): the installer profile matches the
+        // stored account name, so registration must not rely on the SCM
+        // default for a null account name.
+        account_name: Some(OsString::from("LocalSystem")),
         account_password: None,
     }
 }
@@ -196,7 +199,7 @@ mod tests {
     fn service_info_runs_as_localsystem_after_bfe() {
         let info = service_info(Path::new(r"C:\Program Files\Nextfo\nextfo-cli.exe"));
         assert_eq!(info.name, OsString::from("NextfoGuard"));
-        assert_eq!(info.account_name, None);
+        assert_eq!(info.account_name, Some(OsString::from("LocalSystem")));
         assert_eq!(
             info.launch_arguments,
             vec![OsString::from("service"), OsString::from("run")]

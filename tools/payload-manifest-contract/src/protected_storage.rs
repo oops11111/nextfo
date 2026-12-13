@@ -390,7 +390,10 @@ fn validate_program_data_path(units: &[u16]) -> Result<(), ProtectedStorageError
         || units[1] != b':' as u16
         || units[2] != b'\\' as u16
         || !matches!(units[0], 0x0041..=0x005a | 0x0061..=0x007a)
-        || !units[3..].iter().copied().eq("ProgramData".encode_utf16())
+        || !units[3..]
+            .iter()
+            .zip("ProgramData".encode_utf16())
+            .all(|(actual, expected)| ascii_lower(*actual) == ascii_lower(expected))
     {
         return Err(ProtectedStorageError::UnsupportedAnchor);
     }
@@ -5493,6 +5496,12 @@ mod tests {
     fn anchor_profile_rejects_unsupported_paths_and_drive_types() {
         assert!(
             validate_program_data_path(&"C:\\ProgramData".encode_utf16().collect::<Vec<_>>())
+                .is_ok()
+        );
+        // I-7: known-folder casing is not guaranteed; compare like
+        // Program Files already does.
+        assert!(
+            validate_program_data_path(&"c:\\programdata".encode_utf16().collect::<Vec<_>>())
                 .is_ok()
         );
         for path in [

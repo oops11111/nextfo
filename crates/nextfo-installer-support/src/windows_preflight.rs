@@ -13,10 +13,8 @@ use nextfo_payload_manifest_contract::protected_storage::{
 #[cfg(feature = "i2-image-stage")]
 use nextfo_payload_manifest_contract::Manifest;
 
-use crate::config_profile::{
-    copy_wide_z, equals_multi_sz, equals_wide_z, matches_fixed_profile, ProfileFields,
-};
-use crate::config_profile::{EXPECTED_ACCOUNT, EXPECTED_DEPENDENCIES};
+use crate::config_profile::{account_name_matches, EXPECTED_DEPENDENCIES};
+use crate::config_profile::{copy_wide_z, equals_multi_sz, matches_fixed_profile, ProfileFields};
 #[cfg(feature = "i2-image-stage")]
 use crate::OldImageCommandRefusal;
 use crate::{PreflightRefusal, StoredServiceConfigMatches};
@@ -189,12 +187,7 @@ fn query_service_config(
         service_type: config.dwServiceType,
         start_type: config.dwStartType,
         error_control: config.dwErrorControl,
-        account_matches: equals_wide_z(
-            payload,
-            base,
-            config.lpServiceStartName as usize,
-            EXPECTED_ACCOUNT,
-        )?,
+        account_matches: account_name_matches(payload, base, config.lpServiceStartName as usize)?,
         dependencies_match: equals_multi_sz(
             payload,
             base,

@@ -6,6 +6,30 @@ pub(crate) const SERVICE_AUTO_START: u32 = 0x2;
 pub(crate) const SERVICE_DISABLED: u32 = 0x4;
 const EXPECTED_ERROR_CONTROL: u32 = 0x1; // SERVICE_ERROR_NORMAL
 pub(crate) const EXPECTED_ACCOUNT: &[u8] = b"LocalSystem";
+/// Alternate stored form of the same account. Registration writes
+/// `LocalSystem` explicitly; older registrations created with a null
+/// account name may read back in either form, so both are accepted and
+/// every other account is refused (I-7).
+pub(crate) const EXPECTED_ACCOUNT_ALTERNATE: &[u8] = b"NT AUTHORITY\\SYSTEM";
+
+/// Whether the stored service account name is LocalSystem in either of its
+/// two stored forms, compared ASCII case-insensitively.
+pub(crate) fn account_name_matches(
+    payload: &[u8],
+    base: usize,
+    address: usize,
+) -> Result<bool, PreflightRefusal> {
+    // An address outside the payload is malformed; a short stored name
+    // that cannot hold either form is simply a different account.
+    address
+        .checked_sub(base)
+        .filter(|offset| *offset <= payload.len())
+        .ok_or(PreflightRefusal::MalformedConfiguration)?;
+    Ok(
+        equals_wide_z(payload, base, address, EXPECTED_ACCOUNT) == Ok(true)
+            || equals_wide_z(payload, base, address, EXPECTED_ACCOUNT_ALTERNATE) == Ok(true),
+    )
+}
 pub(crate) const EXPECTED_DEPENDENCIES: &[u8] = b"BFE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +251,39 @@ mod tests {
             equals_wide_z(&payload, 0x1000, 0x1000, EXPECTED_ACCOUNT),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn i7_account_accepts_both_localsystem_forms_and_refuses_others() {
+        for account in [
+            "LocalSystem",
+            "localsystem",
+            "NT AUTHORITY\\SYSTEM",
+            "nt authority\\system",
+        ] {
+            let mut payload = Vec::new();
+            for unit in account.encode_utf16() {
+                payload.extend_from_slice(&unit.to_le_bytes());
+            }
+            payload.extend_from_slice(&[0, 0]);
+            assert_eq!(
+                account_name_matches(&payload, 0x1000, 0x1000),
+                Ok(true),
+                "{account}"
+            );
+        }
+        for account in ["LocalService", "NetworkService", ".\\LocalSystem", "SYSTEM"] {
+            let mut payload = Vec::new();
+            for unit in account.encode_utf16() {
+                payload.extend_from_slice(&unit.to_le_bytes());
+            }
+            payload.extend_from_slice(&[0, 0]);
+            assert_eq!(
+                account_name_matches(&payload, 0x1000, 0x1000),
+                Ok(false),
+                "{account}"
+            );
+        }
     }
 
     #[test]

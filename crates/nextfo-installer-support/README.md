@@ -1,6 +1,6 @@
 # Installer support
 
-This crate currently provides a fixed read-only `NextfoGuard` stored-configuration preflight. It accepts only the registration profile declared by the service source: own-process, automatic start, normal error control, explicit LocalSystem account, and the BFE dependency.
+This crate currently provides a fixed read-only `NextfoGuard` stored-configuration preflight. It accepts only the registration profile declared by the service source: own-process, automatic start, normal error control, explicit LocalSystem account (`LocalSystem` or `NT AUTHORITY\SYSTEM` stored form), and the BFE dependency.
 
 Run the executable only with the exact argument `preflight-upgrade`. Its fixed output says only whether those stored configuration fields match. It does not prove the current process token, running service owner, executable image, upgrade eligibility, or release readiness. The library function is reusable by a future synchronous action, but this crate does not yet consume the protected journal or perform an upgrade.
 
@@ -8,9 +8,9 @@ The command is read-only and requests only SCM connect and service query-configu
 
 ## Opt-in start barrier source
 
-The default-off `i2-start-barrier` library feature adds a narrow, journaled action for a future trusted installer host. The action validates the fixed profile on one retained `NextfoGuard` service handle, obtains a fresh LocalSystem protected journal, records `AcquireStartBarrier`, changes only the service start type to disabled, and reads the profile back through that same handle. It returns an opaque live owner only after the disabled configuration and journal result are confirmed.
+The default-off `i2-start-barrier` library feature adds the journaled start-barrier seam used by the staged transaction below. It validates the fixed profile on one retained `NextfoGuard` service handle, records `AcquireStartBarrier` in the staged transaction's protected journal, changes only the service start type to disabled, and reads the profile back through that same handle. There is no barrier-only public entry point: a barrier without a staged image and bound old image cannot be acquired (I-4).
 
-This feature adds no maintenance command to the executable. Callers must be a trusted non-impersonating LocalSystem installer host and invoke the action only at the reviewed upgrade barrier phase; the current package does not authenticate an MSI origin or provide the deferred MSI action. A failed or uncertain write/effect is held and cannot be retried from the same transaction namespace. Dropping the owner does not restore the start type. A successful barrier does not prove the old service owner exited or authorize a file switch.
+This feature adds no maintenance command to the executable. Callers must be a trusted non-impersonating LocalSystem installer host and invoke the action only at the reviewed upgrade barrier phase; the current package does not authenticate an MSI origin or provide the deferred MSI action. A failed or uncertain write/effect is held in the journal; interrupted transactions are reconciled through the recovery entry below, including pre-switch recovery that restores automatic start. A successful barrier does not prove the old service owner exited or authorize a file switch.
 
 The feature tests use the same production ordering seam with fake service and journal adapters. They do not call SCM or the protected ProgramData factory. Subsequent opt-in source stages are described below; none establishes installation or runtime acceptance.
 
@@ -173,9 +173,16 @@ service state, retained file bytes and read-only service health observation
 match. Otherwise, the recovery path may restore the old image command and
 automatic-start setting, record that result, then perform a separate start
 intent and verification. If that start intent is already pending and the
-service is still stopped, recovery holds instead of issuing StartService again.
-Unknown, incomplete, conflicting or late results remain held; the API does not
-replay an uncertain step or delete user data.
+service is still stopped, recovery re-issues StartService under the same
+intent. A health-confirmed new service that has since stopped is rolled back
+to the old image; a durably health-failed new service still running is
+stopped under the journaled restore intent before rollback. Failed or
+unknown recovery results may be retried only after fresh live observation;
+a live state matching no safe retry remains held for manual adjudication.
+Recovery never deletes user data. A terminal transaction journal can be
+closed out (`close_out_system_transaction`), deleting the lease, journal,
+and transactions leaf so a later upgrade can start fresh; non-terminal
+journals are refused and kept as recovery evidence.
 
 This is a feature-gated source API, not wired into the CLI or an MSI action.
 Tests cover the shared recovery planner and journal persistence using fake
