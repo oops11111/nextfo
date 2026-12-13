@@ -726,6 +726,18 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             .record(&AuditRecord::now(sid, op, AuditOutcome::Error { code }));
     }
 
+    /// Records a refused connection whose caller identity could not be
+    /// established (S-10). Fixed category only: SID is `unknown`, and no
+    /// OS error text or token detail is recorded, so the failure is
+    /// distinguishable in the audit log without leaking anything.
+    pub fn audit_caller_identity_unresolved(&mut self) {
+        self.audit.record(&AuditRecord::now(
+            None,
+            AuditOp::CallerIdentity,
+            AuditOutcome::CallerIdentityUnresolved,
+        ));
+    }
+
     /// Handles one decoded request for `conn`; connect / disconnect / unlock
     /// are audited whatever the outcome.
     pub fn handle(&mut self, conn: &mut Connection, req: RequestLine) -> Reply {

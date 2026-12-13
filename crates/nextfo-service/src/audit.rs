@@ -59,6 +59,10 @@ pub enum AuditOp {
     /// rejected over-long privilege attempt still leaves an audit record
     /// instead of none.
     OversizedLine,
+    /// Caller identity resolution for a connection (S-10). Recorded only
+    /// when it fails and the connection is refused; fixed category, no
+    /// OS error text or token detail.
+    CallerIdentity,
 }
 
 /// Outcome of an audited request.
@@ -101,6 +105,9 @@ pub enum AuditOutcome {
         /// The code returned to the client.
         code: ErrorCode,
     },
+    /// The caller's identity could not be established and the connection
+    /// was refused without serving any request (S-10).
+    CallerIdentityUnresolved,
 }
 
 /// One audit line.

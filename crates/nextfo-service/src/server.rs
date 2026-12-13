@@ -152,6 +152,41 @@ where
     Ok(result)
 }
 
+/// Resolves the caller identity once. On failure the connection is
+/// refused (the original error is returned, nothing is served) and a
+/// fixed-category audit record is written first (S-10): previously the
+/// failure left no log or audit trace at all. No OS error text is
+/// recorded. If the service is already stopping, the audit admission
+/// may be skipped; the identity error still refuses the connection.
+fn resolve_caller_or_audit<G, S, F, C>(
+    core: &Mutex<ServiceCore<G, S>>,
+    conn: &mut Connection,
+    resolve: &mut Option<F>,
+    stopping: &C,
+) -> io::Result<()>
+where
+    G: GuardBackend,
+    S: SessionBackend,
+    F: FnOnce() -> io::Result<Option<CallerIdentity>>,
+    C: Fn() -> bool,
+{
+    let Some(f) = resolve.take() else {
+        return Ok(());
+    };
+    match f() {
+        Ok(caller) => {
+            conn.set_caller(caller);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = with_running_core(core, stopping, |guard| {
+                guard.audit_caller_identity_unresolved()
+            });
+            Err(error)
+        }
+    }
+}
+
 /// Serves one client until it disconnects or a reply asks to close. The core
 /// lock is held only while a request is handled, never while waiting for
 /// input. An admitted long business operation may still delay shutdown.
@@ -161,7 +196,7 @@ where
 /// returns `None` the caller is treated as unprivileged. If it returns
 /// `Err` the connection is refused without serving any request (S-10):
 /// an identity that cannot be established is never silently served as
-/// unprivileged.
+/// unprivileged, and the refusal is audited as a fixed category.
 pub fn serve_connection<R, W, G, S, F>(
     core: &Mutex<ServiceCore<G, S>>,
     reader: R,
@@ -220,9 +255,7 @@ where
                 // S-4: resolve the caller before rejecting, so a rejected
                 // over-long privilege attempt is audited with its SID
                 // instead of leaving no record at all.
-                if let Some(f) = resolve.take() {
-                    conn.set_caller(f()?);
-                }
+                resolve_caller_or_audit(core, &mut conn, &mut resolve, &stopping)?;
                 let d = decode_request(&buf);
                 if let Decoded::Reject { id, error, .. } = d {
                     // S-4 residual: when the request type is not in the
@@ -241,9 +274,7 @@ where
             LineRead::Line => {}
         }
         check_stop()?;
-        if let Some(f) = resolve.take() {
-            conn.set_caller(f()?);
-        }
+        resolve_caller_or_audit(core, &mut conn, &mut resolve, &stopping)?;
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             blank_lines += 1;
             if blank_lines > MAX_CONSECUTIVE_BLANK_LINES {
@@ -478,15 +509,70 @@ mod tests {
 
     #[test]
     fn identity_resolution_failure_refuses_the_connection_without_serving() {
-        let c = core();
+        let sink = MemorySink::default();
+        let c = Mutex::new(
+            ServiceCore::new(
+                FakeGuard {
+                    installed: true,
+                    ..Default::default()
+                },
+                FakeSession::default(),
+            )
+            .with_audit(sink.clone()),
+        );
         let mut out = Vec::new();
         let mut input = hello_line();
         input += &encode_request(&RequestLine::new(2, Request::Status));
         let result = serve_connection(&c, Cursor::new(input.into_bytes()), &mut out, || {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "no token"))
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "no token for 203.0.113.9",
+            ))
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(out.is_empty(), "nothing is served without an identity");
+        // S-10: the refusal leaves exactly one fixed-category audit
+        // record, with no OS error text or other sensitive content.
+        let recs = sink.records();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].op, AuditOp::CallerIdentity);
+        assert_eq!(recs[0].sid, "unknown");
+        assert_eq!(recs[0].outcome, AuditOutcome::CallerIdentityUnresolved);
+        let line = recs[0].to_line();
+        assert!(line.contains("\"op\":\"caller_identity\""), "{line}");
+        assert!(
+            line.contains("\"outcome\":\"caller_identity_unresolved\""),
+            "{line}"
+        );
+        assert!(!line.contains("no token"), "{line}");
+        assert!(!contains_ip_like(&line), "{line}");
+    }
+
+    #[test]
+    fn identity_failure_on_overlong_first_line_audits_identity_not_oversized() {
+        let sink = MemorySink::default();
+        let c = Mutex::new(
+            ServiceCore::new(
+                FakeGuard {
+                    installed: true,
+                    ..Default::default()
+                },
+                FakeSession::default(),
+            )
+            .with_audit(sink.clone()),
+        );
+        let mut input = vec![b'x'; MAX_LINE_BYTES + 10];
+        input.push(b'\n');
+        let mut out = Vec::new();
+        let result = serve_connection(&c, Cursor::new(input), &mut out, || {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "no token"))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(out.is_empty());
+        let recs = sink.records();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].op, AuditOp::CallerIdentity);
+        assert_eq!(recs[0].outcome, AuditOutcome::CallerIdentityUnresolved);
     }
 
     #[test]
