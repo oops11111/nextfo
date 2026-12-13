@@ -699,12 +699,34 @@ pub fn begin_tun_session(
     front_host: Option<&str>,
     front_resolved: &[IpAddr],
 ) -> Result<WindowsTunGuard, TunSessionError> {
-    let mut guard = WindowsTunGuard::new(nic);
-    // Compatibility wrapper for direct callers: still best-effort rollback
-    // on failure. Owners needing retry use new + apply_routes in place.
+    begin_tun_session_with(
+        WindowsTunGuard::new(nic),
+        landing_host,
+        landing_resolved,
+        front_host,
+        front_resolved,
+    )
+}
+
+/// [`begin_tun_session`] over a caller-built owner, so tests can inject a
+/// fake runner. On setup failure the rollback restore still runs, and its
+/// error is reported together with the setup error (P1-7): discarding it
+/// hid exactly the state the caller most needs to know about — routes or
+/// DNS that may still be installed with no owner left to retry.
+fn begin_tun_session_with(
+    mut guard: WindowsTunGuard,
+    landing_host: &str,
+    landing_resolved: &[IpAddr],
+    front_host: Option<&str>,
+    front_resolved: &[IpAddr],
+) -> Result<WindowsTunGuard, TunSessionError> {
     if let Err(e) = guard.apply_routes(landing_host, landing_resolved, front_host, front_resolved) {
-        let _ = guard.restore();
-        return Err(e);
+        return Err(match guard.restore() {
+            Ok(()) => e,
+            Err(rest) => TunSessionError::Command(format!(
+                "{e}; rollback restore also failed: {rest}; routes/DNS may                  still be installed and this wrapper keeps no owner to retry"
+            )),
+        });
     }
     Ok(guard)
 }
@@ -2194,6 +2216,51 @@ mod tests {
         g.restore().unwrap();
         assert!(g.restored);
         assert!(!g.dns_changed);
+    }
+
+    #[test]
+    fn begin_wrapper_reports_rollback_restore_failure_with_setup_failure() {
+        // P1-7: setup fails (route helper error leaves an Uncertain
+        // ledger entry) and the rollback restore also fails (the route
+        // is present but ownership is unconfirmed). Both errors must
+        // surface; the wrapper keeps no owner to retry with.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(1, b"", b"helper failed");
+        fake.push(0, br#"{"state":"present"}"#, b"");
+        fake.push(0, br#"{"lower":"absent","upper":"absent"}"#, b"");
+        let guard = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        let err = match begin_tun_session_with(
+            guard,
+            "landing.fixture.invalid",
+            &["192.0.2.9".parse().unwrap()],
+            None,
+            &[],
+        ) {
+            Ok(_) => panic!("setup must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("unconfirmed"), "{err}");
+        assert!(err.contains("rollback restore also failed"), "{err}");
+        assert!(err.contains("no owner to retry"), "{err}");
+
+        // Rollback succeeds: only the setup error is reported.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(1, b"", b"helper failed");
+        fake.push(0, br#"{"state":"absent"}"#, b"");
+        fake.push(0, br#"{"lower":"absent","upper":"absent"}"#, b"");
+        let guard = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        let err = match begin_tun_session_with(
+            guard,
+            "landing.fixture.invalid",
+            &["192.0.2.9".parse().unwrap()],
+            None,
+            &[],
+        ) {
+            Ok(_) => panic!("setup must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("unconfirmed"), "{err}");
+        assert!(!err.contains("rollback restore also failed"), "{err}");
     }
 
     #[test]
