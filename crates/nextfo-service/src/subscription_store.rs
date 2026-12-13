@@ -204,22 +204,38 @@ fn validate_envelope(bytes: &[u8], sid: &str) -> Result<Journal, Error> {
 /// publish; a damaged record is deleted and the read falls back to the
 /// legacy files. Returns true when a journal file now exists.
 fn heal_orphan_next(journal: &Path, next: &Path, sid: &str) -> Result<bool, Error> {
+    // C-23: every discard path reports a failed delete as Unconfirmed
+    // instead of pretending the orphan is gone (a surviving `.next`
+    // would make the next publish fail create_new forever), and the
+    // record is read through a bounded take, never whole-file.
+    fn discard(next: &Path) -> Result<bool, Error> {
+        match fs::remove_file(next) {
+            Ok(()) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(Error::Unconfirmed),
+        }
+    }
     let meta = match fs::symlink_metadata(next) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(Error::Unconfirmed),
     };
-    if meta.len() > JOURNAL_LIMIT {
-        let _ = fs::remove_file(next);
-        return Ok(false);
+    if !meta.is_file() || meta.len() > JOURNAL_LIMIT {
+        return discard(next);
     }
-    let bytes = match fs::read(next) {
-        Ok(b) => b,
-        Err(_) => return Err(Error::Unconfirmed),
+    let bytes = match fs::File::open(next) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            match file.take(JOURNAL_LIMIT + 1).read_to_end(&mut bytes) {
+                Ok(_) => bytes,
+                Err(_) => return discard(next),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return discard(next),
     };
     if bytes.len() as u64 > JOURNAL_LIMIT {
-        let _ = fs::remove_file(next);
-        return Ok(false);
+        return discard(next);
     }
     match validate_envelope(&bytes, sid) {
         Ok(_) => {
@@ -234,10 +250,7 @@ fn heal_orphan_next(journal: &Path, next: &Path, sid: &str) -> Result<bool, Erro
                 Err(_) => Err(Error::Unconfirmed),
             }
         }
-        Err(_) => {
-            let _ = fs::remove_file(next);
-            Ok(false)
-        }
+        Err(_) => discard(next),
     }
 }
 

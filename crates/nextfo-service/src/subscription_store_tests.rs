@@ -104,6 +104,17 @@ fn subscription_store_orphan_next_record_heals_or_is_discarded() {
     assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_ok());
     new_view(&s);
 
+    // C-23: a non-file orphan (directory) cannot be discarded by
+    // remove_file; the failure is reported, not swallowed.
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    let (_, next) = paths(&s, SID, true).unwrap();
+    fs::create_dir(&next).unwrap();
+    assert!(s.read(SID, StoreItem::SubscriptionCopy).is_err());
+    fs::remove_dir(&next).unwrap();
+    old_view(&s);
+
     // A damaged orphan is deleted and the legacy values stay readable.
     let t = Temp::new();
     let s = t.store();
