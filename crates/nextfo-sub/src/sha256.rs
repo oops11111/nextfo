@@ -90,6 +90,8 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
     data.extend_from_slice(&bit_len.to_be_bytes());
 
     for chunk in data.as_chunks::<64>().0 {
+        // `data` holds a padded copy of the input (for node ids, the
+        // clear-text canon); it is zeroed below before dropping.
         let mut w = [0u32; 64];
         for (i, word) in w.iter_mut().enumerate().take(16) {
             let offset = i * 4;
@@ -148,6 +150,27 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
         h[5] = h[5].wrapping_add(f);
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
+
+        // P1-31: the message schedule is derived from the input;
+        // do not leave it in the stack slot.
+        for word in w.iter_mut() {
+            // SAFETY: `word` is a live, aligned u32.
+            unsafe { std::ptr::write_volatile(word, 0) };
+        }
+    }
+
+    // P1-31: wipe the padded input copy, spare capacity included.
+    {
+        let capacity = data.capacity();
+        if capacity > 0 {
+            let ptr = data.as_mut_ptr();
+            for i in 0..capacity {
+                // SAFETY: `ptr` is valid for `capacity` bytes.
+                unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        data.clear();
     }
 
     let mut out = [0u8; 32];

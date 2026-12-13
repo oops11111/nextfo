@@ -29,6 +29,99 @@ use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
 
+/// Best-effort volatile zeroing of a secret-bearing buffer,
+/// including the spare capacity beyond `len` where a previous,
+/// longer secret (or a reallocation copy) may still sit (P1-31).
+/// `nextfo_core::secret::zero_string` covers only `len` and lives
+/// outside this crate, so sub-local buffers use this instead.
+/// Copies already made elsewhere (serde/url internals, clones that
+/// became node fields) are not covered.
+fn zero_string_capacity(value: &mut String) {
+    let capacity = value.capacity();
+    if capacity > 0 {
+        let ptr = value.as_mut_ptr();
+        for i in 0..capacity {
+            // SAFETY: `ptr` is valid for `capacity` bytes of the
+            // string's allocation; writing zero bytes keeps the
+            // buffer valid UTF-8 for the `clear` below.
+            unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    value.clear();
+}
+
+/// [`zero_string_capacity`] for byte buffers.
+fn zero_bytes_capacity(value: &mut Vec<u8>) {
+    let capacity = value.capacity();
+    if capacity > 0 {
+        let ptr = value.as_mut_ptr();
+        for i in 0..capacity {
+            // SAFETY: as in `zero_string_capacity`.
+            unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    value.clear();
+}
+
+fn zero_option_string(value: &mut Option<String>) {
+    if let Some(inner) = value {
+        zero_string_capacity(inner);
+    }
+}
+
+/// Zeroes every string inside a YAML value tree in place.
+fn zero_yaml_value(value: &mut serde_yaml::Value) {
+    match value {
+        serde_yaml::Value::String(inner) => zero_string_capacity(inner),
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                zero_yaml_value(item);
+            }
+        }
+        serde_yaml::Value::Mapping(mapping) => {
+            for (_key, item) in mapping.iter_mut() {
+                // Keys cannot be mutated through this iterator; they
+                // are field names in every tree this is applied to.
+                zero_yaml_value(item);
+            }
+        }
+        serde_yaml::Value::Tagged(tagged) => zero_yaml_value(&mut tagged.value),
+        _ => {}
+    }
+}
+
+/// Zeroes every string inside a JSON value tree in place.
+fn zero_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(inner) => zero_string_capacity(inner),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zero_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                // Keys are not secret-bearing here (vmess field names)
+                // and cannot be mutated through the map iterator.
+                let _ = key;
+                zero_json_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Zeroes decoded share-link query pairs (they can carry a Reality
+/// public key or an obfs password) once node fields are cloned out.
+fn zero_query_pairs(pairs: &mut [(String, String)]) {
+    for (key, value) in pairs {
+        zero_string_capacity(key);
+        zero_string_capacity(value);
+    }
+}
+
 /// Errors raised while parsing a subscription body.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SubError {
@@ -215,14 +308,31 @@ fn mask_unparsed_skeleton(raw: &str) -> String {
 pub fn parse_path(path: &Path) -> Result<ParseResult, SubError> {
     let file = fs::File::open(path).map_err(|e| SubError::Io(e.to_string()))?;
     let mut bytes = Vec::new();
-    file.take(MAX_SUBSCRIPTION_BYTES as u64 + 1)
+    if let Err(e) = file
+        .take(MAX_SUBSCRIPTION_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| SubError::Io(e.to_string()))?;
+    {
+        // P1-31: the partial body can already hold credentials.
+        zero_bytes_capacity(&mut bytes);
+        return Err(SubError::Io(e.to_string()));
+    }
     if bytes.len() > MAX_SUBSCRIPTION_BYTES {
+        zero_bytes_capacity(&mut bytes);
         return Err(SubError::TooLarge);
     }
-    let text = String::from_utf8(bytes).map_err(|e| SubError::Io(e.to_string()))?;
-    parse_subscription(&text)
+    let mut text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => {
+            let message = e.to_string();
+            zero_bytes_capacity(&mut e.into_bytes());
+            return Err(SubError::Io(message));
+        }
+    };
+    let result = parse_subscription(&text);
+    // P1-31: the whole subscription body (every credential in it)
+    // does not outlive the parse in this buffer.
+    zero_string_capacity(&mut text);
+    result
 }
 
 /// Auto-detects Clash YAML (`proxies:`) versus share-link text.
@@ -312,7 +422,12 @@ pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
             continue;
         }
         match serde_yaml::from_value::<ClashProxy>(entry_value) {
-            Ok(entry) => ingest_clash_entry(entry, &mut result),
+            Ok(mut entry) => {
+                ingest_clash_entry(&entry, &mut result);
+                // P1-31: node fields are clones; the entry's own
+                // password/uuid/key strings must not drop unzeroed.
+                zero_clash_entry(&mut entry);
+            }
             // The serde error is not echoed: it can quote the offending
             // value, which may be a password.
             Err(_) => result.skipped.push(SkippedNode {
@@ -431,7 +546,71 @@ struct ClashGrpcOpts {
     grpc_service_name: Option<String>,
 }
 
-fn ingest_clash_entry(entry: ClashProxy, result: &mut ParseResult) {
+/// Zeroes every string a parsed Clash entry owns (P1-31), including
+/// nested opts and the mTLS key material that is read only to skip.
+fn zero_clash_entry(entry: &mut ClashProxy) {
+    zero_option_string(&mut entry.name);
+    zero_option_string(&mut entry.type_name);
+    if let Some(value) = &mut entry.server {
+        zero_yaml_value(value);
+    }
+    if let Some(value) = &mut entry.port {
+        zero_yaml_value(value);
+    }
+    zero_option_string(&mut entry.cipher);
+    zero_option_string(&mut entry.method);
+    zero_option_string(&mut entry.password);
+    zero_option_string(&mut entry.uuid);
+    zero_option_string(&mut entry.sni);
+    zero_option_string(&mut entry.plugin);
+    if let Some(value) = &mut entry.plugin_opts {
+        zero_yaml_value(value);
+    }
+    zero_option_string(&mut entry.network);
+    if let Some(value) = &mut entry.tls {
+        zero_yaml_value(value);
+    }
+    if let Some(value) = &mut entry.skip_cert_verify {
+        zero_yaml_value(value);
+    }
+    zero_option_string(&mut entry.flow);
+    zero_option_string(&mut entry.server_name);
+    zero_option_string(&mut entry.servername);
+    if let Some(opts) = &mut entry.reality_opts {
+        zero_option_string(&mut opts.public_key);
+        zero_option_string(&mut opts.short_id);
+    }
+    if let Some(opts) = &mut entry.ws_opts {
+        zero_option_string(&mut opts.path);
+        if let Some(headers) = &mut opts.headers {
+            for value in headers.values_mut() {
+                zero_string_capacity(value);
+            }
+        }
+    }
+    if let Some(opts) = &mut entry.grpc_opts {
+        zero_option_string(&mut opts.grpc_service_name);
+    }
+    zero_option_string(&mut entry.auth);
+    zero_option_string(&mut entry.obfs);
+    zero_option_string(&mut entry.obfs_password);
+    for value in [
+        &mut entry.ports,
+        &mut entry.hop_interval,
+        &mut entry.up,
+        &mut entry.down,
+        &mut entry.udp,
+        &mut entry.alpn,
+        &mut entry.tls_cert,
+        &mut entry.tls_key,
+    ] {
+        if let Some(value) = value {
+            zero_yaml_value(value);
+        }
+    }
+}
+
+fn ingest_clash_entry(entry: &ClashProxy, result: &mut ParseResult) {
     let type_name = entry
         .type_name
         .as_deref()
@@ -444,32 +623,32 @@ fn ingest_clash_entry(entry: ClashProxy, result: &mut ParseResult) {
         "ss" | "ss-aead" => match clash_ss(&entry, name) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => result.skipped.push(SkippedNode {
-                name: entry.name,
+                name: entry.name.clone(),
                 type_name,
                 reason,
             }),
         },
         "vmess" => match clash_uuid_node(&entry, name, |uuid| ProxyKind::Vmess { uuid }) {
             Ok(node) => result.nodes.push(node),
-            Err(reason) => skip(result, entry.name, type_name, reason),
+            Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
         "vless" => match clash_vless(&entry, name) {
             Ok(node) => result.nodes.push(node),
-            Err(reason) => skip(result, entry.name, type_name, reason),
+            Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
         "trojan" => match clash_password_node(&entry, name, "trojan", |password| {
             ProxyKind::Trojan { password }
         }) {
             Ok(node) => result.nodes.push(node),
-            Err(reason) => skip(result, entry.name, type_name, reason),
+            Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
         "hysteria2" | "hy2" => match clash_hysteria2(&entry, name) {
             Ok(node) => result.nodes.push(node),
-            Err(reason) => skip(result, entry.name, type_name, reason),
+            Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
         "anytls" => match clash_anytls(&entry, name) {
             Ok(node) => result.nodes.push(node),
-            Err(reason) => skip(result, entry.name, type_name, reason),
+            Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
         other => {
             let label = if other.is_empty() {
@@ -479,7 +658,7 @@ fn ingest_clash_entry(entry: ClashProxy, result: &mut ParseResult) {
             };
             skip(
                 result,
-                entry.name,
+                entry.name.clone(),
                 label.clone(),
                 format!("unsupported proxy type: {label}"),
             );
@@ -1041,13 +1220,20 @@ fn parse_ss_link(line: &str) -> Result<ProxyNode, String> {
         if query_has_plugin_or_opts(query) {
             return Err("shadowsocks plugin is not supported as a front hop".into());
         }
-        let decoded = decode_b64_text(body)?;
-        let (userinfo, hostport) = decoded
-            .rsplit_once('@')
-            .ok_or_else(|| "invalid legacy ss payload".to_string())?;
-        let (server, port) = split_host_port(hostport)?;
-        let (method, password) = split_method_password(userinfo)?;
-        let method = normalize_ss_method(method)?;
+        let mut decoded = decode_b64_text(body)?;
+        // P1-31: the decoded payload holds method:password in clear;
+        // extract owned fields, then wipe it on every path.
+        let extracted = (|| {
+            let (userinfo, hostport) = decoded
+                .rsplit_once('@')
+                .ok_or_else(|| "invalid legacy ss payload".to_string())?;
+            let (server, port) = split_host_port(hostport)?;
+            let (method, password) = split_method_password(userinfo)?;
+            let method = normalize_ss_method(method)?;
+            Ok::<_, String>((server, port, method, password))
+        })();
+        zero_string_capacity(&mut decoded);
+        let (server, port, method, password) = extracted?;
         Ok(proxy_node(
             name.unwrap_or_else(|| "ss".into()),
             server,
@@ -1070,12 +1256,18 @@ fn normalize_ss_method(method: String) -> Result<String, String> {
 }
 
 fn parse_ss_userinfo(userinfo: &str) -> Result<(String, String), String> {
-    let decoded = percent_decode(userinfo);
+    // P1-31: both intermediate spellings hold the password in clear.
+    let mut decoded = percent_decode(userinfo);
     if let Some(pair) = try_split_method_password(&decoded) {
+        zero_string_capacity(&mut decoded);
         return Ok(pair);
     }
-    let as_text = decode_b64_text(&decoded)?;
-    split_method_password(&as_text)
+    let decoded_b64 = decode_b64_text(&decoded);
+    zero_string_capacity(&mut decoded);
+    let mut as_text = decoded_b64?;
+    let pair = split_method_password(&as_text);
+    zero_string_capacity(&mut as_text);
+    pair
 }
 
 fn try_split_method_password(text: &str) -> Option<(String, String)> {
@@ -1109,12 +1301,22 @@ fn split_method_password(text: &str) -> Result<(String, String), String> {
 /// crate normalizes `user:@host` to no password at all, which is
 /// exactly the case P1-27 must distinguish from `password@host`.
 /// A percent-encoded colon (`%3A`) is data, not a separator.
-fn raw_password_part(line: &str) -> Option<String> {
+fn raw_password_slice(line: &str) -> Option<&str> {
     let (_, rest) = line.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     let (userinfo, _) = authority.rsplit_once('@')?;
     let (_, password) = userinfo.split_once(':')?;
-    Some(percent_decode(password))
+    Some(password)
+}
+
+fn raw_password_part(line: &str) -> Option<String> {
+    raw_password_slice(line).map(percent_decode)
+}
+
+/// Presence check without allocating a decoded copy (P1-31): the
+/// VLESS rejection path must not materialize the dropped secret.
+fn has_raw_password_part(line: &str) -> bool {
+    raw_password_slice(line).is_some()
 }
 
 fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
@@ -1123,14 +1325,14 @@ fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
     // P1-27: a password part (`vless://uuid:extra@host`, including the
     // empty `uuid:@` form) has no meaning for VLESS; dropping it would
     // silently turn a different credential into this node. Skip instead.
-    if raw_password_part(line).is_some() {
+    if has_raw_password_part(line) {
         return Err("vless password part is not supported".into());
     }
     let uuid = percent_decode(url.username());
     if uuid.is_empty() {
         return Err("vless missing userinfo".into());
     }
-    let pairs: Vec<(String, String)> = url
+    let mut pairs: Vec<(String, String)> = url
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
@@ -1140,11 +1342,13 @@ fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
     // (C-12). `none` is the only accepted spelling for both.
     if let Some(enc) = q(&["encryption"]) {
         if !enc.eq_ignore_ascii_case("none") {
+            zero_query_pairs(&mut pairs);
             return Err("unsupported vless encryption".into());
         }
     }
     if let Some(ht) = q(&["headerType", "header-type", "headertype"]) {
         if !ht.eq_ignore_ascii_case("none") {
+            zero_query_pairs(&mut pairs);
             return Err("unsupported vless headerType".into());
         }
     }
@@ -1152,6 +1356,7 @@ fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
     let security = q(&["security"]).unwrap_or_default();
     let security_l = security.to_ascii_lowercase();
     if !matches!(security_l.as_str(), "" | "none" | "tls" | "reality") {
+        zero_query_pairs(&mut pairs);
         return Err(format!("unsupported vless security: {security}"));
     }
     let mut reality = None;
@@ -1159,6 +1364,7 @@ fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
         tls = true;
         let pk = q(&["pbk", "public-key", "public_key"]).unwrap_or_default();
         if pk.is_empty() {
+            zero_query_pairs(&mut pairs);
             return Err("vless reality missing public key".into());
         }
         reality = Some(VlessRealityFront {
@@ -1188,22 +1394,20 @@ fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
         .map(percent_decode)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "vless".into());
-    Ok(proxy_node(
-        name,
-        host,
-        port,
-        ProxyKind::Vless {
-            uuid: Secret::new(uuid),
-            network,
-            tls,
-            skip_cert_verify: query_flag(&pairs, &["insecure", "allowInsecure", "allowinsecure"]),
-            server_name: q(&["sni", "serverName", "servername", "server-name"]),
-            flow: q(&["flow"]),
-            reality,
-            ws,
-            grpc_service_name: q(&["serviceName", "service-name", "servicename"]),
-        },
-    ))
+    let kind = ProxyKind::Vless {
+        uuid: Secret::new(uuid),
+        network,
+        tls,
+        skip_cert_verify: query_flag(&pairs, &["insecure", "allowInsecure", "allowinsecure"]),
+        server_name: q(&["sni", "serverName", "servername", "server-name"]),
+        flow: q(&["flow"]),
+        reality,
+        ws,
+        grpc_service_name: q(&["serviceName", "service-name", "servicename"]),
+    };
+    // P1-31: pairs can carry the Reality public key.
+    zero_query_pairs(&mut pairs);
+    Ok(proxy_node(name, host, port, kind))
 }
 
 fn parse_hysteria2_link(line: &str) -> Result<ProxyNode, String> {
@@ -1224,7 +1428,7 @@ fn parse_hysteria2_link(line: &str) -> Result<ProxyNode, String> {
     if password.is_empty() {
         return Err("hysteria2 missing userinfo".into());
     }
-    let pairs: Vec<(String, String)> = url
+    let mut pairs: Vec<(String, String)> = url
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
@@ -1233,26 +1437,21 @@ fn parse_hysteria2_link(line: &str) -> Result<ProxyNode, String> {
         .map(percent_decode)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "hysteria2".into());
-    Ok(proxy_node(
-        name,
-        host,
-        port,
-        ProxyKind::Hysteria2 {
-            password: Secret::new(password),
-            sni: query_value(&pairs, &["sni"]),
-            skip_cert_verify: query_flag(&pairs, &["insecure", "allowInsecure", "allowinsecure"]),
-            obfs: query_value(&pairs, &["obfs"]),
-            obfs_password: query_value_raw(
-                &pairs,
-                &["obfs-password", "obfs_password", "obfsPassword"],
-            )
+    let kind = ProxyKind::Hysteria2 {
+        password: Secret::new(password),
+        sni: query_value(&pairs, &["sni"]),
+        skip_cert_verify: query_flag(&pairs, &["insecure", "allowInsecure", "allowinsecure"]),
+        obfs: query_value(&pairs, &["obfs"]),
+        obfs_password: query_value_raw(&pairs, &["obfs-password", "obfs_password", "obfsPassword"])
             .map(Secret::new),
-            ports: query_value(&pairs, &["ports"]),
-            hop_interval: query_value(&pairs, &["hop-interval", "hop_interval"]),
-            up: query_value(&pairs, &["up"]),
-            down: query_value(&pairs, &["down"]),
-        },
-    ))
+        ports: query_value(&pairs, &["ports"]),
+        hop_interval: query_value(&pairs, &["hop-interval", "hop_interval"]),
+        up: query_value(&pairs, &["up"]),
+        down: query_value(&pairs, &["down"]),
+    };
+    // P1-31: pairs can carry the obfs password.
+    zero_query_pairs(&mut pairs);
+    Ok(proxy_node(name, host, port, kind))
 }
 
 fn query_value(pairs: &[(String, String)], names: &[&str]) -> Option<String> {
@@ -1290,18 +1489,33 @@ fn query_flag(pairs: &[(String, String)], names: &[&str]) -> Option<bool> {
 fn parse_vmess_link(line: &str) -> Result<ProxyNode, String> {
     let rest = strip_scheme(line, "vmess://")?;
     let (body, frag_name) = split_fragment(rest);
-    let json = decode_b64_text(&percent_decode(body))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&json).map_err(|e| format!("invalid vmess json: {e}"))?;
-    let server = json_string(&value, &["add", "server"])
-        .map(|s| bare_host(&s))
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "vmess missing address".to_string())?;
-    let port = json_port(&value, "port").ok_or_else(|| "vmess missing port".to_string())?;
-    let uuid = json_string(&value, &["id"]).ok_or_else(|| "vmess missing id".to_string())?;
-    let name = frag_name
-        .or_else(|| json_string(&value, &["ps", "name"]))
-        .unwrap_or_else(|| "vmess".into());
+    // P1-31: the percent-decoded body, the JSON text and the parsed
+    // JSON tree all hold the uuid in clear; wipe each after use, on
+    // error paths too. Extracted fields are clones that move into
+    // the node (uuid into its Secret).
+    let mut decoded_body = percent_decode(body);
+    let json_result = decode_b64_text(&decoded_body);
+    zero_string_capacity(&mut decoded_body);
+    let mut json = json_result?;
+    let value_result: Result<serde_json::Value, String> =
+        serde_json::from_str(&json).map_err(|e| format!("invalid vmess json: {e}"));
+    zero_string_capacity(&mut json);
+    let mut value = value_result?;
+    let extracted = (|| {
+        let server = json_string(&value, &["add", "server"])
+            .map(|s| bare_host(&s))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "vmess missing address".to_string())?;
+        let port = json_port(&value, "port").ok_or_else(|| "vmess missing port".to_string())?;
+        let uuid = json_string(&value, &["id"]).ok_or_else(|| "vmess missing id".to_string())?;
+        let name = frag_name
+            .clone()
+            .or_else(|| json_string(&value, &["ps", "name"]))
+            .unwrap_or_else(|| "vmess".into());
+        Ok::<_, String>((name, server, port, uuid))
+    })();
+    zero_json_value(&mut value);
+    let (name, server, port, uuid) = extracted?;
     Ok(proxy_node(
         name,
         server,
@@ -1319,8 +1533,8 @@ fn parse_uri_link(
 ) -> Result<ProxyNode, String> {
     let url = Url::parse(line).map_err(|e| format!("invalid {protocol} uri: {e}"))?;
     let (host, port) = url_host_port(&url, protocol)?;
-    let userinfo = percent_decode(url.username());
-    let password_part = raw_password_part(line);
+    let mut userinfo = percent_decode(url.username());
+    let mut password_part = raw_password_part(line);
     let sni = url
         .query_pairs()
         .find(|(k, _)| k == "sni" || k == "serverName" || k == "servername")
@@ -1334,6 +1548,9 @@ fn parse_uri_link(
     let kind = if protocol == "vless" {
         // P1-27: never drop a password part silently (see vless link).
         if password_part.is_some() {
+            // P1-31: wipe both credential copies before skipping.
+            zero_string_capacity(&mut userinfo);
+            zero_option_string(&mut password_part);
             return Err("vless password part is not supported".into());
         }
         if userinfo.is_empty() {
@@ -1346,11 +1563,16 @@ fn parse_uri_link(
         // (scheme://password@host) uses the username as the password.
         // P1-27: `user:@host` is an explicitly empty password and must
         // skip, not fall back to the username.
-        let password = match password_part {
-            Some(password) => password,
+        let mut password = match password_part {
+            Some(password) => {
+                // P1-31: the username copy is not the password here.
+                zero_string_capacity(&mut userinfo);
+                password
+            }
             None => userinfo,
         };
         if password.is_empty() {
+            zero_string_capacity(&mut password);
             return Err(format!("{protocol} missing userinfo"));
         }
         kind(String::new(), sni, password)?
@@ -1470,7 +1692,11 @@ fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
 
 fn decode_b64_text(input: &str) -> Result<String, String> {
     let bytes = crate::base64::decode(input).map_err(|_| "invalid base64".to_string())?;
-    String::from_utf8(bytes).map_err(|_| "invalid utf-8 in base64 payload".to_string())
+    String::from_utf8(bytes).map_err(|e| {
+        // P1-31: the rejected payload can still hold credentials.
+        zero_bytes_capacity(&mut e.into_bytes());
+        "invalid utf-8 in base64 payload".to_string()
+    })
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1488,7 +1714,10 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+    String::from_utf8(out).unwrap_or_else(|e| {
+        zero_bytes_capacity(&mut e.into_bytes());
+        input.to_string()
+    })
 }
 
 fn from_hex(byte: u8) -> Option<u8> {
@@ -1524,21 +1753,22 @@ pub fn compute_node_id(protocol: &str, server: &str, port: u16, kind: &ProxyKind
     // relative to the pre-C-11 newline-joined canon: a stored front
     // selection by id no longer matches and falls back to re-selection,
     // while dedup inside one parse stays consistent.
-    let mut canon = String::new();
-    canon_field(
-        &mut canon,
-        "protocol",
-        &protocol.trim().to_ascii_lowercase(),
-    );
+    // P1-31: pre-size the canon so building it never reallocates;
+    // a reallocation would copy the clear-text secrets into a new
+    // buffer and free the old one unzeroed. Normalization writes
+    // lowercased bytes straight into the canon instead of through
+    // temporary Strings that would hold uuid/method copies.
+    let mut canon = String::with_capacity(canon_capacity_hint(protocol, server, kind));
+    canon_field_lower_trimmed(&mut canon, "protocol", protocol);
     canon_field(&mut canon, "server", &normalize_server(server));
     canon_field(&mut canon, "port", &port.to_string());
 
     let (method, uuid, password) = identity_fields(kind);
     if let Some(method) = method {
-        canon_field(&mut canon, "method", &method.trim().to_ascii_lowercase());
+        canon_field_lower_trimmed(&mut canon, "method", method);
     }
     if let Some(uuid) = uuid {
-        canon_field(&mut canon, "uuid", &uuid.trim().to_ascii_lowercase());
+        canon_field_lower_trimmed(&mut canon, "uuid", uuid);
     }
     if let Some(password) = password {
         canon_field(&mut canon, "password", password);
@@ -1548,7 +1778,7 @@ pub fn compute_node_id(protocol: &str, server: &str, port: u16, kind: &ProxyKind
     // Hash first, then wipe the canonical buffer before it leaves scope:
     // it concatenates passwords, UUIDs, and Reality keys in the clear.
     let hex = sha256::sha256_hex_prefix16(canon.as_bytes());
-    nextfo_core::secret::zero_string(&mut canon);
+    zero_string_capacity(&mut canon);
     NodeId::from_hex(hex)
 }
 
@@ -1560,6 +1790,93 @@ fn canon_field(canon: &mut String, key: &str, value: &str) {
     canon.push(':');
     canon.push_str(value);
     canon.push('\n');
+}
+
+/// Like [`canon_field`] but writes `value` trimmed and ASCII-
+/// lowercased directly, without a temporary copy (P1-31). The byte
+/// length prefix is the trimmed length, matching the previous
+/// `value.trim().to_ascii_lowercase()` spelling exactly.
+fn canon_field_lower_trimmed(canon: &mut String, key: &str, value: &str) {
+    let trimmed = value.trim();
+    canon.push_str(key);
+    canon.push('=');
+    canon.push_str(&trimmed.len().to_string());
+    canon.push(':');
+    for byte in trimmed.bytes() {
+        canon.push(byte.to_ascii_lowercase() as char);
+    }
+    canon.push('\n');
+}
+
+/// Upper bound on the canon length for `kind`, so the buffer is
+/// allocated once (P1-31). Every value that can be appended is
+/// counted, plus generous per-field overhead.
+fn canon_capacity_hint(protocol: &str, server: &str, kind: &ProxyKind) -> usize {
+    let (method, uuid, password) = identity_fields(kind);
+    let mut total = 1024usize
+        .saturating_add(protocol.len())
+        .saturating_add(server.len())
+        .saturating_add(method.map_or(0, str::len))
+        .saturating_add(uuid.map_or(0, str::len))
+        .saturating_add(password.map_or(0, str::len));
+    match kind {
+        ProxyKind::Vless {
+            network,
+            server_name,
+            flow,
+            reality,
+            ws,
+            grpc_service_name,
+            ..
+        } => {
+            total = total
+                .saturating_add(network.len())
+                .saturating_add(server_name.as_deref().map_or(0, str::len))
+                .saturating_add(flow.as_deref().map_or(0, str::len))
+                .saturating_add(grpc_service_name.as_deref().map_or(0, str::len));
+            if let Some(reality) = reality {
+                total = total
+                    .saturating_add(reality.public_key.expose().len())
+                    .saturating_add(reality.short_id.len());
+            }
+            if let Some(ws) = ws {
+                total = total.saturating_add(ws.path.len());
+                for (key, value) in &ws.headers {
+                    total = total
+                        .saturating_add(key.len())
+                        .saturating_add(value.len())
+                        .saturating_add(64);
+                }
+            }
+        }
+        ProxyKind::Hysteria2 {
+            sni,
+            obfs,
+            obfs_password,
+            ports,
+            hop_interval,
+            up,
+            down,
+            ..
+        } => {
+            for value in [sni, obfs, ports, hop_interval, up, down] {
+                total = total.saturating_add(value.as_deref().map_or(0, str::len));
+            }
+            if let Some(password) = obfs_password {
+                total = total.saturating_add(password.expose().len());
+            }
+        }
+        ProxyKind::Anytls { sni, alpn, .. } => {
+            total = total.saturating_add(sni.as_deref().map_or(0, str::len));
+            if let Some(alpn) = alpn {
+                for item in alpn {
+                    total = total.saturating_add(item.len()).saturating_add(64);
+                }
+            }
+        }
+        ProxyKind::Shadowsocks { .. } | ProxyKind::Vmess { .. } | ProxyKind::Trojan { .. } => {}
+    }
+    total
 }
 
 /// Canonical server spelling for identity: trimmed, lowercased, IPv6
@@ -1596,7 +1913,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
             } else {
                 network.trim()
             };
-            canon_field(canon, "network", &network.to_ascii_lowercase());
+            canon_field_lower_trimmed(canon, "network", network);
             canon_field(
                 canon,
                 "tls",
@@ -1618,10 +1935,10 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                canon_field(canon, "server_name", &name.to_ascii_lowercase());
+                canon_field_lower_trimmed(canon, "server_name", name);
             }
             if let Some(flow) = flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon_field(canon, "flow", &flow.to_ascii_lowercase());
+                canon_field_lower_trimmed(canon, "flow", flow);
             }
             if let Some(reality) = reality {
                 canon_field(
@@ -1629,23 +1946,26 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
                     "reality_public_key",
                     reality.public_key.expose().trim(),
                 );
-                canon_field(
-                    canon,
-                    "reality_short_id",
-                    &reality.short_id.trim().to_ascii_lowercase(),
-                );
+                canon_field_lower_trimmed(canon, "reality_short_id", &reality.short_id);
             }
             if let Some(ws) = ws {
                 canon_field(canon, "ws_path", &ws.path);
                 for (k, v) in &ws.headers {
                     if k.eq_ignore_ascii_case("host") {
-                        canon_field(canon, "ws_host", &v.trim().to_ascii_lowercase());
+                        canon_field_lower_trimmed(canon, "ws_host", v);
                     } else {
-                        canon_field(
-                            canon,
-                            "ws_header",
-                            &format!("{}={}", k.trim().to_ascii_lowercase(), v),
-                        );
+                        // Written piecewise: a format! temporary would
+                        // hold a header value copy unzeroed (P1-31).
+                        let key = k.trim();
+                        canon.push_str("ws_header=");
+                        canon.push_str(&(key.len() + 1 + v.len()).to_string());
+                        canon.push(':');
+                        for byte in key.bytes() {
+                            canon.push(byte.to_ascii_lowercase() as char);
+                        }
+                        canon.push('=');
+                        canon.push_str(v);
+                        canon.push('\n');
                     }
                 }
             }
@@ -1669,7 +1989,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
             ..
         } => {
             if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon_field(canon, "sni", &sni.to_ascii_lowercase());
+                canon_field_lower_trimmed(canon, "sni", sni);
             }
             if let Some(flag) = skip_cert_verify {
                 canon_field(
@@ -1679,7 +1999,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
                 );
             }
             if let Some(obfs) = obfs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon_field(canon, "obfs", &obfs.to_ascii_lowercase());
+                canon_field_lower_trimmed(canon, "obfs", obfs);
             }
             if let Some(pw) = obfs_password {
                 canon_field(canon, "obfs_password", pw.expose());
@@ -1708,7 +2028,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
             ..
         } => {
             if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                canon_field(canon, "sni", &sni.to_ascii_lowercase());
+                canon_field_lower_trimmed(canon, "sni", sni);
             }
             if let Some(flag) = skip_cert_verify {
                 canon_field(
@@ -1719,7 +2039,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
             }
             if let Some(alpn) = alpn.as_ref().filter(|v| !v.is_empty()) {
                 for item in alpn {
-                    canon_field(canon, "alpn", &item.trim().to_ascii_lowercase());
+                    canon_field_lower_trimmed(canon, "alpn", item);
                 }
             }
             // Stored AnyTLS `udp` is not identity: capability clamps it
@@ -1729,13 +2049,15 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
     }
 }
 
-fn identity_fields(kind: &ProxyKind) -> (Option<String>, Option<String>, Option<&str>) {
+/// Borrowed identity fields (P1-31): cloning the uuid/method into
+/// owned Strings left unzeroed secret copies behind.
+fn identity_fields<'a>(kind: &'a ProxyKind) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>) {
     match kind {
         ProxyKind::Shadowsocks { method, password } => {
-            (Some(method.clone()), None, Some(password.expose()))
+            (Some(method.as_str()), None, Some(password.expose()))
         }
         ProxyKind::Vmess { uuid } | ProxyKind::Vless { uuid, .. } => {
-            (None, Some(uuid.expose().to_string()), None)
+            (None, Some(uuid.expose()), None)
         }
         ProxyKind::Trojan { password } => (None, None, Some(password.expose())),
         ProxyKind::Hysteria2 { password, .. } | ProxyKind::Anytls { password, .. } => {
@@ -1761,6 +2083,13 @@ impl SubscriptionUrl {
     /// Returns the masked form used for logs and Debug.
     pub fn masked(&self) -> String {
         mask_subscription_url(&self.0)
+    }
+}
+
+impl Drop for SubscriptionUrl {
+    fn drop(&mut self) {
+        // P1-31: the URL routinely embeds the subscription token.
+        zero_string_capacity(&mut self.0);
     }
 }
 
@@ -1984,6 +2313,31 @@ mod tests {
         );
         assert_eq!(mask_subscription_url("not a url secret-value"), "•••");
         assert_eq!(mask_subscription_url("secret-value"), "•••");
+    }
+
+    #[test]
+    fn zero_string_capacity_wipes_beyond_len() {
+        // P1-31: bytes past `len` (a truncated longer secret, spare
+        // capacity) are wiped too, not just the live prefix.
+        let mut value = String::with_capacity(64);
+        value.push_str("example-password-not-real-longer");
+        value.truncate(7);
+        let ptr = value.as_ptr();
+        let capacity = value.capacity();
+        zero_string_capacity(&mut value);
+        assert!(value.is_empty());
+        assert_eq!(value.capacity(), capacity);
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, capacity) };
+        assert!(bytes.iter().all(|b| *b == 0));
+        let mut raw = Vec::with_capacity(32);
+        raw.extend_from_slice(b"example-password-not-real");
+        raw.truncate(3);
+        let ptr = raw.as_ptr();
+        let capacity = raw.capacity();
+        zero_bytes_capacity(&mut raw);
+        assert!(raw.is_empty());
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, capacity) };
+        assert!(bytes.iter().all(|b| *b == 0));
     }
 
     #[test]

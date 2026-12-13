@@ -1,4 +1,8 @@
 //! Base64 (standard and URL-safe) decoder with optional padding.
+//!
+//! Decoded payloads routinely carry credentials, so the symbol
+//! table built while decoding is zeroed before it drops (P1-31);
+//! the returned bytes are the caller's to zero.
 
 use thiserror::Error;
 
@@ -20,8 +24,27 @@ pub enum Base64Error {
 /// rejected while `AQ` and `AQI` decode). Previously the decoder
 /// skipped `=` and whitespace anywhere and mixed alphabets freely,
 /// which let malformed payloads decode to the wrong bytes.
+fn zero_symbols(symbols: &mut Vec<u8>) {
+    let capacity = symbols.capacity();
+    if capacity > 0 {
+        let ptr = symbols.as_mut_ptr();
+        for i in 0..capacity {
+            // SAFETY: `ptr` is valid for `capacity` bytes.
+            unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    symbols.clear();
+}
+
 pub fn decode(input: &str) -> Result<Vec<u8>, Base64Error> {
     let mut symbols = Vec::with_capacity(input.len());
+    let result = decode_with_symbols(input, &mut symbols);
+    zero_symbols(&mut symbols);
+    result
+}
+
+fn decode_with_symbols(input: &str, symbols: &mut Vec<u8>) -> Result<Vec<u8>, Base64Error> {
     let mut standard = false;
     let mut url_safe = false;
     let mut padding = 0usize;
