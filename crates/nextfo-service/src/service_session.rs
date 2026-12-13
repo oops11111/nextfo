@@ -855,8 +855,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             .host
             .http_get(&url, MAX_CLIENT_FILE_BYTES as usize)
             .map_err(|e| {
-                failed(format!(
-                    "subscription fetch failed: {e}; the stored copy was kept"
+                // S-39: same redaction as the store error below; the
+                // fetch error must not echo the URL or its host.
+                failed(redact(
+                    &format!("subscription fetch failed: {e}; the stored copy was kept"),
+                    &secrets,
                 ))
             })?;
         let parsed = fronts_from_bytes(&bytes)?;
