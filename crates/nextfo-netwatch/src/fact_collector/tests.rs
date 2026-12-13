@@ -41,6 +41,7 @@ impl<T> Drop for Table<T> {
 }
 struct Fake {
     interfaces: Option<Result<Table<InterfaceFact>, Unknown>>,
+    interfaces_recheck: Option<Result<Table<InterfaceFact>, Unknown>>,
     routes: Option<Result<Table<RouteFact>, Unknown>>,
     counts: Rc<RefCell<Counts>>,
 }
@@ -49,7 +50,13 @@ impl Api for Fake {
     type Routes = Table<RouteFact>;
     fn interfaces(&mut self) -> Result<Self::Interfaces, Unknown> {
         self.counts.borrow_mut().interfaces += 1;
-        let mut table = self.interfaces.take().expect("no second interface query")?;
+        // S-31: collect queries interfaces twice (bracketing routes).
+        let slot = if self.interfaces.is_some() {
+            &mut self.interfaces
+        } else {
+            &mut self.interfaces_recheck
+        };
+        let mut table = slot.take().expect("no third interface query")?;
         table.owned = true;
         Ok(table)
     }
@@ -65,6 +72,21 @@ fn fake() -> Fake {
     let identity = Identity { luid: 7, index: 2 };
     Fake {
         interfaces: Some(Ok(Table {
+            rows: vec![InterfaceFact {
+                identity,
+                if_type: 6,
+                tunnel_type: 0,
+                up: true,
+                os_reported_flags: OsReportedFlags::from_bits(0),
+            }],
+            count: 1,
+            error: None,
+            panic: false,
+            which: 0,
+            counts: counts.clone(),
+            owned: false,
+        })),
+        interfaces_recheck: Some(Ok(Table {
             rows: vec![InterfaceFact {
                 identity,
                 if_type: 6,
@@ -107,9 +129,9 @@ fn failure(api: &mut Fake) -> Unknown {
 fn fixed_calls_return_only_unbound_facts_and_release_both_tables() {
     let mut api = fake();
     let facts = collect(&mut api).unwrap_or_else(|_| panic!("fake facts"));
-    assert_eq!(api.counts.borrow().interfaces, 1);
+    assert_eq!(api.counts.borrow().interfaces, 2);
     assert_eq!(api.counts.borrow().routes, 1);
-    assert_eq!(api.counts.borrow().freed, [1, 1]);
+    assert_eq!(api.counts.borrow().freed, [2, 1]);
     assert_eq!(facts.interfaces.len(), 1);
     assert_eq!(facts.routes.len(), 1);
     assert!(facts.interfaces[0].physical().is_none());
@@ -264,4 +286,20 @@ fn os_reported_bits_preserve_zero_each_bit_and_all_combinations() {
         };
         assert!(fact.physical().is_none());
     }
+}
+
+#[test]
+fn s31_interface_set_change_between_queries_is_rejected() {
+    let mut api = fake();
+    api.interfaces_recheck
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .rows[0]
+        .identity
+        .luid = 8;
+    assert_eq!(failure(&mut api), Unknown::SnapshotChanged);
+    assert_eq!(api.counts.borrow().interfaces, 2);
+    assert_eq!(api.counts.borrow().freed, [2, 1]);
 }

@@ -16,6 +16,9 @@ pub enum Unknown {
     Malformed,
     OverCap,
     MissingInterface,
+    /// S-31: interface identity set changed between the two queries
+    /// bracketing the route query; tables are not one snapshot.
+    SnapshotChanged,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -191,6 +194,24 @@ fn collect(api: &mut impl Api) -> Result<Facts, Unknown> {
             return Err(Unknown::MissingInterface);
         }
         route_facts.push(row);
+    }
+    // S-31: the interface and route tables are separate queries, not
+    // one snapshot. Re-query interfaces and require the identical
+    // identity set; an interface deleted/recreated (identity reused)
+    // between queries must not silently bind routes to the wrong
+    // interface. This narrows, not eliminates, the race: generation
+    // binding and age policy remain wiring gates (see Facts).
+    let recheck = api.interfaces()?;
+    count(recheck.len(), MAX_INTERFACES)?;
+    let mut recheck_identities = BTreeSet::new();
+    for i in 0..recheck.len() {
+        let row = recheck.row(i)?;
+        if !row.identity.known() || !recheck_identities.insert(row.identity) {
+            return Err(Unknown::Malformed);
+        }
+    }
+    if recheck_identities != identities {
+        return Err(Unknown::SnapshotChanged);
     }
     Ok(Facts {
         interfaces: projected,
