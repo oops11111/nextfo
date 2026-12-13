@@ -28,7 +28,7 @@ impl CallbackContext {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn new_enabled(callback: ChangeCallback) -> Self {
         Self {
             enabled: AtomicBool::new(true),

@@ -20,9 +20,11 @@ mod change_context;
 #[cfg(any(test, all(windows, feature = "pktmon-native-diagnostic")))]
 mod pktmon_capability;
 // Pure P0-2 contract fakes only; never compiled into production consumers.
+// No witness verdict lives here (S-21): see provider_witness_contract.
 #[cfg(test)]
 mod pktmon_contract;
-// Provider-independent P0-2 witness model; synthetic tests only.
+// Provider-independent P0-2 witness model; synthetic tests only. This is
+// the sole witness contract; do not add a second verdict elsewhere.
 #[cfg(test)]
 mod provider_witness_contract;
 // D2 is deliberately unreachable from production consumers until later review.

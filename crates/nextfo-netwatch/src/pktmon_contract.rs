@@ -3,6 +3,15 @@
 //! This module is compiled only for tests. Its values are synthetic fixtures,
 //! not Packet Monitor ABI declarations, OS observations, or production path
 //! evidence. No FFI, pointers, unsafe code, or native APIs are used here.
+//!
+//! S-21: this module no longer contains a witness evaluation. The earlier
+//! three-input witness here was weaker than `provider_witness_contract`
+//! (no challenge, reservation, ready, trace-order, or loss/counter
+//! binding) yet returned the same `CompleteSyntheticWitness` verdict, so
+//! it was deleted rather than left selectable. The provider contract is
+//! the sole P0-2 witness model; nothing in this module is an acceptance
+//! verdict. What remains is capability probing, enumeration projection,
+//! GUID conversion, socket-channel validation, and helper lifecycle.
 
 use std::ops::Range;
 
@@ -506,14 +515,6 @@ struct SocketTuple {
 }
 
 impl SocketTuple {
-    fn reversed(self) -> Self {
-        Self {
-            transport: self.transport,
-            local: self.remote,
-            remote: self.local,
-        }
-    }
-
     fn concrete(self) -> bool {
         self.local.port != 0
             && self.remote.port != 0
@@ -566,6 +567,13 @@ enum ChannelError {
     SocketFailed,
 }
 
+// Validated socket-channel output shape. Fields are the contract surface;
+// the deleted witness evaluation (S-21) was their only reader, and the
+// provider contract defines its own inputs, so nothing reads them today.
+#[expect(
+    dead_code,
+    reason = "channel contract output shape, no reader after S-21"
+)]
 struct SocketObservation {
     source: EvidenceSourceId,
     channel: ChannelId,
@@ -624,207 +632,6 @@ fn validate_channel_output(
         socket: message.socket,
         tuple: message.tuple,
     })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PacketDirection {
-    Outbound,
-    Inbound,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PathBoundary {
-    PhysicalLink,
-    OtherProxy,
-    Tunnel,
-    Unknown,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PacketEvent {
-    attempt: AttemptId,
-    socket: SocketId,
-    tuple: SocketTuple,
-    direction: PacketDirection,
-    boundary: PathBoundary,
-}
-
-struct PacketEvidence {
-    source: EvidenceSourceId,
-    attempt: AttemptId,
-    socket: SocketId,
-    events: Vec<PacketEvent>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReceiptStatus {
-    Accepted,
-    Rejected,
-    Incomplete,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ServiceReceipt {
-    source: EvidenceSourceId,
-    receipt_id: u64,
-    attempt: AttemptId,
-    tuple: SocketTuple,
-    status: ReceiptStatus,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WitnessRejection {
-    MissingSocket,
-    SocketAttemptMismatch,
-    InvalidSocketTuple,
-    MissingPacketEvents,
-    PacketAttemptMismatch,
-    PacketSocketMismatch,
-    PacketTupleMismatch,
-    PacketDirectionTupleMismatch,
-    NonPhysicalOrUnknownBoundary,
-    DirectionCoverageIncomplete,
-    ObservationSourcesNotIndependent,
-    ReceiptMissing,
-    ReceiptSourceNotIndependent,
-    ReceiptAttemptMismatch,
-    ReceiptTupleMismatch,
-    ReceiptNotAccepted,
-}
-
-/// The only positive result is explicitly synthetic and has no production conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WitnessResult {
-    CompleteSyntheticWitness,
-    Rejected(WitnessRejection),
-}
-
-struct PathWitness<'a> {
-    expected_attempt: AttemptId,
-    socket: Option<&'a SocketObservation>,
-    packets: Option<&'a PacketEvidence>,
-    receipt: Option<&'a ServiceReceipt>,
-}
-
-impl PathWitness<'_> {
-    fn evaluate(&self) -> WitnessResult {
-        evaluate_witness_inputs(
-            self.expected_attempt,
-            self.socket,
-            self.packets,
-            self.receipt,
-        )
-    }
-}
-
-fn evaluate_witness(
-    expected_attempt: AttemptId,
-    socket: Option<&SocketObservation>,
-    packets: Option<&PacketEvidence>,
-    receipt: Option<&ServiceReceipt>,
-) -> WitnessResult {
-    PathWitness {
-        expected_attempt,
-        socket,
-        packets,
-        receipt,
-    }
-    .evaluate()
-}
-
-fn evaluate_witness_inputs(
-    expected_attempt: AttemptId,
-    socket: Option<&SocketObservation>,
-    packets: Option<&PacketEvidence>,
-    receipt: Option<&ServiceReceipt>,
-) -> WitnessResult {
-    let Some(socket) = socket else {
-        return WitnessResult::Rejected(WitnessRejection::MissingSocket);
-    };
-    if expected_attempt.0 == 0 || socket.attempt.0 == 0 || socket.attempt != expected_attempt {
-        return WitnessResult::Rejected(WitnessRejection::SocketAttemptMismatch);
-    }
-    if socket.source.0 == 0 || socket.channel.0 == 0 || socket.socket.0 == 0 {
-        return WitnessResult::Rejected(WitnessRejection::MissingSocket);
-    }
-    if !socket.tuple.concrete() {
-        return WitnessResult::Rejected(WitnessRejection::InvalidSocketTuple);
-    }
-    let Some(packets) = packets else {
-        return WitnessResult::Rejected(WitnessRejection::MissingPacketEvents);
-    };
-    if packets.events.is_empty() {
-        return WitnessResult::Rejected(WitnessRejection::MissingPacketEvents);
-    }
-    if packets.source.0 == 0 || packets.source == socket.source {
-        return WitnessResult::Rejected(WitnessRejection::ObservationSourcesNotIndependent);
-    }
-    if packets.attempt != expected_attempt
-        || packets
-            .events
-            .iter()
-            .any(|event| event.attempt != expected_attempt)
-    {
-        return WitnessResult::Rejected(WitnessRejection::PacketAttemptMismatch);
-    }
-    if packets.socket != socket.socket
-        || packets
-            .events
-            .iter()
-            .any(|event| event.socket != socket.socket)
-    {
-        return WitnessResult::Rejected(WitnessRejection::PacketSocketMismatch);
-    }
-    if packets
-        .events
-        .iter()
-        .any(|event| event.tuple != socket.tuple && event.tuple != socket.tuple.reversed())
-    {
-        return WitnessResult::Rejected(WitnessRejection::PacketTupleMismatch);
-    }
-    if packets.events.iter().any(|event| match event.direction {
-        PacketDirection::Outbound => event.tuple != socket.tuple,
-        PacketDirection::Inbound => event.tuple != socket.tuple.reversed(),
-    }) {
-        return WitnessResult::Rejected(WitnessRejection::PacketDirectionTupleMismatch);
-    }
-    if packets
-        .events
-        .iter()
-        .any(|event| event.boundary != PathBoundary::PhysicalLink)
-    {
-        return WitnessResult::Rejected(WitnessRejection::NonPhysicalOrUnknownBoundary);
-    }
-    let outbound = packets
-        .events
-        .iter()
-        .any(|event| event.direction == PacketDirection::Outbound && event.tuple == socket.tuple);
-    let inbound = packets.events.iter().any(|event| {
-        event.direction == PacketDirection::Inbound && event.tuple == socket.tuple.reversed()
-    });
-    if !outbound || !inbound {
-        return WitnessResult::Rejected(WitnessRejection::DirectionCoverageIncomplete);
-    }
-    let Some(receipt) = receipt else {
-        return WitnessResult::Rejected(WitnessRejection::ReceiptMissing);
-    };
-    if receipt.receipt_id == 0
-        || receipt.source == socket.source
-        || receipt.source == packets.source
-        || receipt.source.0 == 0
-    {
-        return WitnessResult::Rejected(WitnessRejection::ReceiptSourceNotIndependent);
-    }
-    if receipt.attempt != expected_attempt {
-        return WitnessResult::Rejected(WitnessRejection::ReceiptAttemptMismatch);
-    }
-    if receipt.tuple != socket.tuple {
-        return WitnessResult::Rejected(WitnessRejection::ReceiptTupleMismatch);
-    }
-    if receipt.status != ReceiptStatus::Accepted {
-        return WitnessResult::Rejected(WitnessRejection::ReceiptNotAccepted);
-    }
-    WitnessResult::CompleteSyntheticWitness
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1262,58 +1069,6 @@ mod tests {
         }
     }
 
-    fn validated_socket(attempt: AttemptId, socket: SocketId) -> SocketObservation {
-        validate_channel_output(
-            EvidenceSourceId(11),
-            ChannelId(12),
-            attempt,
-            ChannelOutput::Received {
-                channel: ChannelId(12),
-                message: connected_message(attempt, socket),
-            },
-            Some(0),
-        )
-        .unwrap()
-    }
-
-    fn physical_events(attempt: AttemptId, socket: SocketId) -> Vec<PacketEvent> {
-        vec![
-            PacketEvent {
-                attempt,
-                socket,
-                tuple: tuple(),
-                direction: PacketDirection::Outbound,
-                boundary: PathBoundary::PhysicalLink,
-            },
-            PacketEvent {
-                attempt,
-                socket,
-                tuple: tuple().reversed(),
-                direction: PacketDirection::Inbound,
-                boundary: PathBoundary::PhysicalLink,
-            },
-        ]
-    }
-
-    fn packets(attempt: AttemptId, socket: SocketId) -> PacketEvidence {
-        PacketEvidence {
-            source: EvidenceSourceId(21),
-            attempt,
-            socket,
-            events: physical_events(attempt, socket),
-        }
-    }
-
-    fn receipt(attempt: AttemptId) -> ServiceReceipt {
-        ServiceReceipt {
-            source: EvidenceSourceId(31),
-            receipt_id: 32,
-            attempt,
-            tuple: tuple(),
-            status: ReceiptStatus::Accepted,
-        }
-    }
-
     #[test]
     fn f8_channel_requires_one_complete_matching_message_and_successful_exit() {
         let attempt = AttemptId(1);
@@ -1545,73 +1300,8 @@ mod tests {
     }
 
     #[test]
-    fn f10_three_correlated_synthetic_inputs_are_required() {
+    fn f11_invalid_socket_tuples_reject() {
         let attempt = AttemptId(1);
-        let socket = validated_socket(attempt, SocketId(2));
-        let packet_events = packets(attempt, SocketId(2));
-        let server_receipt = receipt(attempt);
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&packet_events),
-                Some(&server_receipt)
-            ),
-            WitnessResult::CompleteSyntheticWitness
-        );
-        assert_eq!(
-            evaluate_witness(attempt, Some(&socket), Some(&packet_events), None),
-            WitnessResult::Rejected(WitnessRejection::ReceiptMissing)
-        );
-        assert_eq!(
-            evaluate_witness(attempt, Some(&socket), None, Some(&server_receipt)),
-            WitnessResult::Rejected(WitnessRejection::MissingPacketEvents)
-        );
-        assert_eq!(
-            evaluate_witness(attempt, None, Some(&packet_events), Some(&server_receipt)),
-            WitnessResult::Rejected(WitnessRejection::MissingSocket)
-        );
-    }
-
-    #[test]
-    fn f11_attempt_socket_tuple_and_receipt_mismatches_reject() {
-        let attempt = AttemptId(1);
-        let socket = validated_socket(attempt, SocketId(2));
-        let mut packet_events = packets(attempt, SocketId(2));
-        packet_events.events[0].socket = SocketId(3);
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&packet_events),
-                Some(&receipt(attempt))
-            ),
-            WitnessResult::Rejected(WitnessRejection::PacketSocketMismatch)
-        );
-
-        let mut packet_events = packets(attempt, SocketId(2));
-        packet_events.events[0].tuple.remote.port += 1;
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&packet_events),
-                Some(&receipt(attempt))
-            ),
-            WitnessResult::Rejected(WitnessRejection::PacketTupleMismatch)
-        );
-
-        let mut wrong_receipt = receipt(attempt);
-        wrong_receipt.attempt = AttemptId(9);
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&packets(attempt, SocketId(2))),
-                Some(&wrong_receipt)
-            ),
-            WitnessResult::Rejected(WitnessRejection::ReceiptAttemptMismatch)
-        );
 
         for invalid in [
             SocketTuple {
@@ -1659,29 +1349,6 @@ mod tests {
                 Err(ChannelError::InvalidTuple)
             ));
         }
-
-        let invalid_socket = SocketObservation {
-            source: EvidenceSourceId(11),
-            channel: ChannelId(12),
-            attempt,
-            socket: SocketId(2),
-            tuple: SocketTuple {
-                local: Endpoint {
-                    port: 0,
-                    ..tuple().local
-                },
-                ..tuple()
-            },
-        };
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&invalid_socket),
-                Some(&packets(attempt, SocketId(2))),
-                Some(&receipt(attempt))
-            ),
-            WitnessResult::Rejected(WitnessRejection::InvalidSocketTuple)
-        );
 
         let mut udp_v6_message = connected_message(attempt, SocketId(2));
         udp_v6_message.tuple = SocketTuple {
@@ -1778,112 +1445,5 @@ mod tests {
             Some(0),
         )
         .is_ok());
-    }
-
-    #[test]
-    fn f12_other_proxy_tunnel_and_unknown_boundaries_reject() {
-        for boundary in [
-            PathBoundary::OtherProxy,
-            PathBoundary::Tunnel,
-            PathBoundary::Unknown,
-        ] {
-            let attempt = AttemptId(1);
-            let socket = validated_socket(attempt, SocketId(2));
-            let mut packet_events = packets(attempt, SocketId(2));
-            packet_events.events[0].boundary = boundary;
-            assert_eq!(
-                evaluate_witness(
-                    attempt,
-                    Some(&socket),
-                    Some(&packet_events),
-                    Some(&receipt(attempt))
-                ),
-                WitnessResult::Rejected(WitnessRejection::NonPhysicalOrUnknownBoundary)
-            );
-        }
-    }
-
-    #[test]
-    fn f13_duplicate_source_ids_incomplete_direction_and_receipt_conflicts_reject() {
-        let attempt = AttemptId(1);
-        let socket = validated_socket(attempt, SocketId(2));
-
-        let mut contradictory_direction = packets(attempt, SocketId(2));
-        contradictory_direction.events.push(PacketEvent {
-            attempt,
-            socket: SocketId(2),
-            tuple: tuple(),
-            direction: PacketDirection::Inbound,
-            boundary: PathBoundary::PhysicalLink,
-        });
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&contradictory_direction),
-                Some(&receipt(attempt))
-            ),
-            WitnessResult::Rejected(WitnessRejection::PacketDirectionTupleMismatch)
-        );
-
-        let mut packet_events = packets(attempt, SocketId(2));
-        packet_events.events.pop();
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&packet_events),
-                Some(&receipt(attempt))
-            ),
-            WitnessResult::Rejected(WitnessRejection::DirectionCoverageIncomplete)
-        );
-
-        let mut duplicate_source_receipt = receipt(attempt);
-        duplicate_source_receipt.source = packet_events.source;
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&packets(attempt, SocketId(2))),
-                Some(&duplicate_source_receipt)
-            ),
-            WitnessResult::Rejected(WitnessRejection::ReceiptSourceNotIndependent)
-        );
-
-        let mut duplicate_observation_source = packets(attempt, SocketId(2));
-        duplicate_observation_source.source = EvidenceSourceId(11);
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&duplicate_observation_source),
-                Some(&receipt(attempt))
-            ),
-            WitnessResult::Rejected(WitnessRejection::ObservationSourcesNotIndependent)
-        );
-
-        let mut rejected_receipt = receipt(attempt);
-        rejected_receipt.status = ReceiptStatus::Rejected;
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&packets(attempt, SocketId(2))),
-                Some(&rejected_receipt)
-            ),
-            WitnessResult::Rejected(WitnessRejection::ReceiptNotAccepted)
-        );
-
-        let mut incomplete_receipt = receipt(attempt);
-        incomplete_receipt.status = ReceiptStatus::Incomplete;
-        assert_eq!(
-            evaluate_witness(
-                attempt,
-                Some(&socket),
-                Some(&packets(attempt, SocketId(2))),
-                Some(&incomplete_receipt)
-            ),
-            WitnessResult::Rejected(WitnessRejection::ReceiptNotAccepted)
-        );
     }
 }
