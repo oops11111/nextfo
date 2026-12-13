@@ -1,0 +1,53 @@
+# U-9: the ordered-dither GL fixture is #[ignore]d (it needs an owned
+# desktop GL context), so the PR CI never compiles or runs the patched
+# egui_glow shader. This workflow runs it on demand and weekly on a
+# Windows runner. It is deliberately not a PR gate: hosted runners may
+# lack a usable GL context, and a failure here means "check the shader
+# on a real desktop", not "block the merge" -- but a GLSL syntax/link
+# error must surface here instead of on a user's machine.
+name: GL fixture
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, Monday 03:17 UTC (off the hour to avoid schedule pile-ups).
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gl-fixture-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  CARGO_INCREMENTAL: "0"
+  RUSTUP_TOOLCHAIN: "1.99.0"
+
+jobs:
+  gl-fixture:
+    name: windows-latest (ordered-dither GL fixture)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: 1.99.0
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Ordered-dither GL fixture (ignored test, owned context)
+        run: >
+          cargo test --locked -p nextfo-ui --lib --
+          --ignored --exact
+          ordered_dither_graphics_fixture::owned_graphics_fixture
