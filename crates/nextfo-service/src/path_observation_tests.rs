@@ -144,11 +144,11 @@ fn every_required_source_preserves_unknown_and_conflict() {
 #[test]
 fn proxy_flags_are_only_corroboration_and_absence_is_not_false() {
     let (mut o, c, p) = fixture();
-    for value in [None, Some(false), Some(true)] {
+    for value in [None, Some(false)] {
         o.corroboration = Corroboration {
             proxy_enabled: value,
-            autodetect: value,
-            proxy_value_present: value,
+            autodetect: Some(true),
+            proxy_value_present: Some(true),
         };
         assert_eq!(classify(&o, &c, Some(p)), Status::Observed(Path::Direct));
         o.path = Source::Unknown(Unknown::PathUnconfirmed);
@@ -157,6 +157,42 @@ fn proxy_flags_are_only_corroboration_and_absence_is_not_false() {
             Status::Unknown(Unknown::PathUnconfirmed)
         );
         o.path = fixture().0.path;
+    }
+    // S-36: an affirmatively enabled proxy contradicts Direct and
+    // vetoes it; corroboration still cannot create a path.
+    o.corroboration = Corroboration {
+        proxy_enabled: Some(true),
+        autodetect: None,
+        proxy_value_present: None,
+    };
+    assert_eq!(
+        classify(&o, &c, Some(p)),
+        Status::Conflict(Conflict::Observation)
+    );
+    o.path = Source::Unknown(Unknown::PathUnconfirmed);
+    assert_eq!(
+        classify(&o, &c, Some(p)),
+        Status::Unknown(Unknown::PathUnconfirmed)
+    );
+}
+
+#[test]
+fn s36_policy_age_and_span_have_model_upper_bounds() {
+    let (o, c, p) = fixture();
+    for policy in [
+        Policy {
+            max_age_ms: MAX_POLICY_AGE_MS + 1,
+            ..p
+        },
+        Policy {
+            max_span_ms: MAX_POLICY_SPAN_MS + 1,
+            ..p
+        },
+    ] {
+        assert_eq!(
+            classify(&o, &c, Some(policy)),
+            Status::Unknown(Unknown::PolicyMissing)
+        );
     }
 }
 

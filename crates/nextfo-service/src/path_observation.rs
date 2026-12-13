@@ -1,5 +1,14 @@
 //! P0-2 C: internal, pure observation policy, never a path detector by itself.
 //! No OS/clock reads, wire types, samples, task scheduling or network actions.
+//!
+//! Producer contract (S-36, wiring gate): `PathEvidence` and
+//! `RetryTicket` may only be constructed by a future reviewed
+//! in-crate producer that independently establishes the path /
+//! explicit user intent. They must never be deserialized from
+//! caller, IPC, or file input, and no consumer may treat
+//! `Observed(Direct)` as path proof until that producer exists and
+//! is reviewed. Corroboration can veto Direct (proxy enabled) but
+//! can never create it.
 use crate::front_quality::{admit, cooldown_ready, MeasureScope, SessionPhase};
 use crate::protocol::front_quality::QualityTier;
 use crate::protocol::GuardSummary;
@@ -82,6 +91,11 @@ pub struct Instant {
     pub domain: u64,
     pub ticks_ms: u64,
 }
+
+/// S-36 model bounds: a policy asking for more than this is not a
+/// freshness policy and is rejected as missing.
+pub const MAX_POLICY_AGE_MS: u64 = 5 * 60 * 1_000;
+pub const MAX_POLICY_SPAN_MS: u64 = 60 * 1_000;
 
 /// No default age/span, and no reuse of the quality result TTL.
 #[derive(Clone, Copy)]
@@ -178,7 +192,12 @@ pub enum Status {
 
 fn fresh(o: &Observation, c: &Current, p: Option<Policy>) -> Result<(), Status> {
     let p = p.ok_or(Status::Unknown(Unknown::PolicyMissing))?;
-    if p.schema == 0 || p.source_revision == 0 || p.collector_revision == 0 {
+    if p.schema == 0
+        || p.source_revision == 0
+        || p.collector_revision == 0
+        || p.max_age_ms > MAX_POLICY_AGE_MS
+        || p.max_span_ms > MAX_POLICY_SPAN_MS
+    {
         return Err(Status::Unknown(Unknown::PolicyMissing));
     }
     if o.schema != p.schema
@@ -252,7 +271,12 @@ fn classify_path(o: &Observation, c: &Current) -> Result<Path, Status> {
             None => return Err(Status::Unknown(Unknown::IdentityUnconfirmed)),
         }
     }
-    // Corroboration intentionally does not influence path classification.
+    // S-36: corroboration can veto but never create a path. An
+    // affirmatively enabled system proxy contradicts Direct; absent
+    // or weaker flags (autodetect, value present) do not.
+    if evidence.path == Path::Direct && o.corroboration.proxy_enabled == Some(true) {
+        return Err(Status::Conflict(Conflict::Observation));
+    }
     Ok(evidence.path)
 }
 
