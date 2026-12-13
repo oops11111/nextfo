@@ -873,6 +873,7 @@ fn recovery_storage_failure(error: ProtectedStorageError) -> RecoveryFailureKind
         | ProtectedStorageError::UnsafeNamespace
         | ProtectedStorageError::ExistingStateRequiresReview
         | ProtectedStorageError::CreationMayRemain(_)
+        | ProtectedStorageError::ManifestUnauthenticated
         | ProtectedStorageError::Busy => RecoveryFailureKind::ImageMismatch,
     }
 }
@@ -1989,6 +1990,7 @@ fn map_storage_failure(error: ProtectedStorageError) -> JournalFailureKind {
         ProtectedStorageError::UnsupportedAnchor
         | ProtectedStorageError::UnsupportedObservation
         | ProtectedStorageError::UnsafeNamespace
+        | ProtectedStorageError::ManifestUnauthenticated
         | ProtectedStorageError::Journal(_) => JournalFailureKind::Other,
     }
 }

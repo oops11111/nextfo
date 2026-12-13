@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 
 use crate::journal::{
     IntentReceipt, Journal, JournalEntry, JournalError, JournalHistory, JournalScope,
-    JournalSnapshot, Operation, OperationResult, RecoveryAction, RecoveryJournal,
-    TransactionCloseOut,
+    JournalSnapshot, ManifestAuthentication, Operation, OperationResult, RecoveryAction,
+    RecoveryJournal, TransactionCloseOut,
 };
 use crate::windows_handle_facts::{observe_handle, HandleFacts};
 use crate::windows_handle_security_facts::{
@@ -131,6 +131,7 @@ pub enum ProtectedStorageError {
     PendingUnknown,
     Cancelled,
     Journal(JournalError),
+    ManifestUnauthenticated,
 }
 
 /// The first fixed failure is preserved separately from the fact that an
@@ -164,6 +165,7 @@ fn bootstrap_failure(error: ProtectedStorageError) -> BootstrapFailure {
             BootstrapFailure::Other
         }
         ProtectedStorageError::CreationMayRemain(cause) => cause,
+        ProtectedStorageError::ManifestUnauthenticated => BootstrapFailure::Other,
     }
 }
 
@@ -1065,6 +1067,7 @@ pub enum StageImageFailureKind {
     AlreadyExists,
     IoFailure,
     Journal,
+    ManifestUnauthenticated,
 }
 
 #[cfg(feature = "protected-image-staging")]
@@ -1134,7 +1137,13 @@ pub fn create_fresh_system_journal(
     manifest: &Manifest,
     scope: JournalScope<'_>,
     cancellation: CancellationToken,
+    authentication: ManifestAuthentication,
 ) -> Result<ProtectedJournal, ProtectedStorageError> {
+    // I-6 fail-closed gate: no transaction namespace is created for an
+    // unauthenticated manifest.
+    authentication
+        .require()
+        .map_err(|_| ProtectedStorageError::ManifestUnauthenticated)?;
     Journal::validate_protected_scope(manifest, &scope).map_err(ProtectedStorageError::Journal)?;
     cancellation.check()?;
     let actor = require_current_system_actor()?;
@@ -2564,7 +2573,17 @@ pub fn stage_nextfo_service_image<'journal>(
     manifest: &Manifest,
     scope: JournalScope<'_>,
     source: &File,
+    authentication: ManifestAuthentication,
 ) -> Result<StagedServiceImage<'journal>, StageImageFailure> {
+    // I-6: staging is refused for an unauthenticated manifest even if a
+    // journal somehow exists.
+    if authentication.require().is_err() {
+        return Err(stage_failure_kind(
+            StageImageFailureKind::ManifestUnauthenticated,
+            StageImageEffect::NoImageMutation,
+            StageImageJournalStatus::NotStarted,
+        ));
+    }
     match require_current_system_actor().map_err(|error| {
         stage_failure(
             error,
@@ -3375,6 +3394,9 @@ fn stage_storage_kind(error: ProtectedStorageError) -> StageImageFailureKind {
         ProtectedStorageError::ExistingStateRequiresReview => StageImageFailureKind::AlreadyExists,
         ProtectedStorageError::Journal(_) => StageImageFailureKind::Journal,
         ProtectedStorageError::CreationMayRemain(_) => StageImageFailureKind::IoFailure,
+        ProtectedStorageError::ManifestUnauthenticated => {
+            StageImageFailureKind::ManifestUnauthenticated
+        }
     }
 }
 

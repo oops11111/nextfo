@@ -48,9 +48,12 @@ pub use windows_maintenance::{
 pub use windows_preflight::{observe_old_service_image_command, RetainedOldServiceImageCommand};
 
 #[cfg(all(windows, feature = "i2-image-stage"))]
+pub use nextfo_payload_manifest_contract::journal::ManifestAuthentication;
+#[cfg(all(windows, feature = "i2-image-stage"))]
 pub use nextfo_payload_manifest_contract::protected_storage::{
-    stage_nextfo_service_image, verify_staged_service_image, StageImageEffect, StageImageFailure,
-    StageImageFailureKind, StageImageJournalStatus, StagedServiceImage,
+    create_fresh_system_journal, stage_nextfo_service_image, verify_staged_service_image,
+    StageImageEffect, StageImageFailure, StageImageFailureKind, StageImageJournalStatus,
+    StagedServiceImage,
 };
 
 #[cfg(all(windows, feature = "i2-image-stop"))]

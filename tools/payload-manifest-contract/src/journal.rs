@@ -87,6 +87,7 @@ pub enum JournalError {
     WrongReceipt,
     InvalidTransition,
     SequenceExhausted,
+    ManifestUnauthenticated,
 }
 
 /// Per-attempt identifier supplied by the caller. It is opaque in diagnostics
@@ -235,6 +236,32 @@ impl ValidatedRecoveryCheckpoint {
 
     pub fn result(self) -> Option<OperationResult> {
         self.result
+    }
+}
+
+/// Host attestation that the payload manifest (and therefore every image
+/// digest it binds) is authenticated (I-6). The manifest itself carries no
+/// signature and the signing identity is not yet decided, so this type is
+/// the fail-closed wiring gate: transaction creation and image staging
+/// refuse [`ManifestAuthentication::Unauthenticated`] before any namespace
+/// or journal mutation. `HostVerifiedPackageSignature` is an attestation,
+/// not proof: the installer host must have verified a package signature
+/// (for example the MSI/Authenticode signature, once the signing identity
+/// exists) covering the manifest and the staged image bytes, in the same
+/// trust decision that authorized running the installer. Nothing in this
+/// crate verifies that signature.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManifestAuthentication {
+    Unauthenticated,
+    HostVerifiedPackageSignature,
+}
+
+impl ManifestAuthentication {
+    pub fn require(self) -> Result<(), JournalError> {
+        match self {
+            ManifestAuthentication::HostVerifiedPackageSignature => Ok(()),
+            ManifestAuthentication::Unauthenticated => Err(JournalError::ManifestUnauthenticated),
+        }
     }
 }
 
@@ -3977,6 +4004,18 @@ pub(crate) mod tests {
             )
             .close_out(),
             None
+        );
+    }
+
+    #[test]
+    fn i6_unauthenticated_manifest_is_refused() {
+        assert_eq!(
+            ManifestAuthentication::Unauthenticated.require(),
+            Err(JournalError::ManifestUnauthenticated)
+        );
+        assert_eq!(
+            ManifestAuthentication::HostVerifiedPackageSignature.require(),
+            Ok(())
         );
     }
 }
