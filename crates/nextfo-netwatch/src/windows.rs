@@ -17,6 +17,8 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKET_ADDRESS};
 
+use crate::change_context::CallbackContext;
+pub use crate::change_context::ChangeCallback;
 use crate::lan::AdapterInfo;
 
 /// Lists all adapters (read-only `GetAdaptersAddresses`).
@@ -108,33 +110,6 @@ fn sockaddr_ip(s: &SOCKET_ADDRESS) -> Option<IpAddr> {
         Some(IpAddr::V6(Ipv6Addr::from(o)))
     } else {
         None
-    }
-}
-
-/// Callback invoked (from a system thread pool thread) on any interface or
-/// unicast address change. Must be cheap and must not block.
-pub type ChangeCallback = Box<dyn Fn() + Send + Sync + 'static>;
-
-struct CallbackContext {
-    enabled: std::sync::atomic::AtomicBool,
-    callback: ChangeCallback,
-}
-
-impl CallbackContext {
-    fn enable(&self) {
-        self.enabled
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    fn disable(&self) {
-        self.enabled
-            .store(false, std::sync::atomic::Ordering::Release);
-    }
-
-    fn dispatch(&self) {
-        if self.enabled.load(std::sync::atomic::Ordering::Acquire) {
-            (self.callback)();
-        }
     }
 }
 
@@ -264,13 +239,12 @@ unsafe extern "system" fn on_address(
 
 impl ChangeNotifier {
     /// Registers both notifications for IPv4 and IPv6. Read-only: no
-    /// system state changes. Not used by the default tests.
+    /// system state changes. Not used by the default tests. Events that
+    /// fire between the two registrations are latched and replayed as one
+    /// coalesced callback once registration completes (S-20).
     pub fn register(callback: ChangeCallback) -> Result<Self, RegisterFailure> {
         let mut me = ChangeNotifier {
-            owner: NotificationOwner::new(Box::new(CallbackContext {
-                enabled: std::sync::atomic::AtomicBool::new(false),
-                callback,
-            })),
+            owner: NotificationOwner::new(Box::new(CallbackContext::new(callback))),
         };
         let ctx = me
             .owner
@@ -364,10 +338,7 @@ mod cancellation_tests {
             delivered_in_callback.fetch_add(1, Ordering::SeqCst);
         });
         let mut me = ChangeNotifier {
-            owner: NotificationOwner::new(Box::new(CallbackContext {
-                enabled: std::sync::atomic::AtomicBool::new(false),
-                callback: context,
-            })),
+            owner: NotificationOwner::new(Box::new(CallbackContext::new(context))),
         };
         assert!(me
             .owner
@@ -415,10 +386,7 @@ mod cancellation_tests {
         let callback: ChangeCallback = Box::new(move || {
             delivered_in_callback.fetch_add(1, Ordering::SeqCst);
         });
-        let mut owner = NotificationOwner::new(Box::new(CallbackContext {
-            enabled: std::sync::atomic::AtomicBool::new(false),
-            callback,
-        }));
+        let mut owner = NotificationOwner::new(Box::new(CallbackContext::new(callback)));
         assert!(owner
             .record_registration(1usize as HANDLE, true, ERROR_SUCCESS)
             .is_ok());
@@ -455,10 +423,7 @@ mod cancellation_tests {
         let context: ChangeCallback = Box::new(move || {
             let _ = &marker;
         });
-        let mut core = NotificationOwner::new(Box::new(CallbackContext {
-            enabled: std::sync::atomic::AtomicBool::new(true),
-            callback: context,
-        }));
+        let mut core = NotificationOwner::new(Box::new(CallbackContext::new_enabled(context)));
         assert!(core
             .record_registration(1usize, true, ERROR_SUCCESS)
             .is_ok());

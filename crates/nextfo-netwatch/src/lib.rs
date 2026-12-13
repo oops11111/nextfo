@@ -13,6 +13,10 @@
 //!   registration. Default tests never register notifications.
 
 pub mod debounce;
+// Callback gate for the Windows notifier; platform-independent so the
+// registration-window replay (S-20) is testable off Windows.
+#[cfg(any(windows, test))]
+mod change_context;
 #[cfg(any(test, all(windows, feature = "pktmon-native-diagnostic")))]
 mod pktmon_capability;
 // Pure P0-2 contract fakes only; never compiled into production consumers.
