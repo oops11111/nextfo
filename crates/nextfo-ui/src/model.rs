@@ -886,6 +886,7 @@ impl ViewModel {
                 .is_some_and(|s| Some(s) != stamp.as_ref())
         {
             self.check = None;
+            self.check_report = None;
             self.country = None;
             self.check_stamp = None;
         }
@@ -1156,6 +1157,7 @@ impl ViewModel {
                 if cmd == Command::Check {
                     self.auto_check_armed = false;
                     self.check = None;
+                    self.check_report = None;
                     self.country = None;
                     self.check_stamp = None;
                     self.evidence_stamp = None;
@@ -1171,6 +1173,7 @@ impl ViewModel {
                 {
                     self.may_need_unlock = true;
                     self.check = None;
+                    self.check_report = None;
                     self.country = None;
                 }
                 self.last_failure = Some(f);
@@ -2391,6 +2394,37 @@ pub(crate) mod tests {
             vm.check_report().unwrap().egress,
             EgressCheck::MatchesLanding
         );
+    }
+
+    #[test]
+    fn stale_stamp_clears_the_retained_check_report() {
+        // P1-34 residual: the retained report must die with the check
+        // line when the evidence stamp moves or vanishes, and on check
+        // failure — never outlive the session it described.
+        let mut vm = vm_in(UiState::Protected);
+        vm.apply_outcome(
+            Outcome::Checked(
+                report(EgressCheck::MatchesLanding, CountryCode::parse("NL")),
+                stamp(1, 1),
+            ),
+            0,
+        );
+        assert!(vm.check_report().is_some());
+        // A diagnostic under a different stamp invalidates the check.
+        vm.apply_diagnostic(vm.ticket(), diagnostic(2, 2));
+        assert!(vm.check_report().is_none());
+        assert!(vm.check_line().is_none());
+        // A failed check clears it too.
+        let mut vm = vm_in(UiState::Protected);
+        vm.apply_outcome(
+            Outcome::Checked(
+                report(EgressCheck::MatchesLanding, CountryCode::parse("NL")),
+                stamp(1, 1),
+            ),
+            0,
+        );
+        vm.apply_outcome(Outcome::Failed(Command::Check, Failure::Unknown), 0);
+        assert!(vm.check_report().is_none());
     }
 
     #[test]
