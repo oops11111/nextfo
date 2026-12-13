@@ -470,6 +470,13 @@ impl NextfoApp {
         if !self.backend_started || self.first_run.is_some() {
             return;
         }
+        // U-11: a list read is already in flight; coalesce instead of
+        // queueing another serial read behind a long command. The
+        // in-flight reply refreshes the same list.
+        if self.vm.panel_busy() == Some(crate::model::PanelBusy::List) {
+            self.vm.start_list();
+            return;
+        }
         // Only a newly acquired List busy belongs to this submission.
         // A rejected extra read cannot settle an existing owner.
         let owns_list = self.vm.panel_busy().is_none();
@@ -3072,6 +3079,20 @@ mod ordinary_list_queue_tests {
             assert_eq!(app.saved_meta, saved);
             assert_ne!(app.vm.list_failure(), Some(Failure::Unconfirmed));
         }
+    }
+
+    #[test]
+    fn list_fronts_coalesces_while_a_list_read_is_in_flight() {
+        // U-11: repeated panel opens during a long command queue one
+        // list read, not a serial pile of them.
+        let (jobs, receiver) = mpsc::channel();
+        let mut app = app(jobs, View::AccelPanel);
+        app.list_fronts();
+        app.list_fronts();
+        app.list_fronts();
+        assert_eq!(app.vm.panel_busy(), Some(PanelBusy::List));
+        assert!(receiver.try_recv().is_ok(), "the first read is queued");
+        assert!(receiver.try_recv().is_err(), "no extra reads are queued");
     }
 
     #[test]
