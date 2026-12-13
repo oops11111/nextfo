@@ -78,7 +78,8 @@ pulls in the `windows-sys` 0.61 line already in the lockfile. No GPL code.
   `service uninstall --i-understand` stops and deletes it and, once the
   deletion succeeds, clears the WFP guard rules (uninstall restores
   public network access; a merely marked-for-deletion service keeps the
-  block); `service status` is read-only. Without `--i-understand`,
+  block and the command exits non-zero, because uninstall did not clear
+  the rules); `service status` is read-only. Without `--i-understand`,
   install / uninstall exit 2 before any SCM call. All three need
   Administrator for real changes.
 
@@ -90,7 +91,7 @@ pulls in the `windows-sys` 0.61 line already in the lockfile. No GPL code.
 | Service stop / system shutdown | stopped by `ServiceCore::on_stop` | **kept**, even with `unlock_on_exit` |
 | Service crash / kill | not cleaned up by the service | **kept** (persistent WFP filters survive the process) |
 | `service uninstall` (deletion completed) | stopped | **cleared** (guard rules removed; public access restored) |
-| `service uninstall` (only marked for deletion, or SCM call failed) | stopped | **kept** (clear it with `guard unlock --i-understand`) |
+| `service uninstall` (only marked for deletion, or SCM call failed) | stopped | **kept**, command exits non-zero (clear it with `guard unlock --i-understand`) |
 | `unlock` request with the exact `confirm` text, from an elevated Administrator | must be idle | removed |
 | `unlock` (or unlocking `disconnect`) from anyone else | unchanged | **kept** (`forbidden_not_elevated_admin`) |
 | Network change / resume from sleep, re-apply fails | keeps running | previous policy **kept** (`KeptPrevious`), never unlocked |

@@ -54,11 +54,14 @@ fn install_status_pipe_uninstall() {
         "{text}"
     );
     let (code, text) = run(&["service", "uninstall", "--i-understand"]);
-    assert_eq!(code, Some(0), "{text}");
-    let deleted_and_cleared = text.contains("service NextfoGuard removed.")
+    let deleted_and_cleared = code == Some(0)
+        && text.contains("service NextfoGuard removed.")
         && text.contains("guard rules cleared by uninstall:");
-    let marked_and_preserved = text.contains("service NextfoGuard marked for deletion.")
-        && text.contains("the WFP guard was NOT unlocked: the service deletion has not completed.");
+    // P0-4: marked-for-deletion did not clear the rules, so it must
+    // exit non-zero and say so; it must never report success.
+    let marked_and_preserved = code != Some(0)
+        && text.contains("service NextfoGuard marked for deletion.")
+        && text.contains("uninstall did NOT clear the WFP guard rules");
     assert!(deleted_and_cleared ^ marked_and_preserved, "{text}");
     assert_no_guard_objects();
 }

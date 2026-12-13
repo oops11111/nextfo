@@ -190,11 +190,13 @@ mod imp {
                     // Marked for deletion only: the service may still be
                     // running, so the rules stay until the deletion
                     // completes or the operator unlocks directly.
-                    println!("service NextfoGuard marked for deletion.");
-                    println!(
-                        "the WFP guard was NOT unlocked: the service deletion has not completed. Run `nextfo-cli guard unlock --i-understand` as Administrator to clear the guard rules."
+                    // P0-4: uninstall must clear the rules; this branch
+                    // did not, so it must not report success.
+                    eprintln!("service NextfoGuard marked for deletion.");
+                    eprintln!(
+                        "nextfo-cli: uninstall did NOT clear the WFP guard rules: the service deletion has not completed and public traffic may still be blocked. Close any open handles to the service and re-run `nextfo-cli service uninstall --i-understand`, or run `nextfo-cli guard unlock --i-understand` as Administrator to clear the guard rules."
                     );
-                    ExitCode::SUCCESS
+                    ExitCode::from(1)
                 }
             }
             Err(e) => {
