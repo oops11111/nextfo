@@ -37,6 +37,19 @@ impl CallbackContext {
         }
     }
 
+    /// Invoke the callback without letting a panic cross the FFI
+    /// boundary (S-30): dispatch runs on a system thread-pool thread
+    /// inside an `extern "system"` callback, where unwinding is UB /
+    /// process abort. A panicking callback is swallowed; the change
+    /// it missed is recovered by the next event or re-detect. (With
+    /// panic=abort builds this cannot help; the callback contract
+    /// still requires cheap, non-panicking work.)
+    fn invoke(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (self.callback)();
+        }));
+    }
+
     /// Enable delivery and replay one coalesced callback if any event was
     /// dispatched while disabled.
     pub(crate) fn enable(&self) {
@@ -45,7 +58,7 @@ impl CallbackContext {
         // dispatch itself or observed by the swap below, never lost.
         self.enabled.store(true, Ordering::SeqCst);
         if self.pending.swap(false, Ordering::SeqCst) {
-            (self.callback)();
+            self.invoke();
         }
     }
 
@@ -56,7 +69,7 @@ impl CallbackContext {
     pub(crate) fn dispatch(&self) {
         self.pending.store(true, Ordering::SeqCst);
         if self.enabled.load(Ordering::SeqCst) && self.pending.swap(false, Ordering::SeqCst) {
-            (self.callback)();
+            self.invoke();
         }
     }
 }
@@ -92,6 +105,15 @@ mod tests {
         // After enable, events deliver immediately.
         context.dispatch();
         assert_eq!(delivered.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn s30_panicking_callback_does_not_escape_dispatch() {
+        let context = CallbackContext::new(Box::new(|| panic!("callback bug")));
+        context.enable();
+        // Must return normally; the panic is contained at the gate.
+        context.dispatch();
+        context.dispatch();
     }
 
     #[test]
