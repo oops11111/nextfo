@@ -167,16 +167,20 @@ impl PipeServer {
     }
 
     /// Borrowed I/O; only this server owns and closes the pipe handle.
-    /// Served reads/writes share a sliding idle deadline (S-2): a client
-    /// that sends nothing for this long loses the instance instead of
-    /// occupying it silently. The deadline resets after every successful
-    /// transfer carrying data, so a client in the middle of a request is
-    /// never cut off for being slow; only a silent one is.
+    /// Served reads/writes run under a [`crate::server::ServeBudget`]
+    /// (P1-15 / S-2): a sliding idle deadline (a silent client loses the
+    /// instance), capped by an absolute connection lifetime and a
+    /// half-line limit, so dripping bytes cannot hold the single pipe
+    /// instance indefinitely. Expiry fails the transfer and the
+    /// connection is disconnected; the WFP block is unaffected.
     pub fn io(&self) -> PipeIo<'_> {
         PipeIo {
             server: self,
-            deadline: Some(Instant::now() + SERVE_IDLE_TIMEOUT),
-            slide: true,
+            budget: Some(crate::server::ServeBudget::new(
+                Instant::now(),
+                SERVE_IDLE_TIMEOUT,
+            )),
+            fixed_deadline: None,
         }
     }
 
@@ -212,8 +216,8 @@ impl PipeServer {
             if served.is_ok() && !self.stop.is_requested() {
                 let mut drain = PipeIo {
                     server: self,
-                    deadline: Some(Instant::now() + Duration::from_secs(2)),
-                    slide: false,
+                    budget: None,
+                    fixed_deadline: Some(Instant::now() + Duration::from_secs(2)),
                 };
                 let mut discard = [0u8; 1024];
                 while matches!(drain.read(&mut discard), Ok(n) if n != 0) {}
@@ -232,13 +236,20 @@ const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Borrowed server I/O, cancellable by the service's latched stop event.
 pub struct PipeIo<'a> {
     server: &'a PipeServer,
-    deadline: Option<Instant>,
-    /// Whether a successful transfer carrying data moves the deadline
-    /// forward. The post-reply drain keeps its fixed deadline.
-    slide: bool,
+    /// Served-connection budget (idle + absolute + half-line). `None` only
+    /// for the post-reply drain, which keeps its fixed deadline.
+    budget: Option<crate::server::ServeBudget>,
+    fixed_deadline: Option<Instant>,
 }
 
 impl PipeIo<'_> {
+    fn deadline(&self) -> Option<Instant> {
+        match &self.budget {
+            Some(budget) => Some(budget.deadline()),
+            None => self.fixed_deadline,
+        }
+    }
+
     fn transfer_after_check(
         &self,
         buffer: Buffer<'_>,
@@ -252,7 +263,7 @@ impl PipeIo<'_> {
             handle,
             buffer,
             Some(&self.server.stop),
-            self.deadline,
+            self.deadline(),
             before_issue,
         )
         .or_else(|error| {
@@ -270,8 +281,10 @@ impl Read for PipeIo<'_> {
             return Ok(0);
         }
         let n = self.transfer_after_check(Buffer::Read(bytes), || {})?;
-        if n > 0 && self.slide {
-            self.deadline = Some(Instant::now() + SERVE_IDLE_TIMEOUT);
+        if n > 0 {
+            if let Some(budget) = &mut self.budget {
+                budget.note_read(&bytes[..n], Instant::now());
+            }
         }
         Ok(n)
     }
@@ -283,8 +296,10 @@ impl Write for PipeIo<'_> {
             return Ok(0);
         }
         let n = self.transfer_after_check(Buffer::Write(bytes), || {})?;
-        if n > 0 && self.slide {
-            self.deadline = Some(Instant::now() + SERVE_IDLE_TIMEOUT);
+        if n > 0 {
+            if let Some(budget) = &mut self.budget {
+                budget.note_write(Instant::now());
+            }
         }
         Ok(n)
     }

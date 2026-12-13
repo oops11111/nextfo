@@ -3,6 +3,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::authz::CallerIdentity;
 use crate::core::{Connection, GuardBackend, ServiceCore, SessionBackend};
@@ -46,6 +47,86 @@ fn send<W: Write>(writer: &mut W, line: &ResponseLine) -> io::Result<()> {
 /// closed without a reply (S-2). Blank lines carry no request; without a
 /// cap one client could hold the single pipe instance forever.
 const MAX_CONSECUTIVE_BLANK_LINES: usize = 100;
+
+/// Absolute lifetime of one served connection (P1-15 / S-2). The sliding
+/// idle deadline alone can be held forever by dripping one byte (or one
+/// complete request) per idle window, occupying the single pipe instance.
+/// Production clients are one-shot (hello + one request, business budget
+/// 120 s), so 15 minutes is generous for any legitimate exchange while
+/// still bounding how long one connection can deny the management plane.
+pub(crate) const SERVE_ABSOLUTE_LIFETIME: Duration = Duration::from_secs(900);
+
+/// Total time one partial line may take to arrive (P1-15 / S-2), counted
+/// from its first byte. A request line is at most [`MAX_LINE_BYTES`] and
+/// production clients write it in one write; dripping it byte by byte
+/// cannot extend this deadline.
+pub(crate) const SERVE_HALF_LINE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Deadline arithmetic for one served connection: a sliding idle deadline
+/// (reset by every transfer carrying data), capped by an absolute
+/// connection lifetime and by a half-line limit (P1-15 / S-2). Pure and
+/// platform-independent so the arithmetic is unit-tested off Windows; the
+/// Windows pipe glue feeds it real transfers and uses [`Self::deadline`]
+/// as the overlapped-I/O deadline, so expiry disconnects the client.
+#[derive(Debug, Clone)]
+pub(crate) struct ServeBudget {
+    idle: Duration,
+    idle_deadline: Instant,
+    absolute_deadline: Instant,
+    /// When the current partial (unterminated) line's first byte arrived.
+    partial_since: Option<Instant>,
+}
+
+impl ServeBudget {
+    /// A budget starting at `now`: idle deadline `now + idle`, absolute
+    /// deadline `now + SERVE_ABSOLUTE_LIFETIME`.
+    pub(crate) fn new(now: Instant, idle: Duration) -> Self {
+        Self {
+            idle,
+            idle_deadline: now + idle,
+            absolute_deadline: now + SERVE_ABSOLUTE_LIFETIME,
+            partial_since: None,
+        }
+    }
+
+    /// The earliest applicable deadline. Never slides past the absolute
+    /// lifetime, and a partial line must complete within
+    /// [`SERVE_HALF_LINE_LIMIT`] of its first byte however often bytes
+    /// drip in.
+    pub(crate) fn deadline(&self) -> Instant {
+        let mut deadline = self.idle_deadline.min(self.absolute_deadline);
+        if let Some(since) = self.partial_since {
+            deadline = deadline.min(since + SERVE_HALF_LINE_LIMIT);
+        }
+        deadline
+    }
+
+    /// Records a read that returned `bytes` at `now`: slides the idle
+    /// deadline and updates half-line tracking. Bytes after the last
+    /// newline in the chunk start a new partial line at `now`; a chunk
+    /// with no newline continues the partial line from its first byte.
+    pub(crate) fn note_read(&mut self, bytes: &[u8], now: Instant) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.idle_deadline = now + self.idle;
+        match bytes.iter().rposition(|b| *b == b'\n') {
+            Some(last) if last + 1 == bytes.len() => self.partial_since = None,
+            Some(_) => self.partial_since = Some(now),
+            None => {
+                if self.partial_since.is_none() {
+                    self.partial_since = Some(now);
+                }
+            }
+        }
+    }
+
+    /// Records a write that carried data at `now`: slides the idle
+    /// deadline (still capped by [`Self::deadline`]).
+    pub(crate) fn note_write(&mut self, now: Instant) {
+        self.idle_deadline = now + self.idle;
+    }
+}
 
 /// Shared admission point for decoded requests and network refreshes.
 /// A caller waiting for the core lock must recheck stop after acquiring it.
@@ -530,6 +611,68 @@ mod tests {
         let out = run(&c, input.as_bytes());
         assert_eq!(out.len(), 1);
         assert!(out[0].result.is_some());
+    }
+
+    #[test]
+    fn serve_budget_dripped_partial_line_cannot_extend_the_half_line_limit() {
+        let t0 = Instant::now();
+        let idle = Duration::from_secs(300);
+        let mut budget = ServeBudget::new(t0, idle);
+        assert_eq!(budget.deadline(), t0 + idle);
+        // First byte of a partial line at t0+10s.
+        budget.note_read(b"{", t0 + Duration::from_secs(10));
+        assert_eq!(
+            budget.deadline(),
+            t0 + Duration::from_secs(10) + SERVE_HALF_LINE_LIMIT
+        );
+        // Dripping more bytes just before each idle expiry slides the
+        // idle deadline but never the half-line deadline.
+        for drip in [60, 65, 69] {
+            budget.note_read(b"x", t0 + Duration::from_secs(drip));
+            assert_eq!(
+                budget.deadline(),
+                t0 + Duration::from_secs(10) + SERVE_HALF_LINE_LIMIT,
+                "drip at {drip}s must not extend the half-line limit"
+            );
+        }
+        // Completing the line clears the half-line limit; the idle
+        // deadline (slid by the completing read) governs again.
+        budget.note_read(b"}\n", t0 + Duration::from_secs(69));
+        assert_eq!(budget.deadline(), t0 + Duration::from_secs(69) + idle);
+        // A chunk ending mid-line starts a fresh half-line window for
+        // the tail, counted from that chunk.
+        budget.note_read(b"{}\n{\"v\"", t0 + Duration::from_secs(100));
+        assert_eq!(
+            budget.deadline(),
+            t0 + Duration::from_secs(100) + SERVE_HALF_LINE_LIMIT
+        );
+    }
+
+    #[test]
+    fn serve_budget_absolute_lifetime_caps_sliding_idle_and_writes() {
+        let t0 = Instant::now();
+        let idle = Duration::from_secs(300);
+        let mut budget = ServeBudget::new(t0, idle);
+        // Complete lines (and writes) every 200 s keep sliding the idle
+        // deadline, but the absolute lifetime never moves.
+        let mut t = 0;
+        while t < 800 {
+            t += 200;
+            budget.note_read(b"{}\n", t0 + Duration::from_secs(t));
+            budget.note_write(t0 + Duration::from_secs(t));
+            assert_eq!(
+                budget.deadline(),
+                (t0 + Duration::from_secs(t) + idle).min(t0 + SERVE_ABSOLUTE_LIFETIME),
+                "at {t}s"
+            );
+        }
+        assert_eq!(budget.deadline(), t0 + SERVE_ABSOLUTE_LIFETIME);
+        // Activity after the absolute deadline does not revive it.
+        budget.note_read(
+            b"{}\n",
+            t0 + SERVE_ABSOLUTE_LIFETIME + Duration::from_secs(10),
+        );
+        assert_eq!(budget.deadline(), t0 + SERVE_ABSOLUTE_LIFETIME);
     }
 
     #[test]
