@@ -302,6 +302,64 @@ fn subscription_store_confirmed_commit_cleanup_failure_is_success_not_failed() {
     new_view(&restarted);
 }
 #[test]
+fn subscription_store_settle_failures_report_the_actual_pair() {
+    // S-40 committed settle: cleanup failure reports the committed
+    // pair as current, never "previous retained".
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    s.inject_subscription_faults(&[Fault::Cleanup]);
+    assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_ok());
+    assert!(load(&s, SID).unwrap().is_some());
+    s.inject_subscription_faults(&[Fault::Cleanup]);
+    assert_eq!(
+        checked_save(&s, SID, b"next-copy", Some(b"next-url")),
+        Err(Error::CommittedPairCurrent)
+    );
+    new_view(&s);
+    // Retry without the fault settles and succeeds.
+    assert!(checked_save(&s, SID, b"next-copy", Some(b"next-url")).is_ok());
+
+    // S-40 prepared settle: restore failure with a mixed legacy pair
+    // is Unconfirmed, not Failed.
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    let j = Journal {
+        version: 1,
+        sid: SID.into(),
+        phase: Phase::Prepared,
+        old_copy: Some(Blob::new(b"old-copy")),
+        old_url: Some(Blob::new(b"old-url")),
+        new_copy_sha256: hash(b"new-copy"),
+        new_url_sha256: Some(hash(b"new-url")),
+    };
+    let digest = hash(&serde_json::to_vec(&j).unwrap());
+    let bytes = serde_json::to_vec(&Envelope {
+        journal: j,
+        sha256: digest,
+    })
+    .unwrap();
+    let (journal, _) = paths(&s, SID, true).unwrap();
+    fs::write(&journal, &bytes).unwrap();
+    // Mixed legacy pair: copy already new, url still old.
+    fs::write(
+        s.item_path(SID, StoreItem::SubscriptionCopy, false)
+            .unwrap(),
+        b"new-copy",
+    )
+    .unwrap();
+    s.inject_subscription_faults(&[Fault::RollbackCopy]);
+    assert_eq!(
+        checked_save(&s, SID, b"next-copy", Some(b"next-url")),
+        Err(Error::Unconfirmed)
+    );
+    // Journal retained; retry settles to the old pair then succeeds.
+    assert!(journal.is_file());
+    assert!(checked_save(&s, SID, b"next-copy", Some(b"next-url")).is_ok());
+}
+
+#[test]
 fn subscription_store_unknown_post_commit_read_is_not_confirmed_rollback() {
     let t = Temp::new();
     let s = t.store();

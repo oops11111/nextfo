@@ -29,6 +29,11 @@ type Pair = (Option<Vec<u8>>, Option<Vec<u8>>);
 pub(super) enum Error {
     #[cfg(any(windows, test))]
     Failed,
+    /// A previously committed pair is already current and only its
+    /// journal cleanup failed during settle (S-40): the new pair, not
+    /// the previous one, is what reads return.
+    #[cfg(any(windows, test))]
+    CommittedPairCurrent,
     Unconfirmed,
 }
 impl Error {
@@ -36,6 +41,10 @@ impl Error {
         match self {
             #[cfg(any(windows, test))]
             Self::Failed => "subscription update failed; previous copy and URL retained",
+            #[cfg(any(windows, test))]
+            Self::CommittedPairCurrent => {
+                "subscription update failed; the previously committed copy and URL remain current"
+            }
             Self::Unconfirmed => {
                 "subscription storage outcome unconfirmed; stored values unavailable"
             }
@@ -523,14 +532,22 @@ pub(super) fn save(
     if let Some(j) = load(store, sid)? {
         match j.phase {
             Phase::Prepared => {
+                // S-40: Failed claims the previous pair is retained;
+                // only report it when the stored pair actually matches
+                // the journal's old pair, else the outcome is
+                // Unconfirmed and the journal stays for retry.
                 if restore(store, sid, &j).is_err() {
-                    return Err(Error::Failed);
+                    return Err(if old_pair_matches(store, sid, &j).is_ok() {
+                        Error::Failed
+                    } else {
+                        Error::Unconfirmed
+                    });
                 }
             }
             Phase::Committed => {
                 expected_new(store, sid, &j)?;
                 if cleanup(store, sid).is_err() {
-                    return Err(Error::Failed);
+                    return Err(Error::CommittedPairCurrent);
                 }
             }
         }
