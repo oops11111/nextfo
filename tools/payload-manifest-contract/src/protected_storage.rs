@@ -628,8 +628,64 @@ struct ProtectedContext {
     _lease: File,
 }
 
+/// Write-side operation order for the protected journal writer (I-12).
+/// Mirrors the canonical recovery prefix: optional stage, barrier, stop,
+/// switch, restore start mode, optional start request, health, commit.
+/// An out-of-order intent is refused before any byte is written instead of
+/// bricking the transaction leaf with an unrecoverable history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtectedWritePhase {
+    Empty,
+    Pending(Operation),
+    StageConfirmed,
+    BarrierConfirmed,
+    StopConfirmed,
+    SwitchConfirmed,
+    StartModeRestored,
+    StartRequestConfirmed,
+    HealthConfirmed,
+    Committed,
+    Held,
+}
+
+fn protected_write_permitted(phase: ProtectedWritePhase, operation: Operation) -> bool {
+    use Operation as Op;
+    use ProtectedWritePhase as Phase;
+    matches!(
+        (phase, operation),
+        (Phase::Empty, Op::StageImage | Op::AcquireStartBarrier)
+            | (Phase::StageConfirmed, Op::AcquireStartBarrier)
+            | (Phase::BarrierConfirmed, Op::StopOldOwner)
+            | (Phase::StopConfirmed, Op::SwitchImage)
+            | (Phase::SwitchConfirmed, Op::RestoreStartMode)
+            | (
+                Phase::StartModeRestored,
+                Op::RequestServiceStart | Op::CheckServiceHealth
+            )
+            | (Phase::StartRequestConfirmed, Op::CheckServiceHealth)
+            | (Phase::HealthConfirmed, Op::CommitImage)
+    )
+}
+
+fn protected_write_phase_after_confirmed(operation: Operation) -> ProtectedWritePhase {
+    use Operation as Op;
+    use ProtectedWritePhase as Phase;
+    match operation {
+        Op::StageImage => Phase::StageConfirmed,
+        Op::AcquireStartBarrier => Phase::BarrierConfirmed,
+        Op::StopOldOwner => Phase::StopConfirmed,
+        Op::SwitchImage => Phase::SwitchConfirmed,
+        Op::RestoreStartMode => Phase::StartModeRestored,
+        Op::RequestServiceStart => Phase::StartRequestConfirmed,
+        Op::CheckServiceHealth => Phase::HealthConfirmed,
+        Op::CommitImage => Phase::Committed,
+        Op::RestoreOldImagePreservingData => Phase::Held,
+    }
+}
+
 struct ProtectedState {
     journal: Journal,
+    phase: ProtectedWritePhase,
     _context: ProtectedContext,
 }
 
@@ -1358,6 +1414,7 @@ fn create_fresh_after_actor_inner(
     Ok(ProtectedJournal {
         state: Rc::new(Mutex::new(ProtectedState {
             journal,
+            phase: ProtectedWritePhase::Empty,
             _context: ProtectedContext {
                 _volume_root: volume_root,
                 _program_data: program_data,
@@ -2124,10 +2181,21 @@ impl ProtectedJournal {
             return Err(ProtectedStorageError::PendingUnknown);
         }
         let mut state = self.state.try_lock().map_err(map_state_lock)?;
+        if !protected_write_permitted(state.phase, operation) {
+            // Refused before any write; the journal and leaf stay usable
+            // for the correct next operation.
+            return Err(ProtectedStorageError::Journal(
+                JournalError::InvalidTransition,
+            ));
+        }
         let cancelled = self.cancellation.clone();
         let result = state.journal.record_intent_checked(operation, |_| {
             cancelled.check().map_err(|_| JournalError::Cancelled)
         });
+        state.phase = match &result {
+            Ok(_) => ProtectedWritePhase::Pending(operation),
+            Err(_) => ProtectedWritePhase::Held,
+        };
         map_write_result(result, &self.state, &mut admission)
     }
 
@@ -2186,6 +2254,14 @@ impl ProtectedJournal {
             Ok(value) if check().is_ok() => Ok(value),
             Ok(_) => Err(JournalError::UnknownOutcome),
             Err(error) => Err(error),
+        };
+        state.phase = match (&write, state.phase) {
+            (Ok(()), ProtectedWritePhase::Pending(operation))
+                if result == OperationResult::Confirmed =>
+            {
+                protected_write_phase_after_confirmed(operation)
+            }
+            _ => ProtectedWritePhase::Held,
         };
         map_write_result(write, &self.state, &mut admission)
     }
@@ -4371,6 +4447,69 @@ mod tests {
 
     #[cfg(feature = "protected-image-staging")]
     #[test]
+    fn protected_writer_refuses_out_of_order_intent_without_writing() {
+        use crate::journal::tests::{scope, scoped_manifest};
+        use crate::journal::AttemptId;
+
+        // Pure order table: canonical sequence permitted, skips/repeats not.
+        use Operation as Op;
+        use ProtectedWritePhase as Phase;
+        assert!(protected_write_permitted(Phase::Empty, Op::StageImage));
+        assert!(protected_write_permitted(
+            Phase::Empty,
+            Op::AcquireStartBarrier
+        ));
+        assert!(!protected_write_permitted(Phase::Empty, Op::SwitchImage));
+        assert!(!protected_write_permitted(
+            Phase::StageConfirmed,
+            Op::StopOldOwner
+        ));
+        assert!(!protected_write_permitted(Phase::Committed, Op::StageImage));
+        assert!(!protected_write_permitted(
+            Phase::Held,
+            Op::AcquireStartBarrier
+        ));
+        assert_eq!(
+            protected_write_phase_after_confirmed(Op::CommitImage),
+            Phase::Committed
+        );
+
+        let _serial = NATIVE_TEST_LOCK.lock().unwrap();
+        let mut sandbox = OwnedSandbox::new();
+        let writer = protected_writer_for_test(
+            &mut sandbox,
+            "order",
+            &scoped_manifest(),
+            scope(AttemptId::new([86; 16]).unwrap()),
+        );
+        // Out of order first: refused, nothing written, writer still usable.
+        assert_eq!(
+            writer.record_intent(Op::SwitchImage).err(),
+            Some(ProtectedStorageError::Journal(
+                JournalError::InvalidTransition
+            ))
+        );
+        let stage = writer.record_intent(Op::StageImage).unwrap();
+        writer
+            .record_result(stage, OperationResult::Confirmed)
+            .unwrap();
+        assert_eq!(
+            writer.record_intent(Op::StopOldOwner).err(),
+            Some(ProtectedStorageError::Journal(
+                JournalError::InvalidTransition
+            ))
+        );
+        let barrier = writer.record_intent(Op::AcquireStartBarrier).unwrap();
+        writer
+            .record_result(barrier, OperationResult::Confirmed)
+            .unwrap();
+        drop(writer);
+        let snapshot = Journal::inspect(sandbox.path("order.journal")).unwrap();
+        assert_eq!(snapshot.record_count, 4);
+    }
+
+    #[cfg(feature = "protected-image-staging")]
+    #[test]
     fn restore_start_mode_requires_confirmed_switch_and_is_one_shot() {
         use crate::journal::tests::{scope, scoped_manifest};
         use crate::journal::{AttemptId, RecoveryStatus};
@@ -5192,6 +5331,7 @@ mod tests {
         ProtectedJournal {
             state: Rc::new(Mutex::new(ProtectedState {
                 journal,
+                phase: ProtectedWritePhase::Empty,
                 _context: ProtectedContext {
                     _volume_root: open_owned_directory(&sandbox.root),
                     _program_data: open_owned_directory(&sandbox.root),

@@ -598,6 +598,12 @@ impl Journal {
 
     /// Persist an intent before returning its process-local receipt. The caller
     /// remains responsible for deciding whether any external action is valid.
+    ///
+    /// This is the low-level fs-journal writer: it does not enforce the
+    /// canonical operation order. Production writes go through the protected
+    /// writer, which refuses out-of-order intents before writing (I-12); a
+    /// caller writing arbitrary sequences here can produce a history that
+    /// recovery must hold.
     pub fn record_intent(&mut self, operation: Operation) -> Result<IntentReceipt, JournalError> {
         self.record_intent_checked(operation, |_| Ok(()))
     }
