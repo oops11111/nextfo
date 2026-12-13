@@ -126,6 +126,41 @@ fn subscription_store_orphan_next_record_heals_or_is_discarded() {
     assert!(load(&s, SID).unwrap().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn subscription_store_journal_symlink_is_refused_not_followed() {
+    // C-4: a journal path that is a symlink to a well-formed record
+    // elsewhere is refused on read and save; the target is untouched
+    // and the legacy pair is not exposed through the link.
+    let t = Temp::new();
+    let s = t.store();
+    seed(&s);
+    let j = Journal {
+        version: 1,
+        sid: SID.into(),
+        phase: Phase::Prepared,
+        old_copy: Some(Blob::new(b"old-copy")),
+        old_url: Some(Blob::new(b"old-url")),
+        new_copy_sha256: hash(b"new-copy"),
+        new_url_sha256: Some(hash(b"new-url")),
+    };
+    let digest = hash(&serde_json::to_vec(&j).unwrap());
+    let bytes = serde_json::to_vec(&Envelope {
+        journal: j,
+        sha256: digest,
+    })
+    .unwrap();
+    let outside = t.0.join("outside.transaction");
+    fs::write(&outside, &bytes).unwrap();
+    let (journal, _) = paths(&s, SID, true).unwrap();
+    std::os::unix::fs::symlink(&outside, &journal).unwrap();
+    assert!(s.read(SID, StoreItem::SubscriptionCopy).is_err());
+    assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), bytes);
+    fs::remove_file(&journal).unwrap();
+    old_view(&s);
+}
+
 #[test]
 fn subscription_store_success_and_legacy_compatibility() {
     let t = Temp::new();

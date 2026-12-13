@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::windows::io::FromRawHandle;
+use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
@@ -165,6 +166,26 @@ fn handle_facts(h: &Handle) -> io::Result<ObjectFacts> {
         null_dacl,
         allow_aces,
     })
+}
+
+/// Opens a regular file without following a link (C-4): the object at
+/// `path` itself must not be a reparse point or a directory, judged
+/// through the opened handle, so a link swapped in after any earlier
+/// path check is refused instead of followed. The returned handle
+/// pins the verified object for reading.
+pub(crate) fn open_regular_no_follow(path: &Path) -> io::Result<File> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 path"))?;
+    let h = open_no_follow(text, GENERIC_READ | FILE_READ_ATTRIBUTES)?;
+    let facts = handle_facts(&h)?;
+    if facts.is_reparse_point || facts.is_directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reparse point or directory",
+        ));
+    }
+    Ok(h.into_file())
 }
 
 /// Facts for one path, inspected without following a link.

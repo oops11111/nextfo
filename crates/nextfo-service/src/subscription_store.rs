@@ -8,7 +8,7 @@
 //! `%ProgramData%\Nextfo\config\<caller-SID>\`, restart, and run one
 //! subscription update. Until then, do not trust the stored values:
 //! the journal, not the legacy files, decides which pair is current.
-use super::{refuse_link, ConfigStore};
+use super::{open_no_follow_regular, refuse_link, ConfigStore};
 use crate::fs_trust::MAX_CLIENT_FILE_BYTES;
 use crate::service_session::StoreItem;
 use serde::{Deserialize, Serialize};
@@ -171,12 +171,16 @@ fn paths(store: &ConfigStore, sid: &str, create: bool) -> Result<(PathBuf, PathB
     let dir = path.parent().ok_or(Error::Unconfirmed)?;
     let journal = dir.join(JOURNAL);
     let next = dir.join(NEXT);
-    // Check-then-open (C-4, residual): the link checks and the later
-    // opens are separate operations, so a swapped link in between is
-    // not detected here. Replacing a link requires write access to the
-    // per-SID directory, which is SYSTEM/Administrators-only in
-    // production -- the same trust domain as writing the legacy files
-    // directly -- so a full pin-first rework is not done for this path.
+    // C-4: these link checks are only the early refusal. Every read
+    // below opens through `open_no_follow_regular`, which refuses a
+    // link or identity swap at open time and pins the verified object
+    // by handle; publish creates `.next` with create_new (never
+    // follows a planted link), tightens it no-follow, and rename
+    // replaces a swapped-in link itself rather than its target, which
+    // the next load then refuses. Residual: swapping the per-SID
+    // directory itself requires write access to it, which is
+    // SYSTEM/Administrators-only in production -- the same trust
+    // domain as writing the legacy files directly.
     refuse_link(&journal)
         .and_then(|_| refuse_link(&next))
         .map_err(|_| Error::Unconfirmed)?;
@@ -232,7 +236,7 @@ fn heal_orphan_next(journal: &Path, next: &Path, sid: &str) -> Result<bool, Erro
     if !meta.is_file() || meta.len() > JOURNAL_LIMIT {
         return discard(next);
     }
-    let bytes = match fs::File::open(next) {
+    let bytes = match open_no_follow_regular(next) {
         Ok(file) => {
             let mut bytes = Vec::new();
             match file.take(JOURNAL_LIMIT + 1).read_to_end(&mut bytes) {
@@ -266,13 +270,13 @@ fn heal_orphan_next(journal: &Path, next: &Path, sid: &str) -> Result<bool, Erro
 fn load(store: &ConfigStore, sid: &str) -> Result<Option<Journal>, Error> {
     let (path, next) = paths(store, sid, false)?;
     fault(store, Fault::JournalRead)?;
-    let file = match fs::File::open(&path) {
+    let file = match open_no_follow_regular(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !heal_orphan_next(&path, &next, sid)? {
                 return Ok(None);
             }
-            fs::File::open(&path).map_err(|_| Error::Unconfirmed)?
+            open_no_follow_regular(&path).map_err(|_| Error::Unconfirmed)?
         }
         Err(_) => return Err(Error::Unconfirmed),
     };

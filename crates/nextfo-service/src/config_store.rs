@@ -44,6 +44,57 @@ pub struct ConfigStore {
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<subscription::Fault>>>,
 }
 
+/// Opens the regular file at `path` without following a link (C-4).
+///
+/// The path check and the open are one decision: on Windows the object
+/// is opened with `FILE_FLAG_OPEN_REPARSE_POINT` and refused through
+/// its handle if it is a reparse point or directory; elsewhere the
+/// link metadata, the opened handle and a post-open link metadata
+/// must all name the same regular file (device + inode on unix), so a
+/// link or file swapped in between check and open is refused, and the
+/// returned handle pins the verified object for the read. A missing
+/// file stays `NotFound` for the callers that treat it as absent.
+///
+/// Residual: swapping a parent directory still needs write access to
+/// the per-SID directory (SYSTEM/Administrators-only in production),
+/// the same trust domain as writing the stored files directly.
+fn open_no_follow_regular(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        crate::windows::fs_trust::open_regular_no_follow(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "link or not a regular file",
+            ));
+        }
+        let file = std::fs::File::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata()?;
+            let now = std::fs::symlink_metadata(path)?;
+            if now.file_type().is_symlink()
+                || !now.is_file()
+                || now.dev() != opened.dev()
+                || now.ino() != opened.ino()
+                || meta.dev() != opened.dev()
+                || meta.ino() != opened.ino()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "file identity changed while opening",
+                ));
+            }
+        }
+        Ok(file)
+    }
+}
+
 fn refuse_link(p: &Path) -> Result<(), String> {
     match is_link(p) {
         Ok(false) => Ok(()),
@@ -199,7 +250,8 @@ impl ConfigStore {
         let path = self.item_path(sid, item, false)?;
         // C-24: bounded take from the opened file; a size check on a
         // separate metadata call cannot bound a swapped-in larger file.
-        let file = match std::fs::File::open(&path) {
+        // C-4: the open itself refuses links / identity swaps.
+        let file = match open_no_follow_regular(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err("could not read the config item".into()),
@@ -292,6 +344,39 @@ mod tests {
         )
         .unwrap();
         assert!(s.read(SID_A, StoreItem::Landing).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_no_follow_regular_refuses_links_dirs_and_missing() {
+        // C-4: the handle-based open used for journal and legacy
+        // reads refuses a symlink even when its target is a regular
+        // file, refuses directories, and keeps NotFound distinct.
+        use std::io::Read as _;
+        let base = temp_base("nofollow");
+        let real = base.join("real.bin");
+        std::fs::write(&real, b"payload").unwrap();
+        let mut opened = open_no_follow_regular(&real).unwrap();
+        let mut bytes = Vec::new();
+        opened.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"payload");
+        let link = base.join("link.bin");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            open_no_follow_regular(&link).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_no_follow_regular(&base).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_no_follow_regular(&base.join("missing.bin"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
