@@ -305,8 +305,9 @@ impl ProxyKind {
 
     /// Display label for a usable front, or a skip reason when the hop is not connectable.
     ///
-    /// SS cipher allowlisting is applied by the caller; this method only
-    /// checks VLESS combinations. Hysteria2 is always a skip: the pinned
+    /// SS cipher allowlisting is applied here as well as at admission
+    /// (C-8), so an `Ok` label never vouches for a cipher admission
+    /// would reject. Hysteria2 is always a skip: the pinned
     /// clash-rs build cannot use it as a TCP-relay front (see
     /// [`crate::capability::HYSTERIA2_FRONT_REJECTED`]). AnyTLS with
     /// required fields already parsed is always a usable front. VMess and

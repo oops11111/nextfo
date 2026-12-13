@@ -238,10 +238,16 @@ pub fn front_capabilities(
     Ok(result)
 }
 
-/// Preserve the old display API: its SS label was deliberately not allowlisting.
-/// Actual admission/render callers must use `front_capabilities` with context.
+/// Legacy display label API, kept for existing callers. It applies the
+/// same SS cipher allowlist as [`front_capabilities`] (C-8): a
+/// non-allowlisted cipher is a skip reason here too, never an
+/// "ss-aead" label, so no caller can mistake the label for admission.
+/// Admission/render decisions still go through `front_capabilities`.
 pub(crate) fn legacy_front_label(kind: &ProxyKind) -> Result<String, String> {
     if let ProxyKind::Shadowsocks { method, .. } = kind {
+        if !is_allowed_front_ss_cipher(method) {
+            return Err("unsupported shadowsocks cipher as a front hop".into());
+        }
         return Ok(format!("ss-aead ({method})"));
     }
     front_capabilities(kind, FrontContext::Admission).map(|c| c.label.to_owned())
@@ -492,5 +498,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn legacy_label_rejects_non_allowlisted_ss_cipher() {
+        // C-8: the display label must not vouch for a cipher admission
+        // rejects; allowlisted ciphers keep the raw-token label.
+        for method in ["rc4-md5", "aes-192-gcm", ""] {
+            let kind = ProxyKind::Shadowsocks {
+                method: method.into(),
+                password: Secret::new("fixture"),
+            };
+            assert_eq!(
+                kind.front_protocol_or_skip().unwrap_err(),
+                "unsupported shadowsocks cipher as a front hop",
+                "{method}"
+            );
+        }
+        let kind = ProxyKind::Shadowsocks {
+            method: " AES-256-GCM ".into(),
+            password: Secret::new("fixture"),
+        };
+        assert_eq!(
+            kind.front_protocol_or_skip().unwrap(),
+            "ss-aead ( AES-256-GCM )"
+        );
     }
 }
