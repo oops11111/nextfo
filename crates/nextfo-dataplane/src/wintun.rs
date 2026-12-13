@@ -22,6 +22,12 @@ pub const WINTUN_OFFICIAL_AMD64_SHA256: &str =
     "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
 /// Environment variable that may hold a path to a local official copy.
 pub const WINTUN_DLL_ENV: &str = "NEXTFO_WINTUN_DLL";
+/// Largest accepted wintun.dll size. The official amd64 DLL is well
+/// under 1 MiB; this cap is an order of magnitude above it and exists
+/// so a caller-supplied path to an oversized or sparse file cannot
+/// exhaust memory or I/O time in the service context before the digest
+/// check rejects it (G-7).
+pub const MAX_WINTUN_DLL_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Why a wintun.dll path was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +49,16 @@ pub enum WintunError {
     },
     /// The expected digest was not 64 lowercase or uppercase hex characters.
     BadExpectedDigest,
+    /// The file is larger than [`MAX_WINTUN_DLL_BYTES`]; rejected before
+    /// its contents are read into memory or hashed.
+    TooLarge {
+        /// Path that was rejected.
+        path: String,
+        /// Observed length in bytes.
+        len: u64,
+        /// The cap that was exceeded.
+        max: u64,
+    },
 }
 
 impl std::fmt::Display for WintunError {
@@ -71,6 +87,11 @@ impl std::fmt::Display for WintunError {
                     "expected wintun SHA-256 must be 64 hexadecimal characters"
                 )
             }
+            WintunError::TooLarge { path, len, max } => write!(
+                f,
+                "wintun.dll at {path} is {len} bytes, over the {max}-byte limit; \
+                 refusing to read it. Use the official amd64 DLL from {WINTUN_OFFICIAL_SITE}."
+            ),
         }
     }
 }
@@ -122,14 +143,43 @@ impl VerifiedWintunDll {
     }
 }
 
+/// Rejects a file whose metadata length exceeds the cap, before any
+/// contents are read. The bounded reads below still enforce the cap
+/// while reading, so a file that grows after this check (or lies
+/// about its length) is caught too.
+fn check_wintun_size(path: &Path) -> Result<(), WintunError> {
+    let len = fs::metadata(path)
+        .map_err(|e| WintunError::Io(e.to_string()))?
+        .len();
+    if len > MAX_WINTUN_DLL_BYTES {
+        return Err(WintunError::TooLarge {
+            path: path.display().to_string(),
+            len,
+            max: MAX_WINTUN_DLL_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Reads `path` and checks it against `expected_hex` (default: official amd64).
 pub fn verify_wintun_dll(path: &Path, expected_hex: Option<&str>) -> Result<(), WintunError> {
     if !path.is_file() {
         return Err(WintunError::NotAFile(path.display().to_string()));
     }
     let expected = normalize_digest(expected_hex.unwrap_or(WINTUN_OFFICIAL_AMD64_SHA256))?;
+    check_wintun_size(path)?;
     let mut file = fs::File::open(path).map_err(|e| WintunError::Io(e.to_string()))?;
-    let actual = sha256_reader(&mut file).map_err(|e| WintunError::Io(e.to_string()))?;
+    let actual = sha256_reader(&mut file, MAX_WINTUN_DLL_BYTES).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData {
+            WintunError::TooLarge {
+                path: path.display().to_string(),
+                len: MAX_WINTUN_DLL_BYTES + 1,
+                max: MAX_WINTUN_DLL_BYTES,
+            }
+        } else {
+            WintunError::Io(e.to_string())
+        }
+    })?;
     if actual != expected {
         return Err(WintunError::ChecksumMismatch {
             path: path.display().to_string(),
@@ -143,14 +193,26 @@ pub fn verify_wintun_dll(path: &Path, expected_hex: Option<&str>) -> Result<(), 
 const HASH_BUFFER_BYTES: usize = 8192;
 
 // Verification-only callers need a digest, not a retained staging snapshot.
-// This bounds the temporary buffer, not the total input length or I/O time.
-fn sha256_reader(reader: &mut impl Read) -> io::Result<String> {
+// The temporary buffer is fixed and the total input is capped at
+// `max_bytes`: reading stops with InvalidData as soon as the stream
+// exceeds the cap, so total length and I/O time stay bounded (G-7).
+fn sha256_reader(reader: &mut impl Read, max_bytes: u64) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; HASH_BUFFER_BYTES];
+    let mut total: u64 = 0;
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buffer[..n]),
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "wintun.dll exceeds the size limit",
+                    ));
+                }
+                hasher.update(&buffer[..n]);
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
@@ -171,7 +233,23 @@ pub(crate) fn read_verified_wintun_dll(
         return Err(WintunError::NotAFile(path.display().to_string()));
     }
     let expected = normalize_digest(expected_hex.unwrap_or(WINTUN_OFFICIAL_AMD64_SHA256))?;
-    let bytes = fs::read(path).map_err(|e| WintunError::Io(e.to_string()))?;
+    check_wintun_size(path)?;
+    // Bounded read: at most cap+1 bytes ever enter memory, so an
+    // oversized or sparse file is rejected instead of being read whole
+    // before the digest check (G-7).
+    let mut file = fs::File::open(path).map_err(|e| WintunError::Io(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_WINTUN_DLL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| WintunError::Io(e.to_string()))?;
+    if bytes.len() as u64 > MAX_WINTUN_DLL_BYTES {
+        return Err(WintunError::TooLarge {
+            path: path.display().to_string(),
+            len: bytes.len() as u64,
+            max: MAX_WINTUN_DLL_BYTES,
+        });
+    }
     let actual = sha256_hex(&bytes);
     if actual != expected {
         return Err(WintunError::ChecksumMismatch {
@@ -249,7 +327,10 @@ mod tests {
     fn reader_hash_matches_bytes_and_empty_stream() {
         for bytes in [b"".as_slice(), b"synthetic verification input".as_slice()] {
             let mut reader = bytes;
-            assert_eq!(sha256_reader(&mut reader).unwrap(), sha256_hex(bytes));
+            assert_eq!(
+                sha256_reader(&mut reader, MAX_WINTUN_DLL_BYTES).unwrap(),
+                sha256_hex(bytes)
+            );
         }
     }
 
@@ -257,7 +338,10 @@ mod tests {
     fn reader_hash_consumes_short_reads_until_eof() {
         let bytes = b"short reads must not truncate the digest";
         let mut reader = ObservedReader::new(bytes.as_slice(), 3);
-        assert_eq!(sha256_reader(&mut reader).unwrap(), sha256_hex(bytes));
+        assert_eq!(
+            sha256_reader(&mut reader, MAX_WINTUN_DLL_BYTES).unwrap(),
+            sha256_hex(bytes)
+        );
         assert_eq!(reader.consumed, bytes.len());
         assert!(reader.calls > 2);
         assert_eq!(reader.max_request, HASH_BUFFER_BYTES);
@@ -268,7 +352,10 @@ mod tests {
         let bytes = b"interrupted read is not eof";
         let mut reader = ObservedReader::new(bytes.as_slice(), 4);
         reader.interrupt_once = true;
-        assert_eq!(sha256_reader(&mut reader).unwrap(), sha256_hex(bytes));
+        assert_eq!(
+            sha256_reader(&mut reader, MAX_WINTUN_DLL_BYTES).unwrap(),
+            sha256_hex(bytes)
+        );
         assert_eq!(reader.consumed, bytes.len());
         assert!(!reader.interrupt_once);
     }
@@ -277,7 +364,7 @@ mod tests {
     fn reader_hash_returns_partial_read_error_without_digest() {
         let mut reader = ObservedReader::new(b"partial synthetic input".as_slice(), 3);
         reader.fail_after = Some(5);
-        let error = sha256_reader(&mut reader).unwrap_err();
+        let error = sha256_reader(&mut reader, MAX_WINTUN_DLL_BYTES).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), "synthetic read failure");
         assert_eq!(reader.consumed, 5);
@@ -290,12 +377,63 @@ mod tests {
         let mut reader = ObservedReader::new(io::repeat(b'a').take(len as u64), usize::MAX);
         // SHA-256 of 2 MiB of ASCII 'a'; the reader generates bytes without a Vec.
         assert_eq!(
-            sha256_reader(&mut reader).unwrap(),
+            sha256_reader(&mut reader, MAX_WINTUN_DLL_BYTES).unwrap(),
             "5256ec18f11624025905d057d6befb03d77b243511ac5f77ed5e0221ce6d84b5"
         );
         assert_eq!(reader.consumed, len);
         assert_eq!(reader.max_request, HASH_BUFFER_BYTES);
         assert_eq!(reader.calls, len / HASH_BUFFER_BYTES + 1);
+    }
+
+    #[test]
+    fn reader_hash_rejects_stream_over_the_cap_without_draining_it() {
+        // G-7: the streaming hash stops at the cap instead of reading
+        // an unbounded stream to EOF.
+        let mut reader = ObservedReader::new(io::repeat(b'a'), usize::MAX);
+        let error = sha256_reader(&mut reader, 1024).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            reader.consumed <= 1024 + HASH_BUFFER_BYTES,
+            "consumed {} bytes for a 1024-byte cap",
+            reader.consumed
+        );
+        // Exactly at the cap still hashes.
+        let bytes = vec![b'a'; 1024];
+        let mut reader = bytes.as_slice();
+        assert_eq!(
+            sha256_reader(&mut reader, 1024).unwrap(),
+            sha256_hex(&bytes)
+        );
+    }
+
+    #[test]
+    fn oversized_file_is_rejected_before_hashing_or_snapshotting() {
+        // G-7: a sparse file over the cap is refused by both entry
+        // points without its contents entering memory.
+        let dir = std::env::temp_dir().join(format!(
+            "nextfo-wintun-oversized-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("wintun.dll");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_WINTUN_DLL_BYTES + 1).unwrap();
+        drop(file);
+        let expected = WintunError::TooLarge {
+            path: path.display().to_string(),
+            len: MAX_WINTUN_DLL_BYTES + 1,
+            max: MAX_WINTUN_DLL_BYTES,
+        };
+        assert_eq!(verify_wintun_dll(&path, None), Err(expected.clone()));
+        assert_eq!(
+            read_verified_wintun_dll(&path, None).map(|_| ()),
+            Err(expected)
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
