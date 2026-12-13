@@ -115,7 +115,24 @@ const TRUSTED_INSTALLER_SID: &[u8] = &[
     0x6C, 0x23, 0x6D, 0x57, 0x00, 0x77, 0x6E, 0xC0, 0x02, 0x64, 0x87,
 ];
 
+/// Process-sticky unknown-mutation latch (I-16). A write whose outcome is
+/// unknown may still land later, and every protected transaction shares
+/// one namespace, so the latch deliberately bricks further protected
+/// mutation in this process rather than narrowing to one journal. The
+/// host contract is one process per transaction: after
+/// `PendingUnknown`, the host must exit (or at least never start another
+/// protected transaction in this process) and let a fresh process
+/// reconcile from the journal. Retained state/request allocations on
+/// that path are intentional: pending native requests may still write
+/// through their pointers.
 static PROTECTED_MUTATION_UNKNOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process has latched an unknown protected mutation. Hosts
+/// check this after any `PendingUnknown` refusal and exit instead of
+/// retrying in-process (see the latch contract above).
+pub fn protected_mutation_unknown() -> bool {
+    PROTECTED_MUTATION_UNKNOWN.load(Ordering::SeqCst)
+}
 
 /// Fixed errors only; no path, SID, journal bytes, or OS text is exposed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

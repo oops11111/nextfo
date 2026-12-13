@@ -2,6 +2,12 @@
 //!
 //! A matching stored configuration is not proof of the running owner, process
 //! image, caller token, or authorization to perform an upgrade.
+//!
+//! Host contract (I-16): one process per upgrade transaction. An unknown
+//! protected-mutation outcome latches process-wide by design; after any
+//! `PendingUnknown` refusal the host must exit and let a fresh process
+//! reconcile from the journal, never start another transaction in the
+//! same process. [`protected_mutation_unknown`] exposes the latch.
 
 #[cfg(any(windows, test))]
 mod config_profile;
@@ -28,6 +34,9 @@ pub use maintenance::{BarrierCause, JournalFailureKind, StartBarrierFailure};
 pub use nextfo_payload_manifest_contract::journal::TransactionCloseOut;
 #[cfg(all(windows, feature = "i2-start-barrier"))]
 pub use nextfo_payload_manifest_contract::protected_storage::close_out_system_transaction;
+/// Process-sticky unknown-mutation latch query (I-16 host contract).
+#[cfg(all(windows, feature = "i2-start-barrier"))]
+pub use nextfo_payload_manifest_contract::protected_storage::protected_mutation_unknown;
 
 #[cfg(all(feature = "i2-owner-stop", any(windows, test)))]
 pub use maintenance::OwnerStopFailureKind;
