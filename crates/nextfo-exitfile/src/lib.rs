@@ -329,7 +329,7 @@ impl RawLanding {
         let foreign: &[(&str, bool)] = match protocol.as_str() {
             "vless-reality" => &[
                 ("method", present(&self.method)),
-                ("password", present(&self.password)),
+                ("password", self.password.as_deref().is_some_and(|s| !s.is_empty())),
             ],
             "ss-aead" => &[
                 ("uuid", present(&self.uuid)),
@@ -382,13 +382,13 @@ impl RawLanding {
                 let method_name = required_string(self.method, "method")?;
                 let method = SsMethod::parse_name(&method_name)
                     .ok_or(ExitFileError::UnsupportedSsMethod(method_name))?;
-                let password = Secret::new(required_string(self.password, "password")?);
+                let password = Secret::new(required_secret_string(self.password, "password")?);
                 LandingParams::SsAead { method, password }
             }
             "hysteria2" => {
                 // MVP connect acceptance is limited to VLESS Reality and SS;
                 // Hysteria2 landings are parsed only, pending a product decision.
-                let password = Secret::new(required_string(self.password, "password")?);
+                let password = Secret::new(required_secret_string(self.password, "password")?);
                 LandingParams::Hysteria2 { password, sni }
             }
             other => return Err(ExitFileError::UnknownProtocol(other.to_string())),
@@ -402,6 +402,19 @@ impl RawLanding {
             params,
             support,
         })
+    }
+}
+
+/// Password fields are never trimmed (C-15): leading/trailing spaces
+/// can be part of the real password. Only a truly empty value counts
+/// as missing.
+fn required_secret_string(
+    value: Option<String>,
+    field: &'static str,
+) -> Result<String, ExitFileError> {
+    match value {
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(ExitFileError::MissingField(field)),
     }
 }
 
@@ -797,6 +810,21 @@ landing:
         // JSON path rejects unknown fields too.
         let json = r#"{"version":1,"landing":{"name":"ss-vps","protocol":"ss-aead","server":"203.0.113.10","port":8388,"method":"aes-256-gcm","password":"example-password-not-real"},"check-url":"https://check.example.com/ip"}"#;
         assert!(parse_str(json).is_err());
+    }
+
+    #[test]
+    fn password_spaces_are_preserved() {
+        // C-15: quoted leading/trailing spaces are part of the password.
+        let parsed = parse_str(
+            "version: 1\nlanding:\n  name: fixture\n  protocol: ss-aead\n  server: 203.0.113.20\n  port: 8388\n  method: aes-256-gcm\n  password: ' fixture-only '\n",
+        )
+        .unwrap();
+        match &parsed.landing.params {
+            LandingParams::SsAead { password, .. } => {
+                assert_eq!(password.expose(), " fixture-only ");
+            }
+            other => panic!("expected ss-aead, got {other:?}"),
+        }
     }
 
     #[test]

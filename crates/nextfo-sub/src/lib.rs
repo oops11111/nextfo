@@ -441,7 +441,7 @@ fn clash_ss(entry: &ClashProxy, name: String) -> Result<ProxyNode, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing method".to_string())?
         .to_string();
-    let password = required_opt(&entry.password, "password")?;
+    let password = required_secret_opt(&entry.password, "password")?;
     Ok(proxy_node(
         name,
         server,
@@ -540,14 +540,12 @@ fn clash_hysteria2(entry: &ClashProxy, name: String) -> Result<ProxyNode, String
     let password = entry
         .password
         .as_deref()
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| {
             entry
                 .auth
                 .as_deref()
-                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         })
@@ -569,7 +567,6 @@ fn clash_hysteria2(entry: &ClashProxy, name: String) -> Result<ProxyNode, String
             obfs_password: entry
                 .obfs_password
                 .as_deref()
-                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(Secret::new),
             ports: yaml_scalar_string(&entry.ports),
@@ -596,7 +593,7 @@ fn clash_anytls(entry: &ClashProxy, _name: String) -> Result<ProxyNode, String> 
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
-    let password = required_opt(&entry.password, "password")?;
+    let password = required_secret_opt(&entry.password, "password")?;
     Ok(proxy_node(
         name,
         server,
@@ -731,8 +728,19 @@ fn clash_password_node(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing server".to_string())?;
     let port = yaml_port(&entry.port).ok_or_else(|| "missing or invalid port".to_string())?;
-    let password = required_opt(&entry.password, "password")?;
+    let password = required_secret_opt(&entry.password, "password")?;
     Ok(proxy_node(name, server, port, kind(Secret::new(password))))
+}
+
+/// Password fields are never trimmed (C-15): leading/trailing spaces
+/// can be part of the real password. Only a truly empty value counts
+/// as missing.
+fn required_secret_opt(value: &Option<String>, field: &str) -> Result<String, String> {
+    value
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("missing {field}"))
 }
 
 fn required_opt(value: &Option<String>, field: &str) -> Result<String, String> {
@@ -1102,7 +1110,7 @@ fn parse_hysteria2_link(line: &str) -> Result<ProxyNode, String> {
             sni: query_value(&pairs, &["sni"]),
             skip_cert_verify: query_flag(&pairs, &["insecure", "allowInsecure", "allowinsecure"]),
             obfs: query_value(&pairs, &["obfs"]),
-            obfs_password: query_value(&pairs, &["obfs-password", "obfs_password", "obfsPassword"])
+            obfs_password: query_value_raw(&pairs, &["obfs-password", "obfs_password", "obfsPassword"])
                 .map(Secret::new),
             ports: query_value(&pairs, &["ports"]),
             hop_interval: query_value(&pairs, &["hop-interval", "hop_interval"]),
@@ -1119,6 +1127,17 @@ fn query_value(pairs: &[(String, String)], names: &[&str]) -> Option<String> {
             if !t.is_empty() {
                 return Some(t.to_string());
             }
+        }
+    }
+    None
+}
+
+/// Like [`query_value`] but preserves the value verbatim: password
+/// query values are never trimmed (C-15).
+fn query_value_raw(pairs: &[(String, String)], names: &[&str]) -> Option<String> {
+    for (k, v) in pairs {
+        if names.iter().any(|n| k.eq_ignore_ascii_case(n)) && !v.is_empty() {
+            return Some(v.clone());
         }
     }
     None
@@ -2189,6 +2208,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(clash.nodes[0].server, "2001:db8::20");
+    }
+
+    #[test]
+    fn clash_password_spaces_are_preserved() {
+        // C-15: quoted spaces survive for ss/hy2/anytls passwords.
+        let parsed = parse_clash_yaml(
+            "proxies:\n  - name: ss\n    type: ss\n    server: 203.0.113.21\n    port: 8388\n    cipher: aes-256-gcm\n    password: ' fixture-only '\n  - name: hy2\n    type: hysteria2\n    server: 203.0.113.22\n    port: 443\n    password: ' fixture-only '\n    obfs-password: ' obfs-only '\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.nodes.len(), 2);
+        for node in &parsed.nodes {
+            match &node.kind {
+                ProxyKind::Shadowsocks { password, .. } => {
+                    assert_eq!(password.expose(), " fixture-only ");
+                }
+                ProxyKind::Hysteria2 {
+                    password,
+                    obfs_password,
+                    ..
+                } => {
+                    assert_eq!(password.expose(), " fixture-only ");
+                    assert_eq!(
+                        obfs_password.as_ref().map(|s| s.expose()),
+                        Some(" obfs-only ")
+                    );
+                }
+                other => panic!("unexpected kind {other:?}"),
+            }
+        }
     }
 
     #[test]
