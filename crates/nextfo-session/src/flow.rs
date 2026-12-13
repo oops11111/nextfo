@@ -128,16 +128,9 @@ fn guard_input(first_hop: &FirstHopInput, lan: &LanSelection, tun_luid: Option<u
     }
 }
 
-/// [`GuardOps`] as the PR-c [`PolicyApplier`]: one `apply` transaction, no
-/// cleanup reachable.
-struct GuardApplier<'a>(&'a mut dyn GuardOps);
-
-impl PolicyApplier for GuardApplier<'_> {
-    fn apply_policy(&mut self, policy: &GuardPolicy) -> Result<(), String> {
-        self.0.apply(policy).map(|_| ()).map_err(|e| e.to_string())
-    }
-}
-
+/// The only [`PolicyApplier`]: validation runs before the one `apply`
+/// transaction, and no cleanup is reachable (S-14: there is deliberately
+/// no unchecked re-apply path).
 struct CheckedGuardApplier<'a> {
     guard: &'a mut dyn GuardOps,
     validate: &'a mut dyn FnMut(&GuardPolicy) -> Result<(), String>,
@@ -177,32 +170,15 @@ impl ActiveSession {
         self.reapplier.on_event(now_ms);
     }
 
-    /// When [`poll_network`](Self::poll_network) can next act.
+    /// When a debounced network change can next be acted on.
     pub fn network_deadline(&self) -> Option<u64> {
         self.reapplier.deadline()
     }
 
-    /// If a debounced change is due: re-detect the LAN and re-apply in one
-    /// transaction. Never unlocks.
-    pub fn poll_network(
-        &mut self,
-        now_ms: u64,
-        guard: &mut dyn GuardOps,
-        detector: &mut dyn LanDetector,
-    ) -> ReapplyOutcome {
-        self.reapplier
-            .poll(now_ms, detector, &mut GuardApplier(guard))
-    }
-
     /// Re-detect and re-apply now (the service debounces on its own).
-    pub fn refresh_now(
-        &mut self,
-        guard: &mut dyn GuardOps,
-        detector: &mut dyn LanDetector,
-    ) -> ReapplyOutcome {
-        self.reapplier
-            .reapply_now(detector, &mut GuardApplier(guard))
-    }
+    /// `validate` must approve the candidate policy before it is applied;
+    /// a validation failure keeps the previous policy and never unlocks.
+    /// This checked path is the only public refresh entry point (S-14).
     pub fn refresh_checked(
         &mut self,
         guard: &mut dyn GuardOps,
@@ -1348,11 +1324,11 @@ mod tests {
             Ok(vec![(ip("10.1.2.3"), 24)]),
         ]);
         assert_eq!(
-            session.refresh_now(&mut g, &mut det),
+            session.refresh_checked(&mut g, &mut det, &mut |_| Ok(())),
             ReapplyOutcome::Unchanged
         );
         assert!(matches!(
-            session.refresh_now(&mut g, &mut det),
+            session.refresh_checked(&mut g, &mut det, &mut |_| Ok(())),
             ReapplyOutcome::Applied { .. }
         ));
         assert_eq!(session.input().tun_luid, Some(TUN));
