@@ -457,6 +457,35 @@ enum Address {
     V6([u8; 16]),
 }
 
+impl Address {
+    // S-19: same address judgement as provider_witness_contract::Address.
+    // An IPv4-mapped IPv6 wildcard (::ffff:0.0.0.0) is unspecified, and a
+    // mapped address never pairs with a native IPv6 address.
+    fn is_unspecified(self) -> bool {
+        match self {
+            Self::V4(bytes) => bytes == [0; 4],
+            Self::V6(bytes) => {
+                bytes == [0; 16] || (self.is_ipv4_mapped_v6() && bytes[12..] == [0; 4])
+            }
+        }
+    }
+
+    fn is_ipv4_mapped_v6(self) -> bool {
+        matches!(
+            self,
+            Self::V6(bytes) if bytes[..10] == [0; 10] && bytes[10..12] == [0xff; 2]
+        )
+    }
+
+    fn same_family(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::V4(_), Self::V4(_)) => true,
+            (Self::V6(_), Self::V6(_)) => self.is_ipv4_mapped_v6() == other.is_ipv4_mapped_v6(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Endpoint {
     address: Address,
@@ -486,14 +515,11 @@ impl SocketTuple {
     }
 
     fn concrete(self) -> bool {
-        if self.local.port == 0 || self.remote.port == 0 {
-            return false;
-        }
-        match (self.local.address, self.remote.address) {
-            (Address::V4(local), Address::V4(remote)) => local != [0; 4] && remote != [0; 4],
-            (Address::V6(local), Address::V6(remote)) => local != [0; 16] && remote != [0; 16],
-            _ => false,
-        }
+        self.local.port != 0
+            && self.remote.port != 0
+            && !self.local.address.is_unspecified()
+            && !self.remote.address.is_unspecified()
+            && self.local.address.same_family(self.remote.address)
     }
 }
 
@@ -1696,6 +1722,62 @@ mod tests {
             ),
             Err(ChannelError::InvalidTuple)
         ));
+    }
+
+    #[test]
+    fn s19_mapped_wildcard_and_mixed_mapped_native_tuples_reject() {
+        // S-19: mirror the provider witness contract. ::ffff:0.0.0.0 is a
+        // wildcard, and mapped/native IPv6 endpoints never pair.
+        let attempt = AttemptId(1);
+        let mapped = |last: [u8; 4]| {
+            let mut bytes = [0u8; 16];
+            bytes[10] = 0xff;
+            bytes[11] = 0xff;
+            bytes[12..].copy_from_slice(&last);
+            Address::V6(bytes)
+        };
+        let native = Address::V6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let cases = [
+            // Mapped wildcard on either side.
+            (mapped([0, 0, 0, 0]), mapped([192, 0, 2, 1])),
+            (mapped([192, 0, 2, 1]), mapped([0, 0, 0, 0])),
+            // Mixed mapped/native in both orders.
+            (mapped([192, 0, 2, 1]), native),
+            (native, mapped([192, 0, 2, 1])),
+        ];
+        for (local, remote) in cases {
+            let mut message = connected_message(attempt, SocketId(2));
+            message.tuple.local.address = local;
+            message.tuple.remote.address = remote;
+            assert!(matches!(
+                validate_channel_output(
+                    EvidenceSourceId(11),
+                    ChannelId(12),
+                    attempt,
+                    ChannelOutput::Received {
+                        channel: ChannelId(12),
+                        message,
+                    },
+                    Some(0),
+                ),
+                Err(ChannelError::InvalidTuple)
+            ));
+        }
+        // A concrete mapped pair stays concrete.
+        let mut message = connected_message(attempt, SocketId(2));
+        message.tuple.local.address = mapped([192, 0, 2, 10]);
+        message.tuple.remote.address = mapped([198, 51, 100, 20]);
+        assert!(validate_channel_output(
+            EvidenceSourceId(11),
+            ChannelId(12),
+            attempt,
+            ChannelOutput::Received {
+                channel: ChannelId(12),
+                message,
+            },
+            Some(0),
+        )
+        .is_ok());
     }
 
     #[test]
