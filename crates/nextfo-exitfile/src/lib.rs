@@ -14,6 +14,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+use nextfo_core::secret::{zero_bytes, zero_string};
 use nextfo_core::{
     LandingConfig, LandingParams, RealityParams, Secret, SsMethod, DEFAULT_VLESS_FLOW,
 };
@@ -30,6 +31,11 @@ pub struct ExitFile {
     /// The single landing node.
     pub landing: LandingConfig,
     /// Optional HTTP(S) check URL. Absent when the field is omitted or empty.
+    ///
+    /// The query may carry a token: `Debug` masks query values (C-14),
+    /// but the string itself is a plain public field — callers move it
+    /// out of `ExitFile`, so it cannot be zeroed on drop here (P1-31
+    /// residual). Treat it as a secret and do not log it.
     pub check_url: Option<String>,
 }
 
@@ -97,7 +103,10 @@ pub fn parse_path(path: &Path) -> Result<ExitFile, ExitFileError> {
     file.take(MAX_EXIT_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| ExitFileError::Io(e.to_string()))?;
-    parse_bytes(&bytes)
+    let parsed = parse_bytes(&bytes);
+    // The buffer holds the whole file, password included (P1-31).
+    zero_bytes(&mut bytes);
+    parsed
 }
 
 /// Parses a landing file from raw bytes.
@@ -129,7 +138,7 @@ pub fn parse_str(text: &str) -> Result<ExitFile, ExitFileError> {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFile {
     version: Option<u32>,
@@ -138,14 +147,14 @@ struct RawFile {
     check_url: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum RawLandingField {
     One(Box<RawLanding>),
     Many(Vec<RawLanding>),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLanding {
     name: Option<String>,
@@ -172,7 +181,7 @@ struct RawLanding {
     plugin: Option<IgnoredAny>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawReality {
     public_key: Option<String>,
@@ -180,15 +189,100 @@ struct RawReality {
     server_name: Option<String>,
 }
 
+// P1-31: the raw structs hold plaintext secrets between deserialization
+// and conversion into `Secret`s. They get hand-written redacted `Debug`
+// (a derived one printed uuid/password/public_key/check_url verbatim)
+// and `Drop` impls that zero the secret fields, so early-error returns
+// and partially-deserialized values do not leave plaintext buffers
+// behind. Conversion therefore `take()`s fields out instead of moving
+// them, which a `Drop` type forbids.
+impl std::fmt::Debug for RawFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawFile")
+            .field("version", &self.version)
+            .field("landing", &self.landing)
+            .field("landings", &self.landings)
+            .field("check_url", &self.check_url.as_deref().map(mask_check_url))
+            .finish()
+    }
+}
+
+impl Drop for RawFile {
+    fn drop(&mut self) {
+        if let Some(check_url) = &mut self.check_url {
+            zero_string(check_url);
+        }
+    }
+}
+
+impl std::fmt::Debug for RawLandingField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::One(one) => f.debug_tuple("One").field(one).finish(),
+            Self::Many(many) => f.debug_tuple("Many").field(many).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RawLanding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawLanding")
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("uuid", &self.uuid.as_ref().map(|_| "***"))
+            .field("flow", &self.flow)
+            .field("reality", &self.reality)
+            .field("method", &self.method)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("sni", &self.sni)
+            .field("network", &self.network)
+            .field("ws_opts", &self.ws_opts.is_some())
+            .field("grpc_opts", &self.grpc_opts.is_some())
+            .field("plugin", &self.plugin.is_some())
+            .finish()
+    }
+}
+
+impl Drop for RawLanding {
+    fn drop(&mut self) {
+        if let Some(uuid) = &mut self.uuid {
+            zero_string(uuid);
+        }
+        if let Some(password) = &mut self.password {
+            zero_string(password);
+        }
+    }
+}
+
+impl std::fmt::Debug for RawReality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawReality")
+            .field("public_key", &self.public_key.as_ref().map(|_| "***"))
+            .field("short_id", &self.short_id)
+            .field("server_name", &self.server_name)
+            .finish()
+    }
+}
+
+impl Drop for RawReality {
+    fn drop(&mut self) {
+        if let Some(public_key) = &mut self.public_key {
+            zero_string(public_key);
+        }
+    }
+}
+
 impl RawFile {
-    fn into_exit_file(self) -> Result<ExitFile, ExitFileError> {
-        let version = self.version.unwrap_or(1);
+    fn into_exit_file(mut self) -> Result<ExitFile, ExitFileError> {
+        let version = self.version.take().unwrap_or(1);
         if version != 1 {
             return Err(ExitFileError::UnsupportedVersion(version));
         }
 
-        let landing = unique_landing(self.landing, self.landings)?;
-        let check_url = normalize_check_url(self.check_url)?;
+        let landing = unique_landing(self.landing.take(), self.landings.take())?;
+        let check_url = normalize_check_url(self.check_url.take())?;
         Ok(ExitFile {
             version,
             landing: landing.into_config()?,
@@ -228,10 +322,18 @@ fn unique_landing(
 }
 
 fn normalize_check_url(raw: Option<String>) -> Result<Option<String>, ExitFileError> {
-    let Some(value) = raw else {
+    let Some(mut value) = raw else {
         return Ok(None);
     };
-    let trimmed = value.trim();
+    // The raw copy may carry a query token; zero it on every path
+    // (P1-31). The `Url` parse copy inside `url` cannot be zeroed
+    // through its API and remains a residual.
+    let result = normalize_check_url_inner(value.trim());
+    zero_string(&mut value);
+    result
+}
+
+fn normalize_check_url_inner(trimmed: &str) -> Result<Option<String>, ExitFileError> {
     if trimmed.is_empty() {
         return Ok(None);
     }
@@ -290,11 +392,13 @@ impl std::fmt::Debug for ExitFile {
 }
 
 impl RawLanding {
-    fn into_config(self) -> Result<LandingConfig, ExitFileError> {
-        let name = required_string(self.name, "name")?;
-        let protocol = required_string(self.protocol, "protocol")?;
-        let server = required_string(self.server, "server")?;
-        let port = match self.port {
+    fn into_config(mut self) -> Result<LandingConfig, ExitFileError> {
+        // Secret fields stay in `self` until consumed, so an early
+        // error return drops them through the zeroing `Drop` (P1-31).
+        let name = required_string(self.name.take(), "name")?;
+        let protocol = required_string(self.protocol.take(), "protocol")?;
+        let server = required_string(self.server.take(), "server")?;
+        let port = match self.port.take() {
             Some(port) if port > 0 => port,
             _ => return Err(ExitFileError::InvalidPort),
         };
@@ -380,7 +484,7 @@ impl RawLanding {
 
         let params = match protocol.as_str() {
             "vless-reality" => {
-                let uuid = Secret::new(required_string(self.uuid, "uuid")?);
+                let uuid = Secret::new(required_string(self.uuid.take(), "uuid")?);
                 let flow = self
                     .flow
                     .as_deref()
@@ -391,14 +495,20 @@ impl RawLanding {
                 if flow != DEFAULT_VLESS_FLOW {
                     return Err(ExitFileError::UnsupportedFlow(flow));
                 }
-                let reality = self.reality.ok_or(ExitFileError::MissingField("reality"))?;
+                let mut reality = self
+                    .reality
+                    .take()
+                    .ok_or(ExitFileError::MissingField("reality"))?;
                 let reality = RealityParams {
                     public_key: Secret::new(required_string(
-                        reality.public_key,
+                        reality.public_key.take(),
                         "reality.public_key",
                     )?),
-                    short_id: required_string(reality.short_id, "reality.short_id")?,
-                    server_name: required_string(reality.server_name, "reality.server_name")?,
+                    short_id: required_string(reality.short_id.take(), "reality.short_id")?,
+                    server_name: required_string(
+                        reality.server_name.take(),
+                        "reality.server_name",
+                    )?,
                 };
                 LandingParams::VlessReality {
                     uuid,
@@ -407,16 +517,18 @@ impl RawLanding {
                 }
             }
             "ss-aead" => {
-                let method_name = required_string(self.method, "method")?;
+                let method_name = required_string(self.method.take(), "method")?;
                 let method = SsMethod::parse_name(&method_name)
                     .ok_or(ExitFileError::UnsupportedSsMethod(method_name))?;
-                let password = Secret::new(required_secret_string(self.password, "password")?);
+                let password =
+                    Secret::new(required_secret_string(self.password.take(), "password")?);
                 LandingParams::SsAead { method, password }
             }
             "hysteria2" => {
                 // MVP connect acceptance is limited to VLESS Reality and SS;
                 // Hysteria2 landings are parsed only, pending a product decision.
-                let password = Secret::new(required_secret_string(self.password, "password")?);
+                let password =
+                    Secret::new(required_secret_string(self.password.take(), "password")?);
                 LandingParams::Hysteria2 { password, sni }
             }
             other => return Err(ExitFileError::UnknownProtocol(other.to_string())),
@@ -447,14 +559,20 @@ fn required_secret_string(
 }
 
 fn required_string(value: Option<String>, field: &'static str) -> Result<String, ExitFileError> {
-    let Some(value) = value else {
+    let Some(mut value) = value else {
         return Err(ExitFileError::MissingField(field));
     };
     let trimmed = value.trim();
     if trimmed.is_empty() {
+        zero_string(&mut value);
         return Err(ExitFileError::MissingField(field));
     }
-    Ok(trimmed.to_string())
+    let out = trimmed.to_string();
+    // The untrimmed original may be a uuid/public_key (P1-31); the
+    // trimmed copy is the one that lives on, inside a `Secret` for
+    // those fields.
+    zero_string(&mut value);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -861,15 +979,27 @@ landing:
         // Foreign fields, rejected by name.
         let foreign: &[(&str, &str, &'static str)] = &[
             (vless, "  method: aes-256-gcm\n", "method"),
-            (vless, "  password: \"example-password-not-real\"\n", "password"),
+            (
+                vless,
+                "  password: \"example-password-not-real\"\n",
+                "password",
+            ),
             // Spaces are password characters (C-15), not absence.
             (vless, "  password: \" \"\n", "password"),
             (vless, "  sni: \"example.com\"\n", "sni"),
-            (ss, "  uuid: \"00000000-0000-4000-8000-000000000001\"\n", "uuid"),
+            (
+                ss,
+                "  uuid: \"00000000-0000-4000-8000-000000000001\"\n",
+                "uuid",
+            ),
             (ss, "  flow: xtls-rprx-vision\n", "flow"),
             (ss, reality_block, "reality"),
             (ss, "  sni: \"example.com\"\n", "sni"),
-            (hy2, "  uuid: \"00000000-0000-4000-8000-000000000001\"\n", "uuid"),
+            (
+                hy2,
+                "  uuid: \"00000000-0000-4000-8000-000000000001\"\n",
+                "uuid",
+            ),
             (hy2, "  flow: xtls-rprx-vision\n", "flow"),
             (hy2, reality_block, "reality"),
             (hy2, "  method: aes-256-gcm\n", "method"),
@@ -961,6 +1091,29 @@ landing:
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn raw_debug_redacts_secrets() {
+        // P1-31: the intermediate raw structs must not print plaintext
+        // uuid/password/public_key/check_url through Debug.
+        let raw: RawFile = serde_yaml::from_str(
+            "version: 1\nlanding:\n  name: v\n  protocol: vless-reality\n  server: 203.0.113.10\n  port: 443\n  uuid: \"00000000-0000-4000-8000-000000000001\"\n  password: \"example-password-not-real\"\n  reality:\n    public_key: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n    short_id: \"aabbccdd\"\n    server_name: \"example.com\"\ncheck_url: \"https://check.example.com/ip?token=secret-value\"\n",
+        )
+        .unwrap();
+        let debug = format!("{raw:?}");
+        assert!(
+            !debug.contains("00000000-0000-4000-8000-000000000001"),
+            "{debug}"
+        );
+        assert!(!debug.contains("example-password-not-real"), "{debug}");
+        assert!(
+            !debug.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            "{debug}"
+        );
+        assert!(!debug.contains("secret-value"), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
+        assert!(debug.contains("token=•••"), "{debug}");
     }
 
     #[test]
