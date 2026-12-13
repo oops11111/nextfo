@@ -489,7 +489,15 @@ fn accept(l: &TcpListener, stop: &AtomicBool, end: Instant) -> Result<std::net::
     loop {
         deadline_ok(stop, end)?;
         match l.accept() {
-            Ok((s, _)) => {
+            Ok((s, peer)) => {
+                // S-38: listeners are loopback-bound and each worker
+                // validates its exact handshake/target/request, so a
+                // racing local connection fails the worker closed
+                // rather than passing. Verify the peer is loopback
+                // explicitly as defense in depth.
+                if !peer.ip().is_loopback() {
+                    return Err(());
+                }
                 s.set_nonblocking(false).map_err(|_| ())?;
                 s.set_read_timeout(Some(Duration::from_millis(20)))
                     .map_err(|_| ())?;
@@ -1332,6 +1340,11 @@ impl Fixture {
             if !terminal && !self.kill_attempted {
                 self.kill_attempted = true;
                 self.sidecar_process.kill_attempted = true;
+                // Direct child only here; the inherited owner Job is
+                // kill-on-close with breakaway forbidden (verified in
+                // run()), which covers any descendant tree when the
+                // owner closes. Config deletion failure is reported
+                // via Cleanup.config_absent, never hidden.
                 let _ = c.kill();
             }
             let end = Instant::now() + IO_BUDGET;
@@ -1748,6 +1761,30 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
     }
     let root = parent.join(format!("p01-phase-c-{}", approval.run_id));
     fs::create_dir(&root).map_err(|_| ())?;
+    // S-38: failures after the run root exists must leave evidence.
+    // The guard writes an early-failure marker on drop unless the
+    // full failure-evidence.json was persisted (disarmed below).
+    struct EarlyFailureMarker {
+        root: PathBuf,
+        armed: bool,
+    }
+    impl Drop for EarlyFailureMarker {
+        fn drop(&mut self) {
+            if self.armed
+                && !self.root.join("failure-evidence.json").exists()
+                && !self.root.join("early-failure.json").exists()
+            {
+                let _ = create(
+                    &self.root.join("early-failure.json"),
+                    b"{\"schema\":\"nextfo-p01-phase-c-early-failure-v1\",\"stage\":\"before-fixture-evidence\"}\n",
+                );
+            }
+        }
+    }
+    let mut early_failure = EarlyFailureMarker {
+        root: root.clone(),
+        armed: true,
+    };
     create(
         &root.join("preparation-consumed"),
         b"one fresh preparation\n",
@@ -2134,6 +2171,7 @@ fn run(approval_path: &Path, sidecar: &Path) -> Result<(), ()> {
     {
         return Err(());
     }
+    early_failure.armed = false;
     Ok(())
 }
 #[test]
