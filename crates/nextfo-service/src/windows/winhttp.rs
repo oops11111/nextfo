@@ -197,6 +197,7 @@ struct Native {
     connect: *mut c_void,
     request: *mut c_void,
     callback_registered: bool,
+    secure: bool,
     issued: bool,
     close_attempted: bool,
     retired: bool,
@@ -219,11 +220,6 @@ impl Native {
     /// `FetchError::HttpStatus` instead of being followed: a provider
     /// that redirects must be given its final URL.
     ///
-    /// Certificate revocation is deliberately NOT configured here: the
-    /// correct `WINHTTP_OPTION_SECURITY_FLAGS` use of
-    /// `WINHTTP_ENABLE_SSL_REVOCATION` was not established from the
-    /// pinned windows-sys source, so this fix stays Partial on that
-    /// half (see REPORT.md).
     fn set_no_redirect(&self) -> Result<(), FetchError> {
         #[cfg(test)]
         if let Some(trace) = &self.diagnostic {
@@ -250,10 +246,44 @@ impl Native {
         Ok(())
     }
 
+    /// Enables certificate revocation checking (S-12) on a secure
+    /// request. Per Microsoft's WinHTTP option-flags documentation,
+    /// `WINHTTP_ENABLE_SSL_REVOCATION` is set with
+    /// `WINHTTP_OPTION_ENABLE_FEATURE` (not
+    /// `WINHTTP_OPTION_SECURITY_FLAGS`) and only on the request
+    /// handle; revocation checking is off by default. Failure to set
+    /// it fails the fetch closed rather than proceeding unchecked.
+    /// Plain-http requests have no certificate to check.
+    fn enable_revocation(&self) -> Result<(), FetchError> {
+        if !self.secure {
+            return Ok(());
+        }
+        let feature = WINHTTP_ENABLE_SSL_REVOCATION;
+        // SAFETY: valid request handle; the feature is a plain u32.
+        let result = unsafe {
+            WinHttpSetOption(
+                self.request,
+                WINHTTP_OPTION_ENABLE_FEATURE,
+                (&feature as *const u32).cast(),
+                std::mem::size_of_val(&feature) as u32,
+            )
+        };
+        if result == 0 {
+            #[cfg(test)]
+            {
+                let error = unsafe { GetLastError() };
+                record_api_failure(&self.diagnostic, TraceStage::TlsOption, error);
+            }
+            return Err(FetchError::Network);
+        }
+        Ok(())
+    }
+
     fn open(url: &str, context: &OperationContext) -> Result<Self, FetchError> {
         Self::open_with_hook(url, context, |phase, owner| {
             if phase == InitPhase::RequestReady {
                 owner.set_no_redirect()?;
+                owner.enable_revocation()?;
             }
             Ok(())
         })
@@ -321,6 +351,7 @@ impl Native {
             connect: null_mut(),
             request: null_mut(),
             callback_registered: false,
+            secure: parts.secure,
             issued: false,
             close_attempted: false,
             retired: false,
