@@ -347,7 +347,10 @@ impl RawLanding {
         let foreign: &[(&str, bool)] = match protocol.as_str() {
             "vless-reality" => &[
                 ("method", present(&self.method)),
-                ("password", self.password.as_deref().is_some_and(|s| !s.is_empty())),
+                (
+                    "password",
+                    self.password.as_deref().is_some_and(|s| !s.is_empty()),
+                ),
             ],
             "ss-aead" => &[
                 ("uuid", present(&self.uuid)),

@@ -1137,8 +1137,11 @@ fn parse_hysteria2_link(line: &str) -> Result<ProxyNode, String> {
             sni: query_value(&pairs, &["sni"]),
             skip_cert_verify: query_flag(&pairs, &["insecure", "allowInsecure", "allowinsecure"]),
             obfs: query_value(&pairs, &["obfs"]),
-            obfs_password: query_value_raw(&pairs, &["obfs-password", "obfs_password", "obfsPassword"])
-                .map(Secret::new),
+            obfs_password: query_value_raw(
+                &pairs,
+                &["obfs-password", "obfs_password", "obfsPassword"],
+            )
+            .map(Secret::new),
             ports: query_value(&pairs, &["ports"]),
             hop_interval: query_value(&pairs, &["hop-interval", "hop_interval"]),
             up: query_value(&pairs, &["up"]),
@@ -1401,7 +1404,11 @@ pub fn compute_node_id(protocol: &str, server: &str, port: u16, kind: &ProxyKind
     // selection by id no longer matches and falls back to re-selection,
     // while dedup inside one parse stays consistent.
     let mut canon = String::new();
-    canon_field(&mut canon, "protocol", &protocol.trim().to_ascii_lowercase());
+    canon_field(
+        &mut canon,
+        "protocol",
+        &protocol.trim().to_ascii_lowercase(),
+    );
     canon_field(&mut canon, "server", &normalize_server(server));
     canon_field(&mut canon, "port", &port.to_string());
 
@@ -1446,9 +1453,7 @@ fn normalize_server(server: &str) -> String {
     if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         return ip.to_string();
     }
-    unbracketed
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    unbracketed.trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
@@ -2163,14 +2168,12 @@ mod tests {
         assert_ne!(forged, plain);
         // Same node, different spelling: method case, host case and
         // trailing dot, IPv6 brackets and expansion.
-        let a = parse_share_links(
-            "ss://AES-256-GCM:example-password-not-real@Example.COM.:8388#a\n",
-        )
-        .unwrap();
-        let b = parse_share_links(
-            "ss://aes-256-gcm:example-password-not-real@example.com:8388#b\n",
-        )
-        .unwrap();
+        let a =
+            parse_share_links("ss://AES-256-GCM:example-password-not-real@Example.COM.:8388#a\n")
+                .unwrap();
+        let b =
+            parse_share_links("ss://aes-256-gcm:example-password-not-real@example.com:8388#b\n")
+                .unwrap();
         assert_eq!(a.nodes[0].id, b.nodes[0].id);
         let v6a = compute_node_id(
             "ss",

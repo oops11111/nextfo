@@ -222,11 +222,18 @@ fn heal_orphan_next(journal: &Path, next: &Path, sid: &str) -> Result<bool, Erro
         return Ok(false);
     }
     match validate_envelope(&bytes, sid) {
-        Ok(_) => match fs::rename(next, journal) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Err(Error::Unconfirmed),
-        },
+        Ok(_) => {
+            // C-22: a healed record gets the same permission
+            // tightening publish applies before rename; it must not
+            // sit in place with inherited permissions.
+            #[cfg(any(windows, test))]
+            tighten_journal_record(next)?;
+            match fs::rename(next, journal) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(_) => Err(Error::Unconfirmed),
+            }
+        }
         Err(_) => {
             let _ = fs::remove_file(next);
             Ok(false)

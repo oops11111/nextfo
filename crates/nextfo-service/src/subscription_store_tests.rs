@@ -85,8 +85,21 @@ fn subscription_store_orphan_next_record_heals_or_is_discarded() {
     .unwrap();
     let (journal, next) = paths(&s, SID, true).unwrap();
     fs::write(&next, &bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o644)).unwrap();
+    }
     old_view(&s);
     assert!(journal.is_file());
+    // C-22: healing tightens permissions before the rename, exactly
+    // like publish; the journal never sits with inherited mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&journal).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
     assert!(!next.exists());
     assert!(checked_save(&s, SID, b"new-copy", Some(b"new-url")).is_ok());
     new_view(&s);

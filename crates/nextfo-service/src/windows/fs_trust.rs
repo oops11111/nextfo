@@ -25,9 +25,8 @@ use super::pipe::sid_string;
 use crate::audit::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
 use crate::fs_trust::{
     check_admin_dir, check_admin_file, check_clash_bin, check_client_file, check_path_text,
-    component_prefixes,
-    parse_registered, pin_trusted_binary, BinRefusal, FileRefusal, ObjectFacts, PinOps, TrustRoots,
-    PIN_SHARE_MODE,
+    component_prefixes, parse_registered, pin_trusted_binary, BinRefusal, FileRefusal, ObjectFacts,
+    PinOps, TrustRoots, PIN_SHARE_MODE,
 };
 
 /// ACE types that grant access (plain and callback). Object ACE types do not
@@ -236,8 +235,8 @@ pub fn trust_roots(config_path: &str) -> Result<TrustRoots, String> {
                 GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES,
             )
             .map_err(|_| "service config could not be read".to_string())?;
-            let facts =
-                handle_facts(&handle).map_err(|_| "service config could not be read".to_string())?;
+            let facts = handle_facts(&handle)
+                .map_err(|_| "service config could not be read".to_string())?;
             check_admin_file(&facts).map_err(|e| format!("service config refused: {e}"))?;
             if facts.size > crate::fs_trust::MAX_CLIENT_FILE_BYTES {
                 return Err("service config refused: file is too large".into());
