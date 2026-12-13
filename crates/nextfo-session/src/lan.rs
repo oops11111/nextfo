@@ -73,6 +73,39 @@ pub fn classify_refresh_failure(
     }
 }
 
+/// One live TUN-adapter observation (S-13). Presence is evidence the
+/// adapter exists and is up; it is not proof that TUN forwarding or DNS
+/// hijacking works, and a deadlocked dataplane with a live adapter still
+/// passes. Recorded setup state must never be reported as this evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunPresenceObservation {
+    Present,
+    Absent,
+    /// Enumeration itself failed: no evidence either way.
+    Unobservable,
+}
+
+/// Consecutive absent/unobservable TUN probes tolerated before the
+/// dataplane is declared failed. Probes are throttled by the caller, so
+/// this is a grace window for adapter churn, not a single-sample verdict.
+pub const MAX_TUN_PRESENCE_MISSES: u32 = 3;
+
+/// True when an adapter snapshot shows the TUN adapter up. Name match is
+/// case-insensitive, matching how the detector excludes it.
+pub fn tun_adapter_present(adapters: &[nextfo_netwatch::AdapterInfo], tun_name: &str) -> bool {
+    adapters
+        .iter()
+        .any(|a| a.oper_up && a.friendly_name.eq_ignore_ascii_case(tun_name))
+}
+
+/// S-13 decision layer: a present adapter is healthy and resets the miss
+/// count (caller's job); absent/unobservable only fails the dataplane
+/// once the consecutive-miss bound is exceeded.
+/// `consecutive_misses` counts the current probe (1 for the first miss).
+pub fn tun_presence_miss_is_fatal(consecutive_misses: u32) -> bool {
+    consecutive_misses > MAX_TUN_PRESENCE_MISSES
+}
+
 /// Source of the current physical NIC's subnets (real: preflight snapshot).
 pub trait LanSource {
     fn nic_subnets(&self) -> Vec<(IpAddr, u8)>;
@@ -304,6 +337,28 @@ mod tests {
                 "a permanent change must not be retried forever: {kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn tun_presence_requires_the_named_adapter_up_and_misses_are_bounded() {
+        use nextfo_netwatch::AdapterInfo;
+        let a = |name: &str, up: bool| AdapterInfo {
+            if_index: 20,
+            friendly_name: name.into(),
+            description: "fixture".into(),
+            if_type: 53,
+            oper_up: up,
+            tunnel_type: 0,
+            addresses: Vec::new(),
+        };
+        assert!(tun_adapter_present(&[a("NEXTFO", true)], "nextfo"));
+        assert!(!tun_adapter_present(&[a("nextfo", false)], "nextfo"));
+        assert!(!tun_adapter_present(&[a("Ethernet", true)], "nextfo"));
+        assert!(!tun_adapter_present(&[], "nextfo"));
+        for n in 1..=MAX_TUN_PRESENCE_MISSES {
+            assert!(!tun_presence_miss_is_fatal(n));
+        }
+        assert!(tun_presence_miss_is_fatal(MAX_TUN_PRESENCE_MISSES + 1));
     }
 
     #[test]

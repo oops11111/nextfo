@@ -5,7 +5,7 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nextfo_core::{LandingConfig, ProxyNode};
 use nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME;
@@ -19,9 +19,14 @@ use nextfo_guard::{ApplyReport, CleanupReport, FirstHopInput, GuardError, GuardP
 use crate::first_hop_cache::{resolution_failed_hint, resolve_with_cache, BlockPresence, HopCache};
 use crate::flow::{GuardOps, TunSteps};
 use crate::lan::{
-    classify_refresh_failure, select_lan, AdapterDetector, AdapterLan, LanSelection,
-    RefreshDisposition, RefreshFailureKind, StaticLan,
+    classify_refresh_failure, select_lan, tun_adapter_present, tun_presence_miss_is_fatal,
+    AdapterDetector, AdapterLan, LanSelection, RefreshDisposition, RefreshFailureKind, StaticLan,
+    TunPresenceObservation,
 };
+
+/// Minimum spacing between live TUN-adapter probes in `check_dataplane`
+/// (S-13): callers poll as often as every 250 ms, enumeration must not.
+const TUN_PRESENCE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 use crate::plan::{ConnectionPlan, PhysicalEgress, PlanTicket, SourceRevision};
 
 /// The real engine.
@@ -185,12 +190,22 @@ pub struct WindowsTunSteps {
     running: bool,
     recorded_tun_ready: bool,
     recorded_dns_applied: bool,
+    /// S-13 live TUN-presence probe throttle / consecutive-miss count.
+    last_tun_presence_probe: Option<Instant>,
+    tun_presence_misses: u32,
 }
 
-/// Passive facts from the owned process and recovery ledger.
+/// Passive facts from the owned process and recovery ledger. Degraded
+/// evidence by design (S-13): `tun_ready` / `dns_applied` are recorded
+/// setup completion, never live TUN/DNS health, and must only ever be
+/// reported as recorded state. Live evidence is limited to the throttled
+/// TUN-adapter presence probe in `check_dataplane`; TUN forwarding, DNS
+/// hijacking, and a deadlocked-but-alive dataplane are not measured.
 pub struct PassiveTunObservation {
     pub child: nextfo_dataplane::clashrs_sidecar::ChildObservation,
+    /// Recorded setup completion only; not a live TUN measurement.
     pub tun_ready: bool,
+    /// Recorded setup completion only; not a live DNS measurement.
     pub dns_applied: bool,
     pub tun_cleanup: bool,
     pub dns_cleanup: bool,
@@ -308,6 +323,8 @@ impl WindowsTunSteps {
                 running: false,
                 recorded_tun_ready: false,
                 recorded_dns_applied: false,
+                last_tun_presence_probe: None,
+                tun_presence_misses: 0,
             },
             hop,
             lan,
@@ -410,7 +427,49 @@ impl TunSteps for WindowsTunSteps {
         if self.invalidated {
             return Err("connection plan invalidated; cleanup required".into());
         }
-        self.dataplane.check_running()
+        // Process existence alone was the old verdict (S-13). Add live
+        // TUN-adapter presence as measured evidence, throttled and with
+        // a consecutive-miss bound so enumeration churn cannot tear the
+        // session down on one sample. This still does not prove TUN
+        // forwarding or DNS hijacking, and a deadlocked dataplane whose
+        // adapter stays up still passes: degraded evidence, labelled as
+        // such, never recorded state dressed up as measurement.
+        self.dataplane.check_running()?;
+        if !self.recorded_tun_ready {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if self
+            .last_tun_presence_probe
+            .is_some_and(|last| now.duration_since(last) < TUN_PRESENCE_PROBE_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.last_tun_presence_probe = Some(now);
+        let observation = match nextfo_netwatch::windows::enumerate_adapters() {
+            Ok(adapters) if tun_adapter_present(&adapters, TUN_ADAPTER_NAME) => {
+                TunPresenceObservation::Present
+            }
+            Ok(_) => TunPresenceObservation::Absent,
+            Err(_) => TunPresenceObservation::Unobservable,
+        };
+        match observation {
+            TunPresenceObservation::Present => {
+                self.tun_presence_misses = 0;
+                Ok(())
+            }
+            TunPresenceObservation::Absent | TunPresenceObservation::Unobservable => {
+                self.tun_presence_misses = self.tun_presence_misses.saturating_add(1);
+                if tun_presence_miss_is_fatal(self.tun_presence_misses) {
+                    Err(
+                        "TUN adapter not observed up while the dataplane process runs; restoring routes and DNS"
+                            .into(),
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     fn finish_setup(&mut self) -> Result<(), String> {
@@ -430,6 +489,8 @@ impl TunSteps for WindowsTunSteps {
     fn restore(&mut self) -> Result<(), String> {
         self.recorded_tun_ready = false;
         self.recorded_dns_applied = false;
+        self.last_tun_presence_probe = None;
+        self.tun_presence_misses = 0;
         let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
         let mut errors = Vec::new();
         // stop is idempotent and must also retry a retained profile from a
