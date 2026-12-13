@@ -241,6 +241,10 @@ impl Harness {
         let Some(owner) = round.owner_mut(owner_id) else {
             return Decision::Discarded;
         };
+        // S-33: a kill-requested owner must not receive new IO.
+        if owner.kill_requested {
+            return Decision::NoIssue;
+        }
         if owner.state != OwnerState::Running
             || owner.outstanding.is_some()
             || owner.used_io.contains(&io)
@@ -297,6 +301,11 @@ impl Harness {
         let Some(owner) = round.owner_mut(owner_id) else {
             return Decision::Discarded;
         };
+        // S-33: terminal may only be observed once no IO is
+        // outstanding; order is monotonic (drain, then terminal).
+        if owner.outstanding.is_some() {
+            return Decision::Rejected;
+        }
         owner.state = OwnerState::TerminalObserved;
         Decision::NoIssue
     }
@@ -332,6 +341,7 @@ impl Harness {
             return Decision::Discarded;
         };
         if owner.state != OwnerState::TerminalObserved
+            || owner.outstanding.is_some()
             || owner.cleanup != CleanupState::Requested
             || owner
                 .cleanup_deadline
@@ -552,28 +562,24 @@ fn connect_waits_for_every_owner_io_and_cleanup_within_single_round_limit() {
     assert_eq!(harness.issue(key, 1, IoKey(2), 1), Decision::Issued);
     assert_eq!(harness.prepare(PrepareKey(1), 90, 2), Decision::PrepareWait);
 
+    // S-33 order: drain IO, then terminal, then cleanup.
+    assert_eq!(
+        harness.complete(key, 0, IoKey(1), 3, Ok(100)),
+        Decision::DrainedLate
+    );
     harness.observe_terminal(key, 0);
-    harness.begin_cleanup(key, 0, 70, 3);
-    harness.complete_cleanup(key, 0, 4);
-    assert_eq!(harness.prepare(PrepareKey(1), 90, 5), Decision::PrepareWait);
+    harness.begin_cleanup(key, 0, 70, 4);
+    harness.complete_cleanup(key, 0, 5);
+    assert_eq!(harness.prepare(PrepareKey(1), 90, 6), Decision::PrepareWait);
 
-    harness.observe_terminal(key, 1);
-    harness.begin_cleanup(key, 1, 70, 6);
-    harness.complete_cleanup(key, 1, 7);
+    assert_eq!(
+        harness.complete(key, 1, IoKey(2), 7, Ok(110)),
+        Decision::DrainedLate
+    );
     assert_eq!(harness.prepare(PrepareKey(1), 90, 8), Decision::PrepareWait);
-
-    assert_eq!(
-        harness.complete(key, 0, IoKey(1), 9, Ok(100)),
-        Decision::DrainedLate
-    );
-    assert_eq!(
-        harness.prepare(PrepareKey(1), 90, 10),
-        Decision::PrepareWait
-    );
-    assert_eq!(
-        harness.complete(key, 1, IoKey(2), 11, Ok(110)),
-        Decision::DrainedLate
-    );
+    harness.observe_terminal(key, 1);
+    harness.begin_cleanup(key, 1, 70, 9);
+    harness.complete_cleanup(key, 1, 10);
     assert_eq!(
         harness.prepare(PrepareKey(1), 90, 12),
         Decision::PrepareAllowed
@@ -593,16 +599,14 @@ fn connect_waits_for_every_owner_io_and_cleanup_within_single_round_limit() {
         );
     }
     assert_eq!(four.prepare(PrepareKey(4), 90, 2), Decision::PrepareWait);
-    for owner in 0..CONCURRENCY as u8 {
-        four.observe_terminal(four_key, owner);
-        four.begin_cleanup(four_key, owner, 70, 3);
-        four.complete_cleanup(four_key, owner, 4);
-    }
     for owner in 0..(CONCURRENCY as u8 - 1) {
         assert_eq!(
             four.complete(four_key, owner, IoKey(owner), 5, Ok(100)),
             Decision::DrainedLate
         );
+        four.observe_terminal(four_key, owner);
+        four.begin_cleanup(four_key, owner, 70, 5);
+        four.complete_cleanup(four_key, owner, 6);
         assert_eq!(four.prepare(PrepareKey(4), 90, 6), Decision::PrepareWait);
     }
     let final_owner = CONCURRENCY as u8 - 1;
@@ -610,7 +614,11 @@ fn connect_waits_for_every_owner_io_and_cleanup_within_single_round_limit() {
         four.complete(four_key, final_owner, IoKey(final_owner), 7, Ok(100)),
         Decision::DrainedLate
     );
-    assert_eq!(four.prepare(PrepareKey(4), 90, 8), Decision::PrepareAllowed);
+    assert_eq!(four.prepare(PrepareKey(4), 90, 8), Decision::PrepareWait);
+    four.observe_terminal(four_key, final_owner);
+    four.begin_cleanup(four_key, final_owner, 70, 8);
+    four.complete_cleanup(four_key, final_owner, 9);
+    assert_eq!(four.prepare(PrepareKey(4), 90, 10), Decision::PrepareAllowed);
 
     let mut too_many = Harness::default();
     assert_eq!(
@@ -783,9 +791,9 @@ fn a_new_round_is_busy_until_prior_owners_io_and_cleanup_are_closed() {
         Decision::Busy
     );
 
-    harness.observe_terminal(old, 0);
-    harness.begin_cleanup(old, 0, 50, 3);
-    harness.complete_cleanup(old, 0, 4);
+    // Terminal before draining outstanding IO is rejected (S-33);
+    // the round stays busy until drain + terminal + cleanup.
+    assert_eq!(harness.observe_terminal(old, 0), Decision::Rejected);
     assert_eq!(
         harness.start_round(task(2, 2), 5, 100, 1, true, true),
         Decision::Busy
@@ -795,6 +803,9 @@ fn a_new_round_is_busy_until_prior_owners_io_and_cleanup_are_closed() {
         harness.complete(old, 0, IoKey(1), 6, Ok(90)),
         Decision::DrainedLate
     );
+    harness.observe_terminal(old, 0);
+    harness.begin_cleanup(old, 0, 50, 6);
+    harness.complete_cleanup(old, 0, 6);
     assert_eq!(
         harness.start_round(task(2, 2), 7, 100, 1, true, true),
         Decision::Started
@@ -815,6 +826,9 @@ fn unknown_owner_and_requested_kill_do_not_release_prepare_barrier() {
     assert_eq!(harness.current_kill_requested(0), Some(true));
     assert_eq!(harness.current_owner_state(0), Some(OwnerState::Running));
     assert_eq!(harness.prepare(PrepareKey(1), 80, 2), Decision::PrepareWait);
+
+    // S-33: kill-requested owner receives no new IO.
+    assert_eq!(harness.issue(key, 0, IoKey(1), 2), Decision::NoIssue);
 
     harness.set_owner_unknown(key, 0);
     assert_eq!(
@@ -864,13 +878,13 @@ fn round_prepare_and_cleanup_deadlines_are_independent_and_prepare_expiry_is_sti
     assert_eq!(harness.issue(key, 0, IoKey(2), 20), Decision::NoIssue);
     assert_eq!(harness.current_first_failure(), Some(Failure::Cancelled));
 
-    harness.observe_terminal(key, 0);
-    harness.begin_cleanup(key, 0, 30, 20);
-    harness.complete_cleanup(key, 0, 25);
     assert_eq!(
         harness.complete(key, 0, IoKey(1), 25, Ok(1)),
         Decision::DrainedLate
     );
+    harness.observe_terminal(key, 0);
+    harness.begin_cleanup(key, 0, 30, 25);
+    harness.complete_cleanup(key, 0, 26);
     assert_eq!(
         harness.prepare(PrepareKey(1), 10, 26),
         Decision::PrepareExpired
