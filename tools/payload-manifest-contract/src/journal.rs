@@ -116,7 +116,10 @@ pub struct JournalScope<'a> {
 /// Derive the per-attempt service-image generation name from the candidate
 /// bytes. Package-input artifacts deliberately carry only the strategy; this
 /// function keeps the eventual directory name tied to the actual attempt.
-#[cfg(any(feature = "protected-image-staging", feature = "manifest-inputs"))]
+#[cfg(any(
+    feature = "manifest-inputs",
+    all(feature = "protected-image-staging", any(windows, test))
+))]
 pub(crate) fn service_image_generation(
     attempt: AttemptId,
     sha256: [u8; 32],
