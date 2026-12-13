@@ -94,7 +94,8 @@ pulls in the `windows-sys` 0.61 line already in the lockfile. No GPL code.
 | `service uninstall` (only marked for deletion, or SCM call failed) | stopped | **kept**, command exits non-zero (clear it with `guard unlock --i-understand`) |
 | `unlock` request with the exact `confirm` text, from an elevated Administrator | must be idle | removed |
 | `unlock` (or unlocking `disconnect`) from anyone else | unchanged | **kept** (`forbidden_not_elevated_admin`) |
-| Network change / resume from sleep, re-apply fails | keeps running | previous policy **kept** (`KeptPrevious`), never unlocked |
+| Network change / resume from sleep, re-detect / policy / apply fails | keeps running | previous policy **kept** (`KeptPrevious`), never unlocked |
+| Network change / resume, plan validation fails | stopped, cleanup-pending, manual reconnect | **kept**, never unlocked |
 | `nextfo-cli guard unlock --i-understand` (no service) | n/a | removed |
 
 The stop handler only signals the service loop; the loop stops accepting
@@ -446,11 +447,15 @@ the physical NIC only if
 Their unicast addresses with `OnLinkPrefixLength` become network prefixes,
 which then go through the PR-b private-range whitelist and minimum prefix
 (/16, /48). At initial prepare, if enumeration fails the preflight
-snapshot is used as the LAN fallback; on a later refresh (network change
-/ resume) an enumeration or validation failure instead invalidates the
-plan and the session is stopped — the block stays, reconnecting is
-manual, and there is no fallback to the preflight snapshot there. A
-smaller LAN exception is always the fail-closed direction.
+snapshot is used as the LAN fallback. On a later refresh (network change
+/ resume) there is no fallback to the preflight snapshot, and the two
+failure classes differ (S-16): a LAN re-detect, policy-build or apply
+failure keeps the previous policy and the session keeps running
+(`KeptPrevious`, below), while a connection-plan validation failure
+(the physical adapter identity, source revision or refreshed-LAN policy
+no longer matches the plan) invalidates the plan — the session is
+stopped into cleanup-pending, the block stays, and reconnecting is
+manual. A smaller LAN exception is always the fail-closed direction.
 
 Service events: `NotifyIpInterfaceChange` + `NotifyUnicastIpAddressChange`
 (callbacks only post an event; registration changes nothing on the system)
@@ -458,17 +463,24 @@ and `SERVICE_CONTROL_POWEREVENT` with `PBT_APMRESUMEAUTOMATIC` /
 `PBT_APMRESUMESUSPEND` (`ServiceControlAccept::POWER_EVENT`). A `Debouncer`
 fires once the events are quiet for 2 s, or at most 10 s after the first one
 of a burst. Then `ServiceCore::on_network_change` calls
-`SessionBackend::refresh_lan`, whose real implementation is
-`nextfo_netwatch::LanReapplier`:
+`SessionBackend::refresh_lan`; the real host
+(`windows::session_host::WindowsHost::refresh`) first re-validates the
+connection plan, then calls `ActiveSession::refresh_checked`, which
+re-detects and re-applies through `nextfo_netwatch::LanReapplier` with a
+policy validator:
 
 - re-detect the LAN; if unchanged, nothing is applied;
 - otherwise rebuild the `GuardInput` with only `lan` replaced (first hop and
   TUN LUID copied unchanged) and apply the whole policy in **one**
   transaction (`nextfo_guard::apply`);
-- on any failure (detect, policy, apply) the previous policy stays
+- on a re-detect, policy-build or apply failure the previous policy stays
   (`KeptPrevious`), the session keeps running, and nothing is unlocked:
   `PolicyApplier` has no cleanup method and `on_network_change` never calls
-  `GuardBackend::unlock`, even for `unlock_on_exit` sessions.
+  `GuardBackend::unlock`, even for `unlock_on_exit` sessions;
+- on a plan-validation failure (before or during the refresh) the plan is
+  invalidated instead: the host stops the session, the backend enters
+  cleanup-pending, the block stays, and reconnecting is manual. This is
+  the only refresh path that stops the session.
 
 Tests: debounce with a fake clock, re-apply with fake detector / applier,
 core with a fake session; none registers real notifications.
@@ -482,7 +494,7 @@ and by the service's `SessionBackend` since PR-d2 (no copy):
 | Item | Role |
 | --- | --- |
 | `start(guard, steps, first_hop, lan, debouncer, …)` | phase 1 (block all but the first hop) → TUN up → phase 2 (TUN LUID) → finish setup (DNS). Any failure restores TUN / routes / DNS and keeps the block. Returns `ActiveSession` or the failure `Outcome`. |
-| `ActiveSession::poll_network` / `refresh_now` | PR-c `LanReapplier`: re-detect the LAN, re-apply the whole policy with only `lan` replaced (first hop, TUN LUID unchanged) in one transaction; failure keeps the previous policy and never unlocks. |
+| `ActiveSession::refresh_checked` (service) / live-session `network_event` + `poll` (CLI) | PR-c `LanReapplier`: re-detect the LAN, re-apply the whole policy with only `lan` replaced (first hop, TUN LUID unchanged) in one transaction; re-detect / policy / apply failure keeps the previous policy and never unlocks, plan-validation failure invalidates (see above). `poll_network` / `refresh_now` still exist in `nextfo-session` at this baseline but neither the service nor the CLI calls them. |
 | `stop(session, guard, steps, unlock_on_exit, waited, …)` | restore TUN / routes / DNS; then unlock (guard cleanup) only if `unlock_on_exit` and the session ended normally. |
 | `run_guarded(…)` | `start` → caller's wait (Ctrl+C, network events) → `stop`; what the CLI uses. |
 | `GuardOps` / `TunSteps` / `LanDetector` | traits; fakes in the unit tests, `windows::{RealGuard, WindowsTunSteps, adapter_detector}` for real. |
@@ -490,10 +502,12 @@ and by the service's `SessionBackend` since PR-d2 (no copy):
 
 The CLI's `connect --tun --guard` now also listens for
 `NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange` while it waits for
-Ctrl+C, debounces them (2 s quiet / 10 s max) and re-applies the LAN through
-`ActiveSession` (resolves the PR-c deferral that the CLI session detected the
-LAN at connect time only). The service will call the same `refresh_now` from
-`SessionBackend::refresh_lan`. Service stop and crash never call `stop`
+Ctrl+C, records events on the live session (`network_event`), debounces them
+(2 s quiet / 10 s max) and re-applies the LAN through its `poll`
+(resolves the PR-c deferral that the CLI session detected the
+LAN at connect time only). The service debounces in its own loop and calls
+`ActiveSession::refresh_checked` from `SessionBackend::refresh_lan`.
+Service stop and crash never call `stop`
 with unlock: on stop the service restores TUN / routes / DNS with
 `unlock_on_exit = false`; a crash leaves the persistent block in place.
 
@@ -626,8 +640,10 @@ non-elevated prompt gets `forbidden_not_elevated_admin` from the service
    phase 1 → TUN / routes → phase 2 → DNS, the same code as the CLI.
 
 `refresh_lan` (debounced network change / resume) calls
-`ActiveSession::refresh_now`: one-transaction LAN re-apply, previous policy
-kept on failure. `disconnect` calls `nextfo_session::stop` with
+`ActiveSession::refresh_checked` after plan re-validation:
+one-transaction LAN re-apply, previous policy kept on re-detect / policy /
+apply failure, session stopped into cleanup-pending only when the plan is
+invalidated. `disconnect` calls `nextfo_session::stop` with
 `unlock_on_exit = false`: TUN, routes and DNS are restored. `ServiceCore`
 then removes the block only if the session was started with
 `unlock_on_exit` and the caller is authorized for that (elevated
