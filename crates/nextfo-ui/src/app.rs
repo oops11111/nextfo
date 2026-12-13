@@ -756,31 +756,54 @@ impl NextfoApp {
             value,
         })
     }
-    fn send(&mut self, cmd: Command) {
+    /// Queues a command for the worker. Returns true only when the
+    /// job actually entered the local channel; a rejected command is
+    /// settled here and never reaches the service.
+    fn send(&mut self, cmd: Command) -> bool {
         if !self.backend_started {
-            return;
+            return false;
         }
-        if let Some(ticket) = self.vm.start_with_first_run(cmd, self.first_run.as_mut()) {
-            if self.queue(Job::Run(cmd)).is_err() {
-                if self.first_run.is_none() {
-                    self.vm.command_not_queued(ticket, cmd);
-                } else if cmd == Command::Connect
-                    && self.vm.accepts_ticket(ticket)
-                    && self.vm.pending() == Some(Command::Connect)
-                {
-                    if let Some(fr) = self
-                        .first_run
-                        .as_mut()
-                        .filter(|fr| fr.step() == Step::Ready && fr.busy() == Some(Busy::Connect))
-                    {
-                        self.vm.command_not_queued(ticket, cmd);
-                        let _ = fr.connect_finished(&Outcome::Failed(
-                            Command::Connect,
-                            crate::model::Failure::Unconfirmed,
-                        ));
-                    }
-                }
+        let Some(ticket) = self.vm.start_with_first_run(cmd, self.first_run.as_mut()) else {
+            return false;
+        };
+        if self.queue(Job::Run(cmd)).is_ok() {
+            return true;
+        }
+        if self.first_run.is_none() {
+            self.vm.command_not_queued(ticket, cmd);
+        } else if cmd == Command::Connect
+            && self.vm.accepts_ticket(ticket)
+            && self.vm.pending() == Some(Command::Connect)
+        {
+            if let Some(fr) = self
+                .first_run
+                .as_mut()
+                .filter(|fr| fr.step() == Step::Ready && fr.busy() == Some(Busy::Connect))
+            {
+                self.vm.command_not_queued(ticket, cmd);
+                let _ = fr.connect_finished(&Outcome::Failed(
+                    Command::Connect,
+                    crate::model::Failure::Unconfirmed,
+                ));
             }
+        }
+        false
+    }
+
+    /// A fresh entry into the protected state runs one egress check
+    /// automatically, once, when nothing else is in flight. First
+    /// run owns the connect flow until it finishes; the check is
+    /// still owed and fires once the main window takes over. If the
+    /// local job channel rejects the check before queueing, the debt
+    /// is restored for a later tick instead of being lost (U-7); a
+    /// rejected manual check never arms this debt.
+    fn fire_auto_check(&mut self) {
+        if self.backend_started
+            && self.first_run.is_none()
+            && self.vm.take_auto_check()
+            && !self.send(Command::Check)
+        {
+            self.vm.rearm_auto_check();
         }
     }
 
@@ -1115,7 +1138,9 @@ impl NextfoApp {
         ui_reconnect_integration_tests::record_hit(ui, &response);
         if response.clicked() {
             match b.action {
-                MainAction::Send(cmd) => self.send(cmd),
+                MainAction::Send(cmd) => {
+                    self.send(cmd);
+                }
                 MainAction::Refresh => self.refresh(),
                 MainAction::AbandonWait => {
                     self.vm.abandon_wait();
@@ -1181,7 +1206,9 @@ impl NextfoApp {
                 self.vm.show(View::Diagnostics);
                 self.refresh();
             }
-            Some(SecondaryAction::Send(cmd)) => self.send(cmd),
+            Some(SecondaryAction::Send(cmd)) => {
+                self.send(cmd);
+            }
             Some(SecondaryAction::OpenUnlock) => self.vm.open_unlock(),
             Some(SecondaryAction::ExitFilePanel) => self.vm.show(View::ExitPanel),
             Some(SecondaryAction::AccelPanel) => {
@@ -2156,19 +2183,15 @@ impl eframe::App for NextfoApp {
             };
             match effect {
                 TrayEffect::None => {}
-                TrayEffect::Send(cmd) => self.send(cmd),
+                TrayEffect::Send(cmd) => {
+                    self.send(cmd);
+                }
                 TrayEffect::Refresh => self.refresh(),
                 TrayEffect::ShowWindow | TrayEffect::ShowUnlock => Self::show_window(ctx),
                 TrayEffect::ExitUi => self.exit_ui(ctx),
             }
         }
-        // A fresh entry into the protected state runs one egress check
-        // automatically, once, when nothing else is in flight. First
-        // run owns the connect flow until it finishes; the check is
-        // still owed and fires once the main window takes over.
-        if self.backend_started && self.first_run.is_none() && self.vm.take_auto_check() {
-            self.send(Command::Check);
-        }
+        self.fire_auto_check();
         // A command that waits past the budget offers "stop waiting".
         // The worker wakes the UI every poll interval, so this is
         // checked at least once a second.
@@ -2568,6 +2591,7 @@ mod panel_picker_start_tests {
 mod command_queue_tests {
     use super::*;
     use crate::model::Failure;
+    use nextfo_service::protocol::UiState;
 
     const COMMANDS: [Command; 7] = [
         Command::Connect,
@@ -2636,6 +2660,38 @@ mod command_queue_tests {
             assert!(matches!(queued.value, Job::Run(actual) if actual == cmd));
             assert!(receiver.try_recv().is_err() && app.side_rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn automatic_check_queue_rejection_keeps_the_debt_for_the_next_tick() {
+        let (jobs, receiver) = mpsc::channel();
+        drop(receiver); // The local job channel rejects every send.
+        let mut app = app(jobs);
+        app.vm
+            .apply_status(Some(crate::model::tests::status(UiState::Protected, 2)));
+        let before = app.vm.ticket();
+        app.fire_auto_check();
+        assert_eq!(app.vm.ticket(), before + 1, "the check was attempted");
+        assert_eq!(app.vm.pending(), None);
+        assert_eq!(app.vm.last_failure(), Some(Failure::Unconfirmed));
+        // The debt survives the rejection: the next tick attempts the
+        // check again instead of the connection going unchecked (U-7).
+        app.fire_auto_check();
+        assert_eq!(app.vm.ticket(), before + 2, "still owed, refired");
+        assert_eq!(app.vm.pending(), None);
+    }
+
+    #[test]
+    fn manual_check_queue_rejection_creates_no_automatic_debt() {
+        let (jobs, receiver) = mpsc::channel();
+        drop(receiver);
+        let mut app = app(jobs);
+        app.vm
+            .apply_status(Some(crate::model::tests::status(UiState::Protected, 2)));
+        assert!(!app.send(Command::Check), "rejected by the closed channel");
+        let before = app.vm.ticket();
+        app.fire_auto_check();
+        assert_eq!(app.vm.ticket(), before, "no automatic debt was created");
     }
 
     #[test]

@@ -1032,6 +1032,22 @@ impl ViewModel {
         fire
     }
 
+    /// Restores the owed automatic check after the local job channel
+    /// rejected it before queueing (U-7): the check never ran, so the
+    /// debt from entering the protected state is still owed and fires
+    /// on a later tick. Only the automatic path calls this; a rejected
+    /// manual check must not create an automatic debt. No-op once the
+    /// protected state or the check address is gone, or when tickets
+    /// are exhausted and no command can ever be queued again.
+    pub fn rearm_auto_check(&mut self) {
+        if self.resident() == Some(Resident::Protected)
+            && !self.check_url_absent()
+            && !self.ticket_exhausted
+        {
+            self.auto_check_armed = true;
+        }
+    }
+
     /// Preserves busy/timeout/protocol detail while invalidating stale
     /// protection and egress evidence on every failed poll.
     pub fn apply_poll(&mut self, poll: Result<StatusReport, Failure>) -> bool {
@@ -2403,6 +2419,29 @@ pub(crate) mod tests {
             "a manual check supersedes the owed one"
         );
         assert!(!vm.take_auto_check());
+    }
+
+    #[test]
+    fn automatic_check_debt_survives_a_local_queue_rejection() {
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.apply_status(Some(status(UiState::Protected, 2)));
+        assert!(vm.take_auto_check(), "the owed check fires");
+        // The local job channel rejected it before queueing: the app
+        // restores the debt instead of losing the check (U-7).
+        vm.rearm_auto_check();
+        assert!(vm.take_auto_check(), "still owed on the next tick");
+        assert!(!vm.take_auto_check(), "and only once more");
+        // Leaving the protected state cancels a restored debt.
+        vm.rearm_auto_check();
+        vm.apply_status(Some(status(blocked(BlockReason::ConnectFailed), 3)));
+        assert!(!vm.take_auto_check());
+        // A rejected manual check creates no automatic debt, even
+        // though it superseded the owed one.
+        vm.apply_status(Some(status(UiState::Protected, 4)));
+        let ticket = vm.start_ticketed(Command::Check).unwrap();
+        vm.command_not_queued(ticket, Command::Check);
+        assert!(!vm.auto_check_armed);
+        assert!(!vm.take_auto_check(), "manual rejection does not arm");
     }
 
     #[test]
