@@ -3356,6 +3356,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn v1_journal_is_inspection_only_and_recovery_refuses_it() {
+        // I-14: a V1 journal with the correct manifest binding and attempt
+        // still cannot enter recovery; recovery records (V3) are appended
+        // only to V2/V3 journals. A V1 interrupted transaction can only
+        // hold for manual adjudication.
+        let dir = TestDir::new();
+        let attempt = attempt(14);
+        let manifest = scoped_manifest();
+        let binding = validate_scope(&manifest, &scope(attempt)).unwrap();
+        let intent = encode_record_for(
+            JournalFormat::V1,
+            1,
+            attempt,
+            binding,
+            Event::Intent(Operation::StopOldOwner),
+            ZERO_DIGEST,
+        )
+        .unwrap();
+        let result = encode_record_for(
+            JournalFormat::V1,
+            2,
+            attempt,
+            binding,
+            Event::Result(Operation::StopOldOwner, OperationResult::Confirmed),
+            frame_digest(&intent),
+        )
+        .unwrap();
+        let mut bytes = intent;
+        bytes.extend_from_slice(&result);
+        fs::write(dir.file(), &bytes).unwrap();
+
+        assert_eq!(Journal::inspect(dir.file()).unwrap().record_count, 2);
+        assert_eq!(
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt)).err(),
+            Some(JournalError::InvalidScope)
+        );
+        assert_eq!(fs::read(dir.file()).unwrap(), bytes);
+    }
+
+    #[test]
     fn j9_v2_writes_all_operation_tags_and_v1_reads_only_old_tags() {
         let dir = TestDir::new();
         let mut journal = create(&dir, attempt(9));

@@ -60,8 +60,11 @@ filesystem replacement operations. A journal receipt is evidence that the
 component observed the specified bytes on read-back; it grants no permission
 to execute an operation and does not prove a real owner or system state.
 
-Journal format v1 remains readable for inspection, but new journals and records
-are written only as format v2. Both formats use bounded fixed-size frames with
+Journal format v1 remains readable for inspection only, but new journals and
+records are written only as format v2. Recovery records (format v3) are
+appended only to v2/v3 journals: the recovery writer refuses a v1 journal,
+so a v1 interrupted transaction can only hold for manual adjudication; it is
+never migrated or resumed (I-14). Both formats use bounded fixed-size frames with
 magic/version, frame length, monotonically increasing sequence, runtime attempt
 identifier, manifest SHA-256, operation/result tags, previous-frame digest, and
 a SHA-256 digest over domain-separated canonical frame bytes. V1 and v2 use
