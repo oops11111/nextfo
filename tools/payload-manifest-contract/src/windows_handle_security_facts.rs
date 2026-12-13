@@ -10,7 +10,11 @@ use std::mem::{offset_of, size_of};
 const MAX_DESCRIPTOR_BYTES: usize = 65_536;
 const MAX_SID_SUBAUTHORITIES: u8 = 15;
 const MAX_SID_BYTES: usize = 68;
-const MAX_ACE_COUNT: usize = 256;
+/// Upper bound on parsed ACEs. The ACL size field is u16 and every ACE is
+/// range-checked inside it, so parsing is already byte-bounded; this cap
+/// only bounds allocation. 1024 stays well inside the byte bound while
+/// not refusing real-world DACLs with a few hundred entries (I-19).
+const MAX_ACE_COUNT: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObservationErrorKind {

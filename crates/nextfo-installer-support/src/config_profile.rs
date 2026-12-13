@@ -39,6 +39,10 @@ pub(crate) struct ProfileFields {
     pub error_control: u32,
     pub account_matches: bool,
     pub dependencies_match: bool,
+    /// Stored delayed-auto-start flag (SERVICE_CONFIG_DELAYED_AUTO_START_INFO).
+    /// Observed so a delayed service is refused at preflight instead of
+    /// silently keeping delayed start after start-mode restore (I-19).
+    pub delayed_auto_start: bool,
 }
 
 pub(crate) fn matches_fixed_profile(fields: ProfileFields) -> Result<(), PreflightRefusal> {
@@ -54,6 +58,10 @@ pub(crate) fn matches_fixed_profile_with_start(
         || fields.error_control != EXPECTED_ERROR_CONTROL
         || !fields.account_matches
         || !fields.dependencies_match
+        // Delayed auto-start is part of the fixed profile only when auto
+        // start is expected; barrier/recovery reads of a disabled service
+        // must not brick on a flag preflight already refused.
+        || (expected_start_type == SERVICE_AUTO_START && fields.delayed_auto_start)
     {
         return Err(PreflightRefusal::ConfigurationMismatch);
     }
@@ -177,6 +185,7 @@ mod tests {
             error_control: EXPECTED_ERROR_CONTROL,
             account_matches: true,
             dependencies_match: true,
+            delayed_auto_start: false,
         }
     }
 
@@ -210,6 +219,10 @@ mod tests {
             },
             ProfileFields {
                 dependencies_match: false,
+                ..fields()
+            },
+            ProfileFields {
+                delayed_auto_start: true,
                 ..fields()
             },
         ] {

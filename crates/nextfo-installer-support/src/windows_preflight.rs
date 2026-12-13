@@ -2,7 +2,11 @@ use std::mem::{align_of, size_of};
 
 use windows_service::service::{Service, ServiceAccess};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-use windows_sys::Win32::System::Services::{QueryServiceConfigW, QUERY_SERVICE_CONFIGW};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
+use windows_sys::Win32::System::Services::{
+    QueryServiceConfig2W, QueryServiceConfigW, QUERY_SERVICE_CONFIGW,
+    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_DELAYED_AUTO_START_INFO,
+};
 
 #[cfg(feature = "i2-image-stage")]
 use nextfo_payload_manifest_contract::journal::JournalScope;
@@ -21,6 +25,16 @@ use crate::{PreflightRefusal, StoredServiceConfigMatches};
 
 const SERVICE_NAME: &str = "NextfoGuard";
 const QUERY_BUFFER_BYTES: usize = 8192;
+/// Hard cap for the QueryServiceConfigW retry buffer (I-19): a stored
+/// configuration larger than this is refused, never chased unboundedly.
+const MAX_QUERY_BUFFER_BYTES: usize = 65_536;
+
+/// Next query buffer size after an insufficient-buffer reply, or `None`
+/// to refuse. Pure so the bound is testable without SCM.
+fn query_buffer_retry_size(needed: u32, current: usize) -> Option<usize> {
+    let needed = usize::try_from(needed).ok()?;
+    (needed > current && needed <= MAX_QUERY_BUFFER_BYTES).then_some(needed)
+}
 const MAX_BINARY_PATH_UTF16_UNITS: usize = 4096;
 const SENTINEL: u64 = 0xA5A5_A5A5_A5A5_A5A5;
 
@@ -152,22 +166,30 @@ fn query_service_config(
     service: &Service,
     include_binary_path: bool,
 ) -> Result<(ProfileFields, Option<Vec<u16>>), PreflightRefusal> {
-    let mut buffer = vec![SENTINEL; QUERY_BUFFER_BYTES / size_of::<u64>()];
-    let raw = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-    let mut needed = 0u32;
-    // SAFETY: `buffer` is 8-byte aligned, sized to the fixed bounded query
-    // capacity, and remains alive and writable for the synchronous API call.
-    let success = unsafe {
-        QueryServiceConfigW(
-            service.raw_handle(),
-            raw,
-            QUERY_BUFFER_BYTES as u32,
-            &mut needed,
-        )
+    // Bounded retry (I-19): the fixed 8 KiB buffer refuses real stored
+    // configurations with long dependency lists; grow once to the SCM-
+    // reported size, capped, instead of refusing outright.
+    let mut capacity = QUERY_BUFFER_BYTES;
+    let (buffer, config_len) = loop {
+        let mut buffer = vec![SENTINEL; capacity.div_ceil(size_of::<u64>())];
+        let raw = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        let mut needed = 0u32;
+        // SAFETY: `buffer` is 8-byte aligned, sized to the bounded query
+        // capacity, and remains alive and writable for the synchronous call.
+        let success =
+            unsafe { QueryServiceConfigW(service.raw_handle(), raw, capacity as u32, &mut needed) };
+        if success != 0 {
+            break (buffer, capacity);
+        }
+        // SAFETY: reads this thread's last-error from the call above.
+        let error = unsafe { GetLastError() };
+        if error != ERROR_INSUFFICIENT_BUFFER {
+            return Err(PreflightRefusal::Unavailable);
+        }
+        capacity =
+            query_buffer_retry_size(needed, capacity).ok_or(PreflightRefusal::Unavailable)?;
     };
-    if success == 0 {
-        return Err(PreflightRefusal::Unavailable);
-    }
+    let raw = buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>();
     if (raw as usize) & (align_of::<QUERY_SERVICE_CONFIGW>() - 1) != 0 {
         return Err(PreflightRefusal::MalformedConfiguration);
     }
@@ -176,8 +198,7 @@ fn query_service_config(
     // of the aligned output buffer. Pointer fields are only converted to
     // integers here; their targets are separately range-checked before reads.
     let config = unsafe { &*raw };
-    let bytes =
-        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), QUERY_BUFFER_BYTES) };
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), config_len) };
     let payload = bytes
         .get(size_of::<QUERY_SERVICE_CONFIGW>()..)
         .ok_or(PreflightRefusal::MalformedConfiguration)?;
@@ -193,6 +214,7 @@ fn query_service_config(
             config.lpDependencies as usize,
             EXPECTED_DEPENDENCIES,
         )?,
+        delayed_auto_start: query_delayed_auto_start(service)?,
     };
     let binary_path = include_binary_path
         .then(|| {
@@ -207,6 +229,30 @@ fn query_service_config(
     Ok((profile, binary_path))
 }
 
+/// Observe the stored delayed-auto-start flag (I-19). Any query failure
+/// refuses: an unobserved flag must not read as "not delayed".
+fn query_delayed_auto_start(service: &Service) -> Result<bool, PreflightRefusal> {
+    let mut info = SERVICE_DELAYED_AUTO_START_INFO {
+        fDelayedAutostart: 0,
+    };
+    let mut needed = 0u32;
+    // SAFETY: `info` is a live, correctly sized output struct for the
+    // synchronous call; the service handle carries QUERY_CONFIG.
+    let success = unsafe {
+        QueryServiceConfig2W(
+            service.raw_handle(),
+            SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+            (&mut info as *mut SERVICE_DELAYED_AUTO_START_INFO).cast::<u8>(),
+            size_of::<SERVICE_DELAYED_AUTO_START_INFO>() as u32,
+            &mut needed,
+        )
+    };
+    if success == 0 {
+        return Err(PreflightRefusal::Unavailable);
+    }
+    Ok(info.fDelayedAutostart != 0)
+}
+
 #[cfg(all(test, feature = "i2-image-stage"))]
 mod tests {
     use super::*;
@@ -219,7 +265,24 @@ mod tests {
             error_control: 0x1,
             account_matches: true,
             dependencies_match: true,
+            delayed_auto_start: false,
         }
+    }
+
+    #[test]
+    fn query_buffer_retry_is_bounded_and_grows_once() {
+        assert_eq!(query_buffer_retry_size(8192, 8192), None);
+        assert_eq!(query_buffer_retry_size(4096, 8192), None);
+        assert_eq!(query_buffer_retry_size(16_384, 8192), Some(16_384));
+        assert_eq!(
+            query_buffer_retry_size(MAX_QUERY_BUFFER_BYTES as u32, 8192),
+            Some(MAX_QUERY_BUFFER_BYTES)
+        );
+        assert_eq!(
+            query_buffer_retry_size(MAX_QUERY_BUFFER_BYTES as u32 + 1, 8192),
+            None
+        );
+        assert_eq!(query_buffer_retry_size(u32::MAX, 8192), None);
     }
 
     #[test]

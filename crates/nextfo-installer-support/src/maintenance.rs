@@ -1924,6 +1924,7 @@ mod tests {
             error_control: 1,
             account_matches: true,
             dependencies_match: true,
+            delayed_auto_start: false,
         }
     }
 
@@ -2434,6 +2435,7 @@ mod owner_stop_tests {
             error_control: 1,
             account_matches: true,
             dependencies_match: true,
+            delayed_auto_start: false,
         }
     }
 
@@ -2896,6 +2898,7 @@ mod staged_image_stop_tests {
             error_control: 1,
             account_matches: true,
             dependencies_match: true,
+            delayed_auto_start: false,
         }
     }
 
@@ -3230,6 +3233,7 @@ mod staged_image_switch_tests {
             error_control: 1,
             account_matches: true,
             dependencies_match: true,
+            delayed_auto_start: false,
         }
     }
 
@@ -3531,6 +3535,7 @@ mod staged_start_mode_restore_tests {
             error_control: 1,
             account_matches: true,
             dependencies_match: true,
+            delayed_auto_start: false,
         }
     }
 
@@ -3992,6 +3997,7 @@ mod staged_service_start_tests {
             error_control: 1,
             account_matches: true,
             dependencies_match: true,
+            delayed_auto_start: false,
         }
     }
 
@@ -4619,6 +4625,7 @@ mod staged_service_health_tests {
                 error_control: 1,
                 account_matches: true,
                 dependencies_match: true,
+                delayed_auto_start: false,
             })
         }
 
