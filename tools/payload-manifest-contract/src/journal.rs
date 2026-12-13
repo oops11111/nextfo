@@ -238,7 +238,77 @@ impl ValidatedRecoveryCheckpoint {
     }
 }
 
+/// Terminal transaction state in which the journal is no longer needed as
+/// recovery evidence and the transactions leaf may be closed out (I-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionCloseOut {
+    /// `CommitImage` confirmed; the new image is the committed state.
+    CommittedNewImage,
+    /// Recovery confirmed the new image.
+    RecoveredNewImage,
+    /// Recovery restored and started the old image.
+    RecoveredOldImage,
+    /// No switch was journaled and either no barrier was taken or
+    /// pre-switch recovery confirmed the old service restored.
+    AbortedBeforeSwitch,
+    /// No complete frame exists; no intent was ever durable.
+    NoDurableIntent,
+}
+
 impl JournalHistory {
+    /// Whether this history is terminal enough to delete the journal and
+    /// transactions leaf. Anything pending, failed, unknown, awaiting
+    /// finalize, or with a barrier taken but not recovered returns `None`:
+    /// the journal remains recovery evidence and must be kept.
+    pub fn close_out(&self) -> Option<TransactionCloseOut> {
+        if self.entries.is_empty() {
+            return Some(TransactionCloseOut::NoDurableIntent);
+        }
+        self.validated_recovery_checkpoint()?;
+        let mut last_recovery: Option<(RecoveryAction, Option<OperationResult>)> = None;
+        let mut barrier_seen = false;
+        let mut switch_seen = false;
+        let mut committed = false;
+        for entry in &self.entries {
+            match *entry {
+                JournalEntry::Intent { operation, .. } => {
+                    barrier_seen |= operation == Operation::AcquireStartBarrier;
+                    switch_seen |= operation == Operation::SwitchImage;
+                }
+                JournalEntry::Result {
+                    operation, result, ..
+                } => {
+                    committed |=
+                        operation == Operation::CommitImage && result == OperationResult::Confirmed;
+                }
+                JournalEntry::RecoveryIntent { action, .. } => {
+                    last_recovery = Some((action, None));
+                }
+                JournalEntry::RecoveryResult { action, result, .. } => {
+                    if last_recovery.is_some_and(|(pending, _)| pending == action) {
+                        last_recovery = Some((action, Some(result)));
+                    }
+                }
+            }
+        }
+        match last_recovery {
+            Some((RecoveryAction::ConfirmNewImage, Some(OperationResult::Confirmed))) => {
+                Some(TransactionCloseOut::RecoveredNewImage)
+            }
+            Some((
+                RecoveryAction::FinalizeRestoredOldImageStart,
+                Some(OperationResult::Confirmed),
+            )) => Some(TransactionCloseOut::RecoveredOldImage),
+            Some((RecoveryAction::RestorePreSwitchStartMode, Some(OperationResult::Confirmed))) => {
+                Some(TransactionCloseOut::AbortedBeforeSwitch)
+            }
+            Some(_) => None,
+            None if committed => Some(TransactionCloseOut::CommittedNewImage),
+            None if !barrier_seen && !switch_seen => Some(TransactionCloseOut::AbortedBeforeSwitch),
+            None => None,
+        }
+    }
+
     /// Return the last ordinary operation only if the complete ordinary
     /// prefix matches the transition sequence accepted by the writer.
     pub fn validated_recovery_checkpoint(&self) -> Option<ValidatedRecoveryCheckpoint> {
@@ -636,6 +706,13 @@ impl Journal {
     #[cfg(all(windows, feature = "protected-transaction-storage"))]
     pub(crate) fn inspect_readonly_file(mut file: File) -> Result<JournalSnapshot, JournalError> {
         snapshot_from_file(&mut file)
+    }
+
+    /// Full validated history from an already-open file, for transaction
+    /// close-out eligibility checks under the protected namespace lease.
+    #[cfg(all(windows, feature = "protected-transaction-storage"))]
+    pub(crate) fn history_readonly_file(mut file: File) -> Result<JournalHistory, JournalError> {
+        history_from_file(&mut file)
     }
 
     fn ensure_usable(&mut self) -> Result<(), JournalError> {
@@ -3768,6 +3845,138 @@ pub(crate) mod tests {
         assert_eq!(
             Journal::inspect(dir.file()).unwrap().recovery,
             RecoveryStatus::RecoveredOldImage
+        );
+    }
+
+    #[test]
+    fn i1_close_out_only_for_terminal_histories() {
+        fn history_of(
+            operations: &[(Operation, OperationResult)],
+            recovery: &[(RecoveryAction, Option<OperationResult>)],
+        ) -> JournalHistory {
+            let mut entries = Vec::new();
+            let mut sequence = 1;
+            for (operation, result) in operations {
+                entries.push(JournalEntry::Intent {
+                    sequence,
+                    operation: *operation,
+                });
+                sequence += 1;
+                entries.push(JournalEntry::Result {
+                    sequence,
+                    operation: *operation,
+                    result: *result,
+                });
+                sequence += 1;
+            }
+            for (action, result) in recovery {
+                entries.push(JournalEntry::RecoveryIntent {
+                    sequence,
+                    action: *action,
+                });
+                sequence += 1;
+                if let Some(result) = result {
+                    entries.push(JournalEntry::RecoveryResult {
+                        sequence,
+                        action: *action,
+                        result: *result,
+                    });
+                    sequence += 1;
+                }
+            }
+            JournalHistory {
+                snapshot: JournalSnapshot {
+                    record_count: entries.len() as u64,
+                    manifest_binding: [7; 32],
+                    recovery: RecoveryStatus::RecordedConfirmations,
+                },
+                entries,
+            }
+        }
+        use Operation as Op;
+        use OperationResult as R;
+        let full = [
+            (Op::StageImage, R::Confirmed),
+            (Op::AcquireStartBarrier, R::Confirmed),
+            (Op::StopOldOwner, R::Confirmed),
+            (Op::SwitchImage, R::Confirmed),
+            (Op::RestoreStartMode, R::Confirmed),
+            (Op::RequestServiceStart, R::Confirmed),
+            (Op::CheckServiceHealth, R::Confirmed),
+            (Op::CommitImage, R::Confirmed),
+        ];
+        assert_eq!(
+            history_of(&full, &[]).close_out(),
+            Some(TransactionCloseOut::CommittedNewImage)
+        );
+        assert_eq!(
+            history_of(
+                &full[..7],
+                &[(RecoveryAction::ConfirmNewImage, Some(R::Confirmed))]
+            )
+            .close_out(),
+            Some(TransactionCloseOut::RecoveredNewImage)
+        );
+        assert_eq!(
+            history_of(
+                &full[..5],
+                &[
+                    (
+                        RecoveryAction::RestoreOldImagePreservingData,
+                        Some(R::Confirmed)
+                    ),
+                    (
+                        RecoveryAction::FinalizeRestoredOldImageStart,
+                        Some(R::Confirmed)
+                    ),
+                ]
+            )
+            .close_out(),
+            Some(TransactionCloseOut::RecoveredOldImage)
+        );
+        // Awaiting finalize: evidence still needed.
+        assert_eq!(
+            history_of(
+                &full[..5],
+                &[(
+                    RecoveryAction::RestoreOldImagePreservingData,
+                    Some(R::Confirmed)
+                )]
+            )
+            .close_out(),
+            None
+        );
+        // Barrier taken, not recovered: evidence still needed.
+        assert_eq!(history_of(&full[..2], &[]).close_out(), None);
+        // Pre-switch recovery confirmed: terminal abort.
+        assert_eq!(
+            history_of(
+                &full[..3],
+                &[(
+                    RecoveryAction::RestorePreSwitchStartMode,
+                    Some(R::Confirmed)
+                )]
+            )
+            .close_out(),
+            Some(TransactionCloseOut::AbortedBeforeSwitch)
+        );
+        // Stage-only histories never touched the service.
+        assert_eq!(
+            history_of(&[(Op::StageImage, R::Failed)], &[]).close_out(),
+            Some(TransactionCloseOut::AbortedBeforeSwitch)
+        );
+        assert_eq!(
+            history_of(&[(Op::StageImage, R::Confirmed)], &[]).close_out(),
+            Some(TransactionCloseOut::AbortedBeforeSwitch)
+        );
+        // Unknown recovery outcome: held.
+        assert_eq!(
+            history_of(
+                &full[..7],
+                &[(RecoveryAction::ConfirmNewImage, Some(R::Unknown))]
+            )
+            .close_out(),
+            None
         );
     }
 }

@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use crate::journal::{
     IntentReceipt, Journal, JournalEntry, JournalError, JournalHistory, JournalScope,
     JournalSnapshot, Operation, OperationResult, RecoveryAction, RecoveryJournal,
+    TransactionCloseOut,
 };
 use crate::windows_handle_facts::{observe_handle, HandleFacts};
 use crate::windows_handle_security_facts::{
@@ -35,7 +36,6 @@ use crate::windows_handle_security_facts::{
 use crate::windows_nt_request::{
     issue_nt_create_file, AdmissionError, NtCreateParameters, NtCreateRequest, NATIVE_ADMISSION,
 };
-#[cfg(feature = "protected-image-staging")]
 use crate::windows_relative_child::open_optional_existing_file_with_access;
 use crate::windows_relative_child::{
     open_existing_file_with_access, ExpectedChildKind, OpenChildError,
@@ -57,8 +57,9 @@ use windows_sys::Win32::Security::{
     INHERIT_ONLY_ACE, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetDriveTypeW, GetVolumeInformationByHandleW, FILE_ADD_FILE,
-    FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+    CreateFileW, FileDispositionInfo, GetDriveTypeW, GetVolumeInformationByHandleW,
+    SetFileInformationByHandle, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
     FILE_WRITE_DATA, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
@@ -1382,6 +1383,189 @@ fn inspect_existing_after_actor() -> Result<ExistingJournalInspection, Protected
         snapshot,
         disposition: ExistingStateDisposition::ReconciliationRequired,
     })
+}
+
+/// Close out a terminal transaction (I-1): delete the lease, journal, and
+/// transactions leaf so a later upgrade can create a fresh transaction.
+/// Deletion is refused unless the journal history is terminal
+/// (`JournalHistory::close_out`); pending, failed, unknown, or
+/// barrier-taken-but-unrecovered histories keep their recovery evidence.
+/// The host must serialize installer actions and must already have verified
+/// the terminal service state the journal records. Re-entrant after a
+/// partial deletion: lease first, then journal, then the empty leaf; a
+/// missing journal with a lease still present is refused for review, while
+/// an empty leaf with neither file is cleaned up. Generation image
+/// directories are not touched here.
+pub fn close_out_system_transaction(
+    cancellation: CancellationToken,
+) -> Result<TransactionCloseOut, ProtectedStorageError> {
+    let actor = require_current_system_actor()?;
+    with_system_actor(actor, || close_out_after_actor(&cancellation))
+}
+
+fn delete_open_handle(file: &File) -> Result<(), ProtectedStorageError> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `file` is a retained handle opened with DELETE access; the
+    // disposition structure is valid for the synchronous call.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(ProtectedStorageError::UnsupportedObservation);
+    }
+    Ok(())
+}
+
+fn close_out_after_actor(
+    cancellation: &CancellationToken,
+) -> Result<TransactionCloseOut, ProtectedStorageError> {
+    cancellation.check()?;
+    let anchor_path = program_data_path(cancellation)?;
+    let volume_root = open_volume_root(&anchor_path, cancellation)?;
+    let program_data = open_program_data_relative(&volume_root, &anchor_path, cancellation)?;
+    let nextfo = open_existing_directory(
+        &program_data,
+        std::ffi::OsStr::new("Nextfo"),
+        std::slice::from_ref(&volume_root),
+        &program_data,
+        NamespaceRole::ApplicationDirectory,
+        cancellation,
+    )?;
+    let installer = open_existing_directory(
+        &nextfo,
+        std::ffi::OsStr::new("installer"),
+        &[
+            volume_root.try_clone().map_err(map_io)?,
+            program_data.try_clone().map_err(map_io)?,
+        ],
+        &program_data,
+        NamespaceRole::ApplicationDirectory,
+        cancellation,
+    )?;
+    let transactions = open_existing_directory_with_access(
+        &installer,
+        std::ffi::OsStr::new("transactions"),
+        &[
+            volume_root.try_clone().map_err(map_io)?,
+            program_data.try_clone().map_err(map_io)?,
+            nextfo.try_clone().map_err(map_io)?,
+        ],
+        &program_data,
+        NamespaceRole::TransactionsLeaf,
+        cancellation,
+        FILE_DELETE,
+    )?;
+    let ancestry = [
+        volume_root.try_clone().map_err(map_io)?,
+        program_data.try_clone().map_err(map_io)?,
+        nextfo.try_clone().map_err(map_io)?,
+        installer.try_clone().map_err(map_io)?,
+    ];
+    let lease = open_optional_existing_file_with_access(
+        &transactions,
+        std::ffi::OsStr::new("transaction.lock"),
+        ExpectedChildKind::File,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE | FILE_DELETE,
+        0,
+        &ancestry,
+    )
+    .map_err(map_open_child)?;
+    if let Some(lease) = &lease {
+        validate_existing_regular_file(lease, &program_data, NamespaceRole::RegularFile)?;
+        if lease.metadata().map_err(map_io)?.len() != 0 {
+            return Err(ProtectedStorageError::ExistingStateRequiresReview);
+        }
+    }
+    let mut journal_ancestry = ancestry
+        .iter()
+        .map(|file| file.try_clone().map_err(map_io))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(lease) = &lease {
+        journal_ancestry.push(lease.try_clone().map_err(map_io)?);
+    }
+    let journal_file = open_optional_existing_file_with_access(
+        &transactions,
+        std::ffi::OsStr::new("transaction.journal"),
+        ExpectedChildKind::File,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE | FILE_DELETE,
+        FILE_SHARE_READ,
+        &journal_ancestry,
+    )
+    .map_err(map_open_child)?;
+
+    let disposition = match journal_file {
+        Some(journal_file) => {
+            validate_existing_regular_file(
+                &journal_file,
+                &program_data,
+                NamespaceRole::RegularFile,
+            )?;
+            let history =
+                match Journal::history_readonly_file(journal_file.try_clone().map_err(map_io)?) {
+                    Ok(history) => history,
+                    Err(JournalError::EmptyJournal) => {
+                        // No complete frame: no intent was ever durable.
+                        return finish_close_out(
+                            cancellation,
+                            lease,
+                            Some(journal_file),
+                            transactions,
+                            TransactionCloseOut::NoDurableIntent,
+                        );
+                    }
+                    Err(error) => return Err(ProtectedStorageError::Journal(error)),
+                };
+            let Some(disposition) = history.close_out() else {
+                return Err(ProtectedStorageError::ExistingStateRequiresReview);
+            };
+            return finish_close_out(
+                cancellation,
+                lease,
+                Some(journal_file),
+                transactions,
+                disposition,
+            );
+        }
+        None if lease.is_some() => {
+            // Journal evidence is missing while the lease remains: review,
+            // never guess that the transaction was terminal.
+            return Err(ProtectedStorageError::ExistingStateRequiresReview);
+        }
+        None => TransactionCloseOut::NoDurableIntent,
+    };
+    finish_close_out(cancellation, lease, None, transactions, disposition)
+}
+
+fn finish_close_out(
+    cancellation: &CancellationToken,
+    lease: Option<File>,
+    journal_file: Option<File>,
+    transactions: File,
+    disposition: TransactionCloseOut,
+) -> Result<TransactionCloseOut, ProtectedStorageError> {
+    cancellation.check()?;
+    let _admission = NATIVE_ADMISSION.try_enter().map_err(map_admission)?;
+    if PROTECTED_MUTATION_UNKNOWN.load(Ordering::SeqCst) {
+        return Err(ProtectedStorageError::PendingUnknown);
+    }
+    // Lease first, then journal, then the empty leaf: every prefix of this
+    // sequence is re-entrant through `close_out_system_transaction`.
+    if let Some(lease) = lease {
+        delete_open_handle(&lease)?;
+        drop(lease);
+    }
+    if let Some(journal_file) = journal_file {
+        delete_open_handle(&journal_file)?;
+        drop(journal_file);
+    }
+    delete_open_handle(&transactions)?;
+    drop(transactions);
+    Ok(disposition)
 }
 
 /// Open the fixed existing journal for an authenticated LocalSystem recovery
@@ -3593,12 +3777,37 @@ fn open_existing_directory(
     role: NamespaceRole,
     cancellation: &CancellationToken,
 ) -> Result<File, ProtectedStorageError> {
+    open_existing_directory_with_access(
+        parent,
+        component,
+        retained_ancestry,
+        volume_reference,
+        role,
+        cancellation,
+        0,
+    )
+}
+
+fn open_existing_directory_with_access(
+    parent: &File,
+    component: &std::ffi::OsStr,
+    retained_ancestry: &[File],
+    volume_reference: &File,
+    role: NamespaceRole,
+    cancellation: &CancellationToken,
+    extra_access: u32,
+) -> Result<File, ProtectedStorageError> {
     cancellation.check()?;
     let file = open_existing_file_with_access(
         parent,
         component,
         ExpectedChildKind::Directory,
-        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_LIST_DIRECTORY
+            | FILE_TRAVERSE
+            | FILE_READ_ATTRIBUTES
+            | READ_CONTROL
+            | SYNCHRONIZE
+            | extra_access,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         retained_ancestry,
     )

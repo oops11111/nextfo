@@ -24,6 +24,14 @@ pub use maintenance::{BarrierCause, JournalFailureKind, StartBarrierFailure};
 #[cfg(all(windows, feature = "i2-start-barrier"))]
 pub use windows_maintenance::{acquire_start_barrier, StartBarrier};
 
+/// Transaction close-out (I-1): delete a terminal transaction's lease,
+/// journal, and transactions leaf so a later upgrade can start fresh.
+/// Refused while the journal is still recovery evidence.
+#[cfg(all(windows, feature = "i2-start-barrier"))]
+pub use nextfo_payload_manifest_contract::journal::TransactionCloseOut;
+#[cfg(all(windows, feature = "i2-start-barrier"))]
+pub use nextfo_payload_manifest_contract::protected_storage::close_out_system_transaction;
+
 #[cfg(all(feature = "i2-owner-stop", any(windows, test)))]
 pub use maintenance::OwnerStopFailureKind;
 
