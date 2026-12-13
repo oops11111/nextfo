@@ -81,19 +81,66 @@ pub fn install(executable: &Path) -> windows_service::Result<()> {
             | ServiceAccess::DELETE,
     )?;
     // S-11: a failure after registration must not leave an orphan
-    // service behind. Delete the just-created registration (best
-    // effort) and return the original error.
+    // service behind. Delete the just-created registration and return
+    // the original error; if the rollback delete itself fails, that
+    // is reported too instead of swallowed, so the operator knows a
+    // registration may remain.
     if let Err(e) = service.set_description(
         "Nextfo Guard: fail-closed WFP guard and local control pipe. Stopping it does not unlock.",
     ) {
-        let _ = service.delete();
-        return Err(e);
+        return Err(rollback_delete_error(
+            "set-description",
+            e,
+            service.delete(),
+        ));
     }
     if let Err(e) = service.start::<&str>(&[]) {
-        let _ = service.delete();
-        return Err(e);
+        return Err(rollback_delete_error("start", e, service.delete()));
     }
     Ok(())
+}
+
+/// Fixed, non-sensitive category for an SCM error: the Win32 error
+/// code when there is one, otherwise the error kind. Never the OS
+/// message text, which can carry paths.
+fn scm_error_category(e: &windows_service::Error) -> String {
+    match e {
+        windows_service::Error::Winapi(io) => match io.raw_os_error() {
+            Some(code) => format!("win32 error {code}"),
+            None => "winapi error".into(),
+        },
+        windows_service::Error::LaunchArgumentsNotSupported => {
+            "launch arguments not supported".into()
+        }
+        windows_service::Error::ParseValue(name, _) => format!("invalid {name} value"),
+        windows_service::Error::ArgumentHasNulByte(name) => {
+            format!("{name} contains a nul byte")
+        }
+        windows_service::Error::ArgumentArrayElementHasNulByte(name, _) => {
+            format!("{name} contains a nul byte")
+        }
+        _ => "service error".into(),
+    }
+}
+
+/// S-11: combines an install failure at `stage` with the rollback
+/// delete outcome. A successful rollback returns the original error
+/// unchanged; a failed rollback returns a fixed-category error naming
+/// both failures and the recovery command, since the registration
+/// may remain as an orphan.
+fn rollback_delete_error(
+    stage: &'static str,
+    original: windows_service::Error,
+    delete: windows_service::Result<()>,
+) -> windows_service::Error {
+    match delete {
+        Ok(()) => original,
+        Err(delete_error) => windows_service::Error::Winapi(io::Error::other(format!(
+            "service install failed at {stage} ({}); rollback delete also failed ({}); the NextfoGuard registration may remain: remove it with `nextfo-cli service uninstall --i-understand` as Administrator, then retry install",
+            scm_error_category(&original),
+            scm_error_category(&delete_error),
+        ))),
+    }
 }
 
 /// Refuses to register an executable that a non-administrator could
@@ -204,6 +251,32 @@ pub fn query() -> windows_service::Result<InstalledState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_delete_failure_is_reported_with_fixed_categories() {
+        // S-11: a failed rollback delete must not be swallowed; the
+        // combined error names the stage, both fixed categories and
+        // the recovery command, without OS message text.
+        let original = windows_service::Error::Winapi(io::Error::from_raw_os_error(5));
+        let delete = Err(windows_service::Error::Winapi(
+            io::Error::from_raw_os_error(1072),
+        ));
+        let combined = rollback_delete_error("start", original, delete);
+        let text = format!("{combined:?}");
+        assert!(text.contains("failed at start"), "{text}");
+        assert!(text.contains("win32 error 5"), "{text}");
+        assert!(text.contains("rollback delete also failed"), "{text}");
+        assert!(text.contains("win32 error 1072"), "{text}");
+        assert!(text.contains("service uninstall --i-understand"), "{text}");
+
+        // A successful rollback returns the original error unchanged.
+        let original = windows_service::Error::Winapi(io::Error::from_raw_os_error(5));
+        let kept = rollback_delete_error("set-description", original, Ok(()));
+        assert!(matches!(
+            kept,
+            windows_service::Error::Winapi(io) if io.raw_os_error() == Some(5)
+        ));
+    }
 
     // Builds the registration struct only; no SCM call.
     #[test]
