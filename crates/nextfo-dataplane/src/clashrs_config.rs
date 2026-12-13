@@ -112,10 +112,12 @@ pub enum ConfigGenError {
 /// landing that is not enabled for connect, or an unsupported front node.
 /// Nothing is silently downgraded to a direct connection or a single hop.
 ///
-/// This entry point always renders the offline SOCKS profile. A TUN chain
-/// rendered here would silently fall back to the default DNS port and no
-/// outbound interface; TUN callers must use [`render_with_tun_runtime`]
-/// with the preflight-selected values instead (and
+/// This entry point renders only the offline SOCKS profile. A TUN chain
+/// is refused with [`ConfigGenError::InvalidTunRuntime`] (P1-26): without
+/// the preflight-selected outbound interface and DNS listener port the
+/// profile would be unbound and could route via the wrong NIC, so no
+/// public entry point may produce it. TUN callers must use
+/// [`render_with_tun_runtime`] with the runtime values instead (and
 /// [`write_clash_rs_profile`](crate::clashrs_sidecar::write_clash_rs_profile)
 /// refuses TUN chains outright).
 pub fn render_clash_rs_config(chain: &ChainConfig) -> Result<String, ConfigGenError> {
@@ -124,6 +126,9 @@ pub fn render_clash_rs_config(chain: &ChainConfig) -> Result<String, ConfigGenEr
 
 /// Renders with the preflight-selected outbound interface and DNS listener.
 /// The DNS hijack uses clash-rs's in-process resolver, independently of this listener.
+///
+/// `runtime` is required for a TUN chain and refused for a SOCKS chain
+/// (P1-26/C-21); there is no default interface or DNS port to fall back to.
 pub fn render_with_tun_runtime(
     chain: &ChainConfig,
     runtime: Option<(&str, u16)>,
@@ -137,19 +142,21 @@ pub fn render_with_plan_runtime(
     dns_policy: crate::TunnelDnsPolicy,
 ) -> Result<String, ConfigGenError> {
     let port = socks_port(&chain.inbound)?;
-    // C-21: runtime values belong to TUN chains only, and a TUN DNS
-    // port of 0 would render `listen: <addr>:0`. Neither is silently
-    // ignored or defaulted here.
+    // C-21/P1-26: runtime values belong to TUN chains only, a TUN chain
+    // without them would render an unbound profile (no outbound
+    // interface, default DNS port), and a TUN DNS port of 0 would
+    // render `listen: <addr>:0`. None of these is silently ignored or
+    // defaulted here.
     match (&chain.inbound, runtime) {
         (Inbound::Tun { .. }, Some((_, dns_port))) => {
             if dns_port == 0 {
                 return Err(ConfigGenError::InvalidTunRuntime);
             }
         }
-        (Inbound::Socks { .. }, Some(_)) => {
+        (Inbound::Tun { .. }, None) | (Inbound::Socks { .. }, Some(_)) => {
             return Err(ConfigGenError::InvalidTunRuntime);
         }
-        _ => {}
+        (Inbound::Socks { .. }, None) => {}
     }
     if !chain.landing.enabled_for_connect() {
         return Err(ConfigGenError::LandingNotConnectReady);
@@ -176,18 +183,20 @@ pub fn render_with_plan_runtime(
     let tun_mode = matches!(chain.inbound, Inbound::Tun { .. });
     if tun_mode {
         insert(&mut root, "tun", Value::Mapping(tun_inbound()));
-        let dns_port = runtime.map_or(17891, |(_, port)| port);
-        let interface = runtime.map(|(interface, _)| interface);
-        if let Some(interface) = interface {
-            validate_rule_interface(interface)?;
-            insert(&mut root, "interface", s(interface));
-        }
+        // The match above guarantees runtime values for a TUN chain.
+        let (interface, dns_port) = runtime.expect("TUN runtime checked above");
+        validate_rule_interface(interface)?;
+        insert(&mut root, "interface", s(interface));
         insert(
             &mut root,
             "dns",
             Value::Mapping(tun_dns(dns_port, dns_policy)),
         );
-        insert(&mut root, "rules", Value::Sequence(tun_rules(interface)));
+        insert(
+            &mut root,
+            "rules",
+            Value::Sequence(tun_rules(Some(interface))),
+        );
     } else {
         insert(
             &mut root,
@@ -767,11 +776,16 @@ mod tests {
                 format!("MATCH,nextfo-landing,interface={interface}")
             );
         }
-        // Offline/default fixtures keep their existing shape with no runtime NIC.
-        let doc = parse(&render_clash_rs_config(&chain).unwrap());
+        // P1-26: no entry point renders an unbound TUN profile. The
+        // public SOCKS entry and a runtime-less TUN render both refuse
+        // instead of defaulting the interface/DNS port.
         assert_eq!(
-            get(&doc, "rules").as_sequence().unwrap()[2].as_str(),
-            Some("MATCH,nextfo-landing")
+            render_clash_rs_config(&chain),
+            Err(ConfigGenError::InvalidTunRuntime)
+        );
+        assert_eq!(
+            render_with_tun_runtime(&chain, None),
+            Err(ConfigGenError::InvalidTunRuntime)
         );
     }
 
