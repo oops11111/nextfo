@@ -240,6 +240,9 @@ pub struct CommitImageFailure<'journal> {
 pub enum RecoveryOutcome {
     RecoveredNewImage,
     RecoveredOldImage,
+    /// Pre-switch abort recovered: automatic start restored on the old
+    /// image, service running and health-verified, image never switched.
+    RecoveredPreSwitch,
     AlreadyCommitted,
     AlreadyRecoveredNewImage,
     AlreadyRecoveredOldImage,
@@ -948,6 +951,10 @@ fn reconcile_interrupted_upgrade(
             verify_recovery_service_health(session, service, true, peer, deadline)?;
             return Ok(RecoveryOutcome::AlreadyRecoveredOldImage);
         }
+        (Some(RecoveryAction::RestorePreSwitchStartMode), Some(OperationResult::Confirmed)) => {
+            verify_recovery_service_health(session, service, true, peer, deadline)?;
+            return Ok(RecoveryOutcome::RecoveredPreSwitch);
+        }
         _ => {}
     }
 
@@ -1013,6 +1020,16 @@ fn reconcile_interrupted_upgrade(
         RecoveryPlan::StartOldThenVerify => {
             finalize_old_image_start(session, service, peer, deadline, false, true)?;
             Ok(RecoveryOutcome::RecoveredOldImage)
+        }
+        RecoveryPlan::RestorePreSwitch => {
+            if recovery_action.is_none() {
+                session
+                    .begin(RecoveryAction::RestorePreSwitchStartMode)
+                    .map_err(|_| RecoveryFailureKind::Journal)?;
+            }
+            restore_pre_switch_service(session, service, peer, deadline)?;
+            finish_recovery_result(session, RecoveryAction::RestorePreSwitchStartMode)?;
+            Ok(RecoveryOutcome::RecoveredPreSwitch)
         }
         RecoveryPlan::Hold => Err(RecoveryFailureKind::UnsupportedHistory),
     }
@@ -1175,6 +1192,54 @@ fn restore_old_image_configuration(
         return Err(RecoveryFailureKind::ConfigurationMismatch);
     }
     Ok(())
+}
+
+/// Pre-switch recovery execution (I-2): the registered command must still
+/// be the old image; restore automatic start, start the service if it is
+/// stopped, and verify old-image health. The image is never switched here.
+#[cfg(feature = "i2-image-stop")]
+fn restore_pre_switch_service(
+    session: &ProtectedRecoverySession,
+    service: &Service,
+    peer: &mut Option<nextfo_service::windows::pipe_client::OwnerStopPipe>,
+    deadline: std::time::Instant,
+) -> Result<(), RecoveryFailureKind> {
+    restore_old_image_configuration(session, service, deadline)?;
+    let observation = inspect_recovery_service(session, service)?;
+    if observation.image != RecoveryImage::Old || observation.start_mode != RecoveryStartMode::Auto
+    {
+        return Err(RecoveryFailureKind::ConfigurationMismatch);
+    }
+    if observation.service_state == RecoveryServiceState::Stopped {
+        if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+            return Err(RecoveryFailureKind::Cancelled);
+        }
+        session
+            .images()
+            .reverify()
+            .map_err(|_| RecoveryFailureKind::ImageMismatch)?;
+        // SAFETY: this retained fixed service handle was opened with
+        // SERVICE_START; the start-mode barrier has already been undone
+        // and read back above.
+        let _start_accepted = unsafe { StartServiceW(service.raw_handle(), 0, null()) } != 0;
+        if session.cancellation_requested() || std::time::Instant::now() >= deadline {
+            return Err(RecoveryFailureKind::EffectUnknown);
+        }
+        let status =
+            query_owner_status(service).map_err(|_| RecoveryFailureKind::ServiceStateUnknown)?;
+        if !matches!(
+            status.state,
+            OwnerServiceState::Running | OwnerServiceState::StartPending
+        ) {
+            return Err(RecoveryFailureKind::EffectUnknown);
+        }
+    } else if !matches!(
+        observation.service_state,
+        RecoveryServiceState::Running | RecoveryServiceState::StartPending
+    ) {
+        return Err(RecoveryFailureKind::ServiceStateUnknown);
+    }
+    verify_recovery_service_health(session, service, true, peer, deadline)
 }
 
 #[cfg(feature = "i2-image-stop")]

@@ -38,6 +38,9 @@ pub(crate) enum RecoveryPlan {
     RestoreOld,
     VerifyOldThenComplete,
     StartOldThenVerify,
+    /// Pre-switch abort (I-2): restore automatic start on the old image,
+    /// start it if stopped, and verify health. Never switches the image.
+    RestorePreSwitch,
     Hold,
 }
 
@@ -113,6 +116,13 @@ pub(crate) fn plan_recovery_with_pending(
             {
                 RecoveryPlan::VerifyOldThenComplete
             }
+            RecoveryAction::RestorePreSwitchStartMode
+                if observed.image == RecoveryImage::Old
+                    && known_mode
+                    && observed.service_state != RecoveryServiceState::Other =>
+            {
+                RecoveryPlan::RestorePreSwitch
+            }
             _ => RecoveryPlan::Hold,
         };
     }
@@ -161,6 +171,17 @@ pub(crate) fn plan_recovery_with_pending(
             && active
         {
             RecoveryPlan::VerifyNewThenConfirm
+        } else {
+            RecoveryPlan::Hold
+        };
+    }
+
+    if history.allows_recovery_action(RecoveryAction::RestorePreSwitchStartMode) {
+        return if observed.image == RecoveryImage::Old
+            && known_mode
+            && observed.service_state != RecoveryServiceState::Other
+        {
+            RecoveryPlan::RestorePreSwitch
         } else {
             RecoveryPlan::Hold
         };
@@ -482,6 +503,60 @@ mod tests {
                 observed(
                     RecoveryImage::New,
                     RecoveryStartMode::Auto,
+                    RecoveryServiceState::Other
+                )
+            ),
+            RecoveryPlan::Hold
+        );
+    }
+
+    #[test]
+    fn i2_pre_switch_history_plans_restore_only_on_old_image_known_mode() {
+        let history = make_history(&[
+            (Operation::StageImage, OperationResult::Confirmed),
+            (Operation::AcquireStartBarrier, OperationResult::Confirmed),
+            (Operation::StopOldOwner, OperationResult::Unknown),
+        ]);
+        for (mode, state) in [
+            (RecoveryStartMode::Disabled, RecoveryServiceState::Stopped),
+            (RecoveryStartMode::Disabled, RecoveryServiceState::Running),
+            (RecoveryStartMode::Auto, RecoveryServiceState::Stopped),
+        ] {
+            assert_eq!(
+                plan_recovery(&history, observed(RecoveryImage::Old, mode, state)),
+                RecoveryPlan::RestorePreSwitch
+            );
+        }
+        // A new image or unknown mode/state before any journaled switch is a
+        // contradiction: hold rather than guess.
+        assert_eq!(
+            plan_recovery(
+                &history,
+                observed(
+                    RecoveryImage::New,
+                    RecoveryStartMode::Disabled,
+                    RecoveryServiceState::Stopped
+                )
+            ),
+            RecoveryPlan::Hold
+        );
+        assert_eq!(
+            plan_recovery(
+                &history,
+                observed(
+                    RecoveryImage::Old,
+                    RecoveryStartMode::Other,
+                    RecoveryServiceState::Stopped
+                )
+            ),
+            RecoveryPlan::Hold
+        );
+        assert_eq!(
+            plan_recovery(
+                &history,
+                observed(
+                    RecoveryImage::Old,
+                    RecoveryStartMode::Disabled,
                     RecoveryServiceState::Other
                 )
             ),

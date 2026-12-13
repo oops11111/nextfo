@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, TryLockError};
 use sha2::{Digest, Sha256};
 
 use crate::journal::{
-    IntentReceipt, Journal, JournalError, JournalHistory, JournalScope, JournalSnapshot, Operation,
-    OperationResult, RecoveryAction, RecoveryJournal,
+    IntentReceipt, Journal, JournalEntry, JournalError, JournalHistory, JournalScope,
+    JournalSnapshot, Operation, OperationResult, RecoveryAction, RecoveryJournal,
 };
 use crate::windows_handle_facts::{observe_handle, HandleFacts};
 use crate::windows_handle_security_facts::{
@@ -711,11 +711,16 @@ pub struct BoundOldServiceImage<'journal> {
 #[cfg(feature = "protected-image-staging")]
 pub struct RecoveryServiceImages {
     old: RecoveryImageFile,
-    new: RecoveryImageFile,
+    /// Absent only for a pre-switch history that never confirmed staging
+    /// (legacy barrier-only journals, I-2): there is no candidate file to
+    /// bind, and no recovery plan may select the new image from it.
+    new: Option<RecoveryImageFile>,
+    new_sha256: [u8; 32],
+    new_length: u64,
     _volume_root: File,
     _program_files: File,
     _nextfo: File,
-    _images: File,
+    _images: Option<File>,
     _lease: File,
     _program_files_path: PathBuf,
     cancellation: CancellationToken,
@@ -1470,8 +1475,25 @@ impl ProtectedRecoveryJournal {
         scope: JournalScope<'_>,
     ) -> Result<RecoveryServiceImages, ProtectedStorageError> {
         self.cancellation.check()?;
-        let (old_binding, new_binding, volume_root, lease) = {
+        let (old_binding, new_binding, volume_root, lease, unstaged_pre_switch) = {
             let state = self.state.try_lock().map_err(map_state_lock)?;
+            // A history that never confirmed staging and never journaled a
+            // switch (legacy barrier-only journals) has no candidate file;
+            // binding must not brick pre-switch recovery on its absence.
+            let entries = state.journal.history().entries;
+            let unstaged_pre_switch = !entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    JournalEntry::Intent {
+                        operation: Operation::SwitchImage,
+                        ..
+                    } | JournalEntry::Result {
+                        operation: Operation::StageImage,
+                        result: OperationResult::Confirmed,
+                        ..
+                    }
+                )
+            });
             let old = state
                 .journal
                 .old_service_image_binding(manifest, &scope)
@@ -1485,6 +1507,7 @@ impl ProtectedRecoveryJournal {
                 new,
                 state._context._volume_root.try_clone().map_err(map_io)?,
                 state._context._lease.try_clone().map_err(map_io)?,
+                unstaged_pre_switch,
             )
         };
         let program_files_path = program_files_path(&self.cancellation)?;
@@ -1501,7 +1524,7 @@ impl ProtectedRecoveryJournal {
             &[volume_root.try_clone().map_err(map_io)?],
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         )?;
-        let images = open_checked_image_directory(
+        let images = match open_checked_image_directory(
             &nextfo,
             "images",
             &volume_root,
@@ -1511,12 +1534,19 @@ impl ProtectedRecoveryJournal {
                 nextfo.try_clone().map_err(map_io)?,
             ],
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-        )?;
+        ) {
+            Ok(images) => Some(images),
+            Err(error) if unstaged_pre_switch => {
+                let _ = error;
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let namespace = RecoveryImageNamespace {
             volume_root: &volume_root,
             program_files: &program_files,
             nextfo: &nextfo,
-            images: &images,
+            images: images.as_ref(),
             lease: &lease,
             cancellation: &self.cancellation,
         };
@@ -1527,15 +1557,24 @@ impl ProtectedRecoveryJournal {
             &namespace,
         )?;
         let new_path = format!("images/{}/nextfo-cli.exe", new_binding.generation);
-        let new = open_recovery_image_file(
+        let new = match open_recovery_image_file(
             &new_binding.sha256,
             new_binding.length,
             &new_path,
             &namespace,
-        )?;
+        ) {
+            Ok(new) => Some(new),
+            Err(error) if unstaged_pre_switch => {
+                let _ = error;
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let result = RecoveryServiceImages {
             old,
             new,
+            new_sha256: new_binding.sha256,
+            new_length: new_binding.length,
             _volume_root: volume_root,
             _program_files: program_files,
             _nextfo: nextfo,
@@ -1581,11 +1620,11 @@ impl RecoveryServiceImages {
     }
 
     pub fn new_sha256(&self) -> &[u8; 32] {
-        &self.new.sha256
+        &self.new_sha256
     }
 
     pub fn new_length(&self) -> u64 {
-        self.new.length
+        self.new_length
     }
 
     pub fn matches_old_service_command(&self, observed: &[u16]) -> bool {
@@ -1595,11 +1634,14 @@ impl RecoveryServiceImages {
 
     pub fn matches_new_service_command(&self, observed: &[u16]) -> bool {
         self.new
-            .matches_registered_command(&self._program_files_path, observed)
+            .as_ref()
+            .is_some_and(|new| new.matches_registered_command(&self._program_files_path, observed))
     }
 
     pub fn matches_new_process_native_image_name(&self, observed: &[u16]) -> bool {
-        matches_file_native_name(&self.new.file, observed)
+        self.new
+            .as_ref()
+            .is_some_and(|new| matches_file_native_name(&new.file, observed))
     }
 
     pub fn matches_old_process_native_image_name(&self, observed: &[u16]) -> bool {
@@ -1613,7 +1655,9 @@ impl RecoveryServiceImages {
     pub fn reverify(&self) -> Result<(), ProtectedStorageError> {
         self.cancellation.check()?;
         verify_recovery_image_file(&self.old, &self._volume_root, &self.cancellation)?;
-        verify_recovery_image_file(&self.new, &self._volume_root, &self.cancellation)?;
+        if let Some(new) = &self.new {
+            verify_recovery_image_file(new, &self._volume_root, &self.cancellation)?;
+        }
         Ok(())
     }
 }
@@ -1638,7 +1682,7 @@ struct RecoveryImageNamespace<'a> {
     volume_root: &'a File,
     program_files: &'a File,
     nextfo: &'a File,
-    images: &'a File,
+    images: Option<&'a File>,
     lease: &'a File,
     cancellation: &'a CancellationToken,
 }
@@ -1664,31 +1708,36 @@ fn open_recovery_image_file(
         {
             return Err(ProtectedStorageError::UnsafeNamespace);
         }
+        let images = namespace
+            .images
+            .ok_or(ProtectedStorageError::UnsafeNamespace)?;
         let retained = [
             namespace.volume_root.try_clone().map_err(map_io)?,
             namespace.program_files.try_clone().map_err(map_io)?,
             namespace.nextfo.try_clone().map_err(map_io)?,
-            namespace.images.try_clone().map_err(map_io)?,
+            images.try_clone().map_err(map_io)?,
             namespace.lease.try_clone().map_err(map_io)?,
         ];
         let directory = open_checked_image_directory(
-            namespace.images,
+            images,
             generation,
             namespace.volume_root,
             &retained,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         )?;
-        (namespace.images, "nextfo-cli.exe", Some(directory))
+        (images, "nextfo-cli.exe", Some(directory))
     } else {
         return Err(ProtectedStorageError::UnsafeNamespace);
     };
-    let retained = [
+    let mut retained = vec![
         namespace.volume_root.try_clone().map_err(map_io)?,
         namespace.program_files.try_clone().map_err(map_io)?,
         namespace.nextfo.try_clone().map_err(map_io)?,
-        namespace.images.try_clone().map_err(map_io)?,
         namespace.lease.try_clone().map_err(map_io)?,
     ];
+    if let Some(images) = namespace.images {
+        retained.push(images.try_clone().map_err(map_io)?);
+    }
     let actual_parent = generation.as_ref().unwrap_or(parent);
     let file = open_existing_file_with_access(
         actual_parent,

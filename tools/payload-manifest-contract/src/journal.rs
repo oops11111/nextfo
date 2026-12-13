@@ -180,6 +180,11 @@ pub enum RecoveryAction {
     ConfirmNewImage = 1,
     RestoreOldImagePreservingData = 2,
     FinalizeRestoredOldImageStart = 3,
+    /// Pre-switch abort recovery (I-2): the start barrier may have disabled
+    /// the service and the old owner may have been stopped, but no image
+    /// switch was journaled. Restores automatic start on the old image,
+    /// starts it if stopped, and verifies health.
+    RestorePreSwitchStartMode = 4,
 }
 
 /// One validated event from an existing journal. This is diagnostic input to
@@ -947,6 +952,9 @@ impl RecoveryJournal {
             Some((RecoveryAction::FinalizeRestoredOldImageStart, OperationResult::Confirmed)) => {
                 RecoveryStatus::RecoveredOldImage
             }
+            Some((RecoveryAction::RestorePreSwitchStartMode, OperationResult::Confirmed)) => {
+                RecoveryStatus::RecoveredOldImage
+            }
             Some((_, OperationResult::Failed | OperationResult::Unknown)) => RecoveryStatus::Held,
             None if self.recovery_pending.is_some() => RecoveryStatus::PendingIntent,
             None if self.blocked => RecoveryStatus::Held,
@@ -1071,6 +1079,7 @@ fn history_from_file(file: &mut File) -> Result<JournalHistory, JournalError> {
                 RecoveryStatus::OldImageRestoredAwaitingStart
             }
             RecoveryAction::FinalizeRestoredOldImageStart => RecoveryStatus::RecoveredOldImage,
+            RecoveryAction::RestorePreSwitchStartMode => RecoveryStatus::RecoveredOldImage,
         }
     } else if parsed.blocked {
         RecoveryStatus::Held
@@ -1289,6 +1298,9 @@ fn recovery_action_allowed(entries: &[JournalEntry], action: RecoveryAction) -> 
                 prefix.switch_seen && !prefix.committed
             }
             RecoveryAction::FinalizeRestoredOldImageStart => false,
+            RecoveryAction::RestorePreSwitchStartMode => {
+                prefix.barrier_seen && !prefix.switch_seen && !prefix.committed
+            }
         },
         [(RecoveryAction::RestoreOldImagePreservingData, Some(OperationResult::Confirmed))] => {
             action == RecoveryAction::FinalizeRestoredOldImageStart
@@ -1301,11 +1313,19 @@ fn recovery_action_allowed(entries: &[JournalEntry], action: RecoveryAction) -> 
 
 #[derive(Clone, Copy)]
 struct RecoveryPrefix {
+    barrier_seen: bool,
     switch_seen: bool,
     health_confirmed: bool,
     committed: bool,
 }
 
+/// Validate the ordinary-operation prefix. Accepted shapes follow the writer
+/// sequence with two optional steps: `StageImage` may be absent only in
+/// legacy barrier-only histories, and `RequestServiceStart` may be skipped
+/// before the health check. A non-confirmed or pending final operation ends
+/// the prefix; anything after it is invalid. Early prefixes (stage, barrier,
+/// or stop) are valid so pre-switch recovery can be planned (I-2); the
+/// recovery-action rules, not this shape check, decide what may run.
 fn valid_recovery_prefix(entries: &[JournalEntry]) -> Option<RecoveryPrefix> {
     let mut operations = Vec::new();
     let mut pending = None;
@@ -1337,101 +1357,73 @@ fn valid_recovery_prefix(entries: &[JournalEntry]) -> Option<RecoveryPrefix> {
     if let Some(pending) = pending {
         operations.push(pending);
     }
-    if operations.len() < 4 || operations.len() > 8 {
+    if operations.is_empty() || operations.len() > 8 {
         return None;
     }
-    let mut switch_seen = false;
-    let mut health_confirmed = false;
-    let mut committed = false;
-    let mut cursor = 0;
+    let mut prefix = RecoveryPrefix {
+        barrier_seen: false,
+        switch_seen: false,
+        health_confirmed: false,
+        committed: false,
+    };
+    let mut cursor = 0usize;
+    // Optional stage step; a barrier-first history is the legacy
+    // barrier-only shape and can only take pre-switch recovery.
+    if operations[cursor].0 == Operation::StageImage {
+        cursor += 1;
+        if operations[cursor - 1].1 != Some(OperationResult::Confirmed) {
+            return (cursor == operations.len()).then_some(prefix);
+        }
+        if cursor == operations.len() {
+            return Some(prefix);
+        }
+    }
     for expected in [
-        Operation::StageImage,
         Operation::AcquireStartBarrier,
         Operation::StopOldOwner,
         Operation::SwitchImage,
+        Operation::RestoreStartMode,
     ] {
         let (operation, result) = *operations.get(cursor)?;
         if operation != expected {
             return None;
         }
-        switch_seen |= operation == Operation::SwitchImage;
+        prefix.barrier_seen |= operation == Operation::AcquireStartBarrier;
+        prefix.switch_seen |= operation == Operation::SwitchImage;
         cursor += 1;
         if result != Some(OperationResult::Confirmed) {
-            return (cursor == operations.len()).then_some(RecoveryPrefix {
-                switch_seen,
-                health_confirmed,
-                committed,
-            });
+            return (cursor == operations.len()).then_some(prefix);
         }
-    }
-    if cursor == operations.len() {
-        return Some(RecoveryPrefix {
-            switch_seen,
-            health_confirmed,
-            committed,
-        });
-    }
-    let (operation, result) = *operations.get(cursor)?;
-    if operation != Operation::RestoreStartMode {
-        return None;
-    }
-    cursor += 1;
-    if result != Some(OperationResult::Confirmed) {
-        return (cursor == operations.len()).then_some(RecoveryPrefix {
-            switch_seen,
-            health_confirmed,
-            committed,
-        });
-    }
-    if cursor == operations.len() {
-        return Some(RecoveryPrefix {
-            switch_seen,
-            health_confirmed,
-            committed,
-        });
+        if cursor == operations.len() {
+            return Some(prefix);
+        }
     }
     if operations[cursor].0 == Operation::RequestServiceStart {
         cursor += 1;
         if operations[cursor - 1].1 != Some(OperationResult::Confirmed) {
-            return (cursor == operations.len()).then_some(RecoveryPrefix {
-                switch_seen,
-                health_confirmed,
-                committed,
-            });
+            return (cursor == operations.len()).then_some(prefix);
         }
-    }
-    if cursor == operations.len() {
-        return Some(RecoveryPrefix {
-            switch_seen,
-            health_confirmed,
-            committed,
-        });
+        if cursor == operations.len() {
+            return Some(prefix);
+        }
     }
     let (operation, result) = operations[cursor];
     if operation != Operation::CheckServiceHealth {
         return None;
     }
     cursor += 1;
-    health_confirmed = result == Some(OperationResult::Confirmed);
-    if !health_confirmed {
-        return (cursor == operations.len()).then_some(RecoveryPrefix {
-            switch_seen,
-            health_confirmed,
-            committed,
-        });
+    prefix.health_confirmed = result == Some(OperationResult::Confirmed);
+    if !prefix.health_confirmed {
+        return (cursor == operations.len()).then_some(prefix);
     }
     if cursor < operations.len() {
         let (operation, result) = operations[cursor];
         if operation != Operation::CommitImage || cursor + 1 != operations.len() {
             return None;
         }
-        committed = result == Some(OperationResult::Confirmed);
+        prefix.committed = result == Some(OperationResult::Confirmed);
     }
-    Some(RecoveryPrefix {
-        switch_seen,
-        health_confirmed,
-        committed,
-    })
+    Some(prefix)
 }
 
 struct DecodedRecord {
@@ -1607,6 +1599,7 @@ fn decode_recovery_action(value: u8) -> Option<RecoveryAction> {
         1 => Some(RecoveryAction::ConfirmNewImage),
         2 => Some(RecoveryAction::RestoreOldImagePreservingData),
         3 => Some(RecoveryAction::FinalizeRestoredOldImageStart),
+        4 => Some(RecoveryAction::RestorePreSwitchStartMode),
         _ => None,
     }
 }
@@ -2806,7 +2799,12 @@ pub(crate) mod tests {
         drop(journal);
         let original = fs::read(dir.file()).unwrap();
         for (bytes, expected) in [
-            (original[..RECORD_BYTES - 1].to_vec(), JournalError::Corrupt),
+            // I-5: a torn first frame has no durable intent and reports
+            // empty; it still produces no writer or history.
+            (
+                original[..RECORD_BYTES - 1].to_vec(),
+                JournalError::EmptyJournal,
+            ),
             (
                 {
                     let mut bytes = original.clone();
@@ -3564,5 +3562,99 @@ pub(crate) mod tests {
             Journal::inspect_history(dir.file()).err(),
             Some(JournalError::EmptyJournal)
         );
+    }
+
+    #[test]
+    fn i2_pre_switch_prefixes_allow_only_pre_switch_recovery() {
+        // Barrier confirmed, owner stop unknown: pre-switch recovery allowed,
+        // image-switch recoveries are not.
+        let dir = TestDir::new();
+        let attempt_id = attempt(211);
+        let mut writer = create(&dir, attempt_id);
+        for (operation, result) in [
+            (Operation::StageImage, OperationResult::Confirmed),
+            (Operation::AcquireStartBarrier, OperationResult::Confirmed),
+            (Operation::StopOldOwner, OperationResult::Unknown),
+        ] {
+            let receipt = writer.record_intent(operation).unwrap();
+            if result == OperationResult::Unknown {
+                // Non-confirmed results are durably held and reported unknown.
+                assert_eq!(
+                    writer.record_result(receipt, result),
+                    Err(JournalError::UnknownOutcome)
+                );
+            } else {
+                writer.record_result(receipt, result).unwrap();
+            }
+        }
+        drop(writer);
+        let history = Journal::inspect_history(dir.file()).unwrap();
+        assert!(history.validated_recovery_checkpoint().is_some());
+        assert!(history.allows_recovery_action(RecoveryAction::RestorePreSwitchStartMode));
+        assert!(!history.allows_recovery_action(RecoveryAction::RestoreOldImagePreservingData));
+        assert!(!history.allows_recovery_action(RecoveryAction::ConfirmNewImage));
+        let manifest = scoped_manifest();
+        let mut recovery =
+            RecoveryJournal::from_existing_path(dir.file(), &manifest, scope(attempt_id)).unwrap();
+        recovery
+            .begin_recovery(RecoveryAction::RestorePreSwitchStartMode)
+            .unwrap();
+        recovery
+            .finish_recovery(
+                RecoveryAction::RestorePreSwitchStartMode,
+                OperationResult::Confirmed,
+            )
+            .unwrap();
+        assert_eq!(
+            recovery.history().snapshot.recovery,
+            RecoveryStatus::RecoveredOldImage
+        );
+
+        // Legacy barrier-only history (no stage step) is also recoverable.
+        let dir = TestDir::new();
+        let mut writer = create(&dir, attempt(212));
+        let receipt = writer
+            .record_intent(Operation::AcquireStartBarrier)
+            .unwrap();
+        writer
+            .record_result(receipt, OperationResult::Confirmed)
+            .unwrap();
+        drop(writer);
+        let history = Journal::inspect_history(dir.file()).unwrap();
+        assert!(history.allows_recovery_action(RecoveryAction::RestorePreSwitchStartMode));
+
+        // Stage failure before any barrier: no service effect to undo, and
+        // no pre-switch recovery is offered.
+        let dir = TestDir::new();
+        let mut writer = create(&dir, attempt(213));
+        let receipt = writer.record_intent(Operation::StageImage).unwrap();
+        assert_eq!(
+            writer.record_result(receipt, OperationResult::Failed),
+            Err(JournalError::UnknownOutcome)
+        );
+        drop(writer);
+        let history = Journal::inspect_history(dir.file()).unwrap();
+        assert!(history.validated_recovery_checkpoint().is_some());
+        assert!(!history.allows_recovery_action(RecoveryAction::RestorePreSwitchStartMode));
+
+        // Once a switch intent exists the image may already be new:
+        // pre-switch recovery must never be offered.
+        let dir = TestDir::new();
+        let mut writer = create(&dir, attempt(214));
+        for operation in [
+            Operation::StageImage,
+            Operation::AcquireStartBarrier,
+            Operation::StopOldOwner,
+        ] {
+            let receipt = writer.record_intent(operation).unwrap();
+            writer
+                .record_result(receipt, OperationResult::Confirmed)
+                .unwrap();
+        }
+        writer.record_intent(Operation::SwitchImage).unwrap();
+        drop(writer);
+        let history = Journal::inspect_history(dir.file()).unwrap();
+        assert!(!history.allows_recovery_action(RecoveryAction::RestorePreSwitchStartMode));
+        assert!(history.allows_recovery_action(RecoveryAction::RestoreOldImagePreservingData));
     }
 }
