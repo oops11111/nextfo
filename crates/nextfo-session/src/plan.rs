@@ -239,7 +239,13 @@ impl ConnectionPlan {
             front: pinned_front,
             inbound: Inbound::Tun { control_socks },
         };
-        // Validate effective interface binding and all render combinations before WFP.
+        // One render, before WFP: the pinned chain with the selected
+        // egress alias and a placeholder DNS port (1053). This proves that
+        // single combination renders with its effective interface binding;
+        // it does not validate every render combination. The sidecar
+        // renders again at start with the reserved runtime DNS port and
+        // the plan DNS policy (`render_with_plan_runtime`), and a failure
+        // there is fail-closed with the block kept.
         render_with_tun_runtime(&chain, Some((&egress.alias, 1053)))
             .map_err(|_| PlanError::Unsupported)?;
         Ok(Self {
