@@ -154,7 +154,10 @@ impl<H: Copy, T> NotificationOwner<H, T> {
         handle_returned: bool,
         result: u32,
     ) -> Result<(), u32> {
-        if handle_returned || result == ERROR_SUCCESS {
+        // S-29: only an actually-returned handle is recorded. Success
+        // with no handle is an error with nothing to cancel; recording
+        // the null handle would wedge shutdown on cancelling it.
+        if handle_returned {
             self.registrations.push(Registration {
                 handle,
                 state: CancelState::Active,
@@ -192,6 +195,15 @@ impl<H: Copy, T> NotificationOwner<H, T> {
 
 /// Registration can fail after one or more handles have already been
 /// returned. In that case `owner` must remain alive until normal shutdown.
+///
+/// S-29 recovery contract: cancellation is attempted once per
+/// registration and never retried (a failed `CancelMibChangeNotify2`
+/// leaves callback lifetime unproven, so freeing the context would
+/// risk use-after-free). If cancellation fails, the owner parks in
+/// Drop and the only recovery is process teardown — callers must
+/// keep the owner, surface the failure, and restart the process
+/// rather than dropping it and continuing.
+#[must_use = "a failed registration may still own live notifications; keep the owner"]
 pub struct RegisterFailure {
     pub error: io::Error,
     pub owner: Option<ChangeNotifier>,
@@ -289,7 +301,9 @@ impl ChangeNotifier {
     }
 
     /// Make one cancellation attempt for each registration not previously
-    /// attempted. On failure the owner remains alive and non-quiescent.
+    /// attempted. On failure the owner remains alive and non-quiescent;
+    /// see the recovery contract on [`RegisterFailure`] (S-29): do not
+    /// drop a non-quiescent owner and continue — restart the process.
     pub fn shutdown_once(&mut self) -> bool {
         if let Some(context) = self.owner.context.as_deref() {
             context.disable();
@@ -404,6 +418,18 @@ mod cancellation_tests {
             .expect("complete owner retains callback context")
             .dispatch();
         assert_eq!(delivered.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn s29_success_without_handle_records_nothing_to_cancel() {
+        let mut core: NotificationOwner<HANDLE, _> =
+            NotificationOwner::new(Box::new(CallbackContext::new(Box::new(|| {}))));
+        assert!(core
+            .record_registration(ptr::null_mut(), false, ERROR_SUCCESS)
+            .is_err());
+        assert!(core.registrations.is_empty());
+        // Nothing recorded: shutdown is trivially quiescent.
+        assert!(core.shutdown_once(|_| panic!("no handle may be cancelled")));
     }
 
     #[test]
