@@ -397,25 +397,141 @@ fn random_initial_request_id_with(fill: impl FnOnce(&mut [u8; 8]) -> bool) -> io
 }
 
 /// Fail-closed server-identity check for the production pipe (S-1): the
-/// process at the other end of the pipe must run as LocalSystem, i.e. the
-/// Nextfo Guard service. A same-named pipe created by any other process
-/// (for example while the service is stopped) is refused before hello or
-/// any business request is sent, so no subscription URL or file path is
-/// ever handed to an impersonator. Test pipes (any name other than
-/// [`PIPE_NAME`]) are not verified: their server is the test process
-/// itself, not the service.
+/// process at the other end of the pipe must (a) run as LocalSystem,
+/// (b) be the process the SCM reports as the running `NextfoGuard`
+/// service, and (c) run the service image (`nextfo-cli.exe`, the binary
+/// registered with `service run` arguments). A same-named pipe created
+/// by any other process (for example while the service is stopped, or
+/// by another LocalSystem process) is refused before hello or any
+/// business request is sent, so no subscription URL or file path is
+/// ever handed to an impersonator. Every query failure refuses; nothing
+/// here falls back to the weaker LocalSystem-only check. Test pipes
+/// (any name other than [`PIPE_NAME`]) are not verified: their server is
+/// the test process itself, not the service.
+///
+/// The installer owner-stop path (`connect_owner_stop_pipe`) deliberately
+/// keeps only the LocalSystem base check here and does its own stronger
+/// retained-process / SCM-PID / candidate-image comparison, because it
+/// must also work across staged-image maintenance states.
 ///
 /// Partial: whether a standard (non-elevated) user can query a SYSTEM
-/// process token with `PROCESS_QUERY_LIMITED_INFORMATION` + `TOKEN_QUERY`
-/// has not been established statically. If the query is denied for a
+/// process token with `PROCESS_QUERY_LIMITED_INFORMATION` + `TOKEN_QUERY`,
+/// read its image name, and query the service status from the SCM has
+/// not been established statically. If any query is denied for a
 /// standard user, this check refuses every connection for that user
 /// (fail-closed, loudly) instead of connecting. A live test as a standard
 /// user against the real service is required before this is claimed to
 /// prevent impersonation on a standard-user desktop.
 fn verify_pipe_server(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
-    let _ = open_verified_pipe_server(file, PROCESS_QUERY_LIMITED_INFORMATION)?;
-    Ok(())
+
+    let (process, pipe_pid) = open_verified_pipe_server(file, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let scm_pid = scm_service_pid();
+    let image_matches =
+        query_process_image_name(process.0).is_some_and(|name| image_basename_is_service(&name));
+    // Re-read the pipe peer PID last: if the service restarted (or the
+    // pipe changed hands) during the checks, the PIDs no longer agree
+    // and the connection is refused. The retained process handle pins
+    // the process instance the image name was read from.
+    let mut pipe_pid_recheck = 0u32;
+    // SAFETY: valid pipe handle and writable output.
+    let recheck_ok =
+        unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pipe_pid_recheck) } != 0;
+    if pipe_server_identity_accepted(
+        pipe_pid,
+        scm_pid,
+        image_matches,
+        recheck_ok.then_some(pipe_pid_recheck),
+    ) {
+        Ok(())
+    } else {
+        Err(refusal())
+    }
+}
+
+/// Pure acceptance decision for [`verify_pipe_server`] (the LocalSystem
+/// token check has already passed in `open_verified_pipe_server`): the
+/// pipe peer PID must be nonzero, equal the SCM-reported running service
+/// PID, still be the pipe peer on recheck, and run the service image.
+fn pipe_server_identity_accepted(
+    pipe_pid: u32,
+    scm_pid: Option<u32>,
+    image_matches: bool,
+    pipe_pid_recheck: Option<u32>,
+) -> bool {
+    pipe_pid != 0
+        && scm_pid == Some(pipe_pid)
+        && pipe_pid_recheck == Some(pipe_pid)
+        && image_matches
+}
+
+/// PID of the running `NextfoGuard` service according to the SCM, or
+/// `None` on any failure (not installed, not running, query denied).
+/// Read-only: `CONNECT` + `QUERY_STATUS` only. Uses the already-present
+/// `windows-service` dependency; its `query_status` is
+/// `QueryServiceStatusEx(SC_STATUS_PROCESS_INFO)` and reports
+/// `process_id` only while running.
+fn scm_service_pid() -> Option<u32> {
+    use windows_service::service::{ServiceAccess, ServiceState};
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+
+    let manager =
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let service = manager
+        .open_service(crate::SERVICE_NAME, ServiceAccess::QUERY_STATUS)
+        .ok()?;
+    let status = service.query_status().ok()?;
+    if status.current_state != ServiceState::Running {
+        return None;
+    }
+    status.process_id.filter(|pid| *pid != 0)
+}
+
+/// Full image path of `process` (Win32 format), or `None` on failure.
+/// The observed path stays local; only the basename decision leaves.
+fn query_process_image_name(process: windows_sys::Win32::Foundation::HANDLE) -> Option<Vec<u16>> {
+    use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+
+    const MAX_IMAGE_UNITS: usize = 32_768;
+    let mut name = vec![0u16; MAX_IMAGE_UNITS];
+    let mut length = u32::try_from(name.len()).ok()?;
+    // SAFETY: the retained process handle has
+    // PROCESS_QUERY_LIMITED_INFORMATION and the buffer is writable for
+    // the supplied character count.
+    if unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut length)
+    } == 0
+        || length == 0
+        || length as usize > name.len()
+    {
+        return None;
+    }
+    name.truncate(length as usize);
+    (!name.contains(&0)).then_some(name)
+}
+
+/// Whether the final path component of `image` is the service image
+/// name, folding ASCII letter case only. A renamed service binary is
+/// refused (fail-closed): the registered service image is
+/// `nextfo-cli.exe` in every install / staged-image layout.
+fn image_basename_is_service(image: &[u16]) -> bool {
+    const SERVICE_IMAGE: &[u8] = b"nextfo-cli.exe";
+    if image.is_empty() || image.contains(&0) {
+        return false;
+    }
+    let base = match image
+        .iter()
+        .rposition(|u| *u == u16::from(b'\\') || *u == u16::from(b'/'))
+    {
+        Some(sep) => &image[sep + 1..],
+        None => image,
+    };
+    base.len() == SERVICE_IMAGE.len()
+        && base.iter().zip(SERVICE_IMAGE).all(|(unit, expected)| {
+            u8::try_from(*unit).is_ok_and(|b| b.eq_ignore_ascii_case(expected))
+        })
 }
 
 struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
@@ -674,6 +790,50 @@ mod tests {
                 old_creation
             ));
         }
+    }
+
+    #[test]
+    fn pipe_server_identity_requires_scm_pid_image_and_stable_peer() {
+        assert!(pipe_server_identity_accepted(41, Some(41), true, Some(41)));
+        // SCM disagrees / service not running / query failed.
+        assert!(!pipe_server_identity_accepted(41, Some(42), true, Some(41)));
+        assert!(!pipe_server_identity_accepted(41, None, true, Some(41)));
+        // Wrong image (another LocalSystem process).
+        assert!(!pipe_server_identity_accepted(
+            41,
+            Some(41),
+            false,
+            Some(41)
+        ));
+        // Peer changed during the checks, or recheck failed.
+        assert!(!pipe_server_identity_accepted(41, Some(41), true, Some(42)));
+        assert!(!pipe_server_identity_accepted(41, Some(41), true, None));
+        // Zero PID is never the service.
+        assert!(!pipe_server_identity_accepted(0, Some(0), true, Some(0)));
+    }
+
+    #[test]
+    fn service_image_basename_matches_exactly_with_ascii_case_folding() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        for ok in [
+            r"C:\Program Files\Nextfo\nextfo-cli.exe",
+            r"C:\Program Files\Nextfo\images\g1\NEXTFO-CLI.EXE",
+            "nextfo-cli.exe",
+        ] {
+            assert!(image_basename_is_service(&wide(ok)), "{ok}");
+        }
+        for bad in [
+            r"C:\Program Files\Nextfo\nextfo-cli.exe.evil",
+            r"C:\Program Files\Nextfo\evil-nextfo-cli.exe",
+            r"C:\Program Files\Nextfo\nextfo-ui.exe",
+            r"C:\Program Files\Nextfo\",
+            "",
+        ] {
+            assert!(!image_basename_is_service(&wide(bad)), "{bad}");
+        }
+        let mut malformed = wide(r"C:\Nextfo\nextfo-cli.exe");
+        malformed.push(0);
+        assert!(!image_basename_is_service(&malformed));
     }
 
     #[test]
