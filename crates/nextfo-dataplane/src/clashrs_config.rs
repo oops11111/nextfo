@@ -40,11 +40,20 @@ use thiserror::Error;
 
 use crate::{ChainConfig, Inbound};
 
-/// Pinned clash-rs release tag.
+/// Pinned clash-rs release tag. This is the only pin checked at
+/// runtime by default (the sidecar version-banner probe).
 pub const CLASH_RS_TAG: &str = "v0.10.12";
 /// Commit that [`CLASH_RS_TAG`] points to.
+///
+/// Provenance pin only (P1-23): nothing at runtime can read a commit
+/// out of a binary, so this constant is not, and must not be presented
+/// as, a runtime check. The runtime identity gate is the host-injected
+/// SHA-256 digest (`ClashRsSidecar::set_expected_clash_rs_sha256`);
+/// no official binary digest is recorded in this repository, so none
+/// is hard-coded here.
 pub const CLASH_RS_COMMIT: &str = "2f62452678211746348b97e72fee0e78b8dc1b40";
-/// Git URL of the clash-rs repository.
+/// Git URL of the clash-rs repository. Provenance only; see
+/// [`CLASH_RS_COMMIT`].
 pub const CLASH_RS_GIT_URL: &str = "https://github.com/Watfaq-legacy/clash-rs";
 
 /// Proxy name used for the landing node in generated configuration.

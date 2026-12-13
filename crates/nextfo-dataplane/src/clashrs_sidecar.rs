@@ -49,6 +49,7 @@ fn observe_child(
 /// A [`Dataplane`] that runs a caller-supplied clash-rs binary as a child process.
 pub struct ClashRsSidecar {
     bin: PathBuf,
+    expected_bin_sha256: Option<String>,
     wintun_dll: Option<PathBuf>,
     child: Option<Child>,
     workdir: Option<PathBuf>,
@@ -69,6 +70,7 @@ impl ClashRsSidecar {
     pub fn new(bin: impl Into<PathBuf>) -> Self {
         Self {
             bin: bin.into(),
+            expected_bin_sha256: None,
             wintun_dll: None,
             child: None,
             workdir: None,
@@ -158,6 +160,28 @@ impl ClashRsSidecar {
     pub fn set_protected_base(&mut self, base: impl Into<PathBuf>) {
         self.protected_base = Some(base.into());
     }
+
+    /// Injects the expected SHA-256 (hex) of the clash-rs binary
+    /// (P1-23). When set, `start` hashes the exact file it will spawn
+    /// (the session copy for TUN, the source path otherwise) and
+    /// refuses to start on mismatch, before any secret-bearing profile
+    /// is written.
+    ///
+    /// When not set, only the version-banner probe runs: a same-version
+    /// foreign binary would pass. That remains the behaviour because
+    /// no official binary digest is recorded in this repository and
+    /// the current hosts (CLI/session/service) do not inject one yet;
+    /// defaulting to refusal would brick every production path with
+    /// no material to inject. Hosts that ship a pinned binary must
+    /// call this with the digest from their release material.
+    pub fn set_expected_clash_rs_sha256(&mut self, digest: &str) -> Result<(), DataplaneError> {
+        self.expected_bin_sha256 = Some(normalize_sha256_hex(digest).ok_or_else(|| {
+            DataplaneError::StartFailed(
+                "expected clash-rs SHA-256 must be 64 hexadecimal characters".into(),
+            )
+        })?);
+        Ok(())
+    }
 }
 
 impl Dataplane for ClashRsSidecar {
@@ -231,14 +255,16 @@ impl Dataplane for ClashRsSidecar {
             )));
         }
         // TUN probes its final session copy below, before writing secrets.
-        // Other inbounds retain their existing source-path probe.
+        // Other inbounds retain their existing source-path probe. Either
+        // way an injected digest is checked on the file that will spawn.
         if !tun_mode {
-            verify_clash_rs_version(&self.bin)?;
+            verify_clash_rs_binary(&self.bin, self.expected_bin_sha256.as_deref())?;
         }
 
         let protected = self.protected_base.is_some();
         let base = self.protected_base.clone();
         let binary = self.bin.clone();
+        let expected_bin_sha256 = self.expected_bin_sha256.clone();
         let (exe, config_path) = self.initialize_workdir(
             || create_session_directory(base.as_deref()),
             |workdir| {
@@ -252,7 +278,9 @@ impl Dataplane for ClashRsSidecar {
                         workdir,
                         protected,
                         yaml.as_bytes(),
-                        verify_clash_rs_version,
+                        |candidate| {
+                            verify_clash_rs_binary(candidate, expected_bin_sha256.as_deref())
+                        },
                     )
                 } else {
                     let config_path = workdir.join(CONFIG_FILE);
@@ -497,15 +525,70 @@ enum VersionProbe {
     Failed(String),
 }
 
+/// Normalizes a hex SHA-256 digest to lowercase, or `None` if it is
+/// not exactly 64 hexadecimal characters.
+fn normalize_sha256_hex(digest: &str) -> Option<String> {
+    let digest = digest.trim();
+    if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(digest.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Streams `path` through SHA-256 and returns the lowercase hex digest.
+/// Streaming keeps memory flat for a multi-megabyte binary; there is
+/// no size cap because the path is host-supplied and hashing is the
+/// gate itself.
+fn sha256_file_hex(path: &Path) -> Result<String, DataplaneError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| {
+        DataplaneError::StartFailed(format!("failed to open clash-rs binary for hashing: {e}"))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            DataplaneError::StartFailed(format!("failed to read clash-rs binary for hashing: {e}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Identity gate for the file that will be spawned (P1-23): when the
+/// host injected an expected digest, the file must hash to it; the
+/// version-banner probe always runs. The digest is checked first so a
+/// foreign binary is never executed, even for `--version`. Neither
+/// digest is echoed in errors.
+fn verify_clash_rs_binary(bin: &Path, expected_sha256: Option<&str>) -> Result<(), DataplaneError> {
+    if let Some(expected) = expected_sha256 {
+        let expected = normalize_sha256_hex(expected).ok_or_else(|| {
+            DataplaneError::StartFailed(
+                "expected clash-rs SHA-256 must be 64 hexadecimal characters".into(),
+            )
+        })?;
+        if sha256_file_hex(bin)? != expected {
+            return Err(DataplaneError::StartFailed(
+                "clash-rs binary digest does not match the pinned SHA-256; refusing to start"
+                    .into(),
+            ));
+        }
+    }
+    verify_clash_rs_version(bin)
+}
+
 /// Runs `<bin> -v` (falling back to `--version`) and requires the output
 /// to name the pinned clash-rs release ([`CLASH_RS_TAG`]).
 ///
-/// Partial verification only (P1-23): no binary digest is pinned in
-/// this repository, so a same-version foreign binary would pass. The
-/// service-side location/ACL pin remains the trust anchor; this probe
-/// only stops a stale or wrong binary from being spawned with a
-/// secret-bearing profile. The probe output is never logged: a foreign
-/// binary could print anything.
+/// On its own this is partial verification only (P1-23): with no
+/// host-injected digest a same-version foreign binary would pass; see
+/// [`ClashRsSidecar::set_expected_clash_rs_sha256`]. The probe output
+/// is never logged: a foreign binary could print anything.
 fn verify_clash_rs_version(bin: &Path) -> Result<(), DataplaneError> {
     verify_clash_rs_version_with_timeout(bin, VERSION_PROBE_TIMEOUT)
 }
@@ -1727,6 +1810,57 @@ mod tests {
         let err =
             verify_clash_rs_version_with_timeout(&hangs, Duration::from_millis(100)).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn injected_digest_gates_the_binary_before_the_banner_probe() {
+        // P1-23: a same-version foreign binary passes the banner probe
+        // alone, so an injected digest must refuse it without executing
+        // it; the matching digest passes; no digest keeps banner-only
+        // behaviour (documented on the setter).
+        let dir = tempfile_dir();
+        let marker = dir.join("executed");
+        let foreign = fake_bin(
+            &dir,
+            "foreign",
+            &format!(
+                "#!/bin/sh\ntouch '{}'\necho 'clash-rs 0.10.12'\n",
+                marker.display()
+            ),
+        );
+        let digest = sha256_file_hex(&foreign).unwrap();
+        assert_eq!(
+            digest,
+            crate::wintun::sha256_hex(&fs::read(&foreign).unwrap())
+        );
+        // Banner-only (uninjected) passes the same-version binary.
+        assert!(verify_clash_rs_binary(&foreign, None).is_ok());
+        assert!(marker.exists());
+        fs::remove_file(&marker).unwrap();
+        // Matching digest (any hex case) passes.
+        assert!(verify_clash_rs_binary(&foreign, Some(&digest.to_ascii_uppercase())).is_ok());
+        fs::remove_file(&marker).unwrap();
+        // Mismatched digest refuses before executing the binary.
+        let wrong = crate::wintun::sha256_hex(b"some other binary");
+        let err = verify_clash_rs_binary(&foreign, Some(&wrong)).unwrap_err();
+        assert!(err.to_string().contains("digest does not match"), "{err}");
+        assert!(!marker.exists(), "foreign binary must not be executed");
+        // Malformed expected digest is refused, never ignored.
+        assert!(verify_clash_rs_binary(&foreign, Some("not-a-digest")).is_err());
+        assert!(!marker.exists());
+        // Setter validates eagerly and records the normalized digest.
+        let mut sidecar = ClashRsSidecar::new(&foreign);
+        assert!(sidecar.set_expected_clash_rs_sha256("xyz").is_err());
+        assert!(sidecar.expected_bin_sha256.is_none());
+        sidecar
+            .set_expected_clash_rs_sha256(&digest.to_ascii_uppercase())
+            .unwrap();
+        assert_eq!(
+            sidecar.expected_bin_sha256.as_deref(),
+            Some(digest.as_str())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
