@@ -17,7 +17,9 @@
 //! ```compile_fail
 //! use nextfo_netwatch::pktmon_native_capability::PktmonModuleOwner;
 //!
-//! let owner = PktmonModuleOwner::load_system().expect("compile-only example");
+//! use nextfo_netwatch::pktmon_native_capability::PktmonDiagnosticOptIn;
+//! let owner = PktmonModuleOwner::load_system(PktmonDiagnosticOptIn::explicit_user_consent())
+//!     .expect("compile-only example");
 //! let borrowed = owner.borrow();
 //! let _release = owner.try_release();
 //! let _observation = borrowed.observe_initialize();
@@ -41,6 +43,26 @@ use super::pktmon_capability::{
     BorrowedModule, LookupResult, ModuleOperations, OwnedModule, PendingOwnedModule,
     INITIALIZE_EXPORT,
 };
+
+/// S-25: runtime opt-in gate for the native diagnostic adapter.
+///
+/// The compile-time feature alone must not be enough to load a DLL:
+/// every load requires this token, whose only constructor names the
+/// consent it represents. Callers must construct it only from an
+/// explicit local user/operator decision in their own process —
+/// never from IPC input, a remote request, or a default. There is
+/// deliberately no `Default` and no deserialization path.
+pub struct PktmonDiagnosticOptIn {
+    _private: (),
+}
+
+impl PktmonDiagnosticOptIn {
+    /// Record that the local user/operator explicitly consented to a
+    /// Packet Monitor diagnostic load in this process.
+    pub fn explicit_user_consent() -> Self {
+        Self { _private: () }
+    }
+}
 
 // Win32 error codes distinguished by S-26 (values from winerror.h).
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -121,11 +143,14 @@ impl ModuleOperations for NativeModuleReference {
 impl PktmonModuleOwner {
     /// Load only the fixed `Pktmonapi.dll` beneath the system directory.
     ///
+    /// Requires the runtime opt-in token (S-25); the compile-time
+    /// feature alone never authorizes a load.
+    ///
     /// This method performs native loader work when called. The current stage
     /// compiles it and tests only fake resolution behavior; it does not call
     /// this method. Any load failure returns a fixed unavailable result with
     /// no path or OS error details.
-    pub fn load_system() -> Result<Self, PktmonCapability> {
+    pub fn load_system(_opt_in: PktmonDiagnosticOptIn) -> Result<Self, PktmonCapability> {
         let path =
             system_dll_path().map_err(super::pktmon_capability::classify_initialize_lookup)?;
 
