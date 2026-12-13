@@ -475,7 +475,10 @@ fn run_connect_windows_guarded(
     unlock_on_exit: bool,
     binding: SourceBinding,
 ) -> ExitCode {
-    use nextfo_session::first_hop_cache::{EmptyCache, FileHopCache, HopCache, RealBlockPresence};
+    use nextfo_session::first_hop_cache::{
+        canonical_cache_path, default_cache_path, EmptyCache, FileHopCache, HopCache,
+        MigratingFileHopCache, RealBlockPresence,
+    };
     use nextfo_session::windows::{
         adapter_detector, prepare, PrepareRequest, RealGuard, WindowsTunSteps,
     };
@@ -484,9 +487,16 @@ fn run_connect_windows_guarded(
         nextfo_core::operation::OperationContext::setup(std::sync::Arc::new(|| false)),
     ));
 
-    let mut cache: Box<dyn HopCache> = match FileHopCache::from_default_path() {
-        Some(c) => Box::new(c),
-        None => Box::new(EmptyCache),
+    // S-17: canonical cache is the service run directory; the legacy
+    // user-profile file is a migration/fallback source only, and the
+    // run directory is never created from here.
+    let mut cache: Box<dyn HopCache> = match (canonical_cache_path(), default_cache_path()) {
+        (Some(primary), legacy) => Box::new(MigratingFileHopCache::new(
+            FileHopCache::new_in_existing_dir(primary),
+            legacy.map(FileHopCache::new),
+        )),
+        (None, Some(legacy)) => Box::new(FileHopCache::new(legacy)),
+        (None, None) => Box::new(EmptyCache),
     };
     let prepared = match prepare(
         PrepareRequest {

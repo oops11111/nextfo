@@ -2,11 +2,27 @@
 //!
 //! A kept Nextfo WFP block also blocks system DNS, so a later
 //! `connect --tun --guard` cannot resolve a domain landing or front.
-//! After a successful resolve the addresses are stored under
-//! `%USERPROFILE%\.nextfo\` (never in the repository), keyed by hostname
+//! After a successful resolve the addresses are stored keyed by hostname
 //! so a different hop cannot reuse the wrong IP. When a kept block is
 //! present and resolution fails, the cached addresses are used and the
 //! user is told so, with the address redacted as `<FIRST-HOP>`.
+//!
+//! Locations (S-17): the canonical cache is the service's
+//! `%ProgramData%\Nextfo\run\first-hop-cache.txt` (SYSTEM/Administrators
+//! directory, secured at service start; it survives service restarts
+//! because only leftover session directories are cleaned). The legacy
+//! CLI location `%USERPROFILE%\.nextfo\first-hop-cache.txt` is
+//! deprecated: the service must never read it (a user-writable file must
+//! not choose the address the service permits), so CLI entries reach the
+//! service only by migration. The CLI therefore uses
+//! [`MigratingFileHopCache`]: reads canonical-then-legacy, writes
+//! canonical (merging legacy entries in, never deleting the legacy file)
+//! when the run directory already exists, and falls back to writing the
+//! legacy file when canonical is inaccessible (unelevated CLI, service
+//! never installed) so standalone cache semantics are not silently lost.
+//! The CLI never creates the run directory: creating
+//! `%ProgramData%\Nextfo\run` from a user process would plant a
+//! user-owned directory/file where the service later trusts contents.
 //!
 //! File I/O and the "kept block present" check are traits so the unit
 //! tests use fakes (or a temp directory) and never touch WFP or the
@@ -22,7 +38,7 @@ use nextfo_dataplane::route_exceptions::{classify_host, HostLiteral};
 /// Redacted stand-in for a first-hop address in user-facing output.
 pub const FIRST_HOP_REDACTION: &str = "<FIRST-HOP>";
 
-/// Relative path under the user's home (`.nextfo/`).
+/// Cache file name in both the canonical and legacy locations.
 pub const CACHE_FILE_NAME: &str = "first-hop-cache.txt";
 
 /// Loads and stores resolved addresses, keyed by a normalised hostname.
@@ -51,15 +67,32 @@ impl BlockPresence for RealBlockPresence {
 #[derive(Debug, Clone)]
 pub struct FileHopCache {
     path: PathBuf,
+    /// Create the parent directory on store. False for the canonical
+    /// service location when used from the CLI (see module docs).
+    create_parent: bool,
 }
 
 impl FileHopCache {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            create_parent: true,
+        }
     }
 
-    /// `%USERPROFILE%\.nextfo\first-hop-cache.txt`, or `HOME` if
-    /// `USERPROFILE` is unset. `None` when neither is set.
+    /// Like [`Self::new`], but a store fails instead of creating the
+    /// parent directory when it does not already exist.
+    pub fn new_in_existing_dir(path: PathBuf) -> Self {
+        Self {
+            path,
+            create_parent: false,
+        }
+    }
+
+    /// Legacy location: `%USERPROFILE%\.nextfo\first-hop-cache.txt`, or
+    /// `HOME` if `USERPROFILE` is unset. `None` when neither is set.
+    /// Deprecated in favour of [`canonical_cache_path`] (S-17); kept as
+    /// the CLI migration/fallback source.
     pub fn from_default_path() -> Option<Self> {
         default_cache_path().map(Self::new)
     }
@@ -69,6 +102,27 @@ impl FileHopCache {
             .ok()
             .map(|text| parse_cache(&text))
             .unwrap_or_default()
+    }
+
+    fn write_map(&self, map: &BTreeMap<String, Vec<IpAddr>>) -> Result<(), String> {
+        if let Some(dir) = self.path.parent() {
+            if self.create_parent {
+                fs::create_dir_all(dir)
+                    .map_err(|e| format!("failed to create hop-cache directory: {e}"))?;
+            } else if !dir.is_dir() {
+                return Err("hop-cache directory does not exist".into());
+            }
+        }
+        let tmp = self.path.with_extension("txt.tmp");
+        fs::write(&tmp, render_cache(map))
+            .map_err(|e| format!("failed to write hop-cache: {e}"))?;
+        if self.path.exists() {
+            let _ = fs::remove_file(&self.path);
+        }
+        fs::rename(&tmp, &self.path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("failed to replace hop-cache: {e}")
+        })
     }
 }
 
@@ -91,20 +145,59 @@ impl HopCache for FileHopCache {
         }
         let mut map = self.read_map();
         map.insert(key, addrs.to_vec());
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)
-                .map_err(|e| format!("failed to create hop-cache directory: {e}"))?;
+        self.write_map(&map)
+    }
+}
+
+/// CLI cache over the canonical (service run-directory) and legacy
+/// (user-profile) locations; see the module docs for the S-17 trade-off.
+/// The service does not use this type: it reads the canonical file only.
+#[derive(Debug, Clone)]
+pub struct MigratingFileHopCache {
+    primary: FileHopCache,
+    legacy: Option<FileHopCache>,
+}
+
+impl MigratingFileHopCache {
+    pub fn new(primary: FileHopCache, legacy: Option<FileHopCache>) -> Self {
+        Self { primary, legacy }
+    }
+}
+
+impl HopCache for MigratingFileHopCache {
+    fn load(&self, host: &str) -> Option<Vec<IpAddr>> {
+        self.primary
+            .load(host)
+            .or_else(|| self.legacy.as_ref().and_then(|legacy| legacy.load(host)))
+    }
+
+    fn store(&mut self, host: &str, addrs: &[IpAddr]) -> Result<(), String> {
+        let key = normalize_host(host)
+            .ok_or_else(|| "refusing to cache a host that is not a domain".to_string())?;
+        if addrs.is_empty() {
+            return Err("refusing to cache an empty address list".into());
         }
-        let tmp = self.path.with_extension("txt.tmp");
-        fs::write(&tmp, render_cache(&map))
-            .map_err(|e| format!("failed to write hop-cache: {e}"))?;
-        if self.path.exists() {
-            let _ = fs::remove_file(&self.path);
+        // Merge legacy under primary so migrated entries survive, then
+        // the fresh resolution wins. The legacy file is never deleted.
+        let mut map = self
+            .legacy
+            .as_ref()
+            .map(FileHopCache::read_map)
+            .unwrap_or_default();
+        map.extend(self.primary.read_map());
+        map.insert(key, addrs.to_vec());
+        match self.primary.write_map(&map) {
+            Ok(()) => Ok(()),
+            Err(primary_error) => match &self.legacy {
+                // Canonical inaccessible (unelevated, run directory not
+                // created by the service): keep standalone semantics by
+                // writing the merged map to the legacy file instead.
+                Some(legacy) => legacy
+                    .write_map(&map)
+                    .map_err(|legacy_error| format!("{primary_error}; {legacy_error}")),
+                None => Err(primary_error),
+            },
         }
-        fs::rename(&tmp, &self.path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("failed to replace hop-cache: {e}")
-        })
     }
 }
 
@@ -120,10 +213,30 @@ impl HopCache for EmptyCache {
     }
 }
 
-/// Default path: `%USERPROFILE%\.nextfo\first-hop-cache.txt`.
+/// Legacy path: `%USERPROFILE%\.nextfo\first-hop-cache.txt`.
+/// Deprecated (S-17); see the module docs.
 pub fn default_cache_path() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     Some(PathBuf::from(home).join(".nextfo").join(CACHE_FILE_NAME))
+}
+
+/// Canonical path: `%ProgramData%\Nextfo\run\first-hop-cache.txt`, the
+/// service run directory. `None` when `ProgramData` is unset/empty (the
+/// service itself falls back to `C:\\ProgramData`; the CLI must not
+/// guess a location the service may not have secured).
+pub fn canonical_cache_path() -> Option<PathBuf> {
+    canonical_cache_path_from(std::env::var_os("ProgramData"))
+}
+
+/// [`canonical_cache_path`] over an explicit `ProgramData` value.
+pub fn canonical_cache_path_from(program_data: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let program_data = program_data.filter(|value| !value.is_empty())?;
+    Some(
+        PathBuf::from(program_data)
+            .join("Nextfo")
+            .join("run")
+            .join(CACHE_FILE_NAME),
+    )
 }
 
 fn normalize_host(host: &str) -> Option<String> {
@@ -540,6 +653,85 @@ mod tests {
         let cache = FileHopCache::new(path);
         assert_eq!(cache.load("example.com"), Some(vec![ip("203.0.113.10")]));
         assert_eq!(cache.load("203.0.113.9"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------- S-17: canonical location with legacy migration ----------
+
+    #[test]
+    fn canonical_path_is_the_service_run_directory() {
+        assert_eq!(
+            canonical_cache_path_from(Some("C:\\ProgramData".into())),
+            Some(
+                PathBuf::from("C:\\ProgramData")
+                    .join("Nextfo")
+                    .join("run")
+                    .join(CACHE_FILE_NAME)
+            )
+        );
+        assert_eq!(canonical_cache_path_from(None), None);
+        assert_eq!(canonical_cache_path_from(Some("".into())), None);
+    }
+
+    #[test]
+    fn migrating_cache_merges_legacy_into_primary_and_prefers_primary() {
+        let dir = unique_dir();
+        let primary_path = dir.join("run").join(CACHE_FILE_NAME);
+        fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
+        let legacy_path = dir.join(".nextfo").join(CACHE_FILE_NAME);
+        let mut legacy = FileHopCache::new(legacy_path.clone());
+        legacy.store("example.com", &[ip("203.0.113.10")]).unwrap();
+        legacy
+            .store("front.example.com", &[ip("203.0.113.30")])
+            .unwrap();
+        let mut primary = FileHopCache::new_in_existing_dir(primary_path.clone());
+        primary.store("example.com", &[ip("203.0.113.20")]).unwrap();
+
+        let mut cache = MigratingFileHopCache::new(primary, Some(legacy));
+        // Primary wins on load; legacy-only entries still resolve.
+        assert_eq!(cache.load("example.com"), Some(vec![ip("203.0.113.20")]));
+        assert_eq!(
+            cache.load("front.example.com"),
+            Some(vec![ip("203.0.113.30")])
+        );
+        // A store migrates the legacy-only entry into the primary file
+        // and leaves the legacy file in place.
+        cache
+            .store("new.example.com", &[ip("203.0.113.40")])
+            .unwrap();
+        let reopened = FileHopCache::new(primary_path);
+        assert_eq!(
+            reopened.load("front.example.com"),
+            Some(vec![ip("203.0.113.30")])
+        );
+        assert_eq!(reopened.load("example.com"), Some(vec![ip("203.0.113.20")]));
+        assert_eq!(
+            reopened.load("new.example.com"),
+            Some(vec![ip("203.0.113.40")])
+        );
+        assert!(legacy_path.is_file(), "legacy cache is never deleted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_cache_falls_back_to_legacy_without_creating_the_run_dir() {
+        let dir = unique_dir();
+        let primary_path = dir.join("run").join(CACHE_FILE_NAME);
+        let legacy_path = dir.join(".nextfo").join(CACHE_FILE_NAME);
+        let mut cache = MigratingFileHopCache::new(
+            FileHopCache::new_in_existing_dir(primary_path.clone()),
+            Some(FileHopCache::new(legacy_path.clone())),
+        );
+        cache.store("example.com", &[ip("203.0.113.10")]).unwrap();
+        assert!(
+            !primary_path.parent().unwrap().exists(),
+            "the CLI must not create the service run directory"
+        );
+        assert_eq!(cache.load("example.com"), Some(vec![ip("203.0.113.10")]));
+        assert_eq!(
+            FileHopCache::new(legacy_path).load("example.com"),
+            Some(vec![ip("203.0.113.10")])
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

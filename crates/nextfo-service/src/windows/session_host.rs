@@ -17,7 +17,7 @@
 use std::path::PathBuf;
 
 use nextfo_netwatch::{Debouncer, ReapplyOutcome};
-use nextfo_session::first_hop_cache::{FileHopCache, RealBlockPresence};
+use nextfo_session::first_hop_cache::{FileHopCache, RealBlockPresence, CACHE_FILE_NAME};
 use nextfo_session::windows::{
     adapter_detector, prepare, PrepareRequest, RealGuard, WindowsTunSteps,
 };
@@ -215,7 +215,10 @@ impl SessionHost for WindowsHost {
                 "the service work directory could not be secured; connect refused",
             )
         })?;
-        let mut cache = FileHopCache::new(run_dir.join("first-hop-cache.txt"));
+        // Canonical first-hop cache location (S-17). The legacy
+        // user-profile cache is never read here: a user-writable file
+        // must not choose the address the service permits.
+        let mut cache = FileHopCache::new(run_dir.join(CACHE_FILE_NAME));
         let mut quiet = |_line: String| {};
         let prepared = prepare(
             PrepareRequest {
@@ -397,7 +400,7 @@ impl SessionHost for WindowsHost {
 
     fn first_hop_cache_present(&mut self) -> Option<bool> {
         let dir = self.run_dir.as_ref()?;
-        Some(dir.join("first-hop-cache.txt").is_file())
+        Some(dir.join(CACHE_FILE_NAME).is_file())
     }
 }
 
