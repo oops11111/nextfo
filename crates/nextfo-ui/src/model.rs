@@ -768,6 +768,9 @@ pub struct ViewModel {
     /// The last `list_fronts` failure, in every view (the panel-only
     /// `panel_problem` hid it from the main window).
     list_failure: Option<Failure>,
+    /// A `list_fronts` reply (success or failure) has settled the saved
+    /// front choice at least once since startup (P1-42).
+    fronts_settled: bool,
     pending_file: Option<String>,
 }
 
@@ -930,6 +933,7 @@ impl ViewModel {
             panel_busy: None,
             panel_problem: None,
             list_failure: None,
+            fronts_settled: false,
             pending_file: None,
         }
     }
@@ -1356,6 +1360,9 @@ impl ViewModel {
         if self.panel_busy == Some(PanelBusy::List) {
             self.panel_busy = None;
         }
+        // Any reply settles the startup window: after this, a connect
+        // no longer races the initial validation read.
+        self.fronts_settled = true;
         match result {
             Ok(list) => {
                 self.list_failure = None;
@@ -1365,8 +1372,12 @@ impl ViewModel {
                     .front_ref
                     .as_ref()
                     .is_some_and(|id| list.fronts.iter().any(|f| &f.id == id));
+                // P1-42: a saved choice missing from a capped list may
+                // be among the unlisted usable fronts; that is not
+                // proof it is gone, so keep it and tell the worker.
+                let maybe_unlisted = list.unlisted > 0;
                 self.fronts = Some(list);
-                if self.meta.front_ref.is_some() && !keep {
+                if self.meta.front_ref.is_some() && !keep && !maybe_unlisted {
                     self.meta.front_ref = None;
                     return Some(None);
                 }
@@ -1683,11 +1694,20 @@ impl ViewModel {
     /// Whether the main button can be clicked now. The stop-waiting
     /// button is the one case where a click is allowed while a command
     /// is in flight.
+    /// A saved front choice exists but the initial `list_fronts` reply
+    /// has not settled it yet: connecting now would silently go direct
+    /// because the worker starts with no front (P1-42).
+    pub fn front_choice_unsettled(&self) -> bool {
+        self.meta.front_ref.is_some() && !self.fronts_settled
+    }
+
     pub fn main_enabled(&self) -> bool {
         (self.pending.is_none() || self.pending_stale())
             && self.overlay.is_none()
             && self.cleanup_confirmation.is_none()
             && !(self.cleanup_may_be_pending
+                && self.main_button().action == MainAction::Send(Command::Connect))
+            && !(self.front_choice_unsettled()
                 && self.main_button().action == MainAction::Send(Command::Connect))
     }
 
@@ -2987,6 +3007,43 @@ pub(crate) mod tests {
         vm.apply_fronts(Ok(fronts(2)));
         vm.start(Command::Connect);
         assert!(!vm.select_front(Some("0a1b2c3d4e5f-0".into())));
+    }
+
+    #[test]
+    fn saved_front_beyond_the_cap_is_kept_and_connect_waits_for_the_first_list() {
+        // P1-42: startup window — a saved choice blocks Connect until
+        // the first list reply settles it, so it cannot silently go
+        // direct; a choice missing from a capped list is kept.
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.meta.front_ref = Some("0a1b2c3d4e5f-9".into());
+        assert!(vm.front_choice_unsettled());
+        assert_eq!(vm.main_button().action, MainAction::Send(Command::Connect));
+        assert!(!vm.main_enabled(), "connect waits for the first list");
+        // Capped list without the choice: kept, worker told, settled.
+        let mut capped = fronts(2);
+        capped.unlisted = 8;
+        assert_eq!(
+            vm.apply_fronts(Ok(capped)),
+            Some(Some("0a1b2c3d4e5f-9".into()))
+        );
+        assert_eq!(vm.meta.front_ref.as_deref(), Some("0a1b2c3d4e5f-9"));
+        assert!(!vm.front_choice_unsettled());
+        assert!(vm.main_enabled());
+        // An uncapped list without it still drops it to direct.
+        assert_eq!(vm.apply_fronts(Ok(fronts(2))), Some(None));
+        assert_eq!(vm.meta.front_ref, None);
+        // A failed first read also settles the window (choice kept;
+        // the failure is visible via list_failure).
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.meta.front_ref = Some("0a1b2c3d4e5f-9".into());
+        assert!(!vm.main_enabled());
+        assert_eq!(vm.apply_fronts(Err(Failure::Unreachable)), None);
+        assert!(vm.meta.front_ref.is_some());
+        assert!(vm.main_enabled());
+        // No saved choice: never blocked.
+        let vm = vm_in(UiState::Unprotected);
+        assert!(!vm.front_choice_unsettled());
+        assert!(vm.main_enabled());
     }
 
     #[test]
