@@ -757,14 +757,26 @@ impl WindowsTunGuard {
         self.add_ipv6_unreachability()
     }
 
-    /// Whether this owner still has known or uncertain mutations to restore.
-    pub fn has_cleanup_resources(&self) -> bool {
-        self.dns_changed || !self.added.is_empty()
+    /// Whether split-default cleanup is still owed: routes were applied
+    /// (so the sidecar may have installed its split defaults) and the
+    /// verified cleanup has not confirmed both destinations gone (G-6).
+    fn split_cleanup_pending(&self) -> bool {
+        self.routes_applied && !self.split_defaults_cleaned
     }
 
-    /// Ledger facts only, not current system state.
+    /// Whether this owner still has known or uncertain mutations to restore.
+    pub fn has_cleanup_resources(&self) -> bool {
+        self.dns_changed || !self.added.is_empty() || self.split_cleanup_pending()
+    }
+
+    /// Ledger facts only, not current system state. The routes flag
+    /// covers ledger routes and the owed split-default cleanup alike:
+    /// both are route-restoration work this owner still owes.
     pub fn pending_steps(&self) -> (bool, bool) {
-        (!self.added.is_empty(), self.dns_changed)
+        (
+            !self.added.is_empty() || self.split_cleanup_pending(),
+            self.dns_changed,
+        )
     }
 
     /// Physical NIC discovered at preflight.
@@ -865,13 +877,16 @@ impl WindowsTunGuard {
         // is deleted, and only once the ledger above is attempted.
         // Clash-rs does not restore them on Windows, so without this
         // step a normal stop would leave a blackhole behind.
-        if self.routes_applied && !self.split_defaults_cleaned {
+        if self.split_cleanup_pending() {
             match cleanup_split_defaults(runner.as_ref()) {
                 Ok(()) => self.split_defaults_cleaned = true,
                 Err(error) => errors.push(format!("split-default cleanup failed: {error}")),
             }
         }
-        self.restored = errors.is_empty() && !self.dns_changed && self.added.is_empty();
+        self.restored = errors.is_empty()
+            && !self.dns_changed
+            && self.added.is_empty()
+            && !self.split_cleanup_pending();
 
         if errors.is_empty() {
             Ok(())
@@ -2243,6 +2258,32 @@ mod tests {
         fake.push(0, br#"{"lower":"absent","upper":"absent"}"#, b"");
         g.restore().unwrap();
         assert!(g.restored);
+    }
+
+    #[test]
+    fn split_cleanup_owed_counts_as_cleanup_resource_and_pending_route_step() {
+        // G-6: every bypass route was Preexisting and DNS was never
+        // changed, so the ledger is empty, but restore still owes the
+        // split-default cleanup. The responsibility queries must say
+        // so, or a caller could drop the owner early.
+        let fake = Arc::new(FakeRunner::default());
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        assert!(!g.has_cleanup_resources());
+        assert_eq!(g.pending_steps(), (false, false));
+        g.routes_applied = true;
+        assert!(g.has_cleanup_resources());
+        assert_eq!(g.pending_steps(), (true, false));
+        // A conflicting cleanup keeps the debt (and the queries) set.
+        fake.push(0, br#"{"lower":"conflict","upper":"absent"}"#, b"");
+        assert!(g.restore().is_err());
+        assert!(g.has_cleanup_resources());
+        assert_eq!(g.pending_steps(), (true, false));
+        // Confirmed cleanup discharges it.
+        fake.push(0, br#"{"lower":"absent","upper":"absent"}"#, b"");
+        g.restore().unwrap();
+        assert!(g.restored);
+        assert!(!g.has_cleanup_resources());
+        assert_eq!(g.pending_steps(), (false, false));
     }
 
     #[test]
