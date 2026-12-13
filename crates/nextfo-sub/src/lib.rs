@@ -1020,9 +1020,29 @@ fn split_method_password(text: &str) -> Result<(String, String), String> {
     Ok((method.to_string(), password.to_string()))
 }
 
+/// Percent-decoded password part of the raw userinfo, if a literal
+/// `:` separator is present. `Url::password` cannot be used for the
+/// empty-password check: for these non-special schemes the `url`
+/// crate normalizes `user:@host` to no password at all, which is
+/// exactly the case P1-27 must distinguish from `password@host`.
+/// A percent-encoded colon (`%3A`) is data, not a separator.
+fn raw_password_part(line: &str) -> Option<String> {
+    let (_, rest) = line.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    let (_, password) = userinfo.split_once(':')?;
+    Some(percent_decode(password))
+}
+
 fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
     let url = Url::parse(line).map_err(|e| format!("invalid vless uri: {e}"))?;
     let (host, port) = url_host_port(&url, "vless")?;
+    // P1-27: a password part (`vless://uuid:extra@host`, including the
+    // empty `uuid:@` form) has no meaning for VLESS; dropping it would
+    // silently turn a different credential into this node. Skip instead.
+    if raw_password_part(line).is_some() {
+        return Err("vless password part is not supported".into());
+    }
     let uuid = percent_decode(url.username());
     if uuid.is_empty() {
         return Err("vless missing userinfo".into());
@@ -1111,11 +1131,13 @@ fn parse_hysteria2_link(line: &str) -> Result<ProxyNode, String> {
     // password (scheme://password@host). The `url` crate puts the whole
     // userinfo in `username` for the second form, and puts nothing in
     // `username` for scheme://:password@host.
-    let password = url
-        .password()
-        .map(percent_decode)
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| percent_decode(url.username()));
+    // P1-27: `user:@host` carries an explicitly empty password; the
+    // username must not be promoted to password in that case. Only the
+    // no-colon form (`password@host`) uses the username as password.
+    let password = match raw_password_part(line) {
+        Some(password) => password,
+        None => percent_decode(url.username()),
+    };
     if password.is_empty() {
         return Err("hysteria2 missing userinfo".into());
     }
@@ -1215,7 +1237,7 @@ fn parse_uri_link(
     let url = Url::parse(line).map_err(|e| format!("invalid {protocol} uri: {e}"))?;
     let (host, port) = url_host_port(&url, protocol)?;
     let userinfo = percent_decode(url.username());
-    let password = url.password().map(percent_decode).unwrap_or_default();
+    let password_part = raw_password_part(line);
     let sni = url
         .query_pairs()
         .find(|(k, _)| k == "sni" || k == "serverName" || k == "servername")
@@ -1227,19 +1249,23 @@ fn parse_uri_link(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| protocol.to_string());
     let kind = if protocol == "vless" {
+        // P1-27: never drop a password part silently (see vless link).
+        if password_part.is_some() {
+            return Err("vless password part is not supported".into());
+        }
         if userinfo.is_empty() {
             return Err(format!("{protocol} missing userinfo"));
         }
-        kind(userinfo, sni, password)?
+        kind(userinfo, sni, String::new())?
     } else {
-        // trojan: the password is `url.password()` when present
-        // (scheme://user:password@host); otherwise the username is the
-        // password (scheme://password@host). The previously computed
-        // password was silently discarded.
-        let password = if password.is_empty() {
-            userinfo
-        } else {
-            password
+        // trojan: the password is the part after `:` when a colon is
+        // present (scheme://user:password@host); only the no-colon form
+        // (scheme://password@host) uses the username as the password.
+        // P1-27: `user:@host` is an explicitly empty password and must
+        // skip, not fall back to the username.
+        let password = match password_part {
+            Some(password) => password,
+            None => userinfo,
         };
         if password.is_empty() {
             return Err(format!("{protocol} missing userinfo"));
@@ -2079,6 +2105,39 @@ mod tests {
             assert!(parsed.nodes.is_empty());
             assert_eq!(parsed.skipped.len(), 1);
             assert!(parsed.skipped[0].reason.contains("missing userinfo"));
+        }
+    }
+
+    #[test]
+    fn empty_password_part_and_vless_password_part_are_skipped() {
+        // P1-27: `user:@host` must not promote the username to password,
+        // and a VLESS password part must not be silently dropped.
+        for line in [
+            "trojan://alice:@203.0.113.21:443#t\n",
+            "hysteria2://alice:@203.0.113.21:443#h\n",
+            "hy2://alice:@203.0.113.21:443#h\n",
+            "vless://00000000-0000-4000-8000-000000000001:extra@203.0.113.10:443?security=tls#a\n",
+            "vless://00000000-0000-4000-8000-000000000001:@203.0.113.10:443?security=tls#a\n",
+        ] {
+            let parsed = parse_share_links(line).unwrap();
+            assert!(parsed.nodes.is_empty(), "{line}");
+            assert_eq!(parsed.skipped.len(), 1, "{line}");
+            assert!(
+                !parsed.skipped[0].reason.contains("alice"),
+                "{line}: {}",
+                parsed.skipped[0].reason
+            );
+        }
+        // The legitimate forms still parse: bare password, user:password
+        // and :password for trojan/hy2; bare uuid for vless.
+        for line in [
+            "trojan://secret-pw@203.0.113.21:443#t\n",
+            "trojan://alice:secret-pw@203.0.113.21:443#t\n",
+            "hysteria2://:secret-pw@203.0.113.21:443#h\n",
+            "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=tls#a\n",
+        ] {
+            let parsed = parse_share_links(line).unwrap();
+            assert_eq!(parsed.nodes.len(), 1, "{line}");
         }
     }
 
