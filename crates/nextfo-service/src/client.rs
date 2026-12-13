@@ -13,6 +13,21 @@ use crate::server::{read_line_limited, LineRead};
 
 /// Deadline for opening, hello and short local reads together.
 pub const LOCAL_BUDGET: Duration = Duration::from_secs(2);
+
+/// Oldest Hello version this client accepts (I-11). Cross-version upgrade
+/// means the installer-side client may meet the previous service build:
+/// Hello succeeds for the current and immediately previous protocol
+/// versions so owner-stop/health identity checks can proceed, but a
+/// downgraded peer is read-only — mutating requests are refused locally
+/// rather than spoken in current-version semantics to an older peer.
+/// Versions outside this range refuse the handshake. This does not relax
+/// pipe-server identity verification, which happens before Hello.
+pub const MIN_HELLO_VERSION: u32 = PROTOCOL_VERSION - 1;
+
+/// Whether a Hello reply version is inside the accepted range.
+pub fn hello_version_accepted(version: u32) -> bool {
+    (MIN_HELLO_VERSION..=PROTOCOL_VERSION).contains(&version)
+}
 /// Client wait for operations which include sidecar readiness or HTTP.
 /// This is not a claim that the service operation was cancelled on timeout.
 pub const BUSINESS_BUDGET: Duration = Duration::from_secs(120);
@@ -167,6 +182,7 @@ pub struct Client<R, W> {
     writer: W,
     next_id: u64,
     usable: bool,
+    negotiated_version: Option<u32>,
 }
 
 impl<R: BufRead, W: Write> Client<R, W> {
@@ -186,11 +202,32 @@ impl<R: BufRead, W: Write> Client<R, W> {
             writer,
             next_id: initial_id,
             usable: true,
+            negotiated_version: None,
         })
+    }
+
+    /// The Hello version negotiated with the peer, once [`Client::hello`]
+    /// has succeeded.
+    pub fn negotiated_version(&self) -> Option<u32> {
+        self.negotiated_version
     }
 
     /// Sends one request and reads its reply.
     pub fn call(&mut self, request: Request) -> Result<Response, ClientError> {
+        // I-11: a downgraded (previous-version) peer is read-only. Refuse
+        // mutating requests locally, before any byte is written; the
+        // connection stays usable for read-only requests.
+        if mutates(&request)
+            && self
+                .negotiated_version
+                .is_some_and(|version| version < PROTOCOL_VERSION)
+        {
+            return Err(ClientError::Failed(ClientFailure {
+                stage: FailureStage::Hello,
+                kind: FailureKind::Protocol,
+                outcome_unknown: false,
+            }));
+        }
         if !self.usable {
             return Err(ClientError::Failed(ClientFailure {
                 stage: FailureStage::Open,
@@ -271,7 +308,10 @@ impl<R: BufRead, W: Write> Client<R, W> {
                 other => other,
             })?;
         match result {
-            Response::Hello { server, version } if version == PROTOCOL_VERSION => Ok(server),
+            Response::Hello { server, version } if hello_version_accepted(version) => {
+                self.negotiated_version = Some(version);
+                Ok(server)
+            }
             _ => {
                 self.usable = false;
                 Err(ClientError::Failed(ClientFailure {
@@ -681,6 +721,60 @@ mod tests {
             );
         }
         assert_eq!(shared.0.borrow().core.guard().unlock_calls, 1);
+    }
+
+    #[test]
+    fn previous_version_hello_is_read_only_and_out_of_range_refuses() {
+        // Previous version: hello succeeds, negotiated version recorded,
+        // mutating requests refused locally without writing, read-only
+        // requests still go through.
+        let mut wire = encode_response(&ResponseLine::ok(
+            1,
+            Response::Hello {
+                version: MIN_HELLO_VERSION,
+                server: "nextfo-service old".into(),
+            },
+        ));
+        wire += &encode_response(&ResponseLine::ok(
+            2,
+            Response::Disconnected { block_kept: true },
+        ));
+        let mut c = Client::new(io::Cursor::new(wire.into_bytes()), Vec::new());
+        assert_eq!(c.negotiated_version(), None);
+        c.hello("installer").unwrap();
+        assert_eq!(c.negotiated_version(), Some(MIN_HELLO_VERSION));
+        let written = c.writer.len();
+        assert!(matches!(
+            c.call(Request::Unlock {
+                confirm: UNLOCK_CONFIRM.into()
+            }),
+            Err(ClientError::Failed(f)) if f.stage == FailureStage::Hello && !f.outcome_unknown
+        ));
+        assert_eq!(c.writer.len(), written, "refusal must not write");
+        // Disconnect is mutating too; Status is the read-only probe. The
+        // queued second reply is shaped for id 2 either way.
+        assert!(c.call(Request::Disconnect).is_err());
+        assert_eq!(c.writer.len(), written);
+
+        // Out-of-range versions refuse the handshake entirely.
+        for version in [0, PROTOCOL_VERSION + 1] {
+            let wire = encode_response(&ResponseLine::ok(
+                1,
+                Response::Hello {
+                    version,
+                    server: "nextfo-service other".into(),
+                },
+            ));
+            let mut c = Client::new(io::Cursor::new(wire.into_bytes()), Vec::new());
+            assert!(matches!(
+                c.hello("installer"),
+                Err(ClientError::Failed(f)) if f.stage == FailureStage::Hello
+            ));
+            assert_eq!(c.negotiated_version(), None);
+        }
+        assert!(hello_version_accepted(PROTOCOL_VERSION));
+        assert!(hello_version_accepted(MIN_HELLO_VERSION));
+        assert!(!hello_version_accepted(PROTOCOL_VERSION + 1));
     }
 
     #[test]
