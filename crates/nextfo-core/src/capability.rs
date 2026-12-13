@@ -173,9 +173,16 @@ pub fn front_capabilities(
                 "grpc" => VlessNetwork::Grpc,
                 _ => return Err(format!("unsupported vless network: {raw}")),
             };
-            if let Some(flow) = flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let flow_present = flow.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(flow) = flow_present {
                 if flow != DEFAULT_VLESS_FLOW {
                     return Err("unsupported vless flow".into());
+                }
+                // Vision flow is a TCP-only combination (C-12); with
+                // ws/grpc it would render a profile clash-rs rejects or
+                // silently downgrades.
+                if network != VlessNetwork::Tcp {
+                    return Err("vless flow requires tcp network".into());
                 }
             }
             let has_reality = match reality {
@@ -185,6 +192,24 @@ pub fn front_capabilities(
                 Some(_) => true,
                 None => false,
             };
+            // Reality is likewise TCP-only, and transport options for a
+            // different network than the declared one are a mismatched
+            // combination, never silently ignored (C-12).
+            if has_reality && network != VlessNetwork::Tcp {
+                return Err("vless reality requires tcp network".into());
+            }
+            if ws.is_some() && network != VlessNetwork::Ws {
+                return Err("vless ws options require ws network".into());
+            }
+            if grpc_service_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+                && network != VlessNetwork::Grpc
+            {
+                return Err("vless grpc service name requires grpc network".into());
+            }
             result.tls = *tls || has_reality;
             result.network = Some(network);
             result.udp = Some(false);
@@ -410,6 +435,31 @@ mod tests {
                 Some("xtls-rprx-origin"),
                 false,
             ),
+            // C-12: flow/reality are TCP-only; transport options for a
+            // different network are mismatched combinations.
+            (
+                "ws",
+                true,
+                None,
+                Some("/ws"),
+                None,
+                Some(DEFAULT_VLESS_FLOW),
+                false,
+            ),
+            (
+                "grpc",
+                true,
+                None,
+                None,
+                Some("svc"),
+                Some(DEFAULT_VLESS_FLOW),
+                false,
+            ),
+            ("ws", true, Some("key"), Some("/ws"), None, None, false),
+            ("grpc", true, Some("key"), None, Some("svc"), None, false),
+            ("tcp", true, None, Some("/ws"), None, None, false),
+            ("tcp", true, None, None, Some("svc"), None, false),
+            ("ws", true, None, Some("/ws"), Some("svc"), None, false),
         ] {
             let kind = ProxyKind::Vless {
                 uuid: Secret::new("fixture"),

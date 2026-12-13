@@ -956,9 +956,25 @@ fn parse_vless_link(line: &str) -> Result<ProxyNode, String> {
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     let q = |names: &[&str]| -> Option<String> { query_value(&pairs, names) };
+    // Unknown security values must skip, never silently mean no TLS;
+    // encryption/headerType this parser does not implement likewise
+    // (C-12). `none` is the only accepted spelling for both.
+    if let Some(enc) = q(&["encryption"]) {
+        if !enc.eq_ignore_ascii_case("none") {
+            return Err("unsupported vless encryption".into());
+        }
+    }
+    if let Some(ht) = q(&["headerType", "header-type", "headertype"]) {
+        if !ht.eq_ignore_ascii_case("none") {
+            return Err("unsupported vless headerType".into());
+        }
+    }
     let mut tls = false;
     let security = q(&["security"]).unwrap_or_default();
     let security_l = security.to_ascii_lowercase();
+    if !matches!(security_l.as_str(), "" | "none" | "tls" | "reality") {
+        return Err(format!("unsupported vless security: {security}"));
+    }
     let mut reality = None;
     if security_l == "reality" {
         tls = true;
@@ -2098,6 +2114,25 @@ mod tests {
             },
         );
         assert_eq!(v6a, v6b);
+    }
+
+    #[test]
+    fn vless_share_link_unknown_security_encryption_headertype_skip() {
+        // C-12: unknown security must not silently mean no TLS.
+        for link in [
+            "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=xtls#a",
+            "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=tls&encryption=aes-128-gcm#a",
+            "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=tls&headerType=http#a",
+        ] {
+            let parsed = parse_share_links(&format!("{link}\n")).unwrap();
+            assert!(parsed.nodes.is_empty(), "{link}");
+            assert_eq!(parsed.skipped.len(), 1, "{link}");
+        }
+        let ok = parse_share_links(
+            "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=none&encryption=none&headerType=none#a\n",
+        )
+        .unwrap();
+        assert_eq!(ok.nodes.len(), 1);
     }
 
     #[test]
