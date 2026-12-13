@@ -1018,7 +1018,7 @@ fn parse_ss_link(line: &str) -> Result<ProxyNode, String> {
             .rsplit_once('@')
             .ok_or_else(|| "invalid ss userinfo".to_string())?;
         let (hostport, query) = split_query(hostport);
-        if query_has_plugin(query) {
+        if query_has_plugin_or_opts(query) {
             return Err("shadowsocks plugin is not supported as a front hop".into());
         }
         let (server, port) = split_host_port(hostport)?;
@@ -1038,7 +1038,7 @@ fn parse_ss_link(line: &str) -> Result<ProxyNode, String> {
         // it off BEFORE decoding; otherwise a plugin link decodes to a
         // node and the plugin is silently stored as a usable front.
         let (body, query) = split_query(body);
-        if query_has_plugin(query) {
+        if query_has_plugin_or_opts(query) {
             return Err("shadowsocks plugin is not supported as a front hop".into());
         }
         let decoded = decode_b64_text(body)?;
@@ -1421,13 +1421,25 @@ fn split_query(s: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn query_has_plugin(query: Option<&str>) -> bool {
+/// Whether an SS share-link query carries a plugin front (P1-29).
+/// Keys are percent-decoded before comparison, so `%70lugin=` and
+/// `plugin%2Dopts=` cannot smuggle a plugin past the filter, and
+/// `plugin-opts` on its own (no `plugin` key) also skips, matching
+/// the Clash `plugin-opts` filter. An empty `plugin=` value names no
+/// plugin and stays usable, as before; a present `plugin-opts` key
+/// skips even when bare/empty, like a present Clash `plugin-opts`.
+fn query_has_plugin_or_opts(query: Option<&str>) -> bool {
     let Some(query) = query else {
         return false;
     };
     for part in query.split('&') {
         let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        let key = percent_decode(key);
+        let key = key.trim();
         if key.eq_ignore_ascii_case("plugin") && !percent_decode(value).trim().is_empty() {
+            return true;
+        }
+        if key.eq_ignore_ascii_case("plugin-opts") || key.eq_ignore_ascii_case("plugin_opts") {
             return true;
         }
     }
@@ -1849,6 +1861,39 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn ss_plugin_query_encoded_keys_and_plugin_opts_are_skipped() {
+        // P1-29: percent-encoded plugin keys and a lone plugin-opts
+        // must skip in both SIP002 and legacy forms, never parse as a
+        // usable plugin-free front.
+        let legacy =
+            "ss://YWVzLTI1Ni1nY206ZXhhbXBsZS1wYXNzd29yZC1ub3QtcmVhbEAyMDMuMC4xMTMuMjM6ODM4OA==";
+        for line in [
+            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?%70lugin=obfs-local#enc\n"),
+            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?plugin-opts=obfs%3Dhttp#opts\n"),
+            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?%70lugin%2Dopts=obfs%3Dhttp#enc-opts\n"),
+            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?plugin-opts#bare-opts\n"),
+            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?PLUGIN=obfs-local#upper\n"),
+            format!("{legacy}?%70lugin=obfs-local#legacy-enc\n"),
+            format!("{legacy}?plugin-opts=obfs%3Dhttp#legacy-opts\n"),
+        ] {
+            let parsed = parse_share_links(&line).unwrap();
+            assert!(parsed.nodes.is_empty(), "{line}");
+            assert_eq!(parsed.skipped.len(), 1, "{line}");
+            assert!(parsed.skipped[0].reason.contains("plugin"), "{line}");
+            assert!(!parsed.skipped[0].reason.contains("fixture-only"), "{line}");
+        }
+        // No plugin named: empty plugin= and unrelated keys still parse.
+        for line in [
+            "ss://aes-256-gcm:fixture-only@203.0.113.21:8388?plugin=#empty\n",
+            "ss://aes-256-gcm:fixture-only@203.0.113.21:8388?other=plugin#other\n",
+            "ss://aes-256-gcm:fixture-only@203.0.113.21:8388#plain\n",
+        ] {
+            let parsed = parse_share_links(line).unwrap();
+            assert_eq!(parsed.nodes.len(), 1, "{line}");
+        }
     }
 
     #[test]
