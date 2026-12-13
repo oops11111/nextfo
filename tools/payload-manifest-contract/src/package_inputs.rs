@@ -3,6 +3,19 @@
 //! This module hashes caller-supplied staged files and records the planned
 //! attempt-bound destination strategy. It does not observe an installed file,
 //! choose an attempt, create a journal, or authorize installation.
+//!
+//! Path contract (C-25): every path this module opens — the spec, the
+//! staged members named inside it, and the artifact read back — must be
+//! a local regular file. UNC and device paths (`\\server\share`,
+//! `\\?\...`, `\\.\...`, `//server/share`), drive-relative paths
+//! (`C:member`), alternate-data-stream suffixes (`member:stream`),
+//! symbolic links, and non-regular files (FIFOs, devices, directories)
+//! are rejected before opening, so a spec supplied by someone other
+//! than the operator cannot turn this offline tool into a network
+//! fetch, an authentication leak, or a blocking open. Absolute local
+//! paths and relative paths beside the spec remain accepted; the spec
+//! is still operator-supplied input, not a trust boundary against the
+//! operator themselves.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -288,8 +301,15 @@ pub fn build_from_spec(
     spec_path: impl AsRef<Path>,
 ) -> Result<PackageInputBundle, PackageInputError> {
     let spec_path = spec_path.as_ref();
+    reject_non_local_path(spec_path).map_err(|_| PackageInputError::InvalidSpec)?;
     let spec = read_spec(spec_path)?;
     validate_spec(&spec)?;
+    // C-25: staged paths come from the spec document, so their text
+    // form is validated before any of them is opened.
+    reject_non_local_path_text(&spec.old_staged_member_path)
+        .map_err(|_| PackageInputError::InvalidSpec)?;
+    reject_non_local_path_text(&spec.new_staged_member_path)
+        .map_err(|_| PackageInputError::InvalidSpec)?;
     let base = spec_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -333,6 +353,7 @@ pub fn generate(
     let bundle = build_from_spec(spec_path)?;
     let bytes = encode_bundle(&bundle)?;
     let output_path = output_path.as_ref();
+    reject_non_local_path(output_path).map_err(|_| PackageInputError::OutputFailure)?;
     let (temporary_path, mut output) = create_temp_output(output_path)?;
     if output
         .write_all(&bytes)
@@ -396,6 +417,7 @@ pub fn read_verified(
     artifact_path: impl AsRef<Path>,
 ) -> Result<PackageInputBundle, PackageInputError> {
     let expected = encode_bundle(&build_from_spec(spec_path)?)?;
+    reject_non_local_path(artifact_path.as_ref()).map_err(|_| PackageInputError::InvalidBundle)?;
     let actual = read_bounded(artifact_path.as_ref(), MAX_BUNDLE_BYTES)
         .map_err(|_| PackageInputError::InvalidBundle)?;
     let parsed = parse_bundle(&actual)?;
@@ -505,6 +527,69 @@ fn resolve_input_path(spec_parent: &Path, input_path: &str) -> std::path::PathBu
     }
 }
 
+/// Reject path text that is not a plain local path (C-25): UNC and
+/// device prefixes, drive-relative forms, and `:` anywhere except a
+/// leading drive prefix (which also excludes alternate data streams).
+/// The check is textual and platform-independent so a spec authored on
+/// one OS cannot smuggle a network path past a producer on another.
+fn reject_non_local_path_text(raw: &str) -> Result<(), ()> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(());
+    }
+    // UNC (`\\server\share`, `//server/share`) and device namespaces
+    // (`\\?\...`, `\\.\...`) all start with two separators.
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return Err(());
+    }
+    // A single leading backslash is drive-rooted on Windows and
+    // ambiguous everywhere else; a leading `/` is a plain POSIX
+    // absolute path and stays accepted off Windows.
+    #[cfg(windows)]
+    if raw.starts_with('\\') {
+        return Err(());
+    }
+    let bytes = raw.as_bytes();
+    let drive_prefix = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let rest = if drive_prefix { &raw[3..] } else { raw };
+    if rest.contains(':') {
+        // Drive-relative (`C:member`), bare drive (`C:`), alternate
+        // data stream (`member:stream`), or a colon in a later
+        // component: none is a plain local staged path.
+        return Err(());
+    }
+    Ok(())
+}
+
+/// [`reject_non_local_path_text`] for an operator-supplied `Path`.
+/// Non-UTF-8 paths cannot be checked textually and are rejected: the
+/// spec format is UTF-8, and silently skipping the check would reopen
+/// the UNC/device hole on Windows.
+fn reject_non_local_path(path: &Path) -> Result<(), ()> {
+    let text = path.to_str().ok_or(())?;
+    reject_non_local_path_text(text)
+}
+
+/// Open `path` only if it is a regular file and not a symbolic link
+/// (C-25). The metadata check runs before the open so a FIFO or device
+/// cannot block the producer and a link cannot redirect the read.
+/// Residual risk: the path could be swapped between the check and the
+/// open by someone with write access to its directory; the staged
+/// directory is operator-controlled, and the hash/length binding in
+/// the bundle still detects any content change after the fact.
+fn open_regular_file_no_follow(path: &Path) -> Result<File, std::io::Error> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    File::open(path)
+}
+
 fn parse_bundle(bytes: &[u8]) -> Result<PackageInputBundle, PackageInputError> {
     let values = parse_key_value_document(bytes, BUNDLE_KEYS)
         .map_err(|_| PackageInputError::InvalidBundle)?;
@@ -582,7 +667,7 @@ fn parse_observation(value: &str) -> Result<Option<String>, PackageInputError> {
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, std::io::Error> {
-    let file = File::open(path)?;
+    let file = open_regular_file_no_follow(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > limit as u64 {
         return Err(std::io::Error::new(
@@ -625,7 +710,8 @@ fn validate_spec(spec: &InputSpec) -> Result<(), PackageInputError> {
 }
 
 fn hash_staged_file(path: &Path) -> Result<HashedInput, PackageInputError> {
-    let mut file = File::open(path).map_err(|_| PackageInputError::InputUnavailable)?;
+    let mut file =
+        open_regular_file_no_follow(path).map_err(|_| PackageInputError::InputUnavailable)?;
     let before = file
         .metadata()
         .map_err(|_| PackageInputError::InputUnavailable)?;
@@ -885,6 +971,122 @@ mod tests {
             bundle.bind_journal_scope(&manifest, wrong_attempt),
             Err(PackageInputError::ManifestMismatch)
         ));
+    }
+
+    #[test]
+    fn non_local_path_text_is_rejected() {
+        // C-25: UNC, device, drive-relative and ADS forms never reach
+        // an open, on any platform.
+        for bad in [
+            r"\\server\share\member.bin",
+            "//server/share/member.bin",
+            r"\\?\C:\staged\member.bin",
+            r"\\.\pipe\member",
+            r"C:member.bin",
+            "C:",
+            "member.bin:stream",
+            r"staged\member.bin:stream",
+            "",
+        ] {
+            assert!(reject_non_local_path_text(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "member.bin",
+            "staged/member.bin",
+            "../staged/member.bin",
+            "/tmp/staged/member.bin",
+            r"C:\staged\member.bin",
+            "C:/staged/member.bin",
+        ] {
+            assert!(reject_non_local_path_text(good).is_ok(), "{good}");
+        }
+    }
+
+    fn write_spec(dir: &TempDir, old_staged: &str, new_staged: &str) -> PathBuf {
+        let spec_path = dir.path("spec.txt");
+        fs::write(
+            &spec_path,
+            format!(
+                "schema_version=1\nold_package_member_id=old-package\nold_installed_file_id=old-installed\nnew_package_member_id=new-package\nnew_installed_file_id=new-installed\ndestination_root_symbol=ProgramFilesNextfo\nold_staged_member_path={old_staged}\nnew_staged_member_path={new_staged}\n"
+            ),
+        )
+        .unwrap();
+        spec_path
+    }
+
+    #[test]
+    fn spec_with_unc_staged_path_is_rejected_before_open() {
+        let dir = TempDir::new();
+        let new_path = dir.path("new-member.bin");
+        fs::write(&new_path, b"new expanded member bytes").unwrap();
+        let spec_path = write_spec(
+            &dir,
+            r"\\server\share\old-member.bin",
+            &new_path.display().to_string(),
+        );
+        assert_eq!(
+            build_from_spec(&spec_path),
+            Err(PackageInputError::InvalidSpec)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_staged_member_and_spec_are_rejected() {
+        let dir = TempDir::new();
+        let real_old = dir.path("real-old.bin");
+        let new_path = dir.path("new-member.bin");
+        fs::write(&real_old, b"old expanded member bytes").unwrap();
+        fs::write(&new_path, b"new expanded member bytes").unwrap();
+        let link_old = dir.path("old-member.bin");
+        std::os::unix::fs::symlink(&real_old, &link_old).unwrap();
+        let spec_path = write_spec(
+            &dir,
+            &link_old.display().to_string(),
+            &new_path.display().to_string(),
+        );
+        assert_eq!(
+            build_from_spec(&spec_path),
+            Err(PackageInputError::InputUnavailable)
+        );
+        // A symlinked spec file is rejected the same way.
+        let good_spec = write_spec(
+            &dir,
+            &real_old.display().to_string(),
+            &new_path.display().to_string(),
+        );
+        let link_spec = dir.path("spec-link.txt");
+        std::os::unix::fs::symlink(&good_spec, &link_spec).unwrap();
+        assert_eq!(
+            build_from_spec(&link_spec),
+            Err(PackageInputError::InvalidSpec)
+        );
+        let _ = fs::remove_file(&link_old);
+        let _ = fs::remove_file(&link_spec);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_staged_member_is_rejected_without_blocking() {
+        let dir = TempDir::new();
+        let fifo = dir.path("old-member.bin");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix test hosts");
+        assert!(status.success());
+        let new_path = dir.path("new-member.bin");
+        fs::write(&new_path, b"new expanded member bytes").unwrap();
+        let spec_path = write_spec(
+            &dir,
+            &fifo.display().to_string(),
+            &new_path.display().to_string(),
+        );
+        assert_eq!(
+            build_from_spec(&spec_path),
+            Err(PackageInputError::InputUnavailable)
+        );
+        let _ = fs::remove_file(&fifo);
     }
 
     fn journal_manifest(bundle: &PackageInputBundle, attempt: AttemptId) -> Manifest {
