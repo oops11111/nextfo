@@ -32,6 +32,34 @@ impl Address {
         )
     }
 
+    /// S-24: a remote/peer endpoint must be non-local unicast.
+    /// Loopback, link-local, multicast, broadcast and unspecified
+    /// addresses can never be the intended landing/check target.
+    /// Private (RFC 1918 / ULA) addresses remain allowed in the model;
+    /// binding the target to the configured landing is a wiring-time
+    /// obligation recorded in the review report.
+    fn is_non_local_unicast(self) -> bool {
+        match self {
+            Self::V4([a, b, _, _]) => {
+                !self.is_unspecified()
+                    && a != 127
+                    && !(a == 169 && b == 254)
+                    && !(224..=239).contains(&a)
+                    && !(a == 255 && b == 255)
+            }
+            Self::V6(bytes) => {
+                if self.is_ipv4_mapped_v6() {
+                    return Self::V4([bytes[12], bytes[13], bytes[14], bytes[15]])
+                        .is_non_local_unicast();
+                }
+                let loopback = bytes[..15] == [0; 15] && bytes[15] == 1;
+                let link_local = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80;
+                let multicast = bytes[0] == 0xff;
+                !self.is_unspecified() && !loopback && !link_local && !multicast
+            }
+        }
+    }
+
     fn same_family(self, other: Self) -> bool {
         match (self, other) {
             (Self::V4(_), Self::V4(_)) => true,
@@ -112,6 +140,11 @@ struct CurrentContext {
     challenge: ChallengeId,
     epoch: Epoch,
     status: AttemptStatus,
+    /// S-24: evidence freshness window. Observations carry monotonic
+    /// ticks; anything older than `max_evidence_age_ticks` relative to
+    /// `now_tick` (or from the future) is stale and cannot witness.
+    now_tick: u64,
+    max_evidence_age_ticks: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -332,7 +365,7 @@ struct ReadyAcknowledgement {
     socket: SocketId,
     epoch: Epoch,
     filter: FlowFilter,
-    stream: StreamReadiness,
+    stream: StreamReadiness,    observed_tick: u64,
 }
 
 fn valid_reservation(reservation: &SocketReservation) -> bool {
@@ -340,6 +373,7 @@ fn valid_reservation(reservation: &SocketReservation) -> bool {
         && reservation.socket.0 != 0
         && reservation.reserved_local_port != 0
         && reservation.intended_remote.concrete()
+        && reservation.intended_remote.address.is_non_local_unicast()
 }
 
 fn ready_matches_reservation(
@@ -363,7 +397,7 @@ struct PostIoSocketObservation {
     socket: SocketId,
     challenge: ChallengeId,
     epoch: Epoch,
-    flow: FlowTuple,
+    flow: FlowTuple,    observed_tick: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -381,7 +415,7 @@ struct IndependentServerReceipt {
     intended_transport: Transport,
     intended_remote: Endpoint,
     server_observed_peer: Endpoint,
-    status: ReceiptStatus,
+    status: ReceiptStatus,    observed_tick: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,7 +479,7 @@ struct CorrelatedFlowBoundary {
     epoch: Epoch,
     flow: FlowTuple,
     boundary: BoundaryKind,
-    samples: Vec<FlowCounterSample>,
+    samples: Vec<FlowCounterSample>,    observed_tick: u64,
 }
 
 enum BoundaryObservation {
@@ -490,6 +524,7 @@ enum WitnessRejection {
     ObservationLoss,
     DirectionCoverageIncomplete,
     InvalidCounter,
+    EvidenceStale,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,6 +541,11 @@ struct PathWitness<'a> {
     post_io: Option<&'a PostIoSocketObservation>,
     receipt: Option<&'a IndependentServerReceipt>,
     boundary: Option<&'a BoundaryObservation>,
+}
+
+fn evidence_fresh(context: &CurrentContext, observed_tick: u64) -> bool {
+    observed_tick <= context.now_tick
+        && context.now_tick - observed_tick <= context.max_evidence_age_ticks
 }
 
 impl PathWitness<'_> {
@@ -563,6 +603,9 @@ impl PathWitness<'_> {
         if ready.stream != StreamReadiness::Ready {
             return WitnessResult::Rejected(WitnessRejection::StreamNotReady);
         }
+        if !evidence_fresh(context, ready.observed_tick) {
+            return WitnessResult::Rejected(WitnessRejection::EvidenceStale);
+        }
         if !ready_matches_reservation(ready, reservation) || trace.ready != Some(*ready) {
             return WitnessResult::Rejected(WitnessRejection::ReadyAcknowledgementMismatch);
         }
@@ -577,6 +620,9 @@ impl PathWitness<'_> {
             || post_io.epoch != reservation.epoch
         {
             return WitnessResult::Rejected(WitnessRejection::PostIoSocketMismatch);
+        }
+        if !evidence_fresh(context, post_io.observed_tick) {
+            return WitnessResult::Rejected(WitnessRejection::EvidenceStale);
         }
         if !post_io.flow.concrete()
             || post_io.flow.transport != reservation.transport
@@ -597,8 +643,12 @@ impl PathWitness<'_> {
             || receipt.intended_transport != reservation.transport
             || receipt.intended_remote != reservation.intended_remote
             || !receipt.server_observed_peer.concrete()
+            || !receipt.server_observed_peer.address.is_non_local_unicast()
         {
             return WitnessResult::Rejected(WitnessRejection::ServerReceiptMismatch);
+        }
+        if !evidence_fresh(context, receipt.observed_tick) {
+            return WitnessResult::Rejected(WitnessRejection::EvidenceStale);
         }
         if receipt.status != ReceiptStatus::Accepted {
             return WitnessResult::Rejected(WitnessRejection::ServerReceiptNotAccepted);
@@ -636,6 +686,9 @@ impl PathWitness<'_> {
                     || flow.flow != post_io.flow
                 {
                     return WitnessResult::Rejected(WitnessRejection::BoundaryMismatch);
+                }
+                if !evidence_fresh(context, flow.observed_tick) {
+                    return WitnessResult::Rejected(WitnessRejection::EvidenceStale);
                 }
                 if flow.boundary != BoundaryKind::PhysicalLink {
                     return WitnessResult::Rejected(WitnessRejection::BoundaryNotPhysical);
@@ -724,6 +777,8 @@ mod tests {
             challenge: challenge(),
             epoch: epoch(),
             status: AttemptStatus::Active,
+            now_tick: 1_000,
+            max_evidence_age_ticks: 100,
         }
     }
 
@@ -788,6 +843,7 @@ mod tests {
                 remote: remote(),
             },
             stream: StreamReadiness::Ready,
+            observed_tick: 950,
         }
     }
 
@@ -803,6 +859,7 @@ mod tests {
                 local: local(),
                 remote: remote(),
             },
+            observed_tick: 960,
         }
     }
 
@@ -818,6 +875,7 @@ mod tests {
                 port: 60_001,
             },
             status: ReceiptStatus::Accepted,
+            observed_tick: 970,
         }
     }
 
@@ -862,7 +920,65 @@ mod tests {
                     loss: ObservationLoss::NoneObserved,
                 },
             ],
+            observed_tick: 980,
         })
+    }
+
+    #[test]
+    fn s24_local_remote_peer_and_stale_evidence_are_rejected() {
+        for address in [
+            Address::V4([127, 0, 0, 1]),
+            Address::V4([169, 254, 1, 1]),
+            Address::V4([224, 0, 0, 1]),
+            Address::V4([255, 255, 255, 255]),
+            mapped_v4([127, 0, 0, 1]),
+        ] {
+            let bad = SocketReservation {
+                intended_remote: Endpoint { address, port: 443 },
+                ..reservation()
+            };
+            assert_eq!(
+                evaluate_parts(
+                    Some(&bad),
+                    Some(&ready()),
+                    Some(&post_io()),
+                    Some(&receipt()),
+                    Some(&boundary()),
+                ),
+                WitnessResult::Rejected(WitnessRejection::InvalidReservation),
+            );
+        }
+        let bad_peer = IndependentServerReceipt {
+            server_observed_peer: Endpoint {
+                address: Address::V4([127, 0, 0, 1]),
+                port: 60_001,
+            },
+            ..receipt()
+        };
+        assert_eq!(
+            evaluate_parts(
+                Some(&reservation()),
+                Some(&ready()),
+                Some(&post_io()),
+                Some(&bad_peer),
+                Some(&boundary()),
+            ),
+            WitnessResult::Rejected(WitnessRejection::ServerReceiptMismatch),
+        );
+        let stale = IndependentServerReceipt {
+            observed_tick: 100,
+            ..receipt()
+        };
+        assert_eq!(
+            evaluate_parts(
+                Some(&reservation()),
+                Some(&ready()),
+                Some(&post_io()),
+                Some(&stale),
+                Some(&boundary()),
+            ),
+            WitnessResult::Rejected(WitnessRejection::EvidenceStale),
+        );
     }
 
     fn evaluate_parts(
@@ -1140,6 +1256,8 @@ mod tests {
             challenge: ChallengeId(18),
             epoch: Epoch(24),
             status: AttemptStatus::Active,
+            now_tick: 1_000,
+            max_evidence_age_ticks: 100,
         };
         let new_trace = successful_trace_for(
             newer_context.attempt,
