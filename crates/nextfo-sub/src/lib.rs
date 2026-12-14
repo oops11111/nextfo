@@ -24,40 +24,20 @@ use std::time::SystemTime;
 
 use std::collections::BTreeMap;
 
+use nextfo_core::secret::zero_string as zero_string_capacity;
 use nextfo_core::{NodeId, ProxyKind, ProxyNode, Secret, VlessRealityFront, VlessWsOpts};
 use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
 
-/// Best-effort volatile zeroing of a secret-bearing buffer,
-/// including the spare capacity beyond `len` where a previous,
-/// longer secret (or a reallocation copy) may still sit (P1-31).
-/// `nextfo_core::secret::zero_string` covers only `len` and lives
-/// outside this crate, so sub-local buffers use this instead.
-/// Copies already made elsewhere (serde/url internals, clones that
-/// became node fields) are not covered.
-fn zero_string_capacity(value: &mut String) {
-    let capacity = value.capacity();
-    if capacity > 0 {
-        let ptr = value.as_mut_ptr();
-        for i in 0..capacity {
-            // SAFETY: `ptr` is valid for `capacity` bytes of the
-            // string's allocation; writing zero bytes keeps the
-            // buffer valid UTF-8 for the `clear` below.
-            unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    }
-    value.clear();
-}
-
-/// [`zero_string_capacity`] for byte buffers.
+/// Like the core string wipe, cover spare capacity in this buffer.
+/// Copies in parser internals or other allocations remain out of scope.
 fn zero_bytes_capacity(value: &mut Vec<u8>) {
     let capacity = value.capacity();
     if capacity > 0 {
         let ptr = value.as_mut_ptr();
         for i in 0..capacity {
-            // SAFETY: as in `zero_string_capacity`.
+            // SAFETY: i is within the allocation and the write does not read the slot.
             unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
@@ -2322,23 +2302,31 @@ mod tests {
         // capacity) are wiped too, not just the live prefix.
         let mut value = String::with_capacity(64);
         value.push_str("example-password-not-real-longer");
-        value.truncate(7);
-        let ptr = value.as_ptr();
         let capacity = value.capacity();
+        while value.len() < capacity {
+            value.push('x');
+        }
+        value.truncate(7);
         zero_string_capacity(&mut value);
         assert!(value.is_empty());
         assert_eq!(value.capacity(), capacity);
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, capacity) };
-        assert!(bytes.iter().all(|b| *b == 0));
+        // SAFETY: read-only inspection of the fully initialized allocation.
+        let slots = unsafe { value.as_mut_vec() }.spare_capacity_mut();
+        assert!(slots.iter().all(|slot| unsafe { slot.assume_init() } == 0));
+
         let mut raw = Vec::with_capacity(32);
         raw.extend_from_slice(b"example-password-not-real");
-        raw.truncate(3);
-        let ptr = raw.as_ptr();
         let capacity = raw.capacity();
+        raw.resize(capacity, b'x');
+        raw.truncate(3);
         zero_bytes_capacity(&mut raw);
         assert!(raw.is_empty());
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, capacity) };
-        assert!(bytes.iter().all(|b| *b == 0));
+        assert_eq!(raw.capacity(), capacity);
+        // SAFETY: resize initialized every slot before truncation.
+        assert!(raw
+            .spare_capacity_mut()
+            .iter()
+            .all(|slot| unsafe { slot.assume_init() } == 0));
     }
 
     #[test]
