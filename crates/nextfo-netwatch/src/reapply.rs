@@ -78,6 +78,12 @@ impl LanReapplier {
         self.debouncer.deadline()
     }
 
+    /// Consume a due event before any fallible preflight work. An error
+    /// must wait for a new event rather than spinning on an expired timer.
+    pub fn take_due(&mut self, now_ms: u64) -> bool {
+        self.debouncer.fire_if_due(now_ms)
+    }
+
     /// If a debounced change is due, re-detects and re-applies.
     pub fn poll(
         &mut self,
@@ -85,7 +91,7 @@ impl LanReapplier {
         detector: &mut dyn LanDetector,
         applier: &mut dyn PolicyApplier,
     ) -> ReapplyOutcome {
-        if !self.debouncer.fire_if_due(now_ms) {
+        if !self.take_due(now_ms) {
             return ReapplyOutcome::NotDue;
         }
         self.reapply_now(detector, applier)

@@ -31,6 +31,10 @@ pub enum TunSessionError {
     OtherTunOwnsDefault(String),
     /// No usable physical default route was found.
     NoPhysicalDefault(String),
+    /// A snapshot proved the physical interface or selected route changed.
+    AdapterChanged,
+    /// DNS inventory failed before any mutation on this pass.
+    DnsSnapshotUnavailable,
     /// A helper command failed.
     Command(String),
     /// Building the exception list failed.
@@ -53,6 +57,10 @@ impl std::fmt::Display for TunSessionError {
             ),
             TunSessionError::NoPhysicalDefault(why) => {
                 write!(f, "cannot locate the physical default route: {why}")
+            }
+            TunSessionError::AdapterChanged => f.write_str("physical adapter identity changed"),
+            TunSessionError::DnsSnapshotUnavailable => {
+                f.write_str("DNS adapter snapshot unavailable")
             }
             TunSessionError::Command(why) => write!(f, "{why}"),
             TunSessionError::Exceptions(why) => write!(f, "{why}"),
@@ -334,7 +342,7 @@ fn select_physical_default(rows: &[DefaultRouteRow]) -> Option<&DefaultRouteRow>
 /// split-default rows. A new physical default or foreign tunnel invalidates setup.
 pub fn read_selected_physical_nic(index: u32, alias: &str) -> Result<PhysicalNic, TunSessionError> {
     let rows = list_default_routes()?;
-    if select_physical_default(&rows).is_none_or(|r| r.if_index != index)
+    if select_physical_default(&rows).is_some_and(|r| r.if_index != index)
         || rows.iter().any(|r| {
             is_foreign_tun_adapter(r)
                 && !r
@@ -342,8 +350,11 @@ pub fn read_selected_physical_nic(index: u32, alias: &str) -> Result<PhysicalNic
                     .eq_ignore_ascii_case(crate::clashrs_config::TUN_ADAPTER_NAME)
         })
     {
+        return Err(TunSessionError::AdapterChanged);
+    }
+    if select_physical_default(&rows).is_none() {
         return Err(TunSessionError::NoPhysicalDefault(
-            "connection plan physical route changed".into(),
+            "connection plan physical route unavailable".into(),
         ));
     }
     read_physical_nic(index, alias)
@@ -859,7 +870,13 @@ impl WindowsTunGuard {
                 "DNS restoration incomplete".into(),
             ));
         }
-        let inventory = snapshot_other_default_nics(self.runner.as_ref(), self.nic.index)?;
+        let inventory =
+            snapshot_other_default_nics(self.runner.as_ref(), self.nic.index).map_err(|err| {
+                match err {
+                    TunSessionError::Command(_) => TunSessionError::DnsSnapshotUnavailable,
+                    other => other,
+                }
+            })?;
         // Reject moved identities and ambiguous batches before appending
         // anything. A moved NIC could already carry our hijack targets.
         for (i, nic) in inventory.iter().enumerate() {
@@ -1490,9 +1507,7 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
         TunSessionError::Command(format!("failed to parse physical NIC snapshot: {e}"))
     })?;
     if nic.identity.trim().is_empty() || nic.alias != alias {
-        return Err(TunSessionError::Command(
-            "physical adapter identity changed".into(),
-        ));
+        return Err(TunSessionError::AdapterChanged);
     }
     let gateway_v4 = match nic.gateway {
         Some(s) if !s.is_empty() => Some(s.parse::<IpAddr>().map_err(|_| {
@@ -2786,7 +2801,10 @@ mod tests {
         );
         fake.push(0, b"not json", b"");
         let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
-        assert!(g.apply_physical_dns_hijack_target().is_err());
+        assert_eq!(
+            g.apply_physical_dns_hijack_target(),
+            Err(TunSessionError::DnsSnapshotUnavailable)
+        );
         assert!(!g.dns_changed, "no mutation was attempted");
         let calls = fake.calls();
         assert_eq!(calls.len(), 2, "only the listing and the failed snapshot");

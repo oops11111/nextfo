@@ -296,29 +296,15 @@ impl SessionHost for WindowsHost {
     }
 
     fn refresh(&mut self, running: &mut Running) -> Result<LanRefresh, String> {
-        use nextfo_session::TunSteps;
         let _operation = nextfo_dataplane::windows_helper::enter_context(
             nextfo_core::operation::OperationContext::setup(self.cancelled.clone()),
         );
-        if let Err(reason) = running.steps.begin_refresh() {
-            // S-7: a transient snapshot/source failure keeps the session
-            // and the previously installed policy; only an invalidated
-            // plan is torn down here. The candidate policy was not
-            // applied either way.
-            if running.steps.invalidated() {
-                let _ = self.stop(running);
-                return Err("connection plan invalidated; cleanup required and block kept".into());
-            }
-            return Err(reason);
-        }
         let session = running
             .session
             .as_mut()
             .ok_or("session cleanup is pending; active refresh is unavailable")?;
         let outcome =
-            session.refresh_checked(&mut RealGuard, &mut running.detector, &mut |policy| {
-                running.steps.validate_refresh_policy(policy)
-            });
+            session.refresh_with_steps(&mut RealGuard, &mut running.detector, &mut running.steps);
         if running.steps.invalidated() {
             let _ = self.stop(running);
             return Err("connection plan invalidated; cleanup required and block kept".into());
