@@ -275,15 +275,17 @@ impl Dataplane for ClashRsSidecar {
         // TUN probes its final session copy below, before writing secrets.
         // Other inbounds retain their existing source-path probe. Either
         // way an injected digest is checked on the file that will spawn.
-        if !tun_mode {
-            verify_clash_rs_binary(&self.bin, self.expected_bin_sha256.as_deref())?;
-        }
+        let source_pin = if tun_mode {
+            None
+        } else {
+            verify_clash_rs_binary(&self.bin, self.expected_bin_sha256.as_deref())?
+        };
 
         let protected = self.protected_base.is_some();
         let base = self.protected_base.clone();
         let binary = self.bin.clone();
         let expected_bin_sha256 = self.expected_bin_sha256.clone();
-        let (exe, config_path) = self.initialize_workdir(
+        let (exe, config_path, image_pin) = self.initialize_workdir(
             || create_session_directory(base.as_deref()),
             |workdir| {
                 if !protected {
@@ -303,7 +305,7 @@ impl Dataplane for ClashRsSidecar {
                 } else {
                     let config_path = workdir.join(CONFIG_FILE);
                     write_secret_file(&config_path, yaml.as_bytes(), protected)?;
-                    Ok((binary, config_path))
+                    Ok((binary, config_path, source_pin))
                 }
             },
         )?;
@@ -337,7 +339,7 @@ impl Dataplane for ClashRsSidecar {
         };
         self.initialize_child(
             || {
-                cmd.spawn().map_err(|e| {
+                spawn_with_pin(image_pin, || cmd.spawn()).map_err(|e| {
                     DataplaneError::StartFailed(format!("failed to spawn clash-rs: {e}"))
                 })
             },
@@ -572,11 +574,19 @@ fn normalize_sha256_hex(digest: &str) -> Option<String> {
 /// no size cap because the path is host-supplied and hashing is the
 /// gate itself.
 fn sha256_file_hex(path: &Path) -> Result<String, DataplaneError> {
+    let file = fs::File::open(path).map_err(hash_open_error)?;
+    sha256_open_file(&file)
+}
+
+fn hash_open_error(error: std::io::Error) -> DataplaneError {
+    DataplaneError::StartFailed(format!(
+        "failed to open clash-rs binary for hashing: {error}"
+    ))
+}
+
+fn sha256_open_file(mut file: &fs::File) -> Result<String, DataplaneError> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = fs::File::open(path).map_err(|e| {
-        DataplaneError::StartFailed(format!("failed to open clash-rs binary for hashing: {e}"))
-    })?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -591,26 +601,57 @@ fn sha256_file_hex(path: &Path) -> Result<String, DataplaneError> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Identity gate for the file that will be spawned (P1-23): when the
-/// build or host supplied a digest, the file must hash to it; the
-/// version-banner probe always runs. The digest is checked first so a
-/// foreign binary is never executed, even for `--version`. Neither
-/// digest is echoed in errors.
-fn verify_clash_rs_binary(bin: &Path, expected_sha256: Option<&str>) -> Result<(), DataplaneError> {
-    if let Some(expected) = expected_sha256 {
+/// With an expected digest the returned handle owns the exact file read
+/// for hashing. On Windows only read sharing is permitted until spawn
+/// returns. Probing and spawning still use a path, so the executable name
+/// and its parent directories must be trusted and stable. This does not
+/// secure path redirection or any DLLs. Other platforms keep their native
+/// sharing semantics. The unpinned development path only checks the banner.
+fn verify_clash_rs_binary(
+    bin: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<Option<fs::File>, DataplaneError> {
+    verify_clash_rs_binary_with(bin, expected_sha256, verify_clash_rs_version)
+}
+
+fn verify_clash_rs_binary_with(
+    bin: &Path,
+    expected_sha256: Option<&str>,
+    probe: impl FnOnce(&Path) -> Result<(), DataplaneError>,
+) -> Result<Option<fs::File>, DataplaneError> {
+    let pin = if let Some(expected) = expected_sha256 {
         let expected = normalize_sha256_hex(expected).ok_or_else(|| {
             DataplaneError::StartFailed(
                 "expected clash-rs SHA-256 must be 64 hexadecimal characters".into(),
             )
         })?;
-        if sha256_file_hex(bin)? != expected {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        }
+        let file = options.open(bin).map_err(hash_open_error)?;
+        if sha256_open_file(&file)? != expected {
             return Err(DataplaneError::StartFailed(
                 "clash-rs binary digest does not match the pinned SHA-256; refusing to start"
                     .into(),
             ));
         }
-    }
-    verify_clash_rs_version(bin)
+        Some(file)
+    } else {
+        None
+    };
+    probe(bin)?;
+    Ok(pin)
+}
+
+fn spawn_with_pin<T>(pin: Option<fs::File>, spawn: impl FnOnce() -> T) -> T {
+    let result = spawn();
+    // A failed spawn rolls back the session directory immediately.
+    drop(pin);
+    result
 }
 
 /// Runs `<bin> -v` (falling back to `--version`) and requires the output
@@ -790,14 +831,14 @@ fn copy_tun_sidecar_exe(source: &Path, dest: &Path) -> Result<(), DataplaneError
     Ok(())
 }
 
-fn prepare_tun_session(
+fn prepare_tun_session<P>(
     clash_bin: &Path,
     wintun_dll: &crate::wintun::VerifiedWintunDll,
     workdir: &Path,
     protected: bool,
     yaml: &[u8],
-    probe: impl FnOnce(&Path) -> Result<(), DataplaneError>,
-) -> Result<(PathBuf, PathBuf), DataplaneError> {
+    probe: impl FnOnce(&Path) -> Result<P, DataplaneError>,
+) -> Result<(PathBuf, PathBuf, P), DataplaneError> {
     let exe_name = if cfg!(windows) {
         "clash-rs.exe"
     } else {
@@ -807,7 +848,7 @@ fn prepare_tun_session(
     copy_tun_sidecar_exe(clash_bin, &dest_exe)?;
     // Probe the copy returned for startup before staging any secrets or DLL.
     // The enclosing workdir owner rolls back if preparation fails.
-    probe(&dest_exe)?;
+    let pin = probe(&dest_exe)?;
     let config_path = workdir.join(CONFIG_FILE);
     write_secret_file(&config_path, yaml, protected)?;
     let dest_dll = workdir.join("wintun.dll");
@@ -827,7 +868,7 @@ fn prepare_tun_session(
     if !protected {
         tighten_acl(&dest_dll)?;
     }
-    Ok((dest_exe, config_path))
+    Ok((dest_exe, config_path, pin))
 }
 
 /// Only creates a genuinely new directory. The sidecar records the path
@@ -1338,6 +1379,139 @@ mod tests {
         ))
     }
 
+    #[cfg(windows)]
+    fn assert_read_only_pin(path: &Path) {
+        assert!(fs::File::open(path).is_ok());
+        assert!(fs::OpenOptions::new().write(true).open(path).is_err());
+        assert!(fs::rename(path, path.with_extension("moved")).is_err());
+        assert!(fs::remove_file(path).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_pin_denies_writes_through_probe_and_spawn_then_releases() {
+        let path = startup_fixture_path("pin-source");
+        fs::write(&path, b"synthetic image").unwrap();
+        let digest = sha256_file_hex(&path).unwrap();
+        let pin = verify_clash_rs_binary_with(&path, Some(&digest), |source| {
+            assert_read_only_pin(source);
+            Ok(())
+        })
+        .unwrap();
+        let outcome = spawn_with_pin(pin, || {
+            assert_read_only_pin(&path);
+            7
+        });
+        assert_eq!(outcome, 7);
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(
+            verify_clash_rs_binary_with(&path, Some(&digest), |_| panic!("already writable"))
+                .is_err()
+        );
+        drop(writer);
+        let renamed = path.with_extension("moved");
+        fs::rename(&path, &renamed).unwrap();
+        fs::remove_file(renamed).unwrap();
+    }
+
+    #[test]
+    fn image_pin_checks_digest_before_probe_and_releases_on_probe_error() {
+        let path = startup_fixture_path("pin-rejection");
+        fs::write(&path, b"synthetic image").unwrap();
+        let digest = sha256_file_hex(&path).unwrap();
+        let wrong = "0".repeat(64);
+        for invalid in ["invalid", &wrong] {
+            assert!(
+                verify_clash_rs_binary_with(&path, Some(invalid), |_| panic!("unexpected probe"))
+                    .is_err()
+            );
+        }
+        assert!(verify_clash_rs_binary_with(&path, Some(&digest), |_| Err(
+            DataplaneError::StartFailed("synthetic probe error".into())
+        ))
+        .is_err());
+        fs::write(&path, b"still writable").unwrap();
+        assert!(verify_clash_rs_binary_with(&path, None, |_| Ok(()))
+            .unwrap()
+            .is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn image_pin_released_before_tun_preparation_and_spawn_rollback() {
+        let root = startup_fixture_path("pin-copy");
+        fs::create_dir(&root).unwrap();
+        let binary = root.join("synthetic-sidecar");
+        let dll = root.join("synthetic-data");
+        fs::write(&binary, b"synthetic executable bytes").unwrap();
+        fs::write(&dll, b"synthetic data").unwrap();
+        let digest = sha256_file_hex(&binary).unwrap();
+        let snapshot =
+            crate::wintun::read_verified_wintun_dll(&dll, Some(&sha256_file_hex(&dll).unwrap()))
+                .unwrap();
+        for failure in ["digest", "prepare", "spawn"] {
+            let mut sidecar = ClashRsSidecar::new(&binary);
+            let workdir = root.join(failure);
+            let result = sidecar.initialize_workdir(
+                || {
+                    fs::create_dir(&workdir).unwrap();
+                    Ok(workdir.clone())
+                },
+                |owned| {
+                    prepare_tun_session(
+                        &binary,
+                        &snapshot,
+                        owned,
+                        true,
+                        b"synthetic profile",
+                        |dest| {
+                            let wrong = "0".repeat(64);
+                            let expected = if failure == "digest" { &wrong } else { &digest };
+                            let checked =
+                                verify_clash_rs_binary_with(dest, Some(expected), |path| {
+                                    assert_ne!(failure, "digest");
+                                    assert_eq!(path.parent(), Some(owned));
+                                    assert_ne!(path, binary);
+                                    #[cfg(windows)]
+                                    assert_read_only_pin(path);
+                                    if failure == "prepare" {
+                                        fs::create_dir(owned.join(CONFIG_FILE)).unwrap();
+                                    }
+                                    Ok(())
+                                });
+                            if failure == "digest" {
+                                assert!(!owned.join(CONFIG_FILE).exists());
+                            }
+                            checked
+                        },
+                    )
+                },
+            );
+            if failure == "spawn" {
+                let (exe, config, pin) = result.unwrap();
+                assert!(config.is_file() && exe.is_file());
+                let error = sidecar
+                    .initialize_child(
+                        || {
+                            spawn_with_pin(pin, || {
+                                #[cfg(windows)]
+                                assert_read_only_pin(&exe);
+                                Err(DataplaneError::StartFailed("synthetic spawn error".into()))
+                            })
+                        },
+                        |_| panic!("unreachable readiness"),
+                    )
+                    .unwrap_err();
+                assert!(error.to_string().contains("synthetic spawn error"));
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(!workdir.exists());
+            assert!(!sidecar.has_cleanup_resources());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn tun_session_probe_checks_final_exe_before_config_and_dll() {
         let root = startup_fixture_path("staged-probe-success");
@@ -1352,7 +1526,7 @@ mod tests {
         let workdir = root.join("owned-session");
         fs::create_dir(&workdir).unwrap();
         let mut probed = None;
-        let (exe, config) = prepare_tun_session(
+        let (exe, config, ()) = prepare_tun_session(
             &binary,
             &verified,
             &workdir,
@@ -1410,7 +1584,7 @@ mod tests {
                         assert!(candidate.is_file());
                         assert!(!owned.join(CONFIG_FILE).exists());
                         assert!(!owned.join("wintun.dll").exists());
-                        Err(DataplaneError::StartFailed("synthetic wrong banner".into()))
+                        Err::<(), _>(DataplaneError::StartFailed("synthetic wrong banner".into()))
                     },
                 )
             },
@@ -1444,7 +1618,7 @@ mod tests {
         let verified = crate::wintun::read_verified_wintun_dll(&source, Some(&digest)).unwrap();
         fs::write(&source, b"replacement after verification").unwrap();
         // Protected=true bypasses ACL/native helper execution in this isolated file test.
-        let (exe, _) = prepare_tun_session(
+        let (exe, _, ()) = prepare_tun_session(
             &binary,
             &verified,
             &workdir,
@@ -1549,7 +1723,7 @@ mod tests {
         // Happy path: the copy is digest-equal to the source (C-5).
         let workdir = root.join("owned-clean");
         fs::create_dir(&workdir).unwrap();
-        let (exe, _) = prepare_tun_session(
+        let (exe, _, ()) = prepare_tun_session(
             &binary,
             &verified,
             &workdir,
