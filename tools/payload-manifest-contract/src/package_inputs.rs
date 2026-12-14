@@ -4,18 +4,11 @@
 //! attempt-bound destination strategy. It does not observe an installed file,
 //! choose an attempt, create a journal, or authorize installation.
 //!
-//! Path contract (C-25): every path this module opens — the spec, the
-//! staged members named inside it, and the artifact read back — must be
-//! a local regular file. UNC and device paths (`\\server\share`,
-//! `\\?\...`, `\\.\...`, `//server/share`), drive-relative paths
-//! (`C:member`), alternate-data-stream suffixes (`member:stream`),
-//! symbolic links, and non-regular files (FIFOs, devices, directories)
-//! are rejected before opening, so a spec supplied by someone other
-//! than the operator cannot turn this offline tool into a network
-//! fetch, an authentication leak, or a blocking open. Absolute local
-//! paths and relative paths beside the spec remain accepted; the spec
-//! is still operator-supplied input, not a trust boundary against the
-//! operator themselves.
+//! C-25 requires static, operator-controlled local paths, including the
+//! working directory and its ancestors. The producer rejects ambiguous path
+//! syntax, checks each directory for links or Windows reparse points and
+//! reads only regular files. These checks cannot detect mapped drives,
+//! remote mounts, or changes between checking and opening a path.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -357,10 +350,18 @@ pub fn generate(
     spec_path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
 ) -> Result<(), PackageInputError> {
-    let bundle = build_from_spec(spec_path)?;
-    let bytes = encode_bundle(&bundle)?;
     let output_path = output_path.as_ref();
     reject_non_local_path(output_path).map_err(|_| PackageInputError::OutputFailure)?;
+    let bundle = build_from_spec(spec_path)?;
+    let bytes = encode_bundle(&bundle)?;
+    check_parent_directories(output_path).map_err(|_| PackageInputError::OutputFailure)?;
+    // Reject every existing leaf (including dangling links) before
+    // creating a temporary. The hard link still enforces no replacement.
+    match fs::symlink_metadata(output_path) {
+        Ok(_) => return Err(PackageInputError::OutputExists),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(PackageInputError::OutputFailure),
+    }
     let (temporary_path, mut output) = create_temp_output(output_path)?;
     // C-27: temporary cleanup failures are reported, never swallowed;
     // a leftover temporary must not look like a clean generate.
@@ -463,8 +464,8 @@ pub fn read_verified(
     spec_path: impl AsRef<Path>,
     artifact_path: impl AsRef<Path>,
 ) -> Result<PackageInputBundle, PackageInputError> {
-    let expected = encode_bundle(&build_from_spec(spec_path)?)?;
     reject_non_local_path(artifact_path.as_ref()).map_err(|_| PackageInputError::InvalidBundle)?;
+    let expected = encode_bundle(&build_from_spec(spec_path)?)?;
     let actual = read_bounded(artifact_path.as_ref(), MAX_BUNDLE_BYTES)
         .map_err(|_| PackageInputError::InvalidBundle)?;
     let parsed = parse_bundle(&actual)?;
@@ -574,25 +575,40 @@ fn resolve_input_path(spec_parent: &Path, input_path: &str) -> std::path::PathBu
     }
 }
 
-/// Reject path text that is not a plain local path (C-25): UNC and
-/// device prefixes, drive-relative forms, and `:` anywhere except a
-/// leading drive prefix (which also excludes alternate data streams).
-/// The check is textual and platform-independent so a spec authored on
-/// one OS cannot smuggle a network path past a producer on another.
+// A DOS device name is reserved even with a file extension.
+fn reserved_device(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "AUX" | "NUL" | "CON" | "PRN" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    stem.strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
 fn reject_non_local_path_text(raw: &str) -> Result<(), ()> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(());
-    }
-    // UNC (`\\server\share`, `//server/share`) and device namespaces
-    // (`\\?\...`, `\\.\...`) all start with two separators.
-    if raw.starts_with("\\\\") || raw.starts_with("//") {
-        return Err(());
-    }
-    // A single leading backslash is drive-rooted on Windows and
-    // ambiguous everywhere else; a leading `/` is a plain POSIX
-    // absolute path and stays accepted off Windows.
-    #[cfg(windows)]
-    if raw.starts_with('\\') {
+    // Reject UNC and device prefixes including mixed separators. A
+    // leading single slash is absolute only on POSIX.
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.starts_with('\\')
+        || raw.starts_with("//")
+        || raw.starts_with("/\\")
+        || (cfg!(windows) && raw.starts_with('/'))
+    {
         return Err(());
     }
     let bytes = raw.as_bytes();
@@ -601,6 +617,16 @@ fn reject_non_local_path_text(raw: &str) -> Result<(), ()> {
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
     let rest = if drive_prefix { &raw[3..] } else { raw };
+    if matches!(rest.rsplit(['/', '\\']).next(), Some("" | "." | "..")) {
+        return Err(());
+    }
+    for part in rest.split(['/', '\\']) {
+        if reserved_device(part)
+            || (cfg!(windows) && !matches!(part, "." | "..") && part.ends_with([' ', '.']))
+        {
+            return Err(());
+        }
+    }
     if rest.contains(':') {
         // Drive-relative (`C:member`), bare drive (`C:`), alternate
         // data stream (`member:stream`), or a colon in a later
@@ -619,16 +645,54 @@ fn reject_non_local_path(path: &Path) -> Result<(), ()> {
     reject_non_local_path_text(text)
 }
 
-/// Open `path` only if it is a regular file and not a symbolic link
-/// (C-25). The metadata check runs before the open so a FIFO or device
-/// cannot block the producer and a link cannot redirect the read.
-/// Residual risk: the path could be swapped between the check and the
-/// open by someone with write access to its directory; the staged
-/// directory is operator-controlled, and the hash/length binding in
-/// the bundle still detects any content change after the fact.
+#[cfg(any(windows, test))]
+fn reparse_point(attributes: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn linked(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if reparse_point(metadata.file_attributes()) {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+// Inspect the spelling supplied, in order. In particular do not use
+// canonicalize or collapse a directory followed by ".." before checking it.
+fn check_parent_directories(path: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::InvalidInput;
+    use std::path::{Component, PathBuf};
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        let cwd = std::env::current_dir()?;
+        let absolute = cwd.join(path);
+        reject_non_local_path(&absolute).map_err(|_| InvalidInput)?;
+        absolute
+    };
+    let mut prefix = PathBuf::new();
+    for component in absolute.parent().ok_or(InvalidInput)?.components() {
+        prefix.push(component);
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&prefix)?;
+        if linked(&metadata) || !metadata.is_dir() {
+            return Err(InvalidInput.into());
+        }
+    }
+    Ok(())
+}
+
 fn open_regular_file_no_follow(path: &Path) -> Result<File, std::io::Error> {
+    check_parent_directories(path)?;
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if linked(&metadata) || !metadata.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "not a regular file",
@@ -1065,11 +1129,134 @@ mod tests {
             "member.bin",
             "staged/member.bin",
             "../staged/member.bin",
+            #[cfg(unix)]
             "/tmp/staged/member.bin",
             r"C:\staged\member.bin",
             "C:/staged/member.bin",
         ] {
             assert!(reject_non_local_path_text(good).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn mixed_roots_and_device_names_are_rejected_without_io() {
+        for bad in [
+            r"/\host\share",
+            r"\/host/share",
+            r"\rooted",
+            "NUL",
+            "nul.bin",
+            "stage/Con.txt",
+            "AUX .txt",
+            r"C:\PrN\file",
+            "CONIN$",
+            "conout$.txt",
+            "com1",
+            "LpT9.dat",
+            "stage/COM¹",
+            "lpt².bin",
+            "com³.x.y",
+            #[cfg(windows)]
+            "/root-relative",
+            #[cfg(windows)]
+            "stage/dir./leaf",
+            #[cfg(windows)]
+            "stage/trailing ",
+        ] {
+            assert!(reject_non_local_path_text(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "stage/console.bin",
+            "./com10",
+            "../lpt42",
+            "staged/nulldata",
+        ] {
+            assert!(reject_non_local_path_text(good).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn legitimate_parent_steps_work_and_existing_output_is_untouched() {
+        let dir = TempDir::new();
+        fs::create_dir(dir.path("child")).unwrap();
+        fs::write(dir.path("old"), b"old bytes").unwrap();
+        fs::write(dir.path("new"), b"new bytes").unwrap();
+        let spec = write_spec(&dir, "child/../old", "new");
+        let output = dir.path("child/../bundle");
+        generate(&spec, &output).unwrap();
+        verify(&spec, &output).unwrap();
+        let before = fs::read(&output).unwrap();
+        assert_eq!(
+            generate(&spec, &output),
+            Err(PackageInputError::OutputExists)
+        );
+        assert_eq!(fs::read(&output).unwrap(), before);
+        fs::remove_dir(dir.path("child")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_links_in_every_parent_chain_even_before_dot_dot() {
+        let dir = TempDir::new();
+        fs::write(dir.path("old"), b"old bytes").unwrap();
+        fs::write(dir.path("new"), b"new bytes").unwrap();
+        let spec = write_spec(&dir, "old", "new");
+        let output = dir.path("bundle");
+        generate(&spec, &output).unwrap();
+        let link = dir.path("alias");
+        std::os::unix::fs::symlink(&dir.0, &link).unwrap();
+        assert_eq!(
+            build_from_spec(link.join("spec.txt")),
+            Err(PackageInputError::InvalidSpec)
+        );
+        assert_eq!(
+            verify(&spec, link.join("bundle")),
+            Err(PackageInputError::InvalidBundle)
+        );
+        assert_eq!(
+            generate(&spec, link.join("unexpected")),
+            Err(PackageInputError::OutputFailure)
+        );
+        assert!(!dir.path("unexpected").exists());
+        let linked_output = dir.path("output-link");
+        std::os::unix::fs::symlink(&output, &linked_output).unwrap();
+        assert_eq!(
+            verify(&spec, &linked_output),
+            Err(PackageInputError::InvalidBundle)
+        );
+        assert_eq!(
+            generate(&spec, &linked_output),
+            Err(PackageInputError::OutputExists)
+        );
+        verify(&spec, &output).unwrap();
+        let member = write_spec(&dir, "alias/old", "new");
+        assert_eq!(
+            build_from_spec(member),
+            Err(PackageInputError::InputUnavailable)
+        );
+        let member = write_spec(&dir, "old", "alias/new");
+        assert_eq!(
+            build_from_spec(member),
+            Err(PackageInputError::InputUnavailable)
+        );
+        fs::create_dir(dir.path("child")).unwrap();
+        let child = dir.path("child-link");
+        std::os::unix::fs::symlink(dir.path("child"), &child).unwrap();
+        let member = write_spec(&dir, "child-link/../old", "new");
+        assert_eq!(
+            build_from_spec(member),
+            Err(PackageInputError::InputUnavailable)
+        );
+        fs::remove_file(child).unwrap();
+        fs::remove_dir(dir.path("child")).unwrap();
+        fs::remove_file(link).unwrap();
+    }
+
+    #[test]
+    fn reparse_attribute_is_rejected_for_files_and_directories() {
+        for kind in [0x10, 0x80] {
+            assert!(!reparse_point(kind));
+            assert!(reparse_point(kind | 0x400));
         }
     }
 

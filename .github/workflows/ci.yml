@@ -277,6 +277,8 @@ jobs:
       - name: R4 file journal tests
         run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features fs-journal
 
+      - name: R4 package input tests
+        run: cargo test --locked --manifest-path tools/payload-manifest-contract/Cargo.toml --all-targets --features manifest-inputs
 
       - name: private native timing feature clippy
         run: >

@@ -422,10 +422,16 @@ signature authorization, installer execution, installed-file observation, or
 release acceptance. Reentry must use the original attempt from verified
 journal history; if the trusted host cannot supply it, it must hold.
 
-The producer performs ordinary local file reads only; it does not open the
-SCM, inspect Program Files, execute staged images, access a network, author or
-run an MSI, or modify system state. Every path it opens must name a local
-regular file: UNC, device, drive-relative, and alternate-data-stream paths are
-rejected, as are symbolic links and other non-regular files (C-25). Input
-files must remain quiescent while being read. This feature has no product or
-installer-support wiring.
+Use a static, operator-controlled local staging tree, including the working
+directory and the output directory. Drives must be local and unmapped. The
+tool cannot detect mapped drives or remote mounts. Keep files and directories
+unchanged during each operation. The path checks do not prevent replacement
+between metadata inspection and use.
+
+The producer rejects UNC and device paths, reserved DOS device names,
+drive-relative paths, Windows root-relative paths and alternate data streams.
+It checks directory components in order, including directories before `..`,
+and rejects symbolic links and Windows reparse points (C-25). Inputs must be
+regular files. Generation requires a new output path and never replaces an
+existing entry. This offline feature has no product or installer-support
+wiring and does not execute staged files or access the SCM.
