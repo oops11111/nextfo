@@ -340,8 +340,12 @@ pub trait SessionHost {
 /// (P1-20); this plain-string form covers names, servers, ids and
 /// URLs. Neither form ever returns or logs a secret value.
 pub fn redact(msg: &str, secrets: &[String]) -> String {
+    redact_borrowed(msg, secrets.iter().map(String::as_str))
+}
+
+fn redact_borrowed<'a>(msg: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
     let lower = msg.to_ascii_lowercase();
-    let leaks = secrets.iter().filter(|s| s.len() >= 3).any(|s| {
+    let leaks = secrets.into_iter().filter(|s| s.len() >= 3).any(|s| {
         lower.contains(&s.to_ascii_lowercase())
             || encoded_forms(s)
                 .iter()
@@ -380,6 +384,14 @@ fn encoded_forms(secret: &str) -> [String; 2] {
 struct RedactContext {
     plain: Vec<String>,
     secret_sets: Vec<nextfo_core::model::RedactionSecrets>,
+}
+
+impl Drop for RedactContext {
+    fn drop(&mut self) {
+        for identifier in &mut self.plain {
+            nextfo_core::secret::zero_string(identifier);
+        }
+    }
 }
 
 impl RedactContext {
@@ -474,7 +486,7 @@ pub struct ServiceSession<H: SessionHost> {
     running: Option<(H::Running, RedactContext)>,
     cleanup_pending: bool,
     /// `(check_url, landing server)` of the running session.
-    probe_target: Option<(Option<String>, String)>,
+    probe_target: Option<(Option<SecretUrl>, String)>,
 }
 
 impl<H: SessionHost> ServiceSession<H> {
@@ -761,7 +773,10 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         if let Some(url) = &plan.check_url {
             secrets.plain.push(url.clone());
         }
-        let target = (plan.check_url.clone(), plan.landing.server.clone());
+        let target = (
+            plan.check_url.clone().map(SecretUrl),
+            plan.landing.server.clone(),
+        );
         self.owner = Some(crate::diagnostics::OwnerKey::default());
         self.setup_context = self.observation_context.clone();
         match self.host.start(plan) {
@@ -855,31 +870,35 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         caller: Option<&CallerIdentity>,
     ) -> Result<SubscriptionSummary, SessionError> {
         let dir = caller_store(caller)?;
-        let (url, is_new) = match url {
-            Some(u) => (u.expose().to_string(), true),
+        let is_new = url.is_some();
+        let stored;
+        let url = match url {
+            Some(u) => u.expose(),
             None => {
                 let raw = self
                     .host
                     .store_read(dir, StoreItem::SubscriptionUrl)
-                    .map_err(|e| failed(format!("stored subscription URL unreadable: {e}")))?
+                    .map_err(|_| failed("stored subscription URL unreadable"))?
                     .ok_or_else(|| failed("no subscription URL stored for this user; give one"))?;
-                let text = String::from_utf8(raw)
-                    .map_err(|_| failed("stored subscription URL unreadable"))?;
-                (text.trim().to_string(), false)
+                stored = SecretUrl(String::from_utf8(raw).map_err(|error| {
+                    nextfo_core::secret::zero_bytes(&mut error.into_bytes());
+                    failed("stored subscription URL unreadable")
+                })?);
+                stored.expose().trim()
             }
         };
-        let parts = validate_subscription_url(&url)
+        let parts = validate_subscription_url(url)
             .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
-        let secrets = vec![url.clone(), parts.host];
+        let secrets = [url, parts.host.as_str()];
         let bytes = self
             .host
-            .http_get(&url, MAX_CLIENT_FILE_BYTES as usize)
+            .http_get(url, MAX_CLIENT_FILE_BYTES as usize)
             .map_err(|e| {
                 // S-39: same redaction as the store error below; the
                 // fetch error must not echo the URL or its host.
-                failed(redact(
+                failed(redact_borrowed(
                     &format!("subscription fetch failed: {e}; the stored copy was kept"),
-                    &secrets,
+                    secrets,
                 ))
             })?;
         let parsed = fronts_from_bytes(&bytes)?;
@@ -891,7 +910,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         self.host
             .store_subscription(dir, &bytes, is_new.then_some(url.as_bytes()))
-            .map_err(|e| failed(redact(&e, &secrets)))?;
+            .map_err(|e| failed(redact_borrowed(&e, secrets)))?;
         Ok(SubscriptionSummary {
             usable_fronts: usable.len(),
             skipped: skipped.len(),
@@ -937,13 +956,14 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         if self.cleanup_pending {
             return (EgressCheck::NoSession, None);
         }
-        let Some((check_url, server)) = self.probe_target.clone() else {
+        let Some((check_url, server)) = self.probe_target.as_ref() else {
             return (EgressCheck::NoSession, None);
         };
         let Some(url) = check_url else {
             return (EgressCheck::NoCheckUrl, None);
         };
-        if parse_url(&url).is_err() {
+        let url = url.expose();
+        if parse_url(url).is_err() {
             return (EgressCheck::Failed, None);
         }
         let context = self.host.probe_context();
@@ -952,7 +972,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         if context.remaining().is_err() {
             return (EgressCheck::Failed, None);
         }
-        let Ok(body) = self.host.http_get(&url, crate::http::MAX_PROBE_BYTES) else {
+        let Ok(body) = self.host.http_get(url, crate::http::MAX_PROBE_BYTES) else {
             return (EgressCheck::Failed, None);
         };
         // b4c cancels in-flight HTTP. Here an over-budget HTTP response must
@@ -962,7 +982,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         let landing: Vec<IpAddr> = match server.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
-            Err(_) => self.host.resolve_host(&server),
+            Err(_) => self.host.resolve_host(server),
         };
         if context.remaining().is_err() {
             return (EgressCheck::Failed, None);
@@ -1018,6 +1038,7 @@ mod tests {
         started: Vec<(String, Option<String>, String, String, usize)>,
         live_pins: std::rc::Rc<std::cell::Cell<usize>>,
         store: BTreeMap<(String, &'static str), Vec<u8>>,
+        url_read_error: Option<String>,
         store_write_error_once: Option<StoreItem>,
         /// Fake HTTP: URL → answer. Unknown URLs fail with `Network`.
         http: BTreeMap<String, Result<Vec<u8>, FetchError>>,
@@ -1297,6 +1318,11 @@ mod tests {
         }
         fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
             self.log.push(format!("store_read {}", item.file_name()));
+            if item == StoreItem::SubscriptionUrl {
+                if let Some(error) = self.url_read_error.take() {
+                    return Err(error);
+                }
+            }
             Ok(self
                 .store
                 .get(&(sid.to_string(), item.file_name()))
@@ -2375,6 +2401,46 @@ mod tests {
     }
 
     #[test]
+    fn stored_url_read_failure_withholds_host_details_and_skips_fetch() {
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        host.url_read_error = Some(SUB_URL.into());
+        let mut session = ServiceSession::new(host);
+        let SessionError::Failed(message) =
+            session.update_subscription(None, Some(&user)).unwrap_err()
+        else {
+            panic!()
+        };
+        assert_eq!(message, "stored subscription URL unreadable");
+        assert!(session.host().fetched.is_empty());
+    }
+
+    #[test]
+    fn stored_url_is_trimmed_only_when_borrowed_and_invalid_utf8_never_fetches() {
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        let key = (user.sid.clone(), "subscription.url");
+        let padded = format!(" \t{SUB_URL}\r\n").into_bytes();
+        host.store.insert(key.clone(), padded.clone());
+        host.http
+            .insert(SUB_URL.into(), Ok(SUB.as_bytes().to_vec()));
+        let mut session = ServiceSession::new(host);
+        session.update_subscription(None, Some(&user)).unwrap();
+        assert_eq!(session.host().store.get(&key), Some(&padded));
+        session
+            .host
+            .store
+            .insert(key, b"private-token\xff".to_vec());
+        let SessionError::Failed(message) =
+            session.update_subscription(None, Some(&user)).unwrap_err()
+        else {
+            panic!()
+        };
+        assert_eq!(message, "stored subscription URL unreadable");
+        assert_eq!(session.host().fetched, [SUB_URL]);
+    }
+
+    #[test]
     fn update_subscription_fetches_validates_and_stores_per_caller() {
         let user = standard_user();
         let mut h = host_for(&user.sid);
@@ -2625,6 +2691,9 @@ mod tests {
             assert_eq!(s.egress_probe(), expected);
         }
         assert!(s.host().fetched.iter().all(|u| u == CHECK_URL));
+        let url = s.probe_target.as_ref().unwrap().0.as_ref().unwrap();
+        assert_eq!(url.expose(), CHECK_URL);
+        assert_eq!(format!("{url:?}"), "https://***");
         s.disconnect().unwrap();
         assert_eq!(s.egress_probe(), (EgressCheck::NoSession, None));
         // A landing without check_url.

@@ -240,6 +240,12 @@ impl SecretUrl {
     }
 }
 
+impl Drop for SecretUrl {
+    fn drop(&mut self) {
+        nextfo_core::secret::zero_string(&mut self.0);
+    }
+}
+
 impl std::fmt::Debug for SecretUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.masked())
@@ -1408,6 +1414,16 @@ mod tests {
     fn error_display_has_code() {
         let e = ProtocolError::new(ErrorCode::ConfirmRequired, "m");
         assert_eq!(e.to_string(), "confirm_required: m");
+    }
+
+    #[test]
+    fn subscription_url_remains_a_transparent_v2_string() {
+        let wire = br#"{"v":2,"id":7,"request":{"type":"update_subscription","url":"https://private.invalid/path?token=private-value"}}"#;
+        let Decoded::Request(request) = decode_request(wire) else {
+            panic!("v2 request rejected")
+        };
+        assert_eq!(encode_request(&request).trim_end().as_bytes(), wire);
+        assert!(!format!("{request:?}").contains("private"));
     }
 
     #[test]

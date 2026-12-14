@@ -54,7 +54,7 @@ impl std::fmt::Display for FetchError {
 }
 
 /// A URL split for WinHTTP.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UrlParts {
     /// https.
     pub secure: bool,
@@ -66,6 +66,25 @@ pub struct UrlParts {
     pub path: String,
 }
 
+impl std::fmt::Debug for UrlParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UrlParts(***)")
+    }
+}
+
+impl UrlParts {
+    fn clear_sensitive(&mut self) {
+        nextfo_core::secret::zero_string(&mut self.host);
+        nextfo_core::secret::zero_string(&mut self.path);
+    }
+}
+
+impl Drop for UrlParts {
+    fn drop(&mut self) {
+        self.clear_sensitive();
+    }
+}
+
 /// Splits `url`. Accepts `http` / `https` only, no user info, a host of
 /// letters, digits, `.`, `-` (or a bracketed IPv6 literal), an optional
 /// port, and no whitespace or control characters anywhere.
@@ -74,17 +93,13 @@ pub fn parse_url(url: &str) -> Result<UrlParts, FetchError> {
         return Err(FetchError::InvalidUrl);
     }
     let (scheme, rest) = url.split_once("://").ok_or(FetchError::InvalidUrl)?;
-    let secure = match scheme.to_ascii_lowercase().as_str() {
-        "https" => true,
-        "http" => false,
-        _ => return Err(FetchError::InvalidUrl),
-    };
+    let secure = scheme.eq_ignore_ascii_case("https");
+    if !secure && !scheme.eq_ignore_ascii_case("http") {
+        return Err(FetchError::InvalidUrl);
+    }
+    // Keep all fields borrowed until the authority and port pass validation.
     let rest = rest.split('#').next().unwrap_or_default();
-    let (authority, path) = match rest.find(['/', '?']) {
-        Some(i) if rest[i..].starts_with('?') => (&rest[..i], format!("/{}", &rest[i..])),
-        Some(i) => (&rest[..i], rest[i..].to_string()),
-        None => (rest, "/".to_string()),
-    };
+    let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
     if authority.is_empty() || authority.contains('@') {
         return Err(FetchError::InvalidUrl);
     }
@@ -96,7 +111,7 @@ pub fn parse_url(url: &str) -> Result<UrlParts, FetchError> {
             "" => None,
             t => Some(t.strip_prefix(':').ok_or(FetchError::InvalidUrl)?),
         };
-        (h.to_string(), port)
+        (h, port)
     } else {
         let (h, p) = match authority.rsplit_once(':') {
             Some((h, p)) => (h, Some(p)),
@@ -108,7 +123,7 @@ pub fn parse_url(url: &str) -> Result<UrlParts, FetchError> {
         if !ok {
             return Err(FetchError::InvalidUrl);
         }
-        (h.to_ascii_lowercase(), p)
+        (h, p)
     };
     let port = match port {
         None => {
@@ -122,6 +137,16 @@ pub fn parse_url(url: &str) -> Result<UrlParts, FetchError> {
             Ok(n) if n > 0 => n,
             _ => return Err(FetchError::InvalidUrl),
         },
+    };
+    let host = if authority.starts_with('[') {
+        host.to_owned()
+    } else {
+        host.to_ascii_lowercase()
+    };
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
     };
     Ok(UrlParts {
         secure,
@@ -187,7 +212,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn url_parts_debug_is_opaque_for_host_path_and_query() {
+        let parts =
+            parse_url("https://private.invalid:43127/private-path?token=private-token").unwrap();
+        assert_eq!(format!("{parts:?}"), "UrlParts(***)");
+        assert_eq!(format!("{parts:#?}"), "UrlParts(***)");
+        let mut copy = parts.clone();
+        assert_eq!(copy, parts);
+        copy.clear_sensitive();
+        assert!(copy.host.is_empty() && copy.path.is_empty());
+        assert!(!parts.host.is_empty() && !parts.path.is_empty());
+    }
+
+    #[test]
     fn urls_are_split_strictly() {
+        let ipv6 = parse_url("HtTpS://[2001:DB8::A]:443?#fragment").unwrap();
+        assert!(ipv6.secure);
+        assert_eq!(ipv6.host, "2001:DB8::A");
+        assert_eq!(ipv6.path, "/?");
         assert_eq!(
             parse_url("https://Sub.Example.com/api/v1?token=x#frag").unwrap(),
             UrlParts {
