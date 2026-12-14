@@ -253,16 +253,9 @@ fn policy_from_args(args: &GuardInputArgs) -> Result<GuardPolicy, (u8, String)> 
             ));
         }
         let file = nextfo_exitfile::parse_path(exit_file)
-            .map_err(|e| (1, format!("failed to parse landing file: {e}")))?;
+            .map_err(|_| (1, "failed to parse landing file".to_string()))?;
         if !file.landing.enabled_for_connect() {
-            return Err((
-                1,
-                format!(
-                    "landing '{}' is parsed only and is not enabled for connect ({}). 仅解析，不作为连接验收。",
-                    file.landing.name,
-                    crate::protocol_variant(&file.landing.params)
-                ),
-            ));
+            return Err((1, crate::unsupported_landing(&file.landing.params)));
         }
         match crate::resolve_front(
             args.sub_file.clone(),
