@@ -47,7 +47,7 @@ pub const CLASH_RS_TAG: &str = "v0.10.12";
 ///
 /// Provenance pin only (P1-23): nothing at runtime can read a commit
 /// out of a binary, so this constant is not, and must not be presented
-/// as, a runtime check. The runtime identity gate is the host-injected
+/// as, a runtime check. The runtime identity gate uses a build or host
 /// SHA-256 digest (`ClashRsSidecar::set_expected_clash_rs_sha256`);
 /// no official binary digest is recorded in this repository, so none
 /// is hard-coded here.
