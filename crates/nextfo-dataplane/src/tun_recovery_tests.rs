@@ -209,7 +209,8 @@ fn guard(runner: Arc<FixtureRunner>) -> WindowsTunGuard {
         extra_dns_nics: Vec::new(),
         added: Vec::new(),
         dns_changed: false,
-        dns_applied: false,
+        dns_applied_prefix: 0,
+        dns_restore_pending: false,
         restored: false,
         routes_applied: false,
         split_defaults_cleaned: false,
@@ -257,7 +258,7 @@ fn failed_dns_write_still_restores_the_original_snapshot() {
         .to_string();
     assert!(!error.contains("synthetic-private-input"));
     assert!(runner.0.lock().unwrap().dns_modified);
-    assert!(guard.dns_changed && !guard.dns_applied);
+    assert!(guard.dns_changed && guard.dns_applied_prefix == 0);
     assert_eq!(guard.pending_steps(), (false, true));
     guard.restore().unwrap();
     assert!(!runner.0.lock().unwrap().dns_modified);
