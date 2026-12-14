@@ -1,6 +1,6 @@
 //! Pure Rust fakes for the proposed P0-2 packet-observation contract.
 //!
-//! This module is compiled only for tests. Its values are synthetic fixtures,
+//! Compiled for tests and the offline example. Its values are synthetic fixtures,
 //! not Packet Monitor ABI declarations, OS observations, or production path
 //! evidence. No FFI, pointers, unsafe code, or native APIs are used here.
 //!
@@ -65,8 +65,7 @@ fn probe_pktmon_capability(resolver: &mut impl FakeExportResolver) -> PktmonCapa
     classify_initialize_lookup(result)
 }
 
-#[cfg(test)]
-mod capability_tests {
+pub(crate) mod capability_tests {
     use super::*;
 
     struct Resolver {
@@ -99,8 +98,8 @@ mod capability_tests {
         }
     }
 
-    #[test]
-    fn missing_initialize_rejects_without_legacy_fallback_or_later_calls() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn missing_initialize_rejects_without_legacy_fallback_or_later_calls() {
         let mut resolver = resolver(FakeLookup::Missing);
         resolver.legacy_exports = vec![ExportName::LegacyStart, ExportName::LegacyStop];
 
@@ -113,8 +112,8 @@ mod capability_tests {
         assert_eq!(resolver.calls[0].exact_name(), "PacketMonitorInitialize");
     }
 
-    #[test]
-    fn present_initialize_is_only_an_export_observation() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn present_initialize_is_only_an_export_observation() {
         let mut resolver = resolver(FakeLookup::Present);
 
         assert_eq!(
@@ -124,8 +123,8 @@ mod capability_tests {
         assert_eq!(resolver.calls, [ExportName::PacketMonitorInitialize]);
     }
 
-    #[test]
-    fn unavailable_module_and_unknown_resolution_fail_closed() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn unavailable_module_and_unknown_resolution_fail_closed() {
         let mut unavailable = resolver(FakeLookup::ModuleUnavailable);
         assert_eq!(
             probe_pktmon_capability(&mut unavailable),
@@ -142,8 +141,7 @@ mod capability_tests {
     }
 }
 
-#[cfg(test)]
-mod module_owner_lifecycle_tests {
+pub(crate) mod module_owner_lifecycle_tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -192,8 +190,8 @@ mod module_owner_lifecycle_tests {
         }))
     }
 
-    #[test]
-    fn acquisition_failure_has_no_lookup_or_release() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn acquisition_failure_has_no_lookup_or_release() {
         let trace = Rc::new(RefCell::new(Vec::new()));
         assert!(matches!(
             acquire_fake(trace.clone(), false, LookupResult::Present, true),
@@ -202,8 +200,8 @@ mod module_owner_lifecycle_tests {
         assert_eq!(*trace.borrow(), [Event::Acquire]);
     }
 
-    #[test]
-    fn explicit_success_releases_one_owned_reference() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn explicit_success_releases_one_owned_reference() {
         let trace = Rc::new(RefCell::new(Vec::new()));
         let owner = acquire_fake(trace.clone(), true, LookupResult::Present, true)
             .expect("fake acquisition succeeds");
@@ -226,8 +224,8 @@ mod module_owner_lifecycle_tests {
         );
     }
 
-    #[test]
-    fn explicit_release_failure_stays_pending_without_drop_retry() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn explicit_release_failure_stays_pending_without_drop_retry() {
         let trace = Rc::new(RefCell::new(Vec::new()));
         let owner = acquire_fake(trace.clone(), true, LookupResult::Missing, false)
             .expect("fake acquisition succeeds");
@@ -247,8 +245,8 @@ mod module_owner_lifecycle_tests {
         );
     }
 
-    #[test]
-    fn ordinary_scope_drop_is_one_best_effort_attempt_without_receipt() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn ordinary_scope_drop_is_one_best_effort_attempt_without_receipt() {
         let trace = Rc::new(RefCell::new(Vec::new()));
         let owner = acquire_fake(trace.clone(), true, LookupResult::Unknown, false)
             .expect("fake acquisition succeeds");
@@ -875,8 +873,7 @@ fn lifecycle_decision(facts: &HelperLifecycle) -> LifecycleDecision {
     }
 }
 
-#[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const GUID_BYTES: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
@@ -902,8 +899,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn f1_bytes_needed_then_rows_projects_all_source_ids() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f1_bytes_needed_then_rows_projects_all_source_ids() {
         let mut api = scripted_api(
             GUID_BYTES.len(),
             GUID_BYTES.to_vec(),
@@ -917,8 +914,8 @@ mod tests {
         assert!(rows[0].guid == Some(Guid(GUID_BYTES)));
     }
 
-    #[test]
-    fn s23_projection_rejects_ambiguous_or_inconsistent_rows() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn s23_projection_rejects_ambiguous_or_inconsistent_rows() {
         let buffer = [7_u8; 64];
         // filled > needed
         assert!(matches!(
@@ -970,8 +967,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn f2_api_failures_are_preserved() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f2_api_failures_are_preserved() {
         let mut first_call = ScriptedEnumApi {
             first: Some(EnumReply::Error(ApiError::AccessDenied)),
             second: None,
@@ -993,8 +990,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn f3_empty_or_over_cap_capacity_is_rejected_before_allocation() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f3_empty_or_over_cap_capacity_is_rejected_before_allocation() {
         for (needed, expected) in [
             (0, LayoutError::UnexpectedBytesNeeded),
             (MAX_FAKE_BUFFER_BYTES + 1, LayoutError::CapacityOverCap),
@@ -1011,8 +1008,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn f4_missing_guid_and_partial_conversion_remain_unknown() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f4_missing_guid_and_partial_conversion_remain_unknown() {
         struct PartialMapper;
         impl GuidMapper for PartialMapper {
             fn convert(&mut self, _guid: Guid) -> GuidMapResult {
@@ -1047,8 +1044,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn f5_owned_projection_survives_buffer_overwrite_and_drop() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f5_owned_projection_survives_buffer_overwrite_and_drop() {
         let mut buffer = GUID_BYTES;
         let owned = project_rows(&buffer, 16, 16, vec![source_layout(Some(0..16))])
             .unwrap()
@@ -1059,8 +1056,8 @@ mod tests {
         // `buffer` drops at scope end; the projected row owns its GUID bytes.
     }
 
-    #[test]
-    fn f6_only_luid_conversion_is_observed_not_path_confirmation() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f6_only_luid_conversion_is_observed_not_path_confirmation() {
         struct Mapping;
         impl GuidMapper for Mapping {
             fn convert(&mut self, _guid: Guid) -> GuidMapResult {
@@ -1076,8 +1073,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn f7_close_or_zero_callbacks_do_not_release_before_wait_and_job_empty() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f7_close_or_zero_callbacks_do_not_release_before_wait_and_job_empty() {
         let mut late_callback = HelperLifecycle::new();
         late_callback.observe(HelperEvent::CloseReturned).unwrap();
         late_callback.observe(HelperEvent::CallbackEntered).unwrap();
@@ -1183,8 +1180,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn s22_terminal_observations_latch_and_reject_regression() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn s22_terminal_observations_latch_and_reject_regression() {
         let mut facts = HelperLifecycle::new();
         facts.observe(HelperEvent::CloseReturned).unwrap();
         facts.observe(HelperEvent::WaitReaped(0)).unwrap();
@@ -1246,8 +1243,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn f8_channel_requires_one_complete_matching_message_and_successful_exit() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f8_channel_requires_one_complete_matching_message_and_successful_exit() {
         let attempt = AttemptId(1);
         let message = connected_message(attempt, SocketId(2));
         let good = validate_channel_output(
@@ -1455,8 +1452,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn f9_capacity_does_not_validate_malformed_layout() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f9_capacity_does_not_validate_malformed_layout() {
         let error = project_rows(
             &GUID_BYTES,
             GUID_BYTES.len(),
@@ -1476,8 +1473,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn f11_invalid_socket_tuples_reject() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn f11_invalid_socket_tuples_reject() {
         let attempt = AttemptId(1);
 
         for invalid in [
@@ -1568,8 +1565,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn s19_mapped_wildcard_and_mixed_mapped_native_tuples_reject() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn s19_mapped_wildcard_and_mixed_mapped_native_tuples_reject() {
         // S-19: mirror the provider witness contract. ::ffff:0.0.0.0 is a
         // wildcard, and mapped/native IPv6 endpoints never pair.
         let attempt = AttemptId(1);
