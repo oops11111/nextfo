@@ -27,6 +27,7 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 
 use clap::{Parser, Subcommand};
+use nextfo_core::secret::SecretBytes;
 use nextfo_core::{LandingParams, ProxyKind, ProxyNode};
 use nextfo_dataplane::wintun::{resolve_wintun_path, verify_wintun_dll};
 use nextfo_dataplane::{ChainConfig, ClashRsSidecar, Dataplane, Inbound};
@@ -254,6 +255,21 @@ enum FrontSource {
     Stored,
 }
 
+// Parsers reject the extra sentinel byte using their existing size errors.
+fn read_source_prefix(path: &std::path::Path, limit: usize) -> std::io::Result<SecretBytes> {
+    SecretBytes::read_prefix(std::fs::File::open(path)?, limit)
+}
+
+#[cfg(any(windows, test))]
+fn reread_revision(path: &std::path::Path, limit: usize) -> Result<[u8; 32], String> {
+    let bytes = read_source_prefix(path, limit)
+        .map_err(|_| "connection plan source unreadable".to_string())?;
+    if bytes.len() > limit {
+        return Err("connection plan source changed".into());
+    }
+    Ok(nextfo_service::service_session::source_revision(&bytes))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_connect(
     via_service: bool,
@@ -347,14 +363,18 @@ fn run_connect(
         eprintln!("nextfo-cli: --stored-subscription requires --via-service.");
         return ExitCode::from(2);
     }
-    let exit_bytes = match std::fs::read(&exit_file) {
+    let exit_bytes = match read_source_prefix(&exit_file, nextfo_exitfile::MAX_EXIT_FILE_BYTES) {
         Ok(bytes) => bytes,
         Err(_) => {
             eprintln!("nextfo-cli: landing file unreadable");
             return ExitCode::from(1);
         }
     };
-    let sub_bytes = match sub_file.as_ref().map(std::fs::read).transpose() {
+    let sub_bytes = match sub_file
+        .as_ref()
+        .map(|path| read_source_prefix(path, nextfo_sub::MAX_SUBSCRIPTION_BYTES))
+        .transpose()
+    {
         Ok(bytes) => bytes,
         Err(_) => {
             eprintln!("nextfo-cli: subscription file unreadable");
@@ -379,6 +399,14 @@ fn run_connect(
             return ExitCode::from(code);
         }
     };
+    #[cfg(windows)]
+    let revision = nextfo_session::plan::SourceRevision {
+        landing: nextfo_service::service_session::source_revision(&exit_bytes),
+        subscription: sub_bytes
+            .as_deref()
+            .map(nextfo_service::service_session::source_revision),
+    };
+    drop((exit_bytes, sub_bytes));
     let bin = match resolve_clash_bin(clash_bin) {
         Ok(path) => path,
         Err(msg) => {
@@ -400,35 +428,21 @@ fn run_connect(
 
     #[cfg(not(windows))]
     {
-        let _ = (
-            file, front, bin, dll, listen, guard_gate, exit_bytes, sub_bytes,
-        );
+        let _ = (file, front, bin, dll, listen, guard_gate);
         eprintln!("nextfo-cli: TUN inbound is only supported on Windows.");
         ExitCode::from(1)
     }
 
     #[cfg(windows)]
     {
-        let revision = nextfo_session::plan::SourceRevision {
-            landing: nextfo_service::service_session::source_revision(&exit_bytes),
-            subscription: sub_bytes
-                .as_deref()
-                .map(nextfo_service::service_session::source_revision),
-        };
         let expected = revision.clone();
         let check = Box::new(move || {
-            let exit = std::fs::read(&exit_file)
-                .map_err(|_| "connection plan source unreadable".to_string())?;
-            let sub = sub_file
-                .as_ref()
-                .map(std::fs::read)
-                .transpose()
-                .map_err(|_| "connection plan source unreadable".to_string())?;
             let current = nextfo_session::plan::SourceRevision {
-                landing: nextfo_service::service_session::source_revision(&exit),
-                subscription: sub
-                    .as_deref()
-                    .map(nextfo_service::service_session::source_revision),
+                landing: reread_revision(&exit_file, nextfo_exitfile::MAX_EXIT_FILE_BYTES)?,
+                subscription: sub_file
+                    .as_ref()
+                    .map(|path| reread_revision(path, nextfo_sub::MAX_SUBSCRIPTION_BYTES))
+                    .transpose()?,
             };
             if current != expected {
                 return Err("connection plan source changed".into());
@@ -691,7 +705,8 @@ fn resolve_front(
     let Some(path) = sub_file else {
         return Ok(None);
     };
-    let bytes = std::fs::read(&path).map_err(|_| (1, "subscription file unreadable".into()))?;
+    let bytes = read_source_prefix(&path, nextfo_sub::MAX_SUBSCRIPTION_BYTES)
+        .map_err(|_| (1, "subscription file unreadable".into()))?;
     resolve_front_copy(Some(&bytes), front_id, front_name)
 }
 
@@ -1148,6 +1163,21 @@ mod tests {
         assert!(help_text().contains("front-id"));
         assert!(version_text().contains("Nextfo"));
         assert!(version_text().contains("0.1.0"));
+    }
+
+    #[test]
+    fn reread_revision_hashes_exact_input_and_rejects_overflow() {
+        let path = fixtures().join("sub/clash-ss-plugin.yaml");
+        let bytes = std::fs::read(&path).unwrap();
+        let expected = nextfo_service::service_session::source_revision(&bytes);
+        assert_eq!(
+            super::reread_revision(&path, bytes.len()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            super::reread_revision(&path, bytes.len() - 1).unwrap_err(),
+            "connection plan source changed"
+        );
     }
 
     #[test]

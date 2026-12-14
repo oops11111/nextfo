@@ -68,6 +68,7 @@
 //! [`crate::core::ServiceCore`] after an authorized disconnect, and never on
 //! service stop or crash.
 
+use nextfo_core::secret::SecretBytes;
 use nextfo_core::{LandingConfig, ProxyNode, Secret};
 use std::sync::Arc;
 
@@ -213,7 +214,8 @@ pub fn verify_plan_sources(
         return Err("connection plan source binding unavailable".into());
     }
     for snapshot in sources {
-        if source_revision(&read(&snapshot.source)?) != snapshot.revision {
+        let bytes = SecretBytes::from(read(&snapshot.source)?);
+        if source_revision(&bytes) != snapshot.revision {
             return Err("connection plan source changed".into());
         }
     }
@@ -559,7 +561,7 @@ impl<H: SessionHost> ServiceSession<H> {
             _ => {}
         }
         let sid = caller.map(|c| c.sid.as_str());
-        let exit = if params.imported_landing {
+        let exit = SecretBytes::from(if params.imported_landing {
             let dir = caller_store(caller)?;
             self.host
                 .store_read(dir, StoreItem::Landing)
@@ -569,10 +571,12 @@ impl<H: SessionHost> ServiceSession<H> {
             self.host
                 .read_client_file(&params.exit_file, sid)
                 .map_err(|e| failed(format!("exit file refused: {e}")))?
-        };
+        });
         let file = landing_from_bytes(&exit)?;
+        let landing_revision = source_revision(&exit);
+        drop(exit);
         let mut sources = vec![SourceSnapshot {
-            revision: source_revision(&exit),
+            revision: landing_revision,
             source: if params.imported_landing {
                 ConfigSource::Stored {
                     sid: caller_store(caller)?.into(),
@@ -608,14 +612,15 @@ impl<H: SessionHost> ServiceSession<H> {
                 )
             }
             None => None,
-        };
+        }
+        .map(SecretBytes::from);
         let revision = nextfo_session::plan::SourceRevision {
-            landing: source_revision(&exit),
+            landing: landing_revision,
             subscription: front_bytes.as_deref().map(source_revision),
         };
-        if let Some(bytes) = front_bytes.as_ref() {
+        if let Some(revision) = revision.subscription {
             sources.push(SourceSnapshot {
-                revision: source_revision(bytes),
+                revision,
                 source: match &params.sub_file {
                     Some(path) => ConfigSource::Client {
                         path: path.clone(),
@@ -856,6 +861,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         let bytes = self
             .host
             .read_client_file(path, Some(dir))
+            .map(SecretBytes::from)
             .map_err(|e| failed(format!("exit file refused: {e}")))?;
         let file = landing_from_bytes(&bytes)?;
         self.host
@@ -884,11 +890,10 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                     .store_read(dir, StoreItem::SubscriptionUrl)
                     .map_err(|_| failed("stored subscription URL unreadable"))?
                     .ok_or_else(|| failed("no subscription URL stored for this user; give one"))?;
-                stored = SecretUrl(String::from_utf8(raw).map_err(|error| {
-                    nextfo_core::secret::zero_bytes(&mut error.into_bytes());
-                    failed("stored subscription URL unreadable")
-                })?);
-                stored.expose().trim()
+                stored = SecretBytes::from(raw);
+                std::str::from_utf8(&stored)
+                    .map_err(|_| failed("stored subscription URL unreadable"))?
+                    .trim()
             }
         };
         let parts = validate_subscription_url(url)
@@ -897,6 +902,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         let bytes = self
             .host
             .http_get(url, MAX_CLIENT_FILE_BYTES as usize)
+            .map(SecretBytes::from)
             .map_err(|e| {
                 // S-39: same redaction as the store error below; the
                 // fetch error must not echo the URL or its host.
@@ -927,10 +933,12 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             .host
             .store_read(dir, StoreItem::SubscriptionCopy)
             .map_err(|e| failed(format!("stored subscription unreadable: {e}")))?
+            .map(SecretBytes::from)
             .ok_or_else(|| failed("no stored subscription for this user; update it first"))?;
         let parsed = fronts_from_bytes(&bytes)?;
         let (usable, skipped) = nextfo_session::front::classify_fronts(&parsed);
         let revision = subscription_revision(&bytes);
+        drop(bytes);
         Ok(FrontList {
             fronts: usable
                 .iter()
@@ -976,7 +984,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         if context.remaining().is_err() {
             return (EgressCheck::Failed, None);
         }
-        let Ok(body) = self.host.http_get(url, crate::http::MAX_PROBE_BYTES) else {
+        let Ok(body) = self
+            .host
+            .http_get(url, crate::http::MAX_PROBE_BYTES)
+            .map(SecretBytes::from)
+        else {
             return (EgressCheck::Failed, None);
         };
         // b4c cancels in-flight HTTP. Here an over-budget HTTP response must

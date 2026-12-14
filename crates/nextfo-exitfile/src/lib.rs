@@ -11,10 +11,9 @@
 //! decision.
 
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
-use nextfo_core::secret::{zero_bytes, zero_string};
+use nextfo_core::secret::{zero_string, SecretBytes};
 use nextfo_core::{
     LandingConfig, LandingParams, RealityParams, Secret, SsMethod, DEFAULT_VLESS_FLOW,
 };
@@ -98,14 +97,9 @@ pub const MAX_EXIT_FILE_BYTES: usize = 1024 * 1024;
 /// Parses a landing file from a filesystem path.
 pub fn parse_path(path: &Path) -> Result<ExitFile, ExitFileError> {
     let file = fs::File::open(path).map_err(|e| ExitFileError::Io(e.to_string()))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_EXIT_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
+    let bytes = SecretBytes::read_prefix(file, MAX_EXIT_FILE_BYTES)
         .map_err(|e| ExitFileError::Io(e.to_string()))?;
-    let parsed = parse_bytes(&bytes);
-    // The buffer holds the whole file, password included (P1-31).
-    zero_bytes(&mut bytes);
-    parsed
+    parse_bytes(&bytes)
 }
 
 /// Parses a landing file from raw bytes.
