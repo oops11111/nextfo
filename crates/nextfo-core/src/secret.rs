@@ -25,17 +25,66 @@ pub fn zero_bytes(bytes: &mut [u8]) {
 /// bytes, and growth reallocations leave the same residue in spare
 /// capacity. Same best-effort limits as [`zero_bytes`].
 pub fn zero_string(s: &mut String) {
-    // Clear first so the whole allocation is spare, including any
-    // uninitialized tail. Never form a u8 reference to that tail.
-    s.clear();
-    // SAFETY: the vector stays empty throughout, hence valid UTF-8.
-    let buffer = unsafe { s.as_mut_vec() };
+    // SAFETY: zero_vec clears the vector before writing any spare
+    // slots, leaving the string empty and therefore valid UTF-8.
+    zero_vec(unsafe { s.as_mut_vec() });
+}
+
+/// Clears all retained bytes, including any unused capacity. The same
+/// limits on copies and prior allocations as [`zero_bytes`] apply.
+pub fn zero_vec(buffer: &mut Vec<u8>) {
+    buffer.clear();
     for slot in buffer.spare_capacity_mut() {
         // SAFETY: the slot is writable and aligned. A volatile write
         // initializes it without reading or dropping its previous contents.
         unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Owns sensitive input until parsing, hashing or storage completes.
+/// Wipes the retained allocation on drop, including on early returns.
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    /// Read at most `limit + 1` bytes. The extra byte is an overflow
+    /// sentinel: callers must reject a length above `limit` before use.
+    pub fn read_prefix(reader: impl std::io::Read, limit: usize) -> std::io::Result<Self> {
+        use std::io::{ErrorKind, Read};
+        let bound = limit
+            .checked_add(1)
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or(ErrorKind::InvalidInput)?;
+        let mut bytes = Self(Vec::new());
+        reader.take(bound).read_to_end(&mut bytes.0)?;
+        Ok(bytes)
+    }
+}
+
+impl From<Vec<u8>> for SecretBytes {
+    fn from(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+}
+
+impl std::ops::Deref for SecretBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        zero_vec(&mut self.0);
+    }
 }
 
 /// A sensitive string that redacts its value in [`Debug`] output.
@@ -78,6 +127,49 @@ impl fmt::Debug for Secret {
 #[cfg(test)]
 mod tests {
     use super::Secret;
+
+    #[test]
+    fn secret_bytes_hide_and_clear_spare_capacity() {
+        let mut raw = Vec::with_capacity(32);
+        raw.resize(raw.capacity(), b'x');
+        raw.truncate(5);
+        let mut bytes = super::SecretBytes::from(raw);
+        assert_eq!(format!("{bytes:?}"), "***");
+        assert_eq!(&*bytes, b"xxxxx");
+        super::zero_vec(&mut bytes.0);
+        assert!(bytes.is_empty());
+        // SAFETY: every slot was initialized before truncation.
+        assert!(bytes
+            .0
+            .spare_capacity_mut()
+            .iter()
+            .all(|slot| unsafe { slot.assume_init() } == 0));
+    }
+
+    #[test]
+    fn secret_bytes_read_one_extra_byte_and_propagate_partial_io_errors() {
+        use std::io::{self, Read};
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        assert_eq!(
+            super::SecretBytes::read_prefix(Fails, usize::MAX)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut source = &b"abcdef"[..];
+        let bytes = super::SecretBytes::read_prefix(&mut source, 3).unwrap();
+        assert_eq!(&*bytes, b"abcd");
+        assert_eq!(source, b"ef");
+        let exact = super::SecretBytes::read_prefix(source, 2).unwrap();
+        assert_eq!(&*exact, b"ef");
+        let err = super::SecretBytes::read_prefix(source.chain(Fails), 3).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn zero_string_clears_the_buffer_and_spare_capacity() {

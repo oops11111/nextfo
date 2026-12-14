@@ -18,32 +18,18 @@ mod base64;
 mod sha256;
 
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
 use std::collections::BTreeMap;
 
-use nextfo_core::secret::zero_string as zero_string_capacity;
+use nextfo_core::secret::{
+    zero_string as zero_string_capacity, zero_vec as zero_bytes_capacity, SecretBytes,
+};
 use nextfo_core::{NodeId, ProxyKind, ProxyNode, Secret, VlessRealityFront, VlessWsOpts};
 use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
-
-/// Like the core string wipe, cover spare capacity in this buffer.
-/// Copies in parser internals or other allocations remain out of scope.
-fn zero_bytes_capacity(value: &mut Vec<u8>) {
-    let capacity = value.capacity();
-    if capacity > 0 {
-        let ptr = value.as_mut_ptr();
-        for i in 0..capacity {
-            // SAFETY: i is within the allocation and the write does not read the slot.
-            unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    }
-    value.clear();
-}
 
 fn zero_option_string(value: &mut Option<String>) {
     if let Some(inner) = value {
@@ -287,32 +273,13 @@ fn mask_unparsed_skeleton(raw: &str) -> String {
 /// Parses a subscription file from a path, auto-detecting Clash YAML vs share links.
 pub fn parse_path(path: &Path) -> Result<ParseResult, SubError> {
     let file = fs::File::open(path).map_err(|e| SubError::Io(e.to_string()))?;
-    let mut bytes = Vec::new();
-    if let Err(e) = file
-        .take(MAX_SUBSCRIPTION_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-    {
-        // P1-31: the partial body can already hold credentials.
-        zero_bytes_capacity(&mut bytes);
-        return Err(SubError::Io(e.to_string()));
-    }
+    let bytes = SecretBytes::read_prefix(file, MAX_SUBSCRIPTION_BYTES)
+        .map_err(|e| SubError::Io(e.to_string()))?;
     if bytes.len() > MAX_SUBSCRIPTION_BYTES {
-        zero_bytes_capacity(&mut bytes);
         return Err(SubError::TooLarge);
     }
-    let mut text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(e) => {
-            let message = e.to_string();
-            zero_bytes_capacity(&mut e.into_bytes());
-            return Err(SubError::Io(message));
-        }
-    };
-    let result = parse_subscription(&text);
-    // P1-31: the whole subscription body (every credential in it)
-    // does not outlive the parse in this buffer.
-    zero_string_capacity(&mut text);
-    result
+    let text = std::str::from_utf8(&bytes).map_err(|e| SubError::Io(e.to_string()))?;
+    parse_subscription(text)
 }
 
 /// Auto-detects Clash YAML (`proxies:`) versus share-link text.
