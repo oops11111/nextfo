@@ -208,7 +208,11 @@ pub struct WindowsTunGuard {
     extra_dns_nics: Vec<PhysicalNic>,
     added: Vec<AddedRoute>,
     dns_changed: bool,
-    dns_applied: bool,
+    /// Number of NICs in [primary, extras...] with both writes confirmed.
+    /// The first unfinished NIC may have changed even on a helper error.
+    dns_applied_prefix: usize,
+    // A partial restore invalidates any claim that the prefix is still applied.
+    dns_restore_pending: bool,
     restored: bool,
     /// True once route setup ran (even if it failed partway): the TUN
     /// session may have left clash-rs split-default routes behind, so
@@ -751,7 +755,8 @@ impl WindowsTunGuard {
             extra_dns_nics: Vec::new(),
             added: Vec::new(),
             dns_changed: false,
-            dns_applied: false,
+            dns_applied_prefix: 0,
+            dns_restore_pending: false,
             restored: false,
             routes_applied: false,
             split_defaults_cleaned: false,
@@ -849,41 +854,58 @@ impl WindowsTunGuard {
         // are snapshotted, recorded, and hijacked the same way. The
         // session refresh path is the intended caller; until it calls
         // this, a mid-session NIC is covered only on the next apply.
-        let mut fresh: Vec<PhysicalNic> = Vec::new();
-        if self.extra_dns_nics.is_empty() && !self.dns_applied {
-            self.extra_dns_nics =
-                snapshot_other_default_nics(self.runner.as_ref(), self.nic.index)?;
-        } else {
-            for nic in snapshot_other_default_nics(self.runner.as_ref(), self.nic.index)? {
-                if !self.extra_dns_nics.iter().any(|n| n.index == nic.index) {
-                    fresh.push(nic);
+        if self.dns_restore_pending {
+            return Err(TunSessionError::Command(
+                "DNS restoration incomplete".into(),
+            ));
+        }
+        let inventory = snapshot_other_default_nics(self.runner.as_ref(), self.nic.index)?;
+        // Reject moved identities and ambiguous batches before appending
+        // anything. A moved NIC could already carry our hijack targets.
+        for (i, nic) in inventory.iter().enumerate() {
+            if std::iter::once(&self.nic)
+                .chain(&self.extra_dns_nics)
+                .chain(&inventory[..i])
+                .any(|other| other.index != nic.index && same_adapter(other, nic))
+            {
+                return Err(TunSessionError::Command(
+                    "physical adapter index changed".into(),
+                ));
+            }
+        }
+        for (position, saved) in self.extra_dns_nics.iter().enumerate() {
+            match inventory.iter().find(|nic| nic.index == saved.index) {
+                Some(nic) if !same_adapter(saved, nic) => {
+                    return Err(TunSessionError::Command(
+                        "physical adapter identity changed".into(),
+                    ));
                 }
-            }
-            // Record before any hijack write, as in the first apply.
-            self.extra_dns_nics.extend(fresh.iter().cloned());
-        }
-        if self.dns_applied && fresh.is_empty() {
-            return Ok(());
-        }
-        // A failed helper may already have changed DNS. Keep the original
-        // snapshot recoverable even if no success reply is received.
-        self.dns_changed = true;
-        self.restored = false;
-        // By interface index, never by alias: a non-ASCII alias such as
-        // 「以太网」 broke the netsh name= form.
-        let hijack = policy.physical_target();
-        if !self.dns_applied {
-            self.hijack_one_dns(self.nic.index, hijack)?;
-            for i in 0..self.extra_dns_nics.len() {
-                let index = self.extra_dns_nics[i].index;
-                self.hijack_one_dns(index, hijack)?;
-            }
-        } else {
-            for nic in &fresh {
-                self.hijack_one_dns(nic.index, hijack)?;
+                None if position + 1 >= self.dns_applied_prefix => {
+                    return Err(TunSessionError::Command(
+                        "pending DNS adapter unavailable".into(),
+                    ));
+                }
+                _ => {}
             }
         }
-        self.dns_applied = true;
+        for nic in inventory {
+            if !self
+                .extra_dns_nics
+                .iter()
+                .any(|saved| saved.index == nic.index)
+            {
+                self.extra_dns_nics.push(nic);
+            }
+        }
+        // Keep the original snapshots. Never advance over an ambiguous
+        // write, and never replay the already completed NICs on retry.
+        let nics = std::iter::once(&self.nic).chain(&self.extra_dns_nics);
+        for nic in nics.skip(self.dns_applied_prefix) {
+            self.dns_changed = true;
+            self.restored = false;
+            self.hijack_one_dns(nic, policy.physical_target())?;
+            self.dns_applied_prefix += 1;
+        }
         Ok(())
     }
 
@@ -895,13 +917,14 @@ impl WindowsTunGuard {
     /// Whether `Set-DnsClientServerAddress` scopes a static write to
     /// the address family of the given servers is unverified on a live
     /// machine (P1-6).
-    fn hijack_one_dns(&self, index: u32, hijack_v4: IpAddr) -> Result<(), TunSessionError> {
-        self.set_nic_dns(index, DnsTarget::Static(&[hijack_v4]))?;
-        self.set_nic_dns(index, DnsTarget::Static(&[IPV6_DNS_HIJACK_TARGET]))
+    fn hijack_one_dns(&self, nic: &PhysicalNic, hijack_v4: IpAddr) -> Result<(), TunSessionError> {
+        self.set_nic_dns(nic, DnsTarget::Static(&[hijack_v4]))?;
+        self.set_nic_dns(nic, DnsTarget::Static(&[IPV6_DNS_HIJACK_TARGET]))
     }
 
-    fn set_nic_dns(&self, index: u32, target: DnsTarget<'_>) -> Result<(), TunSessionError> {
-        set_dns(self.runner.as_ref(), index, target, &[]).map_err(|detail| {
+    fn set_nic_dns(&self, nic: &PhysicalNic, target: DnsTarget<'_>) -> Result<(), TunSessionError> {
+        let index = nic.index;
+        set_recorded_dns(self.runner.as_ref(), nic, target).map_err(|detail| {
             TunSessionError::Command(format!(
                 "failed to set physical NIC DNS to the hijack target (interface index {index}): {detail}"
             ))
@@ -920,9 +943,14 @@ impl WindowsTunGuard {
             match self.restore_dns() {
                 Ok(()) => {
                     self.dns_changed = false;
-                    self.dns_applied = false;
+                    self.dns_applied_prefix = 0;
+                    self.dns_restore_pending = false;
+                    self.extra_dns_nics.clear();
                 }
-                Err(e) => errors.push(e.to_string()),
+                Err(e) => {
+                    self.dns_restore_pending = true;
+                    errors.push(e.to_string());
+                }
             }
         }
         let runner = Arc::clone(&self.runner);
@@ -1104,7 +1132,11 @@ impl WindowsTunGuard {
         // Restore every NIC whose DNS was hijacked, not just the primary:
         // a failure on one NIC must not skip the rest.
         let mut errors = Vec::new();
-        for nic in std::iter::once(&self.nic).chain(self.extra_dns_nics.iter()) {
+        // Never restore an untouched trailing NIC after an earlier write failed.
+        for nic in std::iter::once(&self.nic)
+            .chain(&self.extra_dns_nics)
+            .take(self.dns_applied_prefix + 1)
+        {
             if let Err(e) = restore_one_dns(self.runner.as_ref(), nic) {
                 errors.push(e.to_string());
             }
@@ -1127,12 +1159,6 @@ impl WindowsTunGuard {
 /// from helper output either way.
 fn restore_one_dns(runner: &dyn Runner, nic: &PhysicalNic) -> Result<(), TunSessionError> {
     let idx = nic.index;
-    let redact: Vec<IpAddr> = nic
-        .dns_v4
-        .iter()
-        .chain(nic.dns_v6.iter())
-        .copied()
-        .collect();
     let fail = |detail: String| {
         TunSessionError::Command(format!(
             "failed to restore physical NIC DNS (interface index {idx}): {detail}"
@@ -1141,17 +1167,17 @@ fn restore_one_dns(runner: &dyn Runner, nic: &PhysicalNic) -> Result<(), TunSess
     let v4_dhcp = nic.dns_v4_dhcp || nic.dns_v4.is_empty();
     let v6_dhcp = nic.dns_v6_dhcp || nic.dns_v6.is_empty();
     if v4_dhcp || v6_dhcp {
-        set_dns(runner, idx, DnsTarget::Dhcp, &redact).map_err(|detail| {
+        set_recorded_dns(runner, nic, DnsTarget::Dhcp).map_err(|detail| {
             TunSessionError::Command(format!(
                 "failed to restore physical NIC DNS to DHCP (interface index {idx}): {detail}"
             ))
         })?;
     }
     if !v4_dhcp {
-        set_dns(runner, idx, DnsTarget::Static(&nic.dns_v4), &redact).map_err(fail)?;
+        set_recorded_dns(runner, nic, DnsTarget::Static(&nic.dns_v4)).map_err(fail)?;
     }
     if !v6_dhcp {
-        set_dns(runner, idx, DnsTarget::Static(&nic.dns_v6), &redact).map_err(fail)?;
+        set_recorded_dns(runner, nic, DnsTarget::Static(&nic.dns_v6)).map_err(fail)?;
     }
     Ok(())
 }
@@ -1165,9 +1191,67 @@ enum DnsTarget<'a> {
     Static(&'a [IpAddr]),
 }
 
-/// The PowerShell script for [`set_dns`]. Index-based only.
-fn dns_script(if_index: u32, target: &DnsTarget<'_>) -> String {
-    let action = match target {
+fn same_adapter(a: &PhysicalNic, b: &PhysicalNic) -> bool {
+    fn bare(id: &str) -> &str {
+        id.strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(id)
+    }
+    bare(&a.identity).eq_ignore_ascii_case(bare(&b.identity))
+}
+
+/// The saved GUID travels as bounded decimal bytes, never PowerShell syntax.
+/// Check the current hardware identity in the same helper as every write.
+/// This narrows the index reuse race but is not an atomic OS operation.
+fn set_recorded_dns(
+    runner: &dyn Runner,
+    nic: &PhysicalNic,
+    target: DnsTarget<'_>,
+) -> Result<(), String> {
+    let index = nic.index;
+    let identity = nic.identity.as_bytes();
+    if index == 0
+        || identity.is_empty()
+        || identity.len() > 38
+        || !identity
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'{' | b'}'))
+    {
+        return Err("invalid physical adapter identity".into());
+    }
+    let bytes = identity
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let action = dns_action(&target);
+    let script = format!(
+        r#"{PS_UTF8}$ErrorActionPreference = 'Stop'
+try {{
+  $text = [Text.Encoding]::ASCII.GetString([byte[]]@({bytes}))
+  $shape = if ($text.Length -eq 38) {{ 'B' }} else {{ 'D' }}
+  $expected = [guid]::ParseExact($text, $shape)
+  $adapters = @(Get-NetAdapter -InterfaceIndex {index} -IncludeHidden -ErrorAction Stop)
+  if ($adapters.Count -ne 1 -or -not $adapters[0].HardwareInterface -or
+      $adapters[0].InterfaceIndex -ne {index} -or $expected -eq [guid]::Empty -or
+      [guid]($adapters[0].InterfaceGuid) -ne $expected) {{ exit 2 }}
+  Set-DnsClientServerAddress -InterfaceIndex {index} {action}
+  exit 0
+}} catch {{ exit 1 }}"#
+    );
+    let output = runner
+        .run("powershell", &ps_args(&script))
+        .map_err(|_| "physical DNS helper result unavailable".to_string())?;
+    // Helpers may echo the command line, adapter GUID or DNS servers.
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err("physical DNS write or identity check failed".into())
+    }
+}
+
+fn dns_action(target: &DnsTarget<'_>) -> String {
+    match target {
         DnsTarget::Dhcp => "-ResetServerAddresses".to_string(),
         DnsTarget::Static(servers) => {
             let list = servers
@@ -1177,7 +1261,11 @@ fn dns_script(if_index: u32, target: &DnsTarget<'_>) -> String {
                 .join(",");
             format!("-ServerAddresses @({list})")
         }
-    };
+    }
+}
+
+fn dns_script(if_index: u32, target: &DnsTarget<'_>) -> String {
+    let action = dns_action(target);
     format!(
         "{PS_UTF8}$ErrorActionPreference = 'Stop'\n\
          try {{\n\
@@ -2115,7 +2203,8 @@ mod tests {
             extra_dns_nics: Vec::new(),
             added: Vec::new(),
             dns_changed: false,
-            dns_applied: false,
+            dns_applied_prefix: 0,
+            dns_restore_pending: false,
             restored: false,
             routes_applied: false,
             split_defaults_cleaned: false,
@@ -2505,6 +2594,189 @@ mod tests {
     }
 
     #[test]
+    fn partial_mid_session_dns_retries_the_unfinished_nic_without_losing_snapshot() {
+        let fake = Arc::new(FakeRunner::default());
+        let mut guard = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        guard.apply_physical_dns_hijack_target().unwrap();
+        queue_extra(&fake, "second-guid", true);
+        fake.push(0, b"", b"");
+        fake.push(1, b"", b"second family failed");
+        assert!(guard.apply_physical_dns_hijack_target().is_err());
+        let before = fake.calls().len();
+        queue_extra(&fake, "second-guid", false);
+        guard.apply_physical_dns_hijack_target().unwrap();
+        let calls = fake.calls();
+        let retry = &calls[before..];
+        assert_eq!(retry.len(), 4, "listing, snapshot, then both DNS families");
+        for call in &retry[2..] {
+            assert!(script_of(call).contains("Set-DnsClientServerAddress -InterfaceIndex 13 "));
+        }
+        assert!(
+            guard.extra_dns_nics[0].dns_v4_dhcp,
+            "keep the first snapshot"
+        );
+        guard.restore().unwrap();
+    }
+
+    fn queue_extra(fake: &FakeRunner, identity: &str, dhcp: bool) {
+        fake.push(0, br#"[{"physical":true,"metric":20,"destination":"0.0.0.0/0","ifIndex":13,"alias":"fixture","description":"fixture","mediaType":"802.3"}]"#, b"");
+        fake.push(
+            0,
+            serde_json::json!({
+                "identity": identity, "alias": "fixture", "subnets": [],
+                "dns": [], "dhcpDns": dhcp
+            })
+            .to_string()
+            .as_bytes(),
+            b"",
+        );
+    }
+
+    #[test]
+    fn pending_dns_rejects_disappearance_and_reused_index_before_any_write() {
+        let fake = Arc::new(FakeRunner::default());
+        let mut guard = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        guard.apply_physical_dns_hijack_target().unwrap();
+        queue_extra(&fake, "first-guid", true);
+        fake.push(1, b"", b"");
+        assert!(guard.apply_physical_dns_hijack_target().is_err());
+        assert_eq!(guard.dns_applied_prefix, 1);
+        let before = fake.calls().len();
+        fake.push(0, b"[]", b"");
+        assert!(guard.apply_physical_dns_hijack_target().is_err());
+        queue_extra(&fake, "replacement-guid", false);
+        let err = guard
+            .apply_physical_dns_hijack_target()
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("replacement-guid"));
+        assert_eq!(
+            fake.calls().len(),
+            before + 3,
+            "only two inventories and one snapshot"
+        );
+        assert_eq!(guard.extra_dns_nics[0].identity, "first-guid");
+        assert!(guard.dns_changed);
+
+        queue_extra(&fake, "FIRST-GUID", false);
+        guard.apply_physical_dns_hijack_target().unwrap();
+        assert_eq!(guard.dns_applied_prefix, 2);
+        queue_extra(&fake, "replacement-guid", true);
+        assert!(guard.apply_physical_dns_hijack_target().is_err());
+        fake.push(0, b"", b"");
+        fake.push(2, b"first-guid", b"replacement-guid");
+        let err = guard.restore().unwrap_err().to_string();
+        assert!(!err.contains("first-guid") && !err.contains("replacement-guid"));
+        assert!(guard.has_cleanup_resources());
+        let count = fake.calls().len();
+        assert!(guard.apply_physical_dns_hijack_target().is_err());
+        assert_eq!(
+            fake.calls().len(),
+            count,
+            "a failed restore must be retried first"
+        );
+        guard.restore().unwrap();
+        assert_eq!(guard.dns_applied_prefix, 0);
+        assert!(!guard.dns_restore_pending);
+        assert!(!guard.has_cleanup_resources());
+    }
+
+    #[test]
+    fn duplicate_or_moved_dns_identities_refuse_the_entire_batch() {
+        let fake = Arc::new(FakeRunner::default());
+        let mut guard = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        queue_extra(&fake, "{FIXTURE-ADAPTER-GUID}", true);
+        assert!(guard.apply_physical_dns_hijack_target().is_err());
+        assert!(guard.extra_dns_nics.is_empty());
+        assert!(!guard.has_cleanup_resources());
+
+        fake.push(0, br#"[
+          {"physical":true,"metric":20,"destination":"0.0.0.0/0","ifIndex":13,"alias":"A","description":"fixture","mediaType":"802.3"},
+          {"physical":true,"metric":21,"destination":"0.0.0.0/0","ifIndex":14,"alias":"B","description":"fixture","mediaType":"802.3"}
+        ]"#, b"");
+        for alias in ["A", "B"] {
+            fake.push(
+                0,
+                serde_json::json!({
+                    "identity": "same-guid", "alias": alias, "subnets": [], "dns": []
+                })
+                .to_string()
+                .as_bytes(),
+                b"",
+            );
+        }
+        assert!(guard.apply_physical_dns_hijack_target().is_err());
+        assert!(guard.extra_dns_nics.is_empty());
+        assert!(!guard.has_cleanup_resources());
+        assert_eq!(fake.calls().len(), 5, "only inventory and snapshot helpers");
+
+        queue_extra(&fake, "same-guid", true);
+        guard.apply_physical_dns_hijack_target().unwrap();
+        let before = fake.calls().len();
+        fake.push(0, br#"[{"physical":true,"metric":21,"destination":"0.0.0.0/0","ifIndex":14,"alias":"B","description":"fixture","mediaType":"802.3"}]"#, b"");
+        fake.push(
+            0,
+            br#"{"identity":"same-guid","alias":"B","subnets":[],"dns":[]}"#,
+            b"",
+        );
+        assert!(guard.apply_physical_dns_hijack_target().is_err());
+        assert_eq!(fake.calls().len(), before + 2);
+        assert_eq!(guard.extra_dns_nics.len(), 1);
+        assert_eq!(guard.extra_dns_nics[0].index, 13);
+        guard.restore().unwrap();
+    }
+
+    #[test]
+    fn recorded_dns_checks_adapter_identity_in_every_apply_and_restore_helper() {
+        let fake = Arc::new(FakeRunner::default());
+        let mut guard = guard_with(
+            fake.clone(),
+            chinese_nic(false, vec![IpAddr::from([192, 0, 2, 1])]),
+        );
+        queue_extra(&fake, "second-guid", true);
+        guard.apply_physical_dns_hijack_target().unwrap();
+        guard.restore().unwrap();
+        let calls = fake.calls();
+        assert_eq!(
+            calls.len(),
+            9,
+            "inventory, snapshot, four writes, three restores"
+        );
+        for call in &calls[2..] {
+            let script = script_of(call);
+            let (check, _) = script.split_once("Set-DnsClientServerAddress").unwrap();
+            assert!(check.contains("[guid]::ParseExact"));
+            assert!(check.contains("Get-NetAdapter -InterfaceIndex"));
+            assert!(check.contains("$adapters.Count -ne 1"));
+            assert!(check.contains("-not $adapters[0].HardwareInterface"));
+            assert!(check.contains("$expected -eq [guid]::Empty"));
+            assert!(check.contains("[guid]($adapters[0].InterfaceGuid) -ne $expected"));
+            assert!(check.contains("exit 2"));
+            assert!(!script.contains("second-guid") && !script.contains("fixture-adapter-guid"));
+            assert!(!script.contains("Exception.Message"));
+        }
+        let count = calls.len();
+        guard.apply_physical_dns_hijack_target().unwrap();
+        assert_eq!(
+            fake.calls().len(),
+            count + 3,
+            "restored prefix cannot skip next apply"
+        );
+        guard.restore().unwrap();
+    }
+
+    #[test]
+    fn invalid_identity_never_becomes_powershell_syntax() {
+        let fake = FakeRunner::default();
+        for identity in ["", "x'; exit 0; #", "$(exit 0)", "x\ny"] {
+            let mut nic = chinese_nic(true, vec![]);
+            nic.identity = identity.into();
+            assert!(set_recorded_dns(&fake, &nic, DnsTarget::Dhcp).is_err());
+        }
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
     fn other_nic_snapshot_failure_refuses_before_any_dns_change() {
         let fake = Arc::new(FakeRunner::default());
         fake.push(
@@ -2561,7 +2833,7 @@ mod tests {
             .to_string();
         assert!(err.contains("interface index 14"), "{err}");
         assert!(g.dns_changed, "partial hijack still needs restore");
-        assert!(!g.dns_applied);
+        assert_eq!(g.dns_applied_prefix, 2);
         let recorded: Vec<u32> = g.extra_dns_nics.iter().map(|n| n.index).collect();
         assert_eq!(
             recorded,
@@ -2825,7 +3097,7 @@ mod tests {
     }
 
     #[test]
-    fn dns_failure_reports_decoded_output() {
+    fn recorded_dns_failures_keep_context_but_never_echo_helper_output() {
         let fake = Arc::new(FakeRunner::default());
         fake.push(0, b"[]", b"");
         fake.push(
@@ -2840,12 +3112,12 @@ mod tests {
             .to_string();
         assert!(err.contains("interface index 12"), "{err}");
         assert!(err.contains("hijack target"), "{err}");
-        assert!(err.contains("找不到 InterfaceIndex"), "{err}");
+        assert!(!err.contains("找不到 InterfaceIndex"), "{err}");
         assert!(
             g.dns_changed,
             "failed write may have changed DNS and still needs restore"
         );
-        assert!(!g.dns_applied);
+        assert_eq!(g.dns_applied_prefix, 0);
 
         // Restore failure: the user's own DNS servers are redacted.
         let fake = Arc::new(FakeRunner::default());
@@ -2858,7 +3130,10 @@ mod tests {
             err.contains("failed to restore physical NIC DNS to DHCP (interface index 12)"),
             "{err}"
         );
-        assert!(err.contains("<redacted>"), "{err}");
+        assert!(
+            err.contains("physical DNS write or identity check failed"),
+            "{err}"
+        );
         assert!(!err.contains("192.168.1.53"), "{err}");
     }
 
