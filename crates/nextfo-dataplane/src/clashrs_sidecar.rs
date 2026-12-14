@@ -266,7 +266,10 @@ impl Dataplane for ClashRsSidecar {
         }
         .map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
 
-        if !self.bin.is_file() {
+        // TUN launches a session copy, not the source of the copy.
+        let pinned = self.expected_bin_sha256.is_some();
+        let binary = launch_image_path(self.bin.clone(), pinned && !tun_mode)?;
+        if !binary.is_file() {
             return Err(DataplaneError::StartFailed(format!(
                 "clash-rs binary not found: {}",
                 self.bin.display()
@@ -278,12 +281,11 @@ impl Dataplane for ClashRsSidecar {
         let source_pin = if tun_mode {
             None
         } else {
-            verify_clash_rs_binary(&self.bin, self.expected_bin_sha256.as_deref())?
+            verify_clash_rs_binary(&binary, self.expected_bin_sha256.as_deref())?
         };
 
         let protected = self.protected_base.is_some();
         let base = self.protected_base.clone();
-        let binary = self.bin.clone();
         let expected_bin_sha256 = self.expected_bin_sha256.clone();
         let (exe, config_path, image_pin) = self.initialize_workdir(
             || create_session_directory(base.as_deref()),
@@ -298,6 +300,7 @@ impl Dataplane for ClashRsSidecar {
                         workdir,
                         protected,
                         yaml.as_bytes(),
+                        pinned,
                         |candidate| {
                             verify_clash_rs_binary(candidate, expected_bin_sha256.as_deref())
                         },
@@ -601,6 +604,23 @@ fn sha256_open_file(mut file: &fs::File) -> Result<String, DataplaneError> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Prevent Windows process creation from searching PATH for a bare name
+/// or adding an implicit extension after we hashed a different file.
+fn launch_image_path(path: PathBuf, pinned: bool) -> Result<PathBuf, DataplaneError> {
+    if !cfg!(windows) || !pinned {
+        return Ok(path);
+    }
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if !bytes[bytes.len().saturating_sub(4)..].eq_ignore_ascii_case(b".exe") {
+        return Err(DataplaneError::StartFailed(
+            "pinned clash-rs requires an explicit .exe file name".into(),
+        ));
+    }
+    std::path::absolute(path).map_err(|_| {
+        DataplaneError::StartFailed("could not resolve the pinned clash-rs path".into())
+    })
+}
+
 /// With an expected digest the returned handle owns the exact file read
 /// for hashing. On Windows only read sharing is permitted until spawn
 /// returns. Probing and spawning still use a path, so the executable name
@@ -837,6 +857,7 @@ fn prepare_tun_session<P>(
     workdir: &Path,
     protected: bool,
     yaml: &[u8],
+    pinned: bool,
     probe: impl FnOnce(&Path) -> Result<P, DataplaneError>,
 ) -> Result<(PathBuf, PathBuf, P), DataplaneError> {
     let exe_name = if cfg!(windows) {
@@ -844,7 +865,7 @@ fn prepare_tun_session<P>(
     } else {
         "clash-rs"
     };
-    let dest_exe = workdir.join(exe_name);
+    let dest_exe = launch_image_path(workdir.join(exe_name), pinned)?;
     copy_tun_sidecar_exe(clash_bin, &dest_exe)?;
     // Probe the copy returned for startup before staging any secrets or DLL.
     // The enclosing workdir owner rolls back if preparation fails.
@@ -1387,6 +1408,32 @@ mod tests {
         assert!(fs::remove_file(path).is_err());
     }
 
+    #[test]
+    fn image_pin_uses_explicit_windows_executable_paths() {
+        for name in ["sidecar.ExE", "session/clash-rs.exe"] {
+            let input = PathBuf::from(name);
+            let actual = launch_image_path(input.clone(), true).unwrap();
+            if cfg!(windows) {
+                assert!(actual.is_absolute());
+                assert_eq!(actual, std::path::absolute(&input).unwrap());
+                assert_eq!(launch_image_path(actual.clone(), true).unwrap(), actual);
+            } else {
+                assert_eq!(actual, input);
+            }
+            assert_eq!(launch_image_path(input.clone(), false).unwrap(), input);
+        }
+        for name in ["sidecar", "sidecar.exe.cmd", "sidecar.exe.", "sidecar.exe/"] {
+            let input = PathBuf::from(name);
+            let actual = launch_image_path(input.clone(), true);
+            if cfg!(windows) {
+                assert!(actual.is_err());
+            } else {
+                assert_eq!(actual.unwrap(), input);
+            }
+            assert_eq!(launch_image_path(input.clone(), false).unwrap(), input);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn image_pin_denies_writes_through_probe_and_spawn_then_releases() {
@@ -1464,7 +1511,9 @@ mod tests {
                         owned,
                         true,
                         b"synthetic profile",
+                        true,
                         |dest| {
+                            assert!(dest.is_absolute());
                             let wrong = "0".repeat(64);
                             let expected = if failure == "digest" { &wrong } else { &digest };
                             let checked =
@@ -1532,6 +1581,7 @@ mod tests {
             &workdir,
             true,
             b"synthetic profile",
+            false,
             |candidate| {
                 assert_eq!(candidate.parent(), Some(workdir.as_path()));
                 assert_ne!(candidate, binary);
@@ -1579,6 +1629,7 @@ mod tests {
                     owned,
                     true,
                     b"must not be written",
+                    false,
                     |candidate| {
                         calls += 1;
                         assert!(candidate.is_file());
@@ -1624,6 +1675,7 @@ mod tests {
             &workdir,
             true,
             b"synthetic config",
+            false,
             |_| Ok(()),
         )
         .unwrap();
@@ -1660,6 +1712,7 @@ mod tests {
             &workdir,
             true,
             b"synthetic config",
+            false,
             |_| Ok(())
         )
         .is_err());
@@ -1709,6 +1762,7 @@ mod tests {
                 &workdir,
                 true,
                 b"synthetic config",
+                false,
                 |_| {
                     probed = true;
                     Ok(())
@@ -1729,6 +1783,7 @@ mod tests {
             &workdir,
             true,
             b"synthetic config",
+            false,
             |_| Ok(()),
         )
         .unwrap();
@@ -1761,9 +1816,15 @@ mod tests {
             },
             |owned| {
                 fs::create_dir(owned.join("wintun.dll")).unwrap();
-                prepare_tun_session(&binary, &verified, owned, true, b"synthetic config", |_| {
-                    Ok(())
-                })
+                prepare_tun_session(
+                    &binary,
+                    &verified,
+                    owned,
+                    true,
+                    b"synthetic config",
+                    false,
+                    |_| Ok(()),
+                )
             },
         );
         assert!(result.is_err());
