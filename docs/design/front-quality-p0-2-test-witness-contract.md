@@ -114,3 +114,34 @@ crossing. Combining those observations does not create same-flow proof. ETW
 remains auxiliary and does not prove a physical boundary. All protocol, tuple,
 receipt, boundary, and lifecycle values in this module are fake inputs, not
 measured Windows behavior. P0-2 remains **NOT ACCEPTED**.
+
+## Offline P0-2 self-check
+
+Build on the development machine with Rust 1.99.0. Run the resulting Windows
+example with its one accepted argument. The Windows x64 test machine needs
+the VC v14 x64 runtime (`vcruntime140.dll`) already installed. No DLL is
+bundled and no Rust tools are needed on that machine.
+
+```powershell
+cargo build --locked --release -p nextfo-netwatch --example p02_self_check
+.\target\release\examples\p02_self_check.exe --self-check
+```
+
+The example calls the same Rust fixture assertions as the unit tests. It opens
+no sockets, loads no Packet Monitor provider and reads no user configuration.
+The cases include a complete synthetic flow, a successful receipt belonging
+to an attempt whose proxy upstream uses a different socket and tuple,
+missing evidence, loss, cancellation, timeout and unknown helper cleanup.
+A mismatched, stale or future readiness acknowledgement must prevent even
+the first simulated I/O. No real helper is launched.
+
+Exit 0 means the fixture expectations held. Exit 1 reports a failed assertion.
+Missing, unknown or extra arguments return 2 without running the checks.
+Only a fixed JSON summary is printed, for example
+
+```json
+{"mode":"SYNTHETIC","self_check":"PASS","live":"NOT_RUN","p0_2":"HOLD"}
+```
+
+A pass leaves actual-path acceptance on HOLD. This example cannot run a
+live experiment or confirm any real route.

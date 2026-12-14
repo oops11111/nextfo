@@ -1,4 +1,4 @@
-//! Provider-independent P0-2 witness model, compiled only for tests.
+//! Provider-independent P0-2 witness model, compiled for tests and the offline example.
 //!
 //! Every value here is a synthetic fixture. The model has no Packet Monitor,
 //! ETW, socket, path-evidence, or production conversion dependency.
@@ -189,6 +189,7 @@ enum GatePhase {
 }
 
 struct FakeSocketGate {
+    context: CurrentContext,
     trace: AttemptTrace,
     phase: GatePhase,
     reservation: Option<SocketReservation>,
@@ -196,18 +197,19 @@ struct FakeSocketGate {
 }
 
 impl FakeSocketGate {
-    fn new(attempt: AttemptId, challenge: ChallengeId, epoch: Epoch) -> Self {
+    fn new(context: CurrentContext) -> Self {
         Self {
             trace: AttemptTrace {
-                attempt,
-                challenge,
-                epoch,
+                attempt: context.attempt,
+                challenge: context.challenge,
+                epoch: context.epoch,
                 events: Vec::new(),
                 io_count: 0,
                 reservation: None,
                 ready: None,
                 terminal: TraceTerminal::Failed,
             },
+            context,
             phase: GatePhase::New,
             reservation: None,
             ready: None,
@@ -261,7 +263,11 @@ impl FakeSocketGate {
             }
             return false;
         };
-        if self.phase != GatePhase::Announced || !ready_matches_reservation(&ready, &reservation) {
+        if self.phase != GatePhase::Announced
+            || self.context.status != AttemptStatus::Active
+            || !evidence_fresh(&self.context, ready.observed_tick)
+            || !ready_matches_reservation(&ready, &reservation)
+        {
             if !matches!(
                 self.phase,
                 GatePhase::Cancelled | GatePhase::TimedOut | GatePhase::Failed
@@ -736,8 +742,7 @@ impl PathWitness<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
@@ -795,7 +800,12 @@ mod tests {
         challenge: ChallengeId,
         epoch: Epoch,
     ) -> AttemptTrace {
-        let mut gate = FakeSocketGate::new(attempt, challenge, epoch);
+        let mut gate = FakeSocketGate::new(CurrentContext {
+            attempt,
+            challenge,
+            epoch,
+            ..context()
+        });
         assert!(gate.reserve(reservation_for(attempt, challenge, epoch, socket())));
         assert!(gate.announce());
         assert!(gate.acknowledge_readiness(ready_for(attempt, challenge, epoch, socket())));
@@ -928,8 +938,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn s24_local_remote_peer_and_stale_evidence_are_rejected() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn s24_local_remote_peer_and_stale_evidence_are_rejected() {
         for address in [
             Address::V4([127, 0, 0, 1]),
             Address::V4([169, 254, 1, 1]),
@@ -1081,7 +1091,7 @@ mod tests {
         flow.samples[0].tuple = post_io.flow;
         flow.samples[1].tuple = post_io.flow.reversed();
 
-        let mut gate = FakeSocketGate::new(attempt(), challenge(), epoch());
+        let mut gate = FakeSocketGate::new(context());
         assert!(gate.reserve(reservation));
         assert!(gate.announce());
         assert!(gate.acknowledge_readiness(ready));
@@ -1098,8 +1108,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn w1_provider_independent_socket_receipt_and_boundary_complete() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w1_provider_independent_socket_receipt_and_boundary_complete() {
         let reservation = reservation();
         let ready = ready();
         let post_io = post_io();
@@ -1113,8 +1123,8 @@ mod tests {
         assert!(receipt.server_observed_peer != post_io.flow.local);
     }
 
-    #[test]
-    fn w1b_tcp_udp_native_families_and_mapped_v4_witnesses_complete() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w1b_tcp_udp_native_families_and_mapped_v4_witnesses_complete() {
         let address_sets = [
             (
                 Address::V4([192, 0, 2, 10]),
@@ -1143,8 +1153,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn w1c_mapped_wildcard_and_mixed_address_families_are_rejected() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w1c_mapped_wildcard_and_mixed_address_families_are_rejected() {
         assert!(!Endpoint {
             address: mapped_v4([0, 0, 0, 0]),
             port: 443,
@@ -1186,8 +1196,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn w2_each_missing_leg_stays_incomplete() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w2_each_missing_leg_stays_incomplete() {
         let reservation = reservation();
         let ready = ready();
         let post_io = post_io();
@@ -1246,8 +1256,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn w2b_stale_replay_and_inactive_attempt_context_never_complete() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w2b_stale_replay_and_inactive_attempt_context_never_complete() {
         let reservation = reservation();
         let ready = ready();
         let post_io = post_io();
@@ -1327,8 +1337,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn w2c_unordered_or_stale_trace_cannot_complete_a_candidate() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w2c_unordered_or_stale_trace_cannot_complete_a_candidate() {
         let reservation = reservation();
         let ready = ready();
         let post_io = post_io();
@@ -1350,8 +1360,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn w2d_a_trace_for_another_socket_cannot_back_a_complete_candidate() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w2d_a_trace_for_another_socket_cannot_back_a_complete_candidate() {
         let context = context();
         let trace_for_a = successful_trace();
         let mut reservation_for_b = reservation();
@@ -1380,9 +1390,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn w2e_cancel_after_first_io_remains_in_the_trace() {
-        let mut gate = FakeSocketGate::new(attempt(), challenge(), epoch());
+    #[cfg_attr(test, test)]
+    pub(crate) fn w2e_cancel_after_first_io_remains_in_the_trace() {
+        let mut gate = FakeSocketGate::new(context());
         assert!(gate.reserve(reservation()));
         assert!(gate.announce());
         assert!(gate.acknowledge_readiness(ready()));
@@ -1411,10 +1421,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn w2c_fake_gate_refuses_io_until_ready_and_after_cancel_or_timeout() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w2c_fake_gate_refuses_io_until_ready_and_after_cancel_or_timeout() {
         for failed_readiness in [StreamReadiness::Missing, StreamReadiness::Unknown] {
-            let mut gate = FakeSocketGate::new(attempt(), challenge(), epoch());
+            let mut gate = FakeSocketGate::new(context());
             assert!(gate.reserve(reservation()));
             assert!(gate.announce());
             assert!(!gate.acknowledge_readiness(ReadyAcknowledgement {
@@ -1426,7 +1436,7 @@ mod tests {
         }
 
         for cancel in [true, false] {
-            let mut gate = FakeSocketGate::new(attempt(), challenge(), epoch());
+            let mut gate = FakeSocketGate::new(context());
             assert!(gate.reserve(reservation()));
             assert!(gate.announce());
             assert!(gate.acknowledge_readiness(ready()));
@@ -1444,7 +1454,7 @@ mod tests {
             ReservationOwnership::Unknown,
             ReservationOwnership::NotOwned,
         ] {
-            let mut gate = FakeSocketGate::new(attempt(), challenge(), epoch());
+            let mut gate = FakeSocketGate::new(context());
             assert!(!gate.reserve(SocketReservation {
                 ownership,
                 ..reservation()
@@ -1455,6 +1465,14 @@ mod tests {
         }
 
         for bad_ack in [
+            ReadyAcknowledgement {
+                observed_tick: 899,
+                ..ready()
+            },
+            ReadyAcknowledgement {
+                observed_tick: 1_001,
+                ..ready()
+            },
             ReadyAcknowledgement {
                 attempt: AttemptId(99),
                 ..ready()
@@ -1485,7 +1503,7 @@ mod tests {
                 ..ready()
             },
         ] {
-            let mut wrong_ack_gate = FakeSocketGate::new(attempt(), challenge(), epoch());
+            let mut wrong_ack_gate = FakeSocketGate::new(context());
             assert!(wrong_ack_gate.reserve(reservation()));
             assert!(wrong_ack_gate.announce());
             assert!(!wrong_ack_gate.acknowledge_readiness(bad_ack));
@@ -1495,8 +1513,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn w3_ready_ack_must_match_reserved_filter_before_post_io() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w3_ready_ack_must_match_reserved_filter_before_post_io() {
         let reservation = reservation();
         let post_io = post_io();
         let receipt = receipt();
@@ -1561,8 +1579,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn w4_post_io_observation_must_be_same_socket_and_actual_concrete_flow() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w4_post_io_observation_must_be_same_socket_and_actual_concrete_flow() {
         let reservation = reservation();
         let ready = ready();
         let receipt = receipt();
@@ -1643,8 +1661,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn w5_receipt_binds_attempt_challenge_target_transport_and_independent_source() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w5_receipt_binds_attempt_challenge_target_transport_and_independent_source() {
         let reservation = reservation();
         let ready = ready();
         let post_io = post_io();
@@ -1727,8 +1745,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn w6_aggregate_etw_or_unknown_are_not_same_flow_boundary_evidence() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w6_aggregate_etw_or_unknown_are_not_same_flow_boundary_evidence() {
         let reservation = reservation();
         let ready = ready();
         let post_io = post_io();
@@ -1763,8 +1781,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn w7_flow_boundary_requires_independent_same_socket_bidirectional_no_loss_samples() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn proxy_upstream_cannot_witness_client_even_when_endpoint_accepts() {
+        let BoundaryObservation::CorrelatedFlow(mut upstream) = boundary() else {
+            unreachable!()
+        };
+        // A fixture proxy completed the challenge on a different socket.
+        // Its physical counters agree with each other, but not the client.
+        upstream.socket = SocketId(socket().0 + 1);
+        upstream.flow.local.port += 1;
+        upstream.samples[0].tuple = upstream.flow;
+        upstream.samples[1].tuple = upstream.flow.reversed();
+        let accepted = receipt();
+        assert!(accepted.status == ReceiptStatus::Accepted);
+        assert_eq!(
+            complete_result(
+                &reservation(),
+                &ready(),
+                &post_io(),
+                &accepted,
+                &BoundaryObservation::CorrelatedFlow(upstream),
+            ),
+            WitnessResult::Rejected(WitnessRejection::BoundaryMismatch),
+        );
+    }
+
+    #[cfg_attr(test, test)]
+    pub(crate) fn w7_flow_boundary_requires_independent_same_socket_bidirectional_no_loss_samples()
+    {
         let reservation = reservation();
         let ready = ready();
         let post_io = post_io();
@@ -1912,8 +1956,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn w8_aggregate_matching_payload_bytes_still_cannot_replace_flow_correlation() {
+    #[cfg_attr(test, test)]
+    pub(crate) fn w8_aggregate_matching_payload_bytes_still_cannot_replace_flow_correlation() {
         let reservation = reservation();
         let ready = ready();
         let post_io = post_io();
