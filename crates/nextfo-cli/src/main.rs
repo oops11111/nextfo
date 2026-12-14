@@ -19,6 +19,8 @@
 mod connect_guard;
 mod guard_cmd;
 mod service_cmd;
+#[cfg(windows)]
+mod unguarded;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -646,10 +648,8 @@ fn run_connect_windows(
 ) -> ExitCode {
     use nextfo_session::first_hop_cache::{EmptyCache, RealBlockPresence};
     use nextfo_session::windows::{prepare, PrepareRequest, WindowsTunSteps};
-    use nextfo_session::TunSteps;
-    let setup_scope = nextfo_dataplane::windows_helper::enter_context(
-        nextfo_core::operation::OperationContext::setup(std::sync::Arc::new(|| false)),
-    );
+    let stop = unguarded::Stop::default();
+    let setup_scope = nextfo_dataplane::windows_helper::enter_context(stop.context());
     let prepared = match prepare(
         PrepareRequest {
             landing: &file.landing,
@@ -672,29 +672,9 @@ fn run_connect_windows(
         }
     };
     let (mut steps, _, _, _) = WindowsTunSteps::new(prepared, bin, dll, binding.1);
-    if let Err(error) = steps.start_unguarded().and_then(|()| steps.finish_setup()) {
-        eprintln!("nextfo-cli: {error}");
-        if let Err(error) = steps.restore() {
-            eprintln!("nextfo-cli: failed to restore routes/DNS: {error}");
-        }
-        return ExitCode::from(1);
-    }
-    print_connect_banner(&file, front.as_ref());
-    drop(setup_scope);
-    let code = match wait_for_ctrl_c_or_steps(&mut steps) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("nextfo-cli: {error}");
-            ExitCode::from(1)
-        }
-    };
-    let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
-    if let Err(error) = steps.restore() {
-        eprintln!("nextfo-cli: failed to restore routes/DNS: {error}");
-        return ExitCode::from(1);
-    }
-    println!("stopped; TUN, routes, and DNS restored; temporary clash-rs profile deleted.");
-    code
+    unguarded::run(&mut steps, stop, setup_scope, || {
+        print_connect_banner(&file, front.as_ref())
+    })
 }
 
 #[cfg(windows)]
@@ -856,23 +836,6 @@ fn which_clash_rs() -> Option<PathBuf> {
     None
 }
 
-#[cfg(windows)]
-fn wait_for_ctrl_c_or_steps(dataplane: &mut dyn nextfo_session::TunSteps) -> Result<(), String> {
-    let (tx, rx) = mpsc::channel();
-    ctrlc::set_handler(move || {
-        let _ = tx.send(());
-    })
-    .map_err(|e| format!("failed to install Ctrl+C handler: {e}"))?;
-    loop {
-        dataplane.check_dataplane()?;
-        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
-            Ok(()) => return Ok(()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Ctrl+C channel closed".into()),
-        }
-    }
-}
-
 fn wait_for_ctrl_c() -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     ctrlc::set_handler(move || {
@@ -950,7 +913,9 @@ Commands:
                    0.14.1 amd64 by default). On Ctrl+C, TUN, routes, and
                    DNS are restored. If another TUN/VPN already owns the
                    default route, connect refuses and does not modify
-                   Clash Verge.
+                   Clash Verge. Without --guard, network-change monitoring
+                   is required. DNS refresh failure stops the session
+                   and triggers cleanup without blocking public traffic.
   connect --guard  Adds the M4 WFP guard to connect --tun (default off;
                    Administrator). Requires --i-understand; without it,
                    prints 「我知道开启后公网只能经隧道；退出后默认保持阻断，需要手动解锁」,
