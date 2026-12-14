@@ -58,11 +58,13 @@ pub enum StartBarrierFailure {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) enum ServiceReadFailure {
     Unavailable,
     Malformed,
 }
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) trait JournalPort {
     type Receipt;
 
@@ -87,6 +89,7 @@ pub(crate) trait JournalPort {
     }
 }
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) trait ServiceConfigPort {
     fn read_profile(&mut self) -> Result<ProfileFields, ServiceReadFailure>;
     fn disable_start_mode(&mut self) -> Result<(), ()>;
@@ -96,6 +99,7 @@ pub(crate) trait ServiceConfigPort {
     }
 }
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn check_bound_old_image_command<S: ServiceConfigPort>(
     service: &mut S,
 ) -> Result<(), StartBarrierFailure> {
@@ -106,6 +110,7 @@ fn check_bound_old_image_command<S: ServiceConfigPort>(
     }
 }
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn match_start_type(
     fields: ProfileFields,
     expected_start_type: u32,
@@ -122,6 +127,7 @@ fn match_start_type(
     })
 }
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn map_read_failure(error: ServiceReadFailure) -> StartBarrierFailure {
     match error {
         ServiceReadFailure::Unavailable => StartBarrierFailure::ServiceUnavailable,
@@ -129,6 +135,7 @@ fn map_read_failure(error: ServiceReadFailure) -> StartBarrierFailure {
     }
 }
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn record_nonconfirmed<J: JournalPort>(
     journal: &mut J,
     receipt: J::Receipt,
@@ -152,6 +159,7 @@ fn record_nonconfirmed<J: JournalPort>(
 /// Run the production ordering over a single service adapter and one writer.
 /// The factory is deliberately invoked only after an initial read-only profile
 /// check, so a plainly ineligible service does not consume a fresh journal leaf.
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) fn execute_start_barrier<J, S, F, C>(
     service: &mut S,
     create_journal: F,
@@ -344,6 +352,7 @@ pub enum OwnerStopFailureKind {
 
 #[cfg(feature = "i2-owner-stop")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) struct OwnerStopOutcomeFailure {
     pub cause: OwnerStopFailureKind,
     pub journal_error: Option<JournalFailureKind>,
@@ -364,6 +373,7 @@ impl From<OwnerStopFailureKind> for OwnerStopOutcomeFailure {
 pub(crate) enum OwnerServiceState {
     Running,
     #[cfg(any(windows, feature = "i2-image-stop"))]
+    #[allow(dead_code)] // constructed only under i2-image-stop/tests
     StartPending,
     Stopped,
     Other,
@@ -382,6 +392,7 @@ pub(crate) struct OwnerServiceSnapshot {
 
 #[cfg(feature = "i2-owner-stop")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) enum PeerWait {
     Signaled,
     Timeout,
@@ -389,12 +400,14 @@ pub(crate) enum PeerWait {
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) trait OwnerStopServicePort: ServiceConfigPort {
     fn query_owner_status(&mut self) -> Result<OwnerServiceSnapshot, ()>;
     fn stop_owner(&mut self) -> Result<(), ()>;
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) trait OwnerStopPeerPort {
     fn matches_service_process(&mut self, process_id: u32) -> Result<bool, ()>;
     fn wait_for_exit(&mut self, timeout_ms: u32) -> PeerWait;
@@ -1419,6 +1432,7 @@ where
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) const OWNER_STOP_WAIT_MS: u32 = 30_000;
 
 #[cfg(feature = "i2-image-stop")]
@@ -1437,11 +1451,13 @@ pub(crate) struct StagedImageStopFailure<J, P> {
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn is_running_owner(snapshot: OwnerServiceSnapshot) -> bool {
     snapshot.own_process && snapshot.state == OwnerServiceState::Running && snapshot.process_id != 0
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn verify_old_command<S: OwnerStopServicePort>(
     service: &mut S,
 ) -> Result<(), OwnerStopFailureKind> {
@@ -1453,6 +1469,7 @@ fn verify_old_command<S: OwnerStopServicePort>(
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) fn open_owner_pipe_if_active<P>(
     cancelled: bool,
     open: impl FnOnce() -> Result<P, ()>,
@@ -1529,6 +1546,7 @@ where
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn record_owner_stop_failure<J: JournalPort>(
     journal: &mut J,
     receipt: J::Receipt,
@@ -1551,6 +1569,7 @@ fn record_owner_stop_failure<J: JournalPort>(
 /// every error. Pre-effect refusals record Failed after intent; once the
 /// synchronous STOP call begins, every unconfirmed path records Unknown.
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) fn execute_owner_stop<J, S, P, C>(
     journal: &mut J,
     service: &mut S,
@@ -1829,6 +1848,7 @@ where
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn remaining_ms(deadline: std::time::Instant, now: std::time::Instant) -> Option<u32> {
     let remaining = deadline.checked_duration_since(now)?;
     if remaining.is_zero() {

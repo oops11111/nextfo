@@ -2578,7 +2578,7 @@ mod tests {
         assert!(!g.restored);
         assert!(g.dns_changed, "failed restore stays retryable");
         let calls = fake.calls();
-        let restores: Vec<&str> = calls[8..].iter().map(|call| script_of(call)).collect();
+        let restores: Vec<&str> = calls[8..].iter().map(script_of).collect();
         assert_eq!(restores.len(), 3, "restore attempts all three NICs");
         assert!(
             restores[0]

@@ -22,9 +22,31 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+#[cfg(any(
+    test,
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
+use crate::{validate, Verdict};
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 use crate::{
-    validate, Applicability, ByteClaim, CoverageScope, Manifest, ObligationKind, RelationKind,
-    RelationTarget, Role, RootClaim, Verdict,
+    Applicability, ByteClaim, CoverageScope, Manifest, ObligationKind, RelationKind,
+    RelationTarget, Role, RootClaim,
 };
 
 const MAGIC_V1: &[u8; 8] = b"NFXJNL01";
@@ -40,7 +62,29 @@ const ZERO_DIGEST: [u8; 32] = [0; 32];
 const RECORD_DOMAIN_V1: &[u8] = b"nextfo-payload-journal-record-v1\0";
 const RECORD_DOMAIN_V2: &[u8] = b"nextfo-payload-journal-record-v2\0";
 const RECORD_DOMAIN_V3: &[u8] = b"nextfo-payload-journal-record-v3\0";
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 const MANIFEST_DOMAIN: &[u8] = b"nextfo-payload-journal-manifest-v2\0";
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 const SCOPE_DOMAIN: &[u8] = b"nextfo-payload-journal-scope-v1\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,6 +552,7 @@ impl Journal {
     /// through the protected-storage fresh-leaf path
     /// (`Journal::from_created_file`); this constructor remains for tests
     /// and in-crate fixtures only.
+    #[cfg(test)]
     pub(crate) fn create(
         path: impl AsRef<Path>,
         manifest: &Manifest,
@@ -581,6 +626,7 @@ impl Journal {
         old_service_image_binding_for(self.attempt, self.manifest_binding, manifest, scope)
     }
 
+    #[cfg(any(test, all(windows, feature = "protected-transaction-storage")))]
     fn from_empty_file(
         file: File,
         attempt: AttemptId,
@@ -1823,6 +1869,17 @@ fn read_bounded(file: &mut File) -> Result<Vec<u8>, JournalError> {
     Ok(bytes)
 }
 
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 pub(crate) fn validate_scope(
     manifest: &Manifest,
     scope: &JournalScope<'_>,
@@ -1931,6 +1988,17 @@ fn old_service_image_binding_for(
     })
 }
 
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 fn observed_record<'a>(
     manifest: &'a Manifest,
     id: &str,
@@ -1984,6 +2052,17 @@ fn is_canonical_service_image_path(path: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 fn distinct_content(left: &crate::Record, right: &crate::Record) -> bool {
     match (&left.bytes, &right.bytes) {
         (ByteClaim::Observed(left), ByteClaim::Observed(right)) => {
@@ -1995,6 +2074,17 @@ fn distinct_content(left: &crate::Record, right: &crate::Record) -> bool {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 fn has_install_relation(manifest: &Manifest, package: &str, installed: &str) -> bool {
     manifest.relations.iter().any(|relation| {
         relation.kind == RelationKind::Installs
@@ -2009,6 +2099,17 @@ fn has_install_relation(manifest: &Manifest, package: &str, installed: &str) -> 
 /// Duplicates are preserved as a multiset. Domain bumped to v2: journals
 /// bound under the order-sensitive v1 digest refuse recovery binding
 /// checks and hold, rather than silently matching a different manifest.
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 fn manifest_digest(manifest: &Manifest) -> [u8; 32] {
     fn sorted_subdigests(items: impl Iterator<Item = [u8; 32]>) -> Vec<[u8; 32]> {
         let mut digests: Vec<[u8; 32]> = items.collect();
@@ -2122,6 +2223,17 @@ fn manifest_digest(manifest: &Manifest) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 fn hash_optional_string(hasher: &mut Sha256, value: Option<&str>) {
     match value {
         Some(value) => {
@@ -2132,11 +2244,33 @@ fn hash_optional_string(hasher: &mut Sha256, value: Option<&str>) {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
 
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 fn role_tag(role: Role) -> u8 {
     match role {
         Role::Evidence => 1,
@@ -2153,6 +2287,17 @@ fn role_tag(role: Role) -> u8 {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 fn relation_tag(kind: RelationKind) -> u8 {
     match kind {
         RelationKind::BuildsFrom => 1,
@@ -2166,6 +2311,17 @@ fn relation_tag(kind: RelationKind) -> u8 {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "manifest-inputs",
+    all(
+        windows,
+        any(
+            feature = "protected-transaction-storage",
+            feature = "protected-image-staging"
+        )
+    )
+))]
 fn obligation_tag(kind: ObligationKind) -> u8 {
     match kind {
         ObligationKind::SourceIdentity => 1,

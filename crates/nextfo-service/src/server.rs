@@ -3,6 +3,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::sync::Mutex;
+#[cfg(any(windows, test))]
 use std::time::{Duration, Instant};
 
 use crate::authz::CallerIdentity;
@@ -54,12 +55,14 @@ const MAX_CONSECUTIVE_BLANK_LINES: usize = 100;
 /// Production clients are one-shot (hello + one request, business budget
 /// 120 s), so 15 minutes is generous for any legitimate exchange while
 /// still bounding how long one connection can deny the management plane.
+#[cfg(any(windows, test))]
 pub(crate) const SERVE_ABSOLUTE_LIFETIME: Duration = Duration::from_secs(900);
 
 /// Total time one partial line may take to arrive (P1-15 / S-2), counted
 /// from its first byte. A request line is at most [`MAX_LINE_BYTES`] and
 /// production clients write it in one write; dripping it byte by byte
 /// cannot extend this deadline.
+#[cfg(any(windows, test))]
 pub(crate) const SERVE_HALF_LINE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Deadline arithmetic for one served connection: a sliding idle deadline
@@ -68,6 +71,7 @@ pub(crate) const SERVE_HALF_LINE_LIMIT: Duration = Duration::from_secs(60);
 /// platform-independent so the arithmetic is unit-tested off Windows; the
 /// Windows pipe glue feeds it real transfers and uses [`Self::deadline`]
 /// as the overlapped-I/O deadline, so expiry disconnects the client.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone)]
 pub(crate) struct ServeBudget {
     idle: Duration,
@@ -77,6 +81,7 @@ pub(crate) struct ServeBudget {
     partial_since: Option<Instant>,
 }
 
+#[cfg(any(windows, test))]
 impl ServeBudget {
     /// A budget starting at `now`: idle deadline `now + idle`, absolute
     /// deadline `now + SERVE_ABSOLUTE_LIFETIME`.

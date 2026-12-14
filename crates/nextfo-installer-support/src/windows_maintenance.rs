@@ -4,12 +4,14 @@ use std::marker::PhantomData;
 use std::ptr::{null, null_mut};
 
 #[cfg(feature = "i2-image-stop")]
+use nextfo_payload_manifest_contract::journal::JournalScope;
+#[cfg(feature = "i2-image-stop")]
 use nextfo_payload_manifest_contract::journal::{JournalEntry, JournalHistory, RecoveryAction};
-use nextfo_payload_manifest_contract::journal::{
-    JournalError, JournalScope, Operation, OperationResult,
-};
+use nextfo_payload_manifest_contract::journal::{JournalError, Operation, OperationResult};
 #[cfg(feature = "i2-image-stop")]
 use nextfo_payload_manifest_contract::protected_storage::seal_staged_service_image_for_switch;
+#[cfg(feature = "i2-image-stop")]
+use nextfo_payload_manifest_contract::protected_storage::CancellationToken;
 #[cfg(feature = "i2-image-stage")]
 use nextfo_payload_manifest_contract::protected_storage::{
     bind_old_service_image, reverify_staged_service_image, BoundOldServiceImage,
@@ -20,10 +22,14 @@ use nextfo_payload_manifest_contract::protected_storage::{
     open_existing_system_recovery_session, ProtectedRecoverySession,
 };
 use nextfo_payload_manifest_contract::protected_storage::{
-    CancellationToken, ProtectedJournal, ProtectedStorageError,
+    ProtectedJournal, ProtectedStorageError,
 };
+#[cfg(feature = "i2-image-stop")]
 use nextfo_payload_manifest_contract::Manifest;
-use windows_service::service::{Service, ServiceAccess};
+use windows_service::service::Service;
+#[cfg(feature = "i2-image-stop")]
+use windows_service::service::ServiceAccess;
+#[cfg(feature = "i2-image-stop")]
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 #[cfg(feature = "i2-image-stop")]
 use windows_sys::Win32::System::Services::StartServiceW;
@@ -34,6 +40,10 @@ use windows_sys::Win32::System::Services::{
 use crate::config_profile::ProfileFields;
 #[cfg(feature = "i2-image-stop")]
 use crate::config_profile::{matches_fixed_profile_with_start, SERVICE_AUTO_START};
+#[cfg(feature = "i2-image-stop")]
+use crate::maintenance::OwnerStopFailureKind;
+#[cfg(feature = "i2-image-stop")]
+use crate::maintenance::StartBarrierFailure;
 #[cfg(feature = "i2-image-stop")]
 use crate::maintenance::{
     drop_owner_only_after_success, execute_staged_image_commit, CommitImageFailureKind,
@@ -54,13 +64,10 @@ use crate::maintenance::{
     ServiceStartRequestFailureKind, ServiceStartRequestPort, ServiceStartState,
     StartModeRestoreFailureKind, StartModeRestoreServicePort, StartServiceCall,
 };
-use crate::maintenance::{
-    JournalFailureKind, JournalPort, ServiceConfigPort, ServiceReadFailure, StartBarrierFailure,
-};
+use crate::maintenance::{JournalFailureKind, JournalPort, ServiceConfigPort, ServiceReadFailure};
 #[cfg(feature = "i2-owner-stop")]
 use crate::maintenance::{
-    OwnerServiceSnapshot, OwnerServiceState, OwnerStopFailureKind, OwnerStopPeerPort,
-    OwnerStopServicePort, PeerWait,
+    OwnerServiceSnapshot, OwnerServiceState, OwnerStopPeerPort, OwnerStopServicePort, PeerWait,
 };
 #[cfg(feature = "i2-image-stop")]
 use crate::recovery::{
@@ -74,6 +81,7 @@ use crate::windows_preflight::read_service_config_snapshot;
 use crate::OldImageCommandRefusal;
 use crate::PreflightRefusal;
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 const SERVICE_NAME: &str = "NextfoGuard";
 
 /// Fixed stage for a failed bound-image stop transaction. It never contains
@@ -1770,6 +1778,7 @@ impl ServiceStartRequestPort for NativeServiceStartRequest<'_, '_> {
     }
 }
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 struct NativeService<'service, 'image, 'journal> {
     service: &'service Service,
     #[cfg(feature = "i2-image-stage")]
@@ -1831,6 +1840,7 @@ impl ServiceConfigPort for NativeService<'_, '_, '_> {
     }
 }
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn map_service_read(error: PreflightRefusal) -> ServiceReadFailure {
     match error {
         PreflightRefusal::MalformedConfiguration => ServiceReadFailure::Malformed,
@@ -1841,6 +1851,7 @@ fn map_service_read(error: PreflightRefusal) -> ServiceReadFailure {
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn query_owner_status(service: &Service) -> Result<OwnerServiceSnapshot, ()> {
     use windows_sys::Win32::System::Services::{
         QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_RUNNING, SERVICE_START_PENDING,
@@ -1877,6 +1888,7 @@ fn query_owner_status(service: &Service) -> Result<OwnerServiceSnapshot, ()> {
 }
 
 #[cfg(feature = "i2-owner-stop")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn stop_service_owner(service: &Service) -> Result<(), ()> {
     use windows_sys::Win32::System::Services::{
         ControlService, SERVICE_CONTROL_STOP, SERVICE_STATUS,
@@ -1973,6 +1985,7 @@ impl JournalPort for StagedImageTransitionJournal<'_> {
     }
 }
 
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 fn map_storage_failure(error: ProtectedStorageError) -> JournalFailureKind {
     match error {
         ProtectedStorageError::ActorUnavailable => JournalFailureKind::ActorUnavailable,

@@ -127,8 +127,10 @@ pub(crate) fn repair_ack(i_understand: bool) -> Result<(), &'static str> {
 
 /// Journal file names in a per-SID config directory (kept in sync with
 /// `nextfo-service`'s subscription store).
+#[cfg(any(windows, test))]
 const JOURNAL_NAMES: [&str; 2] = ["subscription.transaction", "subscription.transaction.next"];
 
+#[cfg(any(windows, test))]
 fn refuse_repair_link(path: &std::path::Path, what: &str) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -147,6 +149,7 @@ fn refuse_repair_link(path: &std::path::Path, what: &str) -> Result<bool, String
 /// paths are returned. Nothing is deleted and the legacy copy/URL
 /// pair is not touched. Refuses a malformed SID, links at any level,
 /// and a directory with no journal (nothing to repair).
+#[cfg(any(windows, test))]
 pub(crate) fn quarantine_subscription_journal(
     config_base: &std::path::Path,
     sid: &str,

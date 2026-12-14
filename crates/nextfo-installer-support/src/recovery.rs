@@ -86,10 +86,10 @@ pub(crate) fn plan_recovery_with_pending(
     for entry in &history.entries {
         match *entry {
             JournalEntry::RecoveryIntent { action, .. } => last_step = Some((action, None)),
-            JournalEntry::RecoveryResult { action, result, .. } => {
-                if last_step.is_some_and(|(pending, _)| pending == action) {
-                    last_step = Some((action, Some(result)));
-                }
+            JournalEntry::RecoveryResult { action, result, .. }
+                if last_step.is_some_and(|(pending, _)| pending == action) =>
+            {
+                last_step = Some((action, Some(result)));
             }
             _ => {}
         }

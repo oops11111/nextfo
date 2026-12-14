@@ -3,6 +3,7 @@ use crate::PreflightRefusal;
 const EXPECTED_SERVICE_TYPE: u32 = 0x10; // SERVICE_WIN32_OWN_PROCESS
 pub(crate) const SERVICE_AUTO_START: u32 = 0x2;
 #[cfg(feature = "i2-start-barrier")]
+#[allow(dead_code)] // seam retained for i2-image-stop; no entry under lesser features (I-4)
 pub(crate) const SERVICE_DISABLED: u32 = 0x4;
 const EXPECTED_ERROR_CONTROL: u32 = 0x1; // SERVICE_ERROR_NORMAL
 pub(crate) const EXPECTED_ACCOUNT: &[u8] = b"LocalSystem";

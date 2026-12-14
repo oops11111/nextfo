@@ -603,10 +603,11 @@ fn zero_clash_entry(entry: &mut ClashProxy) {
         &mut entry.alpn,
         &mut entry.tls_cert,
         &mut entry.tls_key,
-    ] {
-        if let Some(value) = value {
-            zero_yaml_value(value);
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        zero_yaml_value(value);
     }
 }
 
@@ -620,7 +621,7 @@ fn ingest_clash_entry(entry: &ClashProxy, result: &mut ParseResult) {
     let name = entry.name.clone().unwrap_or_else(|| type_name.clone());
 
     match type_name.as_str() {
-        "ss" | "ss-aead" => match clash_ss(&entry, name) {
+        "ss" | "ss-aead" => match clash_ss(entry, name) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => result.skipped.push(SkippedNode {
                 name: entry.name.clone(),
@@ -628,25 +629,25 @@ fn ingest_clash_entry(entry: &ClashProxy, result: &mut ParseResult) {
                 reason,
             }),
         },
-        "vmess" => match clash_uuid_node(&entry, name, |uuid| ProxyKind::Vmess { uuid }) {
+        "vmess" => match clash_uuid_node(entry, name, |uuid| ProxyKind::Vmess { uuid }) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
-        "vless" => match clash_vless(&entry, name) {
+        "vless" => match clash_vless(entry, name) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
-        "trojan" => match clash_password_node(&entry, name, "trojan", |password| {
-            ProxyKind::Trojan { password }
+        "trojan" => match clash_password_node(entry, name, "trojan", |password| ProxyKind::Trojan {
+            password,
         }) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
-        "hysteria2" | "hy2" => match clash_hysteria2(&entry, name) {
+        "hysteria2" | "hy2" => match clash_hysteria2(entry, name) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
-        "anytls" => match clash_anytls(&entry, name) {
+        "anytls" => match clash_anytls(entry, name) {
             Ok(node) => result.nodes.push(node),
             Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
@@ -2051,7 +2052,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
 
 /// Borrowed identity fields (P1-31): cloning the uuid/method into
 /// owned Strings left unzeroed secret copies behind.
-fn identity_fields<'a>(kind: &'a ProxyKind) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>) {
+fn identity_fields(kind: &ProxyKind) -> (Option<&str>, Option<&str>, Option<&str>) {
     match kind {
         ProxyKind::Shadowsocks { method, password } => {
             (Some(method.as_str()), None, Some(password.expose()))
@@ -2200,11 +2201,11 @@ mod tests {
         let legacy =
             "ss://YWVzLTI1Ni1nY206ZXhhbXBsZS1wYXNzd29yZC1ub3QtcmVhbEAyMDMuMC4xMTMuMjM6ODM4OA==";
         for line in [
-            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?%70lugin=obfs-local#enc\n"),
-            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?plugin-opts=obfs%3Dhttp#opts\n"),
-            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?%70lugin%2Dopts=obfs%3Dhttp#enc-opts\n"),
-            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?plugin-opts#bare-opts\n"),
-            format!("ss://aes-256-gcm:fixture-only@203.0.113.21:8388?PLUGIN=obfs-local#upper\n"),
+            "ss://aes-256-gcm:fixture-only@203.0.113.21:8388?%70lugin=obfs-local#enc\n".to_string(),
+            "ss://aes-256-gcm:fixture-only@203.0.113.21:8388?plugin-opts=obfs%3Dhttp#opts\n".to_string(),
+            "ss://aes-256-gcm:fixture-only@203.0.113.21:8388?%70lugin%2Dopts=obfs%3Dhttp#enc-opts\n".to_string(),
+            "ss://aes-256-gcm:fixture-only@203.0.113.21:8388?plugin-opts#bare-opts\n".to_string(),
+            "ss://aes-256-gcm:fixture-only@203.0.113.21:8388?PLUGIN=obfs-local#upper\n".to_string(),
             format!("{legacy}?%70lugin=obfs-local#legacy-enc\n"),
             format!("{legacy}?plugin-opts=obfs%3Dhttp#legacy-opts\n"),
         ] {
