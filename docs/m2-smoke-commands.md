@@ -35,7 +35,7 @@ cargo build -p nextfo-cli
 & $NF smoke --exit-file $env:USERPROFILE\.nextfo\smoke\exit-vless.yaml --listen 127.0.0.1:17890 --clash-bin <path-to-clash-rs.exe>
 ```
 
-期望：退出码在 Ctrl+C 之前保持运行（启动成功后不立即退出）、打印 listen 与落地 `name` / `server` / 协议变体，以及 `check_url` 是否存在；输出中无 UUID、密码、公钥全文。若落地是 HY2 或 `!enabled_for_connect()`，进程以非 0 退出，并说明「仅解析，不作为连接验收」。
+期望：退出码在 Ctrl+C 之前保持运行（启动成功后不立即退出）、打印本机回环监听地址、协议、单跳或两跳以及 `check_url` 是否存在。连接提示不显示节点名、节点 ID、远端地址、检查网址或密钥。仅显式运行 `--list-fronts` 时列出节点供选择。若落地是 HY2 或 `!enabled_for_connect()`，进程以非 0 退出，并说明「仅解析，不作为连接验收」。
 
 终端 B：
 

@@ -177,18 +177,14 @@ fn run_smoke(
     let exit_file = exit_file.unwrap();
     let file = match nextfo_exitfile::parse_path(&exit_file) {
         Ok(file) => file,
-        Err(e) => {
-            eprintln!("nextfo-cli: failed to parse landing file: {e}");
+        Err(_) => {
+            eprintln!("nextfo-cli: failed to parse landing file");
             return ExitCode::from(1);
         }
     };
 
     if !file.landing.enabled_for_connect() {
-        eprintln!(
-            "nextfo-cli: landing '{}' is parsed only and is not enabled for connect ({}). 仅解析，不作为连接验收。",
-            file.landing.name,
-            protocol_variant(&file.landing.params)
-        );
+        eprintln!("nextfo-cli: {}", unsupported_landing(&file.landing.params));
         return ExitCode::from(1);
     }
 
@@ -367,17 +363,13 @@ fn run_connect(
     };
     let file = match nextfo_exitfile::parse_bytes(&exit_bytes) {
         Ok(file) => file,
-        Err(e) => {
-            eprintln!("nextfo-cli: failed to parse landing file: {e}");
+        Err(_) => {
+            eprintln!("nextfo-cli: failed to parse landing file");
             return ExitCode::from(1);
         }
     };
     if !file.landing.enabled_for_connect() {
-        eprintln!(
-            "nextfo-cli: landing '{}' is parsed only and is not enabled for connect ({}). 仅解析，不作为连接验收。",
-            file.landing.name,
-            protocol_variant(&file.landing.params)
-        );
+        eprintln!("nextfo-cli: {}", unsupported_landing(&file.landing.params));
         return ExitCode::from(1);
     }
     let front = match resolve_front_copy(sub_bytes.as_deref(), front_id, front_name) {
@@ -682,20 +674,7 @@ fn print_connect_banner(file: &ExitFile, front: Option<&ProxyNode>) {
     println!(
         "mode: Windows TUN (control SOCKS is a readiness probe only; do not use it for checks)"
     );
-    println!("landing name: {}", file.landing.name);
-    println!("protocol: {}", protocol_variant(&file.landing.params));
-    match front {
-        Some(front) => {
-            println!(
-                "front: id={} name={} protocol={}",
-                front.id.as_str(),
-                front.name,
-                front_protocol(&front.kind)
-            );
-            println!("chain: front -> landing (connect-via), single-hop is not used");
-        }
-        None => println!("front: none (single hop, the default)"),
-    }
+    println!("{}", connection_summary(file, front, None));
     println!(
         "dataplane: clash-rs {} sidecar with tun.enable / route-all / dns-hijack",
         nextfo_dataplane::clashrs_config::CLASH_RS_TAG
@@ -727,17 +706,19 @@ fn resolve_front_copy(
     let text =
         std::str::from_utf8(bytes).map_err(|_| (1, "subscription file is not UTF-8".into()))?;
     let parsed = nextfo_sub::parse_subscription(text)
-        .map_err(|e| (1, format!("failed to parse subscription file: {e}")))?;
-    let (usable, skipped) = classify_fronts(&parsed);
-    if usable.is_empty() {
-        print_front_listing(&usable, &skipped);
-        return Err((
-            1,
-            "no usable front hop in the subscription. 链式未测，等待协调方。".into(),
-        ));
+        .map_err(|_| (1, "failed to parse subscription file".to_string()))?;
+    let (usable, _) = classify_fronts(&parsed);
+    let selected = if usable.is_empty() {
+        Err(nextfo_session::front::FrontError::NoUsable)
+    } else {
+        select_usable_front(&usable, front_id.as_deref(), front_name.as_deref())
     }
-    let selected = select_usable_front(&usable, front_id.as_deref(), front_name.as_deref())
-        .map_err(|e| (1, e.to_string()))?;
+    .map_err(|e| {
+        let reason = e.redacted();
+        (1, format!(
+            "{reason}. Use --list-fronts and select with --front-id. Refusing to start without the requested front."
+        ))
+    })?;
     Ok(Some(selected))
 }
 
@@ -769,28 +750,47 @@ fn print_front_listing(usable: &[ProxyNode], skipped: &[SkippedNode]) {
     }
 }
 
-fn print_smoke_banner(listen: &str, file: &ExitFile, front: Option<&ProxyNode>) {
-    let check = match &file.check_url {
-        Some(_) => "present",
-        None => "absent",
+fn connection_summary(file: &ExitFile, front: Option<&ProxyNode>, listen: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    if let Some(address) = listen {
+        let local = address
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .filter(|addr| addr.ip().is_loopback());
+        lines.push(match local {
+            Some(addr) => format!("listen: {addr}"),
+            None => "listen: redacted".into(),
+        });
+    }
+    lines.push(format!(
+        "protocol: {}",
+        protocol_variant(&file.landing.params)
+    ));
+    let check = if file.check_url.is_some() {
+        "present"
+    } else {
+        "absent"
     };
-    println!("listen: {listen}");
-    println!("landing name: {}", file.landing.name);
-    println!("landing server: {}", file.landing.server);
-    println!("protocol: {}", protocol_variant(&file.landing.params));
-    println!("check_url: {check}");
+    lines.push(format!("check_url: {check}"));
     match front {
         Some(front) => {
-            println!(
-                "front: id={} name={} protocol={}",
-                front.id.as_str(),
-                front.name,
-                front_protocol(&front.kind)
-            );
-            println!("chain: front -> landing (connect-via)");
+            lines.push(format!("front: protocol={}", kind_type_name(&front.kind)));
+            lines.push("chain: front -> landing (connect-via)".into());
         }
-        None => println!("front: none (single hop)"),
+        None => lines.push("front: none (single hop)".into()),
     }
+    lines.join("\n")
+}
+
+fn unsupported_landing(params: &LandingParams) -> String {
+    format!(
+        "landing is parsed only and is not enabled for connect ({}). 仅解析，不作为连接验收。",
+        protocol_variant(params)
+    )
+}
+
+fn print_smoke_banner(listen: &str, file: &ExitFile, front: Option<&ProxyNode>) {
+    println!("{}", connection_summary(file, front, Some(listen)));
     println!(
         "dataplane: clash-rs {} sidecar (process name clash-rs)",
         nextfo_dataplane::clashrs_config::CLASH_RS_TAG
@@ -800,7 +800,10 @@ fn print_smoke_banner(listen: &str, file: &ExitFile, front: Option<&ProxyNode>) 
 
 fn protocol_variant(params: &LandingParams) -> String {
     match params {
-        LandingParams::VlessReality { flow, .. } => format!("vless-reality ({flow})"),
+        LandingParams::VlessReality { flow, .. } if flow == nextfo_core::DEFAULT_VLESS_FLOW => {
+            format!("vless-reality ({})", nextfo_core::DEFAULT_VLESS_FLOW)
+        }
+        LandingParams::VlessReality { .. } => "vless-reality".into(),
         LandingParams::SsAead { method, .. } => format!("ss-aead ({})", method.as_str()),
         LandingParams::Hysteria2 { .. } => "hysteria2".into(),
     }
@@ -1148,8 +1151,104 @@ mod tests {
     }
 
     #[test]
+    fn connection_summary_only_exposes_protocol_hops_and_local_listener() {
+        let mut file =
+            nextfo_exitfile::parse_path(&fixtures().join("exit/ss-aead-no-checkurl.yaml")).unwrap();
+        file.landing.name = "private-landing".into();
+        file.landing.server = "<EGRESS>".into();
+        file.landing.port = 45123;
+        file.landing.params = LandingParams::SsAead {
+            method: SsMethod::Aes256Gcm,
+            password: Secret::new("private-landing-key"),
+        };
+        let front = nextfo_core::ProxyNode {
+            id: nextfo_core::NodeId::from_hex("abcdefab".repeat(4)),
+            name: "private-front".into(),
+            server: "front.invalid".into(),
+            port: 45234,
+            kind: nextfo_core::ProxyKind::Shadowsocks {
+                method: "aes-128-gcm".into(),
+                password: Secret::new("private-front-key"),
+            },
+        };
+        for listen in [None, Some("127.0.0.1:17890")] {
+            for node in [None, Some(&front)] {
+                for check in [
+                    None,
+                    Some("https://check.invalid/?token=private-check".into()),
+                ] {
+                    file.check_url = check;
+                    let text = super::connection_summary(&file, node, listen);
+                    for private in [
+                        "private-",
+                        "<EGRESS>",
+                        "45123",
+                        front.id.as_str(),
+                        "front.invalid",
+                        "45234",
+                        "check.invalid",
+                    ] {
+                        assert!(!text.contains(private));
+                    }
+                    assert!(text.contains("protocol: ss-aead"));
+                    assert!(text.contains(if file.check_url.is_some() {
+                        "check_url: present"
+                    } else {
+                        "check_url: absent"
+                    }));
+                    assert_eq!(text.contains("127.0.0.1:17890"), listen.is_some());
+                    assert_eq!(text.contains("single hop"), node.is_none());
+                    assert_eq!(text.contains("front -> landing"), node.is_some());
+                    assert_eq!(text.contains("front: protocol=ss"), node.is_some());
+                }
+            }
+        }
+        for listen in ["private-listener", "<EGRESS>:45123", "0.0.0.0:45123"] {
+            assert!(!super::connection_summary(&file, None, Some(listen)).contains(listen));
+        }
+    }
+
+    #[test]
+    fn connection_selection_error_does_not_repeat_selectors_or_candidates() {
+        let bytes = std::fs::read(fixtures().join("sub/clash-ss-plugin.yaml")).unwrap();
+        for (id, name) in [
+            (Some("private-id".into()), None),
+            (None, Some("private-name".into())),
+        ] {
+            let (code, message) = super::resolve_front_copy(Some(&bytes), id, name).unwrap_err();
+            assert_eq!(code, 1);
+            assert!(!message.contains("private-"));
+            assert!(message.contains("no usable") && message.contains("--list-fronts"));
+        }
+    }
+
+    #[test]
+    fn connection_refuses_unusable_and_ambiguous_fronts_without_listing() {
+        let skipped = b"proxies:\n - {name: private-skipped, type: wireguard, server: front.invalid, port: 45123}";
+        let ambiguous = b"proxies:\n - {name: private-duplicate, type: ss, server: front.invalid, port: 45123, cipher: aes-128-gcm, password: private-key}\n - {name: private-duplicate, type: ss, server: front.invalid, port: 45234, cipher: aes-128-gcm, password: private-key}";
+        for (bytes, reason) in [
+            (skipped.as_slice(), "no usable"),
+            (ambiguous.as_slice(), "ambiguous"),
+        ] {
+            let (code, message) =
+                super::resolve_front_copy(Some(bytes), None, Some("private-duplicate".into()))
+                    .unwrap_err();
+            assert_eq!(code, 1);
+            assert!(message.contains(reason));
+            assert!(message.contains("--list-fronts") && message.contains("--front-id"));
+            assert!(!message.contains("private-"));
+            let parsed =
+                nextfo_sub::parse_subscription(std::str::from_utf8(bytes).unwrap()).unwrap();
+            assert!(parsed
+                .nodes
+                .iter()
+                .all(|node| !message.contains(node.id.as_str())));
+        }
+    }
+
+    #[test]
     fn protocol_variant_has_no_secrets() {
-        let vless = LandingParams::VlessReality {
+        let mut vless = LandingParams::VlessReality {
             uuid: Secret::new("00000000-0000-4000-8000-000000000003"),
             flow: "xtls-rprx-vision".into(),
             reality: nextfo_core::RealityParams {
@@ -1163,6 +1262,11 @@ mod tests {
         assert!(!text.contains("00000000"));
         assert!(!text.contains("BBBB"));
         assert!(!text.contains("01"));
+        if let LandingParams::VlessReality { flow, .. } = &mut vless {
+            *flow = "private-flow".into();
+        }
+        assert_eq!(protocol_variant(&vless), "vless-reality");
+        assert!(!super::unsupported_landing(&vless).contains("private-flow"));
 
         let ss = LandingParams::SsAead {
             method: SsMethod::Aes256Gcm,
