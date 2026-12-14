@@ -68,7 +68,8 @@
 //! [`crate::core::ServiceCore`] after an authorized disconnect, and never on
 //! service stop or crash.
 
-use nextfo_core::{LandingConfig, ProxyNode};
+use nextfo_core::{LandingConfig, ProxyNode, Secret};
+use std::sync::Arc;
 
 use crate::authz::CallerIdentity;
 use std::net::IpAddr;
@@ -173,7 +174,8 @@ pub struct SessionPlan<P> {
     /// Pins of both binaries; the host keeps them until the session ends.
     pub pins: Vec<P>,
     /// The exit file's `check_url` (egress probe), if any.
-    pub check_url: Option<String>,
+    /// Hosts receive a protected value and must not log the address.
+    pub check_url: Option<Secret>,
 }
 
 /// Read-only source binding. Never included in diagnostics or Debug.
@@ -378,11 +380,12 @@ fn encoded_forms(secret: &str) -> [String; 2] {
 }
 
 /// Redaction context retained for a running (or cleanup-pending)
-/// session: plain identifiers (names, servers, ids, check_url) plus
+/// session: plain identifiers (names, servers, ids), a protected URL and
 /// the opaque secret sets of the landing and front (P1-20). The sets
 /// expose no values; they only withhold a message that mentions one.
 struct RedactContext {
     plain: Vec<String>,
+    check_url: Option<Arc<Secret>>,
     secret_sets: Vec<nextfo_core::model::RedactionSecrets>,
 }
 
@@ -399,7 +402,9 @@ impl RedactContext {
         if self.secret_sets.iter().any(|set| set.mentioned_in(msg)) {
             "details withheld (they mention node information)".into()
         } else {
-            redact(msg, &self.plain)
+            let identifiers = self.plain.iter().map(String::as_str);
+            let url = self.check_url.as_deref().map(Secret::expose);
+            redact_borrowed(msg, identifiers.chain(url))
         }
     }
 }
@@ -413,7 +418,11 @@ fn redact_context(landing: &LandingConfig, front: Option<&ProxyNode>) -> RedactC
         plain.push(f.id.as_str().to_string());
         secret_sets.push(f.redaction_secrets());
     }
-    RedactContext { plain, secret_sets }
+    RedactContext {
+        plain,
+        secret_sets,
+        check_url: None,
+    }
 }
 
 /// First 12 hex digits of SHA-256 over a stored subscription copy.
@@ -486,7 +495,7 @@ pub struct ServiceSession<H: SessionHost> {
     running: Option<(H::Running, RedactContext)>,
     cleanup_pending: bool,
     /// `(check_url, landing server)` of the running session.
-    probe_target: Option<(Option<SecretUrl>, String)>,
+    probe_target: Option<(Option<Arc<Secret>>, String)>,
 }
 
 impl<H: SessionHost> ServiceSession<H> {
@@ -768,15 +777,10 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         self.plan_authority.session_changed();
         let plan = self.plan(params, caller)?;
         let mut secrets = redact_context(&plan.landing, plan.front.as_ref());
-        // P1-20: the exit file's check_url can carry a token; an error
-        // echoing it (plain or percent-encoded) must be withheld too.
-        if let Some(url) = &plan.check_url {
-            secrets.plain.push(url.clone());
-        }
-        let target = (
-            plan.check_url.clone().map(SecretUrl),
-            plan.landing.server.clone(),
-        );
+        // Share one protected copy between redaction and probing. Cleanup
+        // may still require redaction after the probe target is cleared.
+        secrets.check_url = plan.check_url.clone().map(Arc::new);
+        let target = (secrets.check_url.clone(), plan.landing.server.clone());
         self.owner = Some(crate::diagnostics::OwnerKey::default());
         self.setup_context = self.observation_context.clone();
         match self.host.start(plan) {
@@ -2197,6 +2201,31 @@ mod tests {
     }
 
     #[test]
+    fn retained_cleanup_withholds_plain_and_encoded_check_urls_after_probing_stops() {
+        let user = standard_user();
+        let mut host = host_for(&user.sid);
+        let target = "https://private.invalid/target?key=private-token";
+        let input = EXIT.replace(CHECK_URL, target);
+        assert!(input.contains(target));
+        host.files
+            .insert(EXIT_PATH.into(), (user.sid.clone(), input.into_bytes()));
+        let [partial, full] = encoded_forms(target);
+        host.stop_results = [Err(target.to_string()), Err(partial), Err(full), Ok(())].into();
+        let mut session = ServiceSession::new(host);
+        session.connect(&params(), Some(&user)).unwrap();
+        for _ in 0..3 {
+            let SessionError::Failed(message) = session.disconnect().unwrap_err() else {
+                panic!()
+            };
+            assert!(message.contains("withheld"));
+            assert!(!message.contains("private"));
+            assert_eq!(session.egress_probe(), (EgressCheck::NoSession, None));
+        }
+        session.disconnect().unwrap();
+        assert!(session.host().fetched.is_empty());
+    }
+
+    #[test]
     fn a_retained_owner_keeps_the_original_redaction_context() {
         let user = standard_user();
         let mut host = host_for(&user.sid);
@@ -2693,7 +2722,9 @@ mod tests {
         assert!(s.host().fetched.iter().all(|u| u == CHECK_URL));
         let url = s.probe_target.as_ref().unwrap().0.as_ref().unwrap();
         assert_eq!(url.expose(), CHECK_URL);
-        assert_eq!(format!("{url:?}"), "https://***");
+        assert_eq!(format!("{url:?}"), "***");
+        let context = &s.running.as_ref().unwrap().1;
+        assert!(Arc::ptr_eq(url, context.check_url.as_ref().unwrap()));
         s.disconnect().unwrap();
         assert_eq!(s.egress_probe(), (EgressCheck::NoSession, None));
         // A landing without check_url.

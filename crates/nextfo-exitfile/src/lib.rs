@@ -32,11 +32,10 @@ pub struct ExitFile {
     pub landing: LandingConfig,
     /// Optional HTTP(S) check URL. Absent when the field is omitted or empty.
     ///
-    /// The query may carry a token: `Debug` masks query values (C-14),
-    /// but the string itself is a plain public field — callers move it
-    /// out of `ExitFile`, so it cannot be zeroed on drop here (P1-31
-    /// residual). Treat it as a secret and do not log it.
-    pub check_url: Option<String>,
+    /// Rust callers now receive a protected value instead of a plain
+    /// string. Use `is_some()` for availability and [`Secret::expose`] only
+    /// where the original, trimmed address is required. Never log it.
+    pub check_url: Option<Secret>,
 }
 
 /// Errors raised while parsing a landing file.
@@ -202,7 +201,7 @@ impl std::fmt::Debug for RawFile {
             .field("version", &self.version)
             .field("landing", &self.landing)
             .field("landings", &self.landings)
-            .field("check_url", &self.check_url.as_deref().map(mask_check_url))
+            .field("check_url_present", &self.check_url.is_some())
             .finish()
     }
 }
@@ -321,64 +320,31 @@ fn unique_landing(
     }
 }
 
-fn normalize_check_url(raw: Option<String>) -> Result<Option<String>, ExitFileError> {
-    let Some(mut value) = raw else {
+fn normalize_check_url(raw: Option<String>) -> Result<Option<Secret>, ExitFileError> {
+    let Some(value) = raw.map(Secret::new) else {
         return Ok(None);
     };
-    // The raw copy may carry a query token; zero it on every path
-    // (P1-31). The `Url` parse copy inside `url` cannot be zeroed
-    // through its API and remains a residual.
-    let result = normalize_check_url_inner(value.trim());
-    zero_string(&mut value);
-    result
-}
-
-fn normalize_check_url_inner(trimmed: &str) -> Result<Option<String>, ExitFileError> {
+    let trimmed = value.expose().trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     let parsed = Url::parse(trimmed).map_err(|_| ExitFileError::InvalidCheckUrl)?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        _ => return Err(ExitFileError::InvalidCheckUrl),
-    }
-    // C-14: credentials and fragments have no place in a check address;
-    // either could carry a token into logs and diagnostics.
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+    let valid = matches!(parsed.scheme(), "http" | "https")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.fragment().is_none();
+    // Reclaim the parser's serialization even on policy rejection. This
+    // does not cover internal scratch buffers or unsuccessful parses.
+    zero_string(&mut String::from(parsed));
+    if !valid {
         return Err(ExitFileError::InvalidCheckUrl);
     }
-    Ok(Some(trimmed.to_string()))
-}
-
-/// Mask a check URL for Debug output: scheme, host, port and path stay,
-/// query values and any fragment are hidden (C-14). Parse-time validation
-/// already rejects credentials/fragments, but `ExitFile` fields are
-/// public, so Debug must not trust them.
-fn mask_check_url(raw: &str) -> String {
-    let Ok(url) = Url::parse(raw) else {
-        return "•••".to_string();
-    };
-    let mut out = String::new();
-    out.push_str(url.scheme());
-    out.push_str("://");
-    if let Some(host) = url.host_str() {
-        out.push_str(host);
+    // Preserve spelling, escaping and explicit ports for signed targets.
+    if trimmed.len() == value.expose().len() {
+        Ok(Some(value))
+    } else {
+        Ok(Some(Secret::new(trimmed)))
     }
-    if let Some(port) = url.port() {
-        out.push(':');
-        out.push_str(&port.to_string());
-    }
-    out.push_str(url.path());
-    if url.query().is_some() {
-        let masked = url
-            .query_pairs()
-            .map(|(key, _)| format!("{key}=•••"))
-            .collect::<Vec<_>>()
-            .join("&");
-        out.push('?');
-        out.push_str(&masked);
-    }
-    out
 }
 
 impl std::fmt::Debug for ExitFile {
@@ -386,7 +352,7 @@ impl std::fmt::Debug for ExitFile {
         f.debug_struct("ExitFile")
             .field("version", &self.version)
             .field("landing", &self.landing)
-            .field("check_url", &self.check_url.as_deref().map(mask_check_url))
+            .field("check_url_present", &self.check_url.is_some())
             .finish()
     }
 }
@@ -598,7 +564,7 @@ mod tests {
         assert_eq!(file.landing.port, 443);
         assert!(file.landing.enabled_for_connect());
         assert_eq!(
-            file.check_url.as_deref(),
+            file.check_url.as_ref().map(Secret::expose),
             Some("https://check.example.com/ip")
         );
         match &file.landing.params {
@@ -664,7 +630,7 @@ mod tests {
         assert!(!file.landing.enabled_for_connect());
         assert_eq!(file.landing.server, "2001:db8::10");
         assert_eq!(
-            file.check_url.as_deref(),
+            file.check_url.as_ref().map(Secret::expose),
             Some("http://check.example.com/ip")
         );
         match &file.landing.params {
@@ -1113,7 +1079,16 @@ landing:
         );
         assert!(!debug.contains("secret-value"), "{debug}");
         assert!(debug.contains("***"), "{debug}");
-        assert!(debug.contains("token=•••"), "{debug}");
+        for marker in [
+            "https://",
+            "check.example.com",
+            "/ip",
+            "token",
+            "secret-value",
+        ] {
+            assert!(!debug.contains(marker));
+        }
+        assert!(debug.contains("check_url_present: true"));
     }
 
     #[test]
@@ -1138,7 +1113,18 @@ landing:
     }
 
     #[test]
-    fn check_url_rejects_credentials_and_fragment_and_debug_masks_query() {
+    fn check_url_preserves_trimmed_spelling_and_hides_standalone_debug() {
+        let original = "HtTpS://Private.invalid:443/Mixed/../target?Key=%2f%2B";
+        for raw in [original.to_owned(), format!("  {original}\t")] {
+            let protected = normalize_check_url(Some(raw)).unwrap().unwrap();
+            assert!(protected.expose() == original);
+            assert_eq!(format!("{protected:?}"), "***");
+        }
+        assert_eq!(normalize_check_url(Some(" \t ".into())).unwrap(), None);
+    }
+
+    #[test]
+    fn check_url_rejects_credentials_and_fragment_and_debug_hides_target() {
         // C-14.
         let ss = r#"
 version: 1
@@ -1167,7 +1153,15 @@ landing:
         let file = parse_str(&text).unwrap();
         let debug = format!("{file:?}");
         assert!(!debug.contains("secret-value"), "{debug}");
-        assert!(debug.contains("check.example.com"), "{debug}");
-        assert!(debug.contains("token=•••"), "{debug}");
+        for marker in [
+            "https://",
+            "check.example.com",
+            "/ip",
+            "token",
+            "secret-value",
+        ] {
+            assert!(!debug.contains(marker));
+        }
+        assert!(debug.contains("check_url_present: true"));
     }
 }

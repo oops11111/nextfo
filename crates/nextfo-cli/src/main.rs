@@ -1175,7 +1175,7 @@ mod tests {
             for node in [None, Some(&front)] {
                 for check in [
                     None,
-                    Some("https://check.invalid/?token=private-check".into()),
+                    Some(Secret::new("https://check.invalid/?token=private-check")),
                 ] {
                     file.check_url = check;
                     let text = super::connection_summary(&file, node, listen);
