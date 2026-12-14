@@ -24,10 +24,12 @@ use std::sync::{Arc, Mutex, TryLockError};
 #[cfg(feature = "protected-image-staging")]
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "protected-image-staging")]
+use crate::journal::JournalEntry;
 use crate::journal::{
-    IntentReceipt, Journal, JournalEntry, JournalError, JournalHistory, JournalScope,
-    JournalSnapshot, ManifestAuthentication, Operation, OperationResult, RecoveryAction,
-    RecoveryJournal, TransactionCloseOut,
+    IntentReceipt, Journal, JournalError, JournalHistory, JournalScope, JournalSnapshot,
+    ManifestAuthentication, Operation, OperationResult, RecoveryAction, RecoveryJournal,
+    TransactionCloseOut,
 };
 use crate::windows_handle_facts::{observe_handle, HandleFacts};
 use crate::windows_handle_security_facts::{
