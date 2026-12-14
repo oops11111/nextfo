@@ -23,6 +23,9 @@ use crate::{
     RootClaim, Verdict,
 };
 
+mod tree;
+pub use tree::verify_tree;
+
 const SPEC_VERSION: u32 = 1;
 const BUNDLE_VERSION: u32 = 1;
 const BUNDLE_KIND: &str = "nextfo-package-manifest-inputs";
@@ -65,6 +68,8 @@ static NEXT_TEMP_OUTPUT: AtomicU64 = AtomicU64::new(1);
 pub enum PackageInputError {
     InvalidSpec,
     InvalidBundle,
+    InvalidFileList,
+    TreeMismatch,
     InvalidIdentifier,
     InputUnavailable,
     InputChanged,
@@ -80,6 +85,8 @@ impl std::fmt::Display for PackageInputError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::InvalidSpec => "invalid input specification",
+            Self::InvalidFileList => "invalid trusted file list",
+            Self::TreeMismatch => "expanded tree mismatch",
             Self::InvalidBundle => "invalid package-input bundle",
             Self::InvalidIdentifier => "invalid record identifier",
             Self::InputUnavailable => "staged input unavailable",
@@ -1024,6 +1031,77 @@ mod tests {
             }
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn tree_rejects_invalid_list_bytes_before_opening_the_root() {
+        let temp = TempDir::new();
+        let list = temp.path("list");
+        let root = temp.path("missing");
+        let line = format!("{}\t1\ta\r\n{}\t1\tb\n", "a".repeat(64), "a".repeat(64));
+        for bytes in [vec![0xff], line.into_bytes(), vec![b'a'; 1024 * 1024 + 1]] {
+            fs::write(&list, bytes).unwrap();
+            assert_eq!(
+                verify_tree(&list, &root),
+                Err(PackageInputError::InvalidFileList)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_rejects_links_at_the_root_ancestors_directories_files_and_list() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new();
+        let root = temp.path("expanded");
+        let list = temp.path("trusted");
+        let nested = root.join("licenses");
+        let member = nested.join("NOTICE");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&nested).unwrap();
+        fs::write(&member, b"abc").unwrap();
+        fs::write(
+            &list,
+            b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\t3\tlicenses/NOTICE",
+        )
+        .unwrap();
+        verify_tree(&list, &root).unwrap();
+
+        let alias = temp.path("alias");
+        symlink(&root, &alias).unwrap();
+        assert_eq!(
+            verify_tree(&list, &alias),
+            Err(PackageInputError::TreeMismatch)
+        );
+        assert_eq!(
+            verify_tree(&list, &alias.join("../expanded")),
+            Err(PackageInputError::TreeMismatch)
+        );
+        fs::remove_file(&alias).unwrap();
+        symlink(&list, &alias).unwrap();
+        assert_eq!(
+            verify_tree(&alias, &root),
+            Err(PackageInputError::InvalidFileList)
+        );
+        fs::remove_file(&alias).unwrap();
+
+        fs::rename(&member, &alias).unwrap();
+        symlink(&alias, &member).unwrap();
+        assert_eq!(
+            verify_tree(&list, &root),
+            Err(PackageInputError::TreeMismatch)
+        );
+        fs::remove_file(&member).unwrap();
+        fs::rename(&alias, &member).unwrap();
+        fs::rename(&nested, &alias).unwrap();
+        symlink(&alias, &nested).unwrap();
+        assert_eq!(
+            verify_tree(&list, &root),
+            Err(PackageInputError::TreeMismatch)
+        );
+        fs::remove_file(&nested).unwrap();
+        fs::remove_dir_all(&alias).unwrap();
+        fs::remove_dir(&root).unwrap();
     }
 
     #[test]

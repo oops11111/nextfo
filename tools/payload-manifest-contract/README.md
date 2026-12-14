@@ -435,3 +435,35 @@ and rejects symbolic links and Windows reparse points (C-25). Inputs must be
 regular files. Generation requires a new output path and never replaces an
 existing entry. This offline feature has no product or installer-support
 wiring and does not execute staged files or access the SCM.
+
+## Optional offline recipient tree comparison
+
+```text
+cargo run --locked --offline --manifest-path tools/payload-manifest-contract/Cargo.toml --features manifest-inputs --bin nextfo-package-inputs -- verify-tree <trusted-list> <expanded-root>
+```
+
+Use an independently reviewed list **outside** the static, operator-controlled
+local directory. Include every expected regular file, including all applicable
+NOTICE files, license materials and product binaries. A list generated from
+the directory under test cannot establish what should have been delivered.
+
+The list is UTF-8 without BOM, up to 1 MiB and 1–4096 lines, in any order.
+Use LF or consistent CRLF with an optional final newline. There is no header,
+blank line or comment. Each line has three fields separated by literal tabs.
+
+```text
+<64 lowercase SHA-256 hex digits><TAB><byte length><TAB><relative path>
+```
+
+Lengths use decimal digits without leading zeros, from 1 through 1073741824.
+Use ASCII paths up to 512 bytes and 16 components, with forward slashes and
+exact case. Standard Windows destination restrictions apply. Do not list
+directories. Parent directories are implied, and extra directories (even
+empty ones), missing or extra files, case aliases and file/directory conflicts
+fail verification. The same local path and link restrictions described above
+apply to both arguments and all entries.
+
+This read-only comparison checks names, lengths and file digests. It does
+not execute files, authenticate the list, infer license obligations, verify
+signatures or authorize release. It assumes static paths throughout and
+does not defend against concurrent filesystem changes.

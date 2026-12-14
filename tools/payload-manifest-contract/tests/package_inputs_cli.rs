@@ -163,3 +163,68 @@ fn cli_missing_or_invalid_input_creates_no_artifact_and_existing_output_is_prese
     assert_eq!(existing.status.code(), Some(1));
     assert_eq!(fs::read(&output).unwrap(), b"sentinel");
 }
+
+#[test]
+fn cli_verifies_exact_expanded_tree_without_reporting_paths_or_contents() {
+    let temp = TempDir::new();
+    let list = temp.path("trusted.tsv");
+    let root = temp.path("expanded");
+    let notice = root.join("NOTICE.md");
+    let nested = root.join("licenses");
+    let license = nested.join("LICENSE");
+    let product = root.join("product.exe");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&nested).unwrap();
+    fs::write(&notice, b"abc").unwrap();
+    fs::write(&license, b"abc").unwrap();
+    fs::write(&product, b"abc").unwrap();
+    let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let expected =
+        format!("{sha}\t3\tNOTICE.md\r\n{sha}\t3\tlicenses/LICENSE\r\n{sha}\t3\tproduct.exe\r\n");
+    fs::write(&list, &expected).unwrap();
+    let check = || invoke("verify-tree", &list, &root);
+    let reject = || {
+        let result = check();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(result.stderr).unwrap().trim(),
+            "expanded tree mismatch"
+        );
+    };
+    let result = check();
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        "expanded tree verified"
+    );
+
+    fs::write(&license, b"abd").unwrap();
+    reject();
+    fs::write(&license, b"abcd").unwrap();
+    reject();
+    fs::write(&license, b"abc").unwrap();
+    fs::remove_file(&notice).unwrap();
+    reject();
+    fs::write(&notice, b"abc").unwrap();
+    let extra = root.join("private-detail");
+    fs::write(&extra, b"abc").unwrap();
+    reject();
+    fs::remove_file(&extra).unwrap();
+    fs::create_dir(&extra).unwrap();
+    reject();
+    fs::remove_dir(&extra).unwrap();
+    fs::write(&list, expected.replace("\t3\tNOTICE.md", "\t4\tNOTICE.md")).unwrap();
+    reject();
+    fs::write(&list, expected.replace("NOTICE.md", "notice.md")).unwrap();
+    reject();
+    fs::write(&list, "private-detail").unwrap();
+    let invalid = check();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(invalid.stderr).unwrap().trim(),
+        "invalid trusted file list"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
