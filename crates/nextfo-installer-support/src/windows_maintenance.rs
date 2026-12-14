@@ -777,6 +777,53 @@ pub fn commit_staged_service_image<'journal>(
     }
 }
 
+/// First unsuccessful transition, retaining its original error and owners.
+/// An uncertain result is never retried or automatically rolled back.
+#[cfg(feature = "i2-image-stop")]
+pub enum StagedUpgradeFailure<'journal> {
+    Stop(ImageStopFailure<'journal>),
+    Switch(ImageSwitchFailure<'journal>),
+    Restore(StartModeRestoreFailure<'journal>),
+    Request(ServiceStartRequestFailure<'journal>),
+    Health(ServiceHealthFailure<'journal>),
+    Commit(CommitImageFailure<'journal>),
+}
+
+/// Complete one already staged upgrade for a trusted Windows host.
+/// The caller retains the journal and remains responsible for recovery
+/// and terminal close-out. Only a successful commit returns success.
+#[cfg(feature = "i2-image-stop")]
+pub fn complete_staged_service_upgrade<'journal>(
+    manifest: &Manifest,
+    scope: JournalScope<'_>,
+    candidate: StagedServiceImage<'journal>,
+) -> Result<(), StagedUpgradeFailure<'journal>> {
+    let same_scope = || clone_scope_for_switch(&scope);
+    crate::staged_upgrade::run(
+        || {
+            disable_and_stop_staged_old_owner_for_service_start(manifest, same_scope(), candidate)
+                .map_err(StagedUpgradeFailure::Stop)
+        },
+        |owner| {
+            switch_staged_service_image(manifest, same_scope(), owner)
+                .map_err(StagedUpgradeFailure::Switch)
+        },
+        |owner| {
+            restore_staged_service_auto_start(manifest, same_scope(), owner)
+                .map_err(StagedUpgradeFailure::Restore)
+        },
+        |owner| {
+            request_staged_service_start(manifest, same_scope(), owner)
+                .map_err(StagedUpgradeFailure::Request)
+        },
+        |owner| {
+            check_staged_service_health(manifest, same_scope(), owner)
+                .map_err(StagedUpgradeFailure::Health)
+        },
+        |owner| commit_staged_service_image(owner).map_err(StagedUpgradeFailure::Commit),
+    )
+}
+
 #[cfg(feature = "i2-image-stop")]
 const RECOVERY_WAIT_MS: u64 = 30_000;
 

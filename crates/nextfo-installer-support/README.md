@@ -160,6 +160,22 @@ does not return success. The commit marker is not a signature, distribution,
 or release authorization. Tests use fake journal ports; production journal and
 installer execution remain `NOT_RUN`.
 
+## Completing an already staged upgrade
+
+With the default-off `i2-image-stop` feature, a trusted Windows host can call
+`complete_staged_service_upgrade` with the manifest, transaction scope and
+`StagedServiceImage`. It disables and stops the old owner with start access,
+switches the image, restores automatic start, requests or observes startup,
+checks health and commits. Both `START_PENDING` and `RUNNING` go through the
+existing health checks. Only the final successful commit returns success.
+
+The first failure returns a `StagedUpgradeFailure` variant holding the original
+error and its retained owners. The entry performs no retry, rollback or journal
+close-out. The host still owns the journal and must follow the existing
+recovery and process-exit rules. This entry does not stage images, authenticate
+a manifest, wire an installer action or grant release approval. Offline tests
+cover sequencing and ownership with fakes. Live Windows upgrades remain untested.
+
 ## Opt-in interrupted-upgrade recovery
 
 The `i2-image-stop` feature also exposes `recover_interrupted_upgrade` for a

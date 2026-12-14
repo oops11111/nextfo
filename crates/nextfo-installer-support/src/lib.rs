@@ -21,6 +21,9 @@ mod maintenance;
 #[cfg(all(feature = "i2-image-stop", any(windows, test)))]
 mod recovery;
 
+#[cfg(all(feature = "i2-image-stop", any(windows, test)))]
+mod staged_upgrade;
+
 #[cfg(all(windows, feature = "i2-start-barrier"))]
 mod windows_maintenance;
 
@@ -67,13 +70,14 @@ pub use nextfo_payload_manifest_contract::protected_storage::{
 
 #[cfg(all(windows, feature = "i2-image-stop"))]
 pub use windows_maintenance::{
-    check_staged_service_health, commit_staged_service_image, disable_and_stop_staged_old_owner,
-    disable_and_stop_staged_old_owner_for_service_start, request_staged_service_start,
-    restore_staged_service_auto_start, switch_staged_service_image, CommitImageFailure,
-    ImageStopFailure, ImageStopFailureStage, ImageSwitchFailure, ImageSwitchFailureStage,
-    RestoredStartModeImageOwner, ServiceHealthConfirmedImageOwner, ServiceHealthFailure,
-    ServiceStartObservedImageOwner, ServiceStartRequestFailure, StartModeRestoreFailure,
-    StoppedStagedImageOwner, SwitchedStagedImageOwner,
+    check_staged_service_health, commit_staged_service_image, complete_staged_service_upgrade,
+    disable_and_stop_staged_old_owner, disable_and_stop_staged_old_owner_for_service_start,
+    request_staged_service_start, restore_staged_service_auto_start, switch_staged_service_image,
+    CommitImageFailure, ImageStopFailure, ImageStopFailureStage, ImageSwitchFailure,
+    ImageSwitchFailureStage, RestoredStartModeImageOwner, ServiceHealthConfirmedImageOwner,
+    ServiceHealthFailure, ServiceStartObservedImageOwner, ServiceStartRequestFailure,
+    StagedUpgradeFailure, StartModeRestoreFailure, StoppedStagedImageOwner,
+    SwitchedStagedImageOwner,
 };
 
 use std::ffi::OsString;
