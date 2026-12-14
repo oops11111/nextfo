@@ -311,11 +311,13 @@ offline parser gate:
 cargo test --locked --offline -p nextfo-dataplane --test sidecar_profile_check clash_rs_binary_accepts_generated_profiles -- --exact --ignored --nocapture
 ```
 
-This gate runs eight synthetic single/two-hop SOCKS/TUN profiles with `-t` only.
-It must report one executed test, not zero selected tests. No tunnel or listener
-is started. Nextfo renderer source/inputs are unchanged, so the same inputs
-produce identical profile text; the gate separately checks patched-sidecar
-acceptance. Neither observation proves live routing, performance or leak safety.
+This gate invokes the parser with `-t` only. It first requires exit 1 for
+deliberately malformed YAML, then exit 0 for each of the eight synthetic
+single/two-hop SOCKS/TUN profiles. Check that exactly one ignored test ran
+and passed. The harness discards child output and reports fixed case labels
+and exit status on mismatches. It creates the temporary directory and inputs
+exclusively and fails on cleanup errors. This check starts no tunnel or
+listener and does not establish live routing, performance or leak safety.
 
 ## Provenance and release boundary
 
