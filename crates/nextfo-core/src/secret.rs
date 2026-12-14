@@ -18,24 +18,24 @@ pub fn zero_bytes(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Overwrites the whole allocation of `s` with zero, then clears it.
+/// Clears `s`, then overwrites its entire retained allocation with zeros.
 ///
 /// The full capacity is zeroed, not just `len` (P1-31): after a
 /// truncate/clear/pop the tail beyond `len` can still hold secret
 /// bytes, and growth reallocations leave the same residue in spare
 /// capacity. Same best-effort limits as [`zero_bytes`].
 pub fn zero_string(s: &mut String) {
-    let capacity = s.capacity();
-    if capacity > 0 {
-        let ptr = s.as_mut_ptr();
-        // SAFETY: `ptr` is valid for `capacity` bytes; writing zero
-        // bytes into the spare capacity is sound for `u8` and the
-        // string is cleared immediately after, so no invalid UTF-8 is
-        // ever observed through `s`.
-        let allocation = unsafe { std::slice::from_raw_parts_mut(ptr, capacity) };
-        zero_bytes(allocation);
-    }
+    // Clear first so the whole allocation is spare, including any
+    // uninitialized tail. Never form a u8 reference to that tail.
     s.clear();
+    // SAFETY: the vector stays empty throughout, hence valid UTF-8.
+    let buffer = unsafe { s.as_mut_vec() };
+    for slot in buffer.spare_capacity_mut() {
+        // SAFETY: the slot is writable and aligned. A volatile write
+        // initializes it without reading or dropping its previous contents.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// A sensitive string that redacts its value in [`Debug`] output.
@@ -80,33 +80,42 @@ mod tests {
     use super::Secret;
 
     #[test]
-    fn zero_string_clears_the_buffer() {
-        let mut value = String::from("example-password-not-real");
-        let ptr = value.as_ptr();
-        let len = value.len();
-        let capacity = value.capacity();
-        super::zero_string(&mut value);
-        assert!(value.is_empty());
-        assert_eq!(value.capacity(), capacity);
-        // The retained buffer prefix that held the secret now holds zeros.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        assert!(bytes.iter().all(|b| *b == 0));
+    fn zero_string_clears_the_buffer_and_spare_capacity() {
+        // Fill the allocation so even a broken wipe leaves initialized bytes.
+        for keep in [None, Some(4), Some(0)] {
+            let mut value = String::with_capacity(64);
+            value.push_str("example-password-not-real");
+            let capacity = value.capacity();
+            while value.len() < capacity {
+                value.push('x');
+            }
+            if let Some(len) = keep {
+                value.truncate(len);
+            }
+            super::zero_string(&mut value);
+            assert!(value.is_empty());
+            assert_eq!(value.capacity(), capacity);
+            // SAFETY: inspection only, with every slot initialized above.
+            let slots = unsafe { value.as_mut_vec() }.spare_capacity_mut();
+            assert!(slots.iter().all(|slot| unsafe { slot.assume_init() } == 0));
+        }
     }
 
     #[test]
-    fn zero_string_clears_spare_capacity_too() {
-        // P1-31: secret bytes beyond `len` (here left by truncate)
-        // must not survive in the allocation's spare capacity.
-        let mut value = String::from("example-password-not-real");
-        value.truncate(4);
-        let ptr = value.as_ptr();
-        let capacity = value.capacity();
-        assert!(capacity > value.len());
-        super::zero_string(&mut value);
-        assert!(value.is_empty());
-        assert_eq!(value.capacity(), capacity);
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, capacity) };
-        assert!(bytes.iter().all(|b| *b == 0));
+    fn zero_string_handles_uninitialized_spare_capacity_and_utf8_reuse() {
+        for mut value in [String::new(), String::with_capacity(64)] {
+            let capacity = value.capacity();
+            super::zero_string(&mut value);
+            assert!(value.is_empty());
+            assert_eq!(value.capacity(), capacity);
+            value.push_str("跨步");
+            let capacity = value.capacity();
+            super::zero_string(&mut value);
+            assert!(value.is_empty());
+            assert_eq!(value.capacity(), capacity);
+            value.push_str("可复用");
+            assert_eq!(value, "可复用");
+        }
     }
 
     #[test]
