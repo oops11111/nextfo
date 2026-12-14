@@ -2,7 +2,7 @@
 //! No production task scheduler, network I/O, helper, or path evidence exists here.
 //! Every observation is synthetic; `PrepareAllowed` models only a measurement barrier,
 //! not authorization, a real connect, or confirmed cleanup. P0-2 and N1–N4 remain unaccepted.
-//! An allowed reservation is terminal in this model; release and full scheduler behavior are not modeled.
+//! Only confirmed completion releases a matching reservation. No real scheduler is modeled.
 use super::CONCURRENCY;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,8 @@ enum Decision {
     PrepareExpired,
     PrepareAllowed,
     PrepareAlreadyAllowed,
+    PrepareHeld,
+    PrepareReleased,
     HoldUnknownOwner,
 }
 
@@ -65,6 +67,12 @@ enum PrepareState {
     Pending,
     Expired,
     Allowed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepareCompletion {
+    Unknown,
+    ConfirmedFinished,
 }
 
 struct Owner {
@@ -273,11 +281,18 @@ impl Harness {
         if owner.outstanding != Some(io) {
             return Decision::Discarded;
         }
+        let kill_requested = owner.kill_requested;
         owner.outstanding = None;
         if now >= round.deadline && round.first_failure.is_none() {
             round.first_failure = Some(Failure::RoundDeadline);
         }
-        if round.cancel_requested || round.first_failure.is_some() || now >= round.deadline {
+        // A per-owner kill revokes this result, not the other owners' work.
+        // Observe the round deadline above even when discarding this payload.
+        if kill_requested
+            || round.cancel_requested
+            || round.first_failure.is_some()
+            || now >= round.deadline
+        {
             return Decision::DrainedLate;
         }
         match result {
@@ -442,6 +457,23 @@ impl Harness {
         }
         request.state = PrepareState::Allowed;
         Decision::PrepareAllowed
+    }
+
+    fn finish_prepare(&mut self, key: PrepareKey, completion: PrepareCompletion) -> Decision {
+        if !self
+            .prepare
+            .as_ref()
+            .is_some_and(|request| request.key == key && request.state == PrepareState::Allowed)
+        {
+            return Decision::Discarded;
+        }
+        if completion != PrepareCompletion::ConfirmedFinished {
+            return Decision::PrepareHeld;
+        }
+        // Keep the key in used_prepares so a late duplicate can never match
+        // another reservation, even after a new round starts.
+        self.prepare = None;
+        Decision::PrepareReleased
     }
 
     fn current_first_failure(&self) -> Option<Failure> {
@@ -964,5 +996,169 @@ fn cleanup_unknown_or_failed_never_counts_as_closed() {
     assert_eq!(
         expired.prepare(PrepareKey(3), 80, 6),
         Decision::HoldUnknownOwner
+    );
+}
+
+#[test]
+fn kill_drains_success_without_committing_before_any_prepare() {
+    assert_kill_drains_once(Ok(42));
+}
+
+#[test]
+fn kill_drains_error_without_poisoning_the_round_before_any_prepare() {
+    assert_kill_drains_once(Err(Failure::OperationFailed));
+}
+
+fn assert_kill_drains_once(result: Result<u32, Failure>) {
+    let key = task(1, 1);
+    let mut h = started(2);
+    assert_eq!(h.issue(key, 0, IoKey(1), 1), Decision::Issued);
+    assert_eq!(h.request_kill(key, 0), Decision::NoIssue);
+    assert_eq!(h.observe_terminal(key, 0), Decision::Rejected);
+    assert_eq!(
+        h.complete(key, 0, IoKey(1), 2, result),
+        Decision::DrainedLate
+    );
+    assert_eq!(h.complete(key, 0, IoKey(1), 3, result), Decision::Discarded);
+    assert_eq!(h.current_sample_count(), 0);
+    assert_eq!(h.current_first_failure(), None);
+    assert_eq!(h.issue(key, 0, IoKey(2), 4), Decision::NoIssue);
+
+    // A local kill must not seal the other owner.
+    assert_eq!(h.issue(key, 1, IoKey(1), 4), Decision::Issued);
+    assert_eq!(h.complete(key, 1, IoKey(1), 5, Ok(7)), Decision::Committed);
+    assert_eq!(h.current_sample_count(), 1);
+    assert_eq!(h.observe_terminal(key, 1), Decision::NoIssue);
+    assert_eq!(h.begin_cleanup(key, 1, 50, 6), Decision::NoIssue);
+    assert_eq!(h.complete_cleanup(key, 1, 7), Decision::NoIssue);
+
+    // Drained is neither terminal nor cleaned.
+    let prepare = PrepareKey(1);
+    assert_eq!(h.prepare(prepare, 80, 8), Decision::PrepareWait);
+    assert_eq!(h.observe_terminal(key, 0), Decision::NoIssue);
+    assert_eq!(h.begin_cleanup(key, 0, 50, 9), Decision::NoIssue);
+    assert_eq!(h.prepare(prepare, 80, 10), Decision::PrepareWait);
+    assert_eq!(h.complete_cleanup(key, 0, 11), Decision::NoIssue);
+    assert_eq!(h.prepare(prepare, 80, 12), Decision::PrepareAllowed);
+}
+
+#[test]
+fn kill_preserves_round_deadline_and_prior_failure() {
+    let key = task(1, 1);
+    for prior in [None, Some(Failure::OperationFailed)] {
+        let mut h = started(2);
+        assert_eq!(h.issue(key, 0, IoKey(1), 1), Decision::Issued);
+        if let Some(cause) = prior {
+            assert_eq!(h.issue(key, 1, IoKey(1), 1), Decision::Issued);
+            assert_eq!(
+                h.complete(key, 1, IoKey(1), 2, Err(cause)),
+                Decision::Rejected
+            );
+        }
+        assert_eq!(h.request_kill(key, 0), Decision::NoIssue);
+        assert_eq!(
+            h.complete(key, 0, IoKey(1), 100, Ok(11)),
+            Decision::DrainedLate
+        );
+        assert_eq!(
+            h.current_first_failure(),
+            prior.or(Some(Failure::RoundDeadline))
+        );
+        assert_eq!(h.current_sample_count(), 0);
+    }
+}
+
+#[test]
+fn only_confirmed_completion_releases_a_matching_allowed_prepare() {
+    use PrepareCompletion::{ConfirmedFinished, Unknown};
+    let mut h = Harness::default();
+    let first = PrepareKey(1);
+    let next = PrepareKey(2);
+    assert_eq!(
+        h.finish_prepare(first, ConfirmedFinished),
+        Decision::Discarded
+    );
+    assert_eq!(h.prepare(first, 10, 1), Decision::PrepareAllowed);
+    assert_eq!(
+        h.finish_prepare(next, ConfirmedFinished),
+        Decision::Discarded
+    );
+    assert_eq!(h.finish_prepare(first, Unknown), Decision::PrepareHeld);
+    // The wait deadline does not end the reservation after admission.
+    assert_eq!(h.prepare(first, 10, 11), Decision::PrepareAlreadyAllowed);
+    assert_eq!(h.prepare(next, 40, 11), Decision::Rejected);
+    assert_eq!(
+        h.start_round(task(1, 1), 11, 100, 1, true, true),
+        Decision::Refused
+    );
+
+    assert_eq!(
+        h.finish_prepare(first, ConfirmedFinished),
+        Decision::PrepareReleased
+    );
+    assert_eq!(
+        h.finish_prepare(first, ConfirmedFinished),
+        Decision::Discarded
+    );
+    assert_eq!(h.prepare(first, 40, 12), Decision::Rejected);
+    assert_eq!(h.prepare(next, 40, 13), Decision::PrepareAllowed);
+    for stale in [ConfirmedFinished, Unknown] {
+        assert_eq!(h.finish_prepare(first, stale), Decision::Discarded);
+    }
+    assert_eq!(h.prepare(next, 40, 14), Decision::PrepareAlreadyAllowed);
+    assert_eq!(
+        h.finish_prepare(next, ConfirmedFinished),
+        Decision::PrepareReleased
+    );
+
+    for (admitted, p0) in [(false, true), (true, false)] {
+        assert_eq!(
+            h.start_round(task(1, 1), 15, 100, 1, admitted, p0),
+            Decision::Refused
+        );
+    }
+    assert_eq!(
+        h.start_round(task(1, 1), 16, 100, 1, true, true),
+        Decision::Started
+    );
+}
+
+#[test]
+fn pending_or_expired_prepare_cannot_release_the_next_reservation() {
+    use PrepareCompletion::ConfirmedFinished;
+    let mut h = started(1);
+    let key = task(1, 1);
+    let old = PrepareKey(3);
+    let new = PrepareKey(4);
+    assert_eq!(h.prepare(old, 10, 1), Decision::PrepareWait);
+    assert_eq!(
+        h.finish_prepare(old, ConfirmedFinished),
+        Decision::Discarded
+    );
+    assert_eq!(h.prepare(old, 10, 10), Decision::PrepareExpired);
+    assert_eq!(
+        h.finish_prepare(old, ConfirmedFinished),
+        Decision::Discarded
+    );
+    assert_eq!(h.observe_terminal(key, 0), Decision::NoIssue);
+    assert_eq!(h.begin_cleanup(key, 0, 30, 11), Decision::NoIssue);
+    assert_eq!(h.complete_cleanup(key, 0, 12), Decision::NoIssue);
+    assert_eq!(h.prepare(new, 40, 13), Decision::PrepareAllowed);
+    assert_eq!(
+        h.finish_prepare(old, ConfirmedFinished),
+        Decision::Discarded
+    );
+    assert_eq!(h.prepare(new, 40, 14), Decision::PrepareAlreadyAllowed);
+    assert_eq!(
+        h.finish_prepare(new, ConfirmedFinished),
+        Decision::PrepareReleased
+    );
+    assert_eq!(
+        h.start_round(key, 15, 100, 1, true, true),
+        Decision::Refused
+    );
+    assert_eq!(
+        h.start_round(task(1, 2), 16, 100, 1, true, true),
+        Decision::Started
     );
 }
