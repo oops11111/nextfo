@@ -246,6 +246,7 @@ unsafe fn free_projector_routes(ptr: *const c_void) {
 
 struct ProjectorApi {
     interfaces: Option<Interfaces>,
+    recheck: Option<Box<IfFixture>>,
     routes: Option<Routes>,
     calls: (usize, usize),
 }
@@ -256,7 +257,19 @@ impl Api for ProjectorApi {
 
     fn interfaces(&mut self) -> Result<Interfaces, Unknown> {
         self.calls.0 += 1;
-        Ok(self.interfaces.take().expect("one interface fixture query"))
+        if let Some(first) = self.interfaces.take() {
+            return Ok(first);
+        }
+        assert_eq!(self.calls, (2, 1), "recheck follows the route query");
+        let table = self.recheck.take().expect("one interface recheck");
+        // SAFETY: a separate IfFixture with the layout checked in projector_tables,
+        // transferred once to the matching releaser.
+        Ok(Interfaces(unsafe {
+            Owned::new(
+                NonNull::new(Box::into_raw(table).cast()).unwrap(),
+                free_projector_interfaces,
+            )
+        }))
     }
 
     fn routes(&mut self) -> Result<Routes, Unknown> {
@@ -299,6 +312,10 @@ fn projector_tables(
     // SAFETY: the two distinct Rust allocations use the asserted repr(C)
     // offsets, sufficient row storage, and their exact paired Rust releasers.
     ProjectorApi {
+        recheck: Some(Box::new(IfFixture {
+            count: interface_count,
+            rows: interfaces,
+        })),
         interfaces: Some(Interfaces(unsafe {
             Owned::new(
                 NonNull::new(interface_ptr.cast()).unwrap(),
@@ -381,11 +398,11 @@ fn owned_route_projector_accepts_exact_family_prefix_limits_as_unbound_facts() {
     assert!(facts.independent_path_evidence().is_none());
     assert!(facts.generation_binding().is_none());
     assert!(facts.age_policy().is_none());
-    assert_eq!(api.calls, (1, 1));
+    assert_eq!(api.calls, (2, 1));
     drop(api);
     assert_eq!(
         PROJECTOR_RELEASES.with(Cell::get),
-        (before.0 + 1, before.1 + 1)
+        (before.0 + 2, before.1 + 1)
     );
 }
 
@@ -479,7 +496,7 @@ fn owned_identity_projector_preserves_high_luid_bits_in_both_tables() {
     let before = PROJECTOR_RELEASES.with(Cell::get);
     let mut api = projector_tables(interfaces, 2, routes);
     let facts = collect(&mut api).unwrap_or_else(|_| panic!("valid high-bit identity pairs"));
-    assert_eq!(api.calls, (1, 1));
+    assert_eq!(api.calls, (2, 1));
     assert_eq!(facts.interfaces.len(), 2);
     assert_eq!(facts.routes.len(), 2);
     for (i, (luid, index)) in identities.into_iter().enumerate() {
@@ -493,12 +510,12 @@ fn owned_identity_projector_preserves_high_luid_bits_in_both_tables() {
     assert!(api.interfaces.is_none() && api.routes.is_none());
     assert_eq!(
         PROJECTOR_RELEASES.with(Cell::get),
-        (before.0 + 1, before.1 + 1)
+        (before.0 + 2, before.1 + 1)
     );
     drop(facts);
     drop(api);
     assert_eq!(
         PROJECTOR_RELEASES.with(Cell::get),
-        (before.0 + 1, before.1 + 1)
+        (before.0 + 2, before.1 + 1)
     );
 }
