@@ -15,18 +15,13 @@
 //! ```
 //!
 //! The binary is invoked with `-t -c <file>` ("test configuration and exit"),
-//! which only parses the profile. No sockets are opened. Profiles are built
-//! from repository fixtures only and are deleted afterwards.
-//!
-//! The binary cases below have NOT been run against a real clash-rs
-//! binary in this environment (no binary is available here); they are
-//! runnable-or-skippable harnesses for a machine that has one. The
-//! `rendering_rejects_hysteria2_front_without_a_binary` test is not
-//! ignored: it asserts offline that a Hy2 front fails rendering.
+//! which only parses the profile. No sockets are opened. The parser must
+//! reject malformed YAML and accept all eight repository fixture profiles.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use nextfo_core::ProxyNode;
 use nextfo_dataplane::clashrs_config::{render_with_tun_runtime, ConfigGenError};
@@ -38,17 +33,17 @@ fn fixtures() -> PathBuf {
 
 fn front_named(fixture_file: &str, name: &str) -> ProxyNode {
     let nodes = nextfo_sub::parse_path(&fixtures().join("sub").join(fixture_file))
-        .unwrap()
+        .unwrap_or_else(|_| panic!("invalid front fixture"))
         .nodes;
     nodes
         .into_iter()
         .find(|n| n.name == name)
-        .unwrap_or_else(|| panic!("missing fixture front {name} in {fixture_file}"))
+        .unwrap_or_else(|| panic!("missing fixture front"))
 }
 
 fn chain(exit: &str, front: Option<(&str, &str)>) -> ChainConfig {
     let landing = nextfo_exitfile::parse_path(&fixtures().join("exit").join(exit))
-        .unwrap()
+        .unwrap_or_else(|_| panic!("invalid landing fixture"))
         .landing;
     let front = front.map(|(file, name)| front_named(file, name));
     ChainConfig {
@@ -66,19 +61,58 @@ fn rendering_rejects_hysteria2_front_without_a_binary() {
         "vless-reality-vision.yaml",
         Some(("clash-vless-hy2-fronts.yaml", "hy2-plain")),
     );
-    assert_eq!(
-        render_clash_rs_config(&config).unwrap_err(),
-        ConfigGenError::UnsupportedFront("hysteria2")
-    );
+    assert!(matches!(
+        render_clash_rs_config(&config),
+        Err(ConfigGenError::UnsupportedFront("hysteria2"))
+    ));
 }
 
 #[test]
 #[ignore = "needs NEXTFO_CLASH_BIN pointing to a local clash-rs build"]
 fn clash_rs_binary_accepts_generated_profiles() {
     let bin = std::env::var_os("NEXTFO_CLASH_BIN").expect("set NEXTFO_CLASH_BIN");
-    let dir = std::env::temp_dir().join(format!("nextfo-profile-check-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = check_dir("parser");
+    check_profiles(&dir, |path| {
+        Command::new(&bin)
+            .arg("-d")
+            .arg(&dir)
+            .arg("-t")
+            .arg("-c")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.code())
+    })
+    .unwrap_or_else(|failure| panic!("{failure}"));
+}
 
+fn check_dir(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "nextfo-profile-check-{}-{label}",
+        std::process::id()
+    ))
+}
+
+struct OwnedDirectory<'a>(&'a Path);
+
+impl Drop for OwnedDirectory<'_> {
+    fn drop(&mut self) {
+        if fs::remove_dir_all(self.0).is_err() {
+            if std::thread::panicking() {
+                eprintln!("profile check cleanup failed");
+            } else {
+                panic!("profile check cleanup failed");
+            }
+        }
+    }
+}
+
+fn check_profiles(
+    dir: &Path,
+    mut run: impl FnMut(&Path) -> io::Result<Option<i32>>,
+) -> Result<(), String> {
     let cases = [
         ("single-vless", "vless-reality-vision.yaml", None, None),
         ("single-ss", "ss-aead-no-checkurl.yaml", None, None),
@@ -119,33 +153,97 @@ fn clash_rs_binary_accepts_generated_profiles() {
             Some("Ethernet 2"),
         ),
     ];
-    let mut failures = Vec::new();
-    for (label, exit, front, interface) in cases {
+    let profiles = cases.map(|(label, exit, front, interface)| {
         let mut config = chain(exit, front);
         let profile = if let Some(interface) = interface {
             config.inbound = Inbound::tun_default();
-            render_with_tun_runtime(&config, Some((interface, 49152))).unwrap()
+            render_with_tun_runtime(&config, Some((interface, 49152)))
         } else {
-            render_clash_rs_config(&config).unwrap()
-        };
+            render_clash_rs_config(&config)
+        }
+        .unwrap_or_else(|_| panic!("{label}: render failed"));
+        (label, profile, 0)
+    });
+
+    fs::create_dir(dir).map_err(|_| "profile check directory creation failed")?;
+    let _owned = OwnedDirectory(dir);
+    // The pinned parser uses exit 1 for invalid YAML. A no-op returning
+    // success on every invocation must fail before testing valid profiles.
+    let control = ("invalid-yaml", String::from("proxies: ["), 1);
+    for (label, profile, expected) in std::iter::once(control).chain(profiles) {
         let path = dir.join(format!("{label}.yaml"));
-        fs::write(&path, profile).unwrap();
-        let out = Command::new(&bin)
-            .arg("-d")
-            .arg(&dir)
-            .arg("-t")
-            .arg("-c")
-            .arg(&path)
-            .output()
-            .unwrap();
-        if !out.status.success() {
-            failures.push(format!(
-                "{label}: exit {:?}: {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr)
-            ));
+        fs::File::create_new(&path)
+            .and_then(|mut file| file.write_all(profile.as_bytes()))
+            .map_err(|_| format!("{label}: input creation failed"))?;
+        let code = run(&path).map_err(|_| format!("{label}: launch failed"))?;
+        if code != Some(expected) {
+            return Err(format!("{label}: exit {code:?}, expected {expected}"));
         }
     }
-    let _ = fs::remove_dir_all(&dir);
-    assert!(failures.is_empty(), "clash-rs rejected: {failures:#?}");
+    Ok(())
+}
+
+#[test]
+fn profile_control_requires_rejection_then_eight_successes() {
+    let dir = check_dir("fake");
+    let mut calls = 0;
+    check_profiles(&dir, |path| {
+        calls += 1;
+        assert!(path.is_file());
+        if calls == 1 {
+            assert!(serde_yaml::from_slice::<serde_yaml::Value>(&fs::read(path)?).is_err());
+            Ok(Some(1))
+        } else {
+            Ok(Some(0))
+        }
+    })
+    .unwrap();
+    assert_eq!(calls, 9);
+    assert!(!dir.try_exists().unwrap());
+
+    for (outcome, count) in [(Some(0), 1), (Some(1), 2), (Some(101), 1), (None, 1)] {
+        calls = 0;
+        let result = check_profiles(&dir, |_| {
+            calls += 1;
+            Ok(outcome)
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, count);
+        assert!(!dir.try_exists().unwrap());
+    }
+    let error = check_profiles(&dir, |_| Err(io::Error::other("private detail"))).unwrap_err();
+    assert_eq!(error, "invalid-yaml: launch failed");
+    assert!(!dir.try_exists().unwrap());
+}
+
+#[test]
+fn profile_control_refuses_to_reuse_directories_or_inputs() {
+    let dir = check_dir("collision");
+    fs::create_dir(&dir).unwrap();
+    let result = check_profiles(&dir, |_| panic!("unexpected launch"));
+    assert!(result.is_err());
+    fs::remove_dir(&dir).unwrap();
+
+    let result = check_profiles(&dir, |_| {
+        fs::File::create_new(dir.join("single-vless.yaml"))?;
+        Ok(Some(1))
+    });
+    assert_eq!(result.unwrap_err(), "single-vless: input creation failed");
+    assert!(!dir.try_exists().unwrap());
+}
+
+#[test]
+#[should_panic(expected = "profile check cleanup failed")]
+fn profile_control_reports_cleanup_failure() {
+    let dir = check_dir("cleanup");
+    let mut calls = 0;
+    check_profiles(&dir, |_| {
+        calls += 1;
+        if calls == 9 {
+            // Simulate a missing directory when the owner tries to remove it.
+            fs::remove_dir_all(&dir)?;
+        }
+        Ok(Some(i32::from(calls == 1)))
+    })
+    .unwrap();
 }
