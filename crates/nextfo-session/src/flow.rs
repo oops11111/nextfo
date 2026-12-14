@@ -49,6 +49,12 @@ pub trait TunSteps {
     fn begin_refresh(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// Only a known transient failure may preserve normal stop semantics.
+    fn refresh_retryable(&self) -> bool {
+        false
+    }
+    /// Called once after a complete successful refresh, including unchanged LAN.
+    fn refresh_succeeded(&mut self) {}
     fn validate_refresh(&mut self) -> Result<(), String> {
         Ok(())
     }
@@ -188,18 +194,28 @@ impl ActiveSession {
         self.reapplier
             .reapply_now(detector, &mut CheckedGuardApplier { guard, validate })
     }
-    fn poll_checked(
+
+    /// Shared service and guarded CLI refresh. Validate the active plan and
+    /// reconcile DNS before LAN detection, even for an unchanged LAN.
+    pub fn refresh_with_steps(
         &mut self,
-        now_ms: u64,
         guard: &mut dyn GuardOps,
         detector: &mut dyn LanDetector,
-        validate: &mut dyn FnMut(&GuardPolicy) -> Result<(), String>,
+        steps: &mut dyn TunSteps,
     ) -> ReapplyOutcome {
-        self.reapplier.poll(
-            now_ms,
-            detector,
-            &mut CheckedGuardApplier { guard, validate },
-        )
+        if let Err(reason) = steps.begin_refresh() {
+            return ReapplyOutcome::KeptPrevious { reason };
+        }
+        let outcome = self.refresh_checked(guard, detector, &mut |policy| {
+            steps.validate_refresh_policy(policy)
+        });
+        if matches!(
+            outcome,
+            ReapplyOutcome::Unchanged | ReapplyOutcome::Applied { .. }
+        ) {
+            steps.refresh_succeeded();
+        }
+        outcome
     }
 }
 
@@ -488,17 +504,23 @@ impl LiveLan for Live<'_> {
         self.session.network_deadline()
     }
     fn poll(&mut self, now_ms: u64) -> ReapplyOutcome {
-        if self.session.network_deadline().is_none_or(|d| d > now_ms) {
+        if !self.session.reapplier.take_due(now_ms) {
             return ReapplyOutcome::NotDue;
         }
-        if let Err(reason) = self.steps.begin_refresh() {
+        // CLI setup has already ended. Give one refresh a shared helper
+        // deadline, preserving any enclosing cancellation context.
+        #[cfg(windows)]
+        let _scope = nextfo_dataplane::windows_helper::enter_context(
+            nextfo_dataplane::windows_helper::current_context(),
+        );
+        let outcome = self
+            .session
+            .refresh_with_steps(self.guard, self.detector, self.steps);
+        if matches!(outcome, ReapplyOutcome::KeptPrevious { .. }) && !self.steps.refresh_retryable()
+        {
             *self.dataplane_failed = true;
-            return ReapplyOutcome::KeptPrevious { reason };
         }
-        self.session
-            .poll_checked(now_ms, self.guard, self.detector, &mut |policy| {
-                self.steps.validate_refresh_policy(policy)
-            })
+        outcome
     }
 }
 
@@ -739,6 +761,15 @@ mod tests {
     }
 
     impl TunSteps for FakeSteps {
+        fn refresh_retryable(&self) -> bool {
+            self.fail != Some("fatal_refresh")
+        }
+        fn begin_refresh(&mut self) -> Result<(), String> {
+            if self.fail == Some("fatal_refresh") {
+                return self.step("fatal_refresh");
+            }
+            self.step("refresh")
+        }
         fn check_dataplane(&mut self) -> Result<(), String> {
             self.step("check_dataplane")
         }
@@ -1180,6 +1211,74 @@ mod tests {
         fn detect(&mut self) -> Result<Vec<(IpAddr, u8)>, String> {
             self.0.remove(0)
         }
+    }
+
+    #[test]
+    fn refresh_runs_once_even_when_lan_is_unchanged() {
+        let mut g = FakeGuard::default();
+        let mut steps = FakeSteps::default();
+        let mut detector = SeqDetector(vec![Ok(vec![(ip("192.168.50.23"), 24)])]);
+        let mut wait = |live: &mut dyn LiveLan| {
+            live.network_event(0);
+            live.network_event(100);
+            let due = live.deadline().unwrap();
+            assert_eq!(live.poll(due - 1), ReapplyOutcome::NotDue);
+            assert_eq!(live.poll(due), ReapplyOutcome::Unchanged);
+            assert_eq!(live.poll(due + 1), ReapplyOutcome::NotDue);
+            Ok(())
+        };
+        let (out, _) = run_with(&mut g, &mut steps, &mut detector, &mut wait, false);
+        assert_eq!(steps.log().iter().filter(|&&s| s == "refresh").count(), 1);
+        assert_eq!(g.applied.len(), 2);
+        assert_eq!(out, Outcome::StoppedBlockKept);
+    }
+
+    #[test]
+    fn fatal_refresh_restores_without_unlock_even_on_immediate_stop() {
+        let mut g = FakeGuard::default();
+        let mut steps = FakeSteps {
+            fail: Some("fatal_refresh"),
+            ..Default::default()
+        };
+        let mut wait = |live: &mut dyn LiveLan| {
+            live.network_event(0);
+            let due = live.deadline().unwrap();
+            assert!(matches!(
+                live.poll(due),
+                ReapplyOutcome::KeptPrevious { .. }
+            ));
+            assert_eq!(live.deadline(), None);
+            Ok(())
+        };
+        let (out, _) = run_with(&mut g, &mut steps, &mut NoDetector, &mut wait, true);
+        assert_eq!(steps.log().last(), Some(&"restore"));
+        assert_eq!(g.applied.len(), 2);
+        assert_eq!(g.cleanups, 0);
+        assert_eq!(out, Outcome::StoppedBlockKept);
+    }
+
+    #[test]
+    fn transient_refresh_consumes_the_event_without_poisoning_a_normal_stop() {
+        let mut g = FakeGuard::default();
+        let mut steps = FakeSteps {
+            fail: Some("refresh"),
+            ..Default::default()
+        };
+        let mut wait = |live: &mut dyn LiveLan| {
+            live.network_event(0);
+            let due = live.deadline().unwrap();
+            assert!(matches!(
+                live.poll(due),
+                ReapplyOutcome::KeptPrevious { .. }
+            ));
+            assert_eq!(live.deadline(), None);
+            assert_eq!(live.poll(due), ReapplyOutcome::NotDue);
+            Ok(())
+        };
+        let (out, _) = run_with(&mut g, &mut steps, &mut NoDetector, &mut wait, true);
+        assert_eq!(steps.log().iter().filter(|&&s| s == "refresh").count(), 1);
+        assert_eq!(g.applied.len(), 2);
+        assert_eq!(out, Outcome::StoppedUnlocked);
     }
 
     #[test]

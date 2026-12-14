@@ -11,7 +11,8 @@ use nextfo_core::{LandingConfig, ProxyNode};
 use nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME;
 use nextfo_dataplane::route_exceptions::{classify_host, HostLiteral};
 use nextfo_dataplane::tun_windows::{
-    preflight_default_route, resolve_before_tun, tun_adapter_luid, PhysicalNic, WindowsTunGuard,
+    preflight_default_route, resolve_before_tun, tun_adapter_luid, PhysicalNic, TunSessionError,
+    WindowsTunGuard,
 };
 use nextfo_dataplane::{ClashRsSidecar, Dataplane};
 use nextfo_guard::{ApplyReport, CleanupReport, FirstHopInput, GuardError, GuardPolicy};
@@ -181,7 +182,7 @@ pub struct WindowsTunSteps {
     refresh_ticket: Option<PlanTicket>,
     invalidated: bool,
     /// Consecutive transient LAN-refresh failures (S-7); reset by any
-    /// successful refresh validation.
+    /// fully successful event, never by its initial validation alone.
     transient_refresh_failures: u32,
     #[cfg(test)]
     physical_fixture: Option<PhysicalEgress>,
@@ -220,17 +221,25 @@ impl WindowsTunSteps {
         // candidate policy is refused here, so an unvalidated plan is
         // never applied while the session is kept.
         let result: Result<(), (RefreshFailureKind, String)> = (|| {
-            let selected = self.plan.egress();
-            let current = nextfo_dataplane::tun_windows::read_selected_physical_nic(
-                selected.index,
-                &selected.alias,
-            )
-            .map_err(|_| {
+            let current = self.refresh_egress().map_err(|err| {
+                let kind = match err {
+                    TunSessionError::AdapterChanged => {
+                        RefreshFailureKind::Plan(crate::plan::PlanError::EgressChanged)
+                    }
+                    _ => RefreshFailureKind::SnapshotUnavailable,
+                };
                 (
-                    RefreshFailureKind::SnapshotUnavailable,
+                    kind,
                     "connection plan physical adapter unavailable".to_string(),
                 )
             })?;
+            // A definite replacement must not be hidden by an unreadable source.
+            if !self.plan.owns_egress(&current) {
+                return Err((
+                    RefreshFailureKind::Plan(crate::plan::PlanError::EgressChanged),
+                    "connection plan physical adapter changed".into(),
+                ));
+            }
             let revision =
                 (self.source_check)().map_err(|e| (RefreshFailureKind::SourceUnavailable, e))?;
             let ticket = self.refresh_ticket.as_ref().ok_or((
@@ -238,31 +247,84 @@ impl WindowsTunSteps {
                 "connection plan refresh unavailable".to_string(),
             ))?;
             self.plan
-                .validate_refresh(&revision, &egress(&current), ticket)
+                .validate_refresh(&revision, &current, ticket)
                 .map_err(|e| (RefreshFailureKind::Plan(e), e.to_string()))?;
             if let Some(policy) = policy {
                 self.plan
-                    .validate_refreshed_lan(policy, &egress(&current))
+                    .validate_refreshed_lan(policy, &current)
                     .map_err(|e| (RefreshFailureKind::Plan(e), e.to_string()))?;
             }
             Ok(())
         })();
-        match result {
-            Ok(()) => {
-                self.transient_refresh_failures = 0;
-                Ok(())
+        result.map_err(|(kind, message)| self.refresh_error(kind, message))
+    }
+
+    fn refresh_egress(&self) -> Result<PhysicalEgress, TunSessionError> {
+        #[cfg(test)]
+        if let Some(current) = &self.physical_fixture {
+            return Ok(current.clone());
+        }
+        let selected = self.plan.egress();
+        nextfo_dataplane::tun_windows::read_selected_physical_nic(selected.index, &selected.alias)
+            .map(|nic| egress(&nic))
+    }
+
+    fn refresh_error(&mut self, kind: RefreshFailureKind, message: String) -> String {
+        self.transient_refresh_failures = self.transient_refresh_failures.saturating_add(1);
+        match classify_refresh_failure(kind, self.transient_refresh_failures) {
+            RefreshDisposition::RetryKeepingSession => format!(
+                "{message}; previous policy kept, refresh will retry on the next network change"
+            ),
+            RefreshDisposition::InvalidateSession => {
+                self.invalidated = true;
+                message
             }
-            Err((kind, message)) => {
-                self.transient_refresh_failures = self.transient_refresh_failures.saturating_add(1);
-                match classify_refresh_failure(kind, self.transient_refresh_failures) {
-                    RefreshDisposition::RetryKeepingSession => Err(format!(
-                        "{message}; previous policy kept, refresh will retry on the next network change"
-                    )),
-                    RefreshDisposition::InvalidateSession => {
-                        self.invalidated = true;
-                        Err(message)
-                    }
-                }
+        }
+    }
+
+    fn begin_refresh_with(
+        &mut self,
+        check_child: impl FnOnce(&mut ClashRsSidecar) -> Result<(), String>,
+        refresh_dns: impl FnOnce(
+            &mut WindowsTunGuard,
+            nextfo_dataplane::TunnelDnsPolicy,
+        ) -> Result<(), TunSessionError>,
+    ) -> Result<(), String> {
+        if self.invalidated
+            || !self.running
+            || !self.recorded_tun_ready
+            || !self.recorded_dns_applied
+            || self.routes.is_none()
+        {
+            self.invalidated = true;
+            return Err("active TUN and DNS owner required for refresh".into());
+        }
+        self.refresh_ticket = Some(self.plan.refresh_ticket().map_err(|e| {
+            self.invalidated = true;
+            e.to_string()
+        })?);
+        self.validate_refresh()?;
+        // Recorded setup cannot establish liveness. Check again at handoff
+        // to the DNS owner; the child may still exit during inventory/write.
+        if let Err(reason) = check_child(&mut self.dataplane) {
+            self.invalidated = true;
+            return Err(reason);
+        }
+        match refresh_dns(
+            self.routes.as_mut().expect("checked owner"),
+            self.plan.dns(),
+        ) {
+            Ok(()) => Ok(()),
+            Err(TunSessionError::DnsSnapshotUnavailable) => Err(self.refresh_error(
+                RefreshFailureKind::SnapshotUnavailable,
+                "DNS adapter snapshot unavailable".into(),
+            )),
+            // Identity mismatches and ambiguous writes require the same owner
+            // to restore its ledger. Never proceed to a candidate LAN policy.
+            Err(_) => {
+                self.recorded_dns_applied = false;
+                self.invalidated = true;
+                Err("DNS refresh failed; cleanup required".into())
             }
         }
     }
@@ -394,14 +456,16 @@ impl TunSteps for WindowsTunSteps {
         self.plan.network_event();
     }
     fn begin_refresh(&mut self) -> Result<(), String> {
-        // A ticket that cannot be minted means the session generation moved
-        // on (or is exhausted): a definite plan mismatch, not a transient
-        // observation failure, so invalidate rather than retry (S-7).
-        self.refresh_ticket = Some(self.plan.refresh_ticket().map_err(|e| {
-            self.invalidated = true;
-            e.to_string()
-        })?);
-        self.validate_refresh()
+        self.begin_refresh_with(
+            ClashRsSidecar::check_running,
+            WindowsTunGuard::apply_planned_dns,
+        )
+    }
+    fn refresh_retryable(&self) -> bool {
+        !self.invalidated
+    }
+    fn refresh_succeeded(&mut self) {
+        self.transient_refresh_failures = 0;
     }
     fn validate_refresh(&mut self) -> Result<(), String> {
         self.validate_refresh_input(None)
@@ -535,45 +599,7 @@ mod tests {
                 panic!("startup never unlocks")
             }
         }
-        let landing = crate::hop::fixtures::landing("fixture.invalid");
-        let addresses = vec![IpAddr::from([192, 0, 2, 9])];
-        let lan = select_lan(&StaticLan(Vec::new()));
-        let nic = PhysicalNic {
-            index: 12,
-            identity: "fixture-guid".into(),
-            alias: "fixture".into(),
-            gateway_v4: Some(IpAddr::from([192, 168, 1, 1])),
-            subnets: Vec::new(),
-            dns_v4: Vec::new(),
-            dns_v4_dhcp: true,
-            dns_v6: Vec::new(),
-            dns_v6_dhcp: true,
-        };
-        let revision = SourceRevision {
-            landing: [1; 32],
-            subscription: None,
-        };
-        let plan = ConnectionPlan::build(
-            crate::plan::PlanAuthority::default().ticket().unwrap(),
-            revision.clone(),
-            egress(&nic),
-            &landing,
-            None,
-            &addresses,
-            &[],
-            lan,
-            "127.0.0.1:17890".into(),
-        )
-        .unwrap();
-        let physical = egress(&nic);
-        let prepared = Prepared { nic, plan };
-        let (mut steps, hop, lan, _) = WindowsTunSteps::new(
-            prepared,
-            PathBuf::from("must-not-execute"),
-            PathBuf::from("must-not-read"),
-            Box::new(move || Ok(revision.clone())),
-        );
-        steps.physical_fixture = Some(physical);
+        let (mut steps, hop, lan, _) = fixture_steps();
         let outcome = crate::start(
             &mut Reject,
             &mut steps,
@@ -596,5 +622,170 @@ mod tests {
         // Missing route owner must not record DNS completion.
         assert!(steps.finish_setup().is_err());
         assert!(!steps.passive_observation().dns_applied);
+    }
+
+    fn fixture_steps() -> (
+        WindowsTunSteps,
+        FirstHopInput,
+        LanSelection,
+        crate::plan::PlanAuthority,
+    ) {
+        let authority = crate::plan::PlanAuthority::default();
+        let landing = crate::hop::fixtures::landing("fixture.invalid");
+        let addresses = vec![IpAddr::from([192, 0, 2, 9])];
+        let lan = select_lan(&StaticLan(Vec::new()));
+        let nic = PhysicalNic {
+            index: 12,
+            identity: "fixture-guid".into(),
+            alias: "fixture".into(),
+            gateway_v4: Some(IpAddr::from([192, 168, 1, 1])),
+            subnets: Vec::new(),
+            dns_v4: Vec::new(),
+            dns_v4_dhcp: true,
+            dns_v6: Vec::new(),
+            dns_v6_dhcp: true,
+        };
+        let revision = SourceRevision {
+            landing: [1; 32],
+            subscription: None,
+        };
+        let plan = ConnectionPlan::build(
+            authority.ticket().unwrap(),
+            revision.clone(),
+            egress(&nic),
+            &landing,
+            None,
+            &addresses,
+            &[],
+            lan,
+            "127.0.0.1:17890".into(),
+        )
+        .unwrap();
+        let physical = egress(&nic);
+        let prepared = Prepared { nic, plan };
+        let (mut steps, hop, lan, _) = WindowsTunSteps::new(
+            prepared,
+            PathBuf::from("must-not-execute"),
+            PathBuf::from("must-not-read"),
+            Box::new(move || Ok(revision.clone())),
+        );
+        steps.physical_fixture = Some(physical);
+
+        (steps, hop, lan, authority)
+    }
+
+    fn active_fixture() -> (WindowsTunSteps, crate::plan::PlanAuthority) {
+        let (mut steps, _, _, authority) = fixture_steps();
+        steps.routes = Some(WindowsTunGuard::new(steps.nic.take().unwrap()));
+        steps.running = true;
+        steps.recorded_tun_ready = true;
+        steps.recorded_dns_applied = true;
+        (steps, authority)
+    }
+
+    #[test]
+    fn refresh_requires_active_owner_valid_ticket_and_unchanged_plan_before_dns() {
+        let (mut idle, _, _, _) = fixture_steps();
+        assert!(idle
+            .begin_refresh_with(|_| Ok(()), |_, _| panic!("inactive"))
+            .is_err());
+        let (mut stale, authority) = active_fixture();
+        authority.session_changed();
+        assert!(stale
+            .begin_refresh_with(|_| Ok(()), |_, _| panic!("stale ticket"))
+            .is_err());
+        assert!(stale.invalidated());
+        let (mut changed, _) = active_fixture();
+        changed.physical_fixture.as_mut().unwrap().identity = "replacement".into();
+        changed.source_check = Box::new(|| Err("temporarily unavailable".into()));
+        assert!(changed
+            .begin_refresh_with(|_| Ok(()), |_, _| panic!("changed NIC"))
+            .is_err());
+        assert!(changed.invalidated());
+        let (mut changed, _) = active_fixture();
+        changed.source_check = Box::new(|| {
+            Ok(SourceRevision {
+                landing: [2; 32],
+                subscription: None,
+            })
+        });
+        assert!(changed
+            .begin_refresh_with(|_| Ok(()), |_, _| panic!("changed source"))
+            .is_err());
+        assert!(changed.invalidated());
+    }
+
+    #[test]
+    fn recorded_active_state_without_a_child_never_reaches_dns() {
+        let (mut steps, _) = active_fixture();
+        assert!(steps
+            .begin_refresh_with(ClashRsSidecar::check_running, |_, _| panic!(
+                "cannot write DNS without a child"
+            ),)
+            .is_err());
+        assert!(steps.invalidated());
+        assert!(steps.routes.is_some());
+    }
+
+    #[test]
+    fn refresh_shares_the_transient_budget_across_dns_and_policy_checks() {
+        let (mut steps, authority) = active_fixture();
+        let changed_lan = select_lan(&StaticLan(vec![(IpAddr::from([192, 168, 1, 9]), 24)]));
+        let (_, hop, _, _) = fixture_steps();
+        let candidate = crate::flow::assemble_policy(&hop, &changed_lan, Some(7)).unwrap();
+        for pass in 1..=4 {
+            authority.network_changed();
+            if pass % 2 == 1 {
+                assert!(steps
+                    .begin_refresh_with(
+                        |_| Ok(()),
+                        |_, _| Err(TunSessionError::DnsSnapshotUnavailable)
+                    )
+                    .is_err());
+            } else {
+                steps.begin_refresh_with(|_| Ok(()), |_, _| Ok(())).unwrap();
+                assert!(steps.validate_refresh_policy(&candidate).is_err());
+            }
+            assert_eq!(steps.transient_refresh_failures, pass);
+            assert_eq!(steps.invalidated(), pass == 4);
+        }
+        assert!(steps
+            .begin_refresh_with(|_| Ok(()), |_, _| panic!("invalidated"))
+            .is_err());
+    }
+
+    #[test]
+    fn successful_refresh_resets_budget_but_uncertain_dns_write_invalidates_immediately() {
+        let (mut steps, _) = active_fixture();
+        assert!(steps
+            .begin_refresh_with(
+                |_| Ok(()),
+                |_, _| Err(TunSessionError::DnsSnapshotUnavailable)
+            )
+            .is_err());
+        let owner = std::ptr::from_ref(steps.routes.as_ref().unwrap());
+        steps
+            .begin_refresh_with(
+                |_| Ok(()),
+                |routes, _| {
+                    assert!(std::ptr::eq(owner, routes));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(steps.transient_refresh_failures, 1);
+        steps.refresh_succeeded();
+        assert_eq!(steps.transient_refresh_failures, 0);
+        let err = steps
+            .begin_refresh_with(
+                |_| Ok(()),
+                |_, _| Err(TunSessionError::Command("private".into())),
+            )
+            .unwrap_err();
+        assert!(!err.contains("private"));
+        assert!(steps.invalidated());
+        assert!(!steps.recorded_dns_applied);
+        assert!(steps.routes.is_some());
+        assert!(steps.check_dataplane().is_err());
     }
 }
