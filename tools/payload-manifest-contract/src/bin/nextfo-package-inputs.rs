@@ -14,8 +14,13 @@ fn main() -> ExitCode {
             package_inputs::verify(Path::new(spec), Path::new(artifact))
                 .map(|()| "package-input bundle verified")
         }
+        [_, command, list, root] if command == "verify-tree" => {
+            package_inputs::verify_tree(Path::new(list), Path::new(root))
+                .map(|()| "expanded tree verified")
+        }
         _ => {
             eprintln!("usage: nextfo-package-inputs <generate|verify> <spec> <artifact>");
+            eprintln!("       nextfo-package-inputs verify-tree <trusted-list> <expanded-root>");
             return ExitCode::from(2);
         }
     };
