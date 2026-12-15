@@ -21,8 +21,8 @@
 //!
 //! A TUN profile (Windows) additionally emits the clash-rs v0.10.12 `tun`
 //! fields that actually take effect on Windows (`enable`, `device-id`,
-//! `gateway`, `route-all`, `dns-hijack`, `mtu`), a `dns` block, and UDP-drop
-//! rules. It still binds a loopback SOCKS port as a readiness probe only.
+//! `gateway`, `route-all`, `dns-hijack`, `mtu`), a `dns` block, and a
+//! single MATCH rule (TCP and UDP through the landing). It still binds a loopback SOCKS port as a readiness probe only.
 //! Unknown or Linux-only tun keys (`stack`, `auto-route`, `strict-route`,
 //! `so-mark`, `route-table`, `gateway-v6`) are never written. See
 //! `docs/m3-tun-clashrs-v0.10.12.md`.
@@ -68,7 +68,7 @@ pub const TUN_ADAPTER_NAME: &str = "nextfo";
 /// IPv4 gateway/prefix assigned to the TUN adapter.
 pub const TUN_GATEWAY: &str = "198.18.0.1/24";
 /// MTU written for the TUN adapter (v0.10.12 Windows default is 65535).
-pub const TUN_MTU: u16 = 1500;
+pub const TUN_MTU: u16 = 9000;
 
 /// Shadowsocks ciphers accepted for a front node. Only AEAD ciphers that the
 /// pinned clash-rs release documents are accepted.
@@ -186,7 +186,7 @@ pub fn render_with_plan_runtime(
     insert(&mut root, "bind-address", s("127.0.0.1"));
     insert(&mut root, "allow-lan", Value::Bool(false));
     insert(&mut root, "mode", s("rule"));
-    insert(&mut root, "log-level", s("info"));
+    insert(&mut root, "log-level", s("warning"));
     insert(&mut root, "ipv6", Value::Bool(false));
     insert(&mut root, "proxies", Value::Sequence(proxies));
     let tun_mode = matches!(chain.inbound, Inbound::Tun { .. });
@@ -279,13 +279,11 @@ fn tun_rules(interface: Option<&str>) -> Sequence {
         .map(|name| format!(",interface={name}"))
         .unwrap_or_default();
     match capability::TUNNEL_UDP_POLICY {
-        TunnelUdpPolicy::DnsOnly => vec![
-            s(&format!(
-                "AND,((NETWORK,UDP),(DST-PORT,53)),{LANDING_PROXY_NAME}{binding}"
-            )),
-            s("NETWORK,UDP,REJECT"),
-            s(&format!("MATCH,{LANDING_PROXY_NAME}{binding}")),
-        ],
+        // UDP relays through the landing like TCP (QUIC included);
+        // DNS hijack still intercepts port 53 before rules.
+        TunnelUdpPolicy::ThroughLanding => {
+            vec![s(&format!("MATCH,{LANDING_PROXY_NAME}{binding}"))]
+        }
     }
 }
 
@@ -751,13 +749,9 @@ mod tests {
         assert_eq!(get(dns, "enhanced-mode").as_str(), Some("redir-host"));
         assert_eq!(get(dns, "respect-rules").as_bool(), Some(true));
         let rules = get(&doc, "rules").as_sequence().unwrap();
+        assert_eq!(rules.len(), 1);
         assert_eq!(
             rules[0].as_str(),
-            Some("AND,((NETWORK,UDP),(DST-PORT,53)),nextfo-landing,interface=以太网")
-        );
-        assert_eq!(rules[1].as_str(), Some("NETWORK,UDP,REJECT"));
-        assert_eq!(
-            rules[2].as_str(),
             Some("MATCH,nextfo-landing,interface=以太网")
         );
         assert_no_unsupported_tun_keys(&text);
@@ -775,13 +769,9 @@ mod tests {
         for interface in ["以太网", "Ethernet 2", "网卡 家庭"] {
             let doc = parse(&render_with_tun_runtime(&chain, Some((interface, 49152))).unwrap());
             let rules = get(&doc, "rules").as_sequence().unwrap();
+            assert_eq!(rules.len(), 1);
             assert_eq!(
                 rules[0].as_str().unwrap(),
-                format!("AND,((NETWORK,UDP),(DST-PORT,53)),nextfo-landing,interface={interface}")
-            );
-            assert_eq!(rules[1].as_str().unwrap(), "NETWORK,UDP,REJECT");
-            assert_eq!(
-                rules[2].as_str().unwrap(),
                 format!("MATCH,nextfo-landing,interface={interface}")
             );
         }
@@ -1058,8 +1048,8 @@ mod tests {
         assert_eq!(get(front, "sni").as_str(), Some("example.com"));
         assert!(front.get("skip-cert-verify").is_none());
         assert!(front.get("alpn").is_none());
-        // UDP is always written as false: the tunnel is DNS-only, even
-        // when the stored node sets no udp flag.
+        // Front UDP is always written as false, even when the stored
+        // node sets no udp flag.
         assert_eq!(get(front, "udp").as_bool(), Some(false));
         assert!(front.get("connect-via").is_none());
         assert_eq!(get(front, "server").as_str(), Some("203.0.113.50"));
@@ -1088,7 +1078,7 @@ mod tests {
         assert_eq!(get(front, "type").as_str(), Some("anytls"));
         assert_eq!(get(front, "skip-cert-verify").as_bool(), Some(true));
         // Stored `udp: true` is clamped to false at the capability
-        // decision: the tunnel carries DNS only.
+        // decision: the front never relays UDP.
         assert_eq!(get(front, "udp").as_bool(), Some(false));
         let alpn = get(front, "alpn").as_sequence().unwrap();
         assert_eq!(

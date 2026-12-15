@@ -88,23 +88,25 @@ permitted K93 run**.
 
 ## UDP
 
-Ordinary public UDP, including QUIC on UDP 443, is **dropped by default**.
+Ordinary public UDP, including QUIC on UDP 443, **relays through the
+landing** (policy change 2026-12-15, user decision: DNS-only dropped QUIC
+and made web browsing visibly slower than single-hop clients).
 
-Generated clash-rs rules (TUN mode only):
-
-1. `AND,((NETWORK,UDP),(DST-PORT,53)),nextfo-landing` — DNS UDP through the
-   landing, so hijacked queries can be resolved through the tunnel if needed.
-2. `NETWORK,UDP,REJECT` — every other UDP packet that entered TUN is dropped.
-3. `MATCH,nextfo-landing` — TCP and the rest go through the landing.
+Generated clash-rs rules (TUN mode only): a single
+`MATCH,nextfo-landing` — TCP and UDP both go through the landing. DNS
+hijack still intercepts port 53 before rules, so application DNS keeps
+resolving through the tunnel DoH path above.
 
 DHCP (UDP 67/68) is excepted because it is on the physical NIC subnet and
 uses the existing, more-specific LAN routes, so it never enters TUN. nextfo
 does not change the NIC's DHCP address assignment.
 
-The landing and front proxy objects still have `udp: false`. Whether the SS
-landing *could* carry UDP is a live trial question; the default remains
-drop regardless of the trial result. Enabling public UDP is a later, explicit
-policy change, not the M3 default.
+The landing proxy object has `udp: true`; the front proxy object keeps
+`udp: false` (the front never relays UDP itself; landing UDP rides the
+front TCP connection in two-hop mode, which is unverified live). Whether
+clash-rs v0.10.12 UDP relay actually performs on a live machine is a
+real-machine check: if QUIC blackholes instead of relaying, browsers fall
+back to TCP after a timeout and this policy must be revisited.
 
 ## Restore
 

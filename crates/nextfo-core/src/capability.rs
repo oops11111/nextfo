@@ -55,9 +55,12 @@ impl VlessNetwork {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelUdpPolicy {
-    DnsOnly,
+    /// Public UDP (QUIC included) relays through the landing like TCP.
+    /// Changed 2026-12-15 by user decision: DNS-only dropped QUIC and
+    /// made web browsing visibly slower than single-hop clients.
+    ThroughLanding,
 }
-pub const TUNNEL_UDP_POLICY: TunnelUdpPolicy = TunnelUdpPolicy::DnsOnly;
+pub const TUNNEL_UDP_POLICY: TunnelUdpPolicy = TunnelUdpPolicy::ThroughLanding;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontCapabilities<'a> {
@@ -84,13 +87,13 @@ pub fn landing_capabilities(params: &LandingParams) -> LandingCapabilities {
             support: LandingSupport::ConnectReady,
             transport: WireTransport::Tcp,
             tls: true,
-            udp: Some(false),
+            udp: Some(true),
         },
         LandingParams::SsAead { .. } => LandingCapabilities {
             support: LandingSupport::ConnectReady,
             transport: WireTransport::Tcp,
             tls: false,
-            udp: Some(false),
+            udp: Some(true),
         },
         LandingParams::Hysteria2 { .. } => LandingCapabilities {
             support: LandingSupport::ParsedOnly,
@@ -253,10 +256,10 @@ pub fn front_capabilities(
         ProxyKind::Anytls { .. } => {
             result.label = "anytls";
             result.tls = true;
-            // The stored `udp` flag is never passed through: the tunnel
-            // carries DNS only (TUNNEL_UDP_POLICY::DnsOnly, per the m2
-            // trial report), so a generated profile must never enable
-            // UDP relay through the front. The stored kind is untouched.
+            // The stored `udp` flag is never passed through: the front
+            // never relays UDP itself (landing UDP rides the front TCP
+            // connection; front UDP relay is unverified). The stored
+            // kind is untouched.
             result.udp = Some(false);
         }
     }
@@ -300,7 +303,7 @@ mod tests {
                 LandingSupport::ConnectReady,
                 WireTransport::Tcp,
                 true,
-                Some(false),
+                Some(true),
             ),
             (
                 LandingParams::SsAead {
@@ -310,7 +313,7 @@ mod tests {
                 LandingSupport::ConnectReady,
                 WireTransport::Tcp,
                 false,
-                Some(false),
+                Some(true),
             ),
             (
                 LandingParams::Hysteria2 {
@@ -377,7 +380,7 @@ mod tests {
                 WireTransport::Tcp,
                 true,
                 // Stored udp is absent; the decision clamps it to false
-                // (DNS-only tunnel, never UDP relay).
+                // (front never relays UDP).
                 Some(false),
             ),
         ] {
@@ -388,9 +391,9 @@ mod tests {
                 assert_eq!((caps.transport, caps.tls, caps.udp), (transport, tls, udp));
             }
         }
-        // AnyTLS udp is clamped to false in every context: the tunnel
-        // is DNS-only and a stored `udp: true` must never reach a
-        // generated profile.
+        // AnyTLS front udp is clamped to false in every context: the
+        // front never relays UDP and a stored `udp: true` must never
+        // reach a generated profile.
         for udp in [None, Some(false), Some(true)] {
             let mut kind = ProxyKind::anytls(Secret::new("fixture"), None);
             if let ProxyKind::Anytls { udp: setting, .. } = &mut kind {
@@ -400,7 +403,7 @@ mod tests {
                 assert_eq!(front_capabilities(&kind, context).unwrap().udp, Some(false));
             }
         }
-        assert_eq!(TUNNEL_UDP_POLICY, TunnelUdpPolicy::DnsOnly);
+        assert_eq!(TUNNEL_UDP_POLICY, TunnelUdpPolicy::ThroughLanding);
     }
 
     #[test]

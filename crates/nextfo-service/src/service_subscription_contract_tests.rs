@@ -378,8 +378,8 @@ fn e_compat_golden_fixture_output_snapshot() {
         }
     }
     assert_eq!(profiles, 72);
-    // Hash updated for P1-26: TUN legs now render with the bound
-    // interface/rules instead of the former unbound profile; SOCKS legs
-    // and profile count (72) are unchanged.
-    assert_eq!(format!("{:x}", hash.finalize()), "f94512767bd6328486c3bc604c14131fba617167feeec3f81eeb73119244fa71");
+    // Hash updated 2026-12-15: UDP relays through the landing
+    // (landing udp: true, single MATCH rule), TUN MTU 9000, log-level
+    // warning. Profile count (72) unchanged.
+    assert_eq!(format!("{:x}", hash.finalize()), "7e16577116be814aa1296aa807caa8ac000e379d62c996d1988f370e4e4d7e4a");
 }
