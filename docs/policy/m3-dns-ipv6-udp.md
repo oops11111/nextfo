@@ -18,8 +18,12 @@ Placeholders used in this document and in related reports:
 All application DNS must go through the tunnel.
 
 - The generated sidecar profile enables clash-rs `dns` with `ipv6: false`,
-  `enhanced-mode: redir-host`, and `respect-rules: true`, so upstream
-  resolvers are queried through the landing instead of DIRECT.
+  `enhanced-mode: fake-ip`, and `respect-rules: true`. The synthetic range
+  `198.19.0.1/16` is separate from the TUN gateway subnet. This lets the
+  sidecar answer eligible queries without waiting for upstream DoH.
+  The `*.lan` and `*.local` filters exclude those names from synthetic
+  responses. Upstream queries still go through the landing. The filters
+  do not enable direct access to a LAN resolver or guarantee local discovery.
 - Nameservers are DoH to well-known anycast addresses, so default-nameserver
   (DIRECT) is not needed to resolve resolver hostnames.
 - `tun.dns-hijack: true` is set. On Windows, clash-rs v0.10.12 also sets

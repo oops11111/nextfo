@@ -237,7 +237,15 @@ fn tun_dns(port: u16, policy: crate::TunnelDnsPolicy) -> Mapping {
         "listen",
         s(&format!("{}:{port}", policy.listener())),
     );
-    insert(&mut dns, "enhanced-mode", s("redir-host"));
+    // Keep synthetic addresses outside the TUN gateway subnet. Filtered
+    // names still use the configured resolver and its routing policy.
+    insert(&mut dns, "enhanced-mode", s("fake-ip"));
+    insert(&mut dns, "fake-ip-range", s("198.19.0.1/16"));
+    insert(
+        &mut dns,
+        "fake-ip-filter",
+        Value::Sequence(vec![s("*.lan"), s("*.local")]),
+    );
     insert(&mut dns, "respect-rules", Value::Bool(true));
     insert(
         &mut dns,
@@ -742,7 +750,12 @@ mod tests {
         let dns = get(&doc, "dns");
         assert_eq!(get(dns, "enable").as_bool(), Some(true));
         assert_eq!(get(dns, "ipv6").as_bool(), Some(false));
-        assert_eq!(get(dns, "enhanced-mode").as_str(), Some("redir-host"));
+        assert_eq!(get(dns, "enhanced-mode").as_str(), Some("fake-ip"));
+        assert_eq!(get(dns, "fake-ip-range").as_str(), Some("198.19.0.1/16"));
+        assert_eq!(
+            get(dns, "fake-ip-filter"),
+            &Value::Sequence(vec![s("*.lan"), s("*.local")])
+        );
         assert_eq!(get(dns, "respect-rules").as_bool(), Some(true));
         let rules = get(&doc, "rules").as_sequence().unwrap();
         assert_eq!(rules.len(), 1);

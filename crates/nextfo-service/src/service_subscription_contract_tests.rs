@@ -331,10 +331,10 @@ fn e_compat_golden_ss_cipher_case_is_normalized_in_both_contexts() {
 
 #[test]
 fn e_compat_golden_fixture_output_snapshot() {
-    // Keep the previous byte-for-byte reference, accounting for only the
-    // version comment and Hysteria2 refusal. Also bind current text.
-    assert_eq!(fixture_digest(true, |_| {}), "7e16577116be814aa1296aa807caa8ac000e379d62c996d1988f370e4e4d7e4a");
-    assert_eq!(fixture_digest(false, |_| {}), "79958079bdac35138045fe9e4e5a07dbfefa0699a2dc158430cc098b482473ed");
+    // Both snapshots include the TUN fake-IP settings. The legacy digest
+    // normalizes the version comment and Hysteria2 refusal as before.
+    assert_eq!(fixture_digest(true, |_| {}), "020e0b528fadb55779bfb1a39d89daef92325bc64e4de3a94c67cf4c698150f8");
+    assert_eq!(fixture_digest(false, |_| {}), "36525a5d2f8bacb6b9468560f075e6ca56c7aaf72c51b82553fa99b74f44854a");
 }
 
 fn fixture_digest(legacy: bool, mut check: impl FnMut(&str)) -> String {
