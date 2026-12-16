@@ -313,18 +313,13 @@ fn run_connect(
         );
         return ExitCode::from(1);
     }
-    if !via_service {
-        if wintun_dll.is_some()
+    if !via_service
+        && (wintun_dll.is_some()
             || wintun_sha256.is_some()
-            || std::env::var_os("NEXTFO_WINTUN_DLL").is_some()
-        {
-            eprintln!("nextfo-cli: embedded Wintun does not accept external overrides.");
-            return ExitCode::from(2);
-        }
-        if !ClashRsSidecar::tun_build_pinned() {
-            eprintln!("nextfo-cli: TUN requires a SHA-256 pinned embedded Wintun build.");
-            return ExitCode::from(1);
-        }
+            || std::env::var_os("NEXTFO_WINTUN_DLL").is_some())
+    {
+        eprintln!("nextfo-cli: embedded Wintun does not accept external overrides.");
+        return ExitCode::from(2);
     }
     let stored_subscription = matches!(front_source, FrontSource::Stored);
     let sub_file = match front_source {
@@ -382,17 +377,6 @@ fn run_connect(
             return ExitCode::from(1);
         }
     };
-    let sub_bytes = match sub_file
-        .as_ref()
-        .map(|path| read_source_prefix(path, nextfo_sub::MAX_SUBSCRIPTION_BYTES))
-        .transpose()
-    {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            eprintln!("nextfo-cli: subscription file unreadable");
-            return ExitCode::from(1);
-        }
-    };
     let file = match nextfo_exitfile::parse_bytes(&exit_bytes) {
         Ok(file) => file,
         Err(_) => {
@@ -404,6 +388,23 @@ fn run_connect(
         eprintln!("nextfo-cli: {}", unsupported_landing(&file.landing.params));
         return ExitCode::from(1);
     }
+    // Report parse-only protocols even on unpinned builds. Keep the pin
+    // gate before subscription reads, binary resolution and network changes.
+    if !ClashRsSidecar::tun_build_pinned() {
+        eprintln!("nextfo-cli: TUN requires a SHA-256 pinned embedded Wintun build.");
+        return ExitCode::from(1);
+    }
+    let sub_bytes = match sub_file
+        .as_ref()
+        .map(|path| read_source_prefix(path, nextfo_sub::MAX_SUBSCRIPTION_BYTES))
+        .transpose()
+    {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprintln!("nextfo-cli: subscription file unreadable");
+            return ExitCode::from(1);
+        }
+    };
     let front = match resolve_front_copy(sub_bytes.as_deref(), front_id, front_name) {
         Ok(front) => front,
         Err((code, msg)) => {
