@@ -227,6 +227,36 @@ pub fn snapshot_with<F: PassiveFactory, C: Clock>(
     }
 }
 
+/// A startup attempt has already spent part of the initial local budget
+/// waiting for SCM. Keep its deadline and never reopen on a peer failure.
+pub fn startup_snapshot_until(
+    name: &str,
+    deadline: Instant,
+) -> Result<(DiagnosticRead, StatusReport), ReadFailure> {
+    startup_exchange(&mut NativeFactory, &SystemClock, name, deadline)
+}
+
+fn startup_exchange<F: PassiveFactory, C: Clock>(
+    factory: &mut F,
+    clock: &C,
+    name: &str,
+    deadline: Instant,
+) -> Result<(DiagnosticRead, StatusReport), ReadFailure> {
+    match exchange(factory, clock, deadline, name, PassiveRequest::ReadSnapshot) {
+        Ok(Response::Snapshot {
+            diagnostic,
+            mut status,
+        }) => {
+            if status.guard_error.is_some() {
+                status.guard_error = Some("guard state unavailable".into());
+            }
+            Ok((DiagnosticRead::Detailed(diagnostic), status))
+        }
+        Ok(_) => Err(protocol()),
+        Err((e, _)) => Err(e),
+    }
+}
+
 pub fn snapshot(name: &str) -> SnapshotRead {
     snapshot_with(&mut NativeFactory, &SystemClock, name)
 }

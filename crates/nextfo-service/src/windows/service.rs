@@ -37,6 +37,7 @@ use super::session_host::WindowsHost;
 use crate::core::ServiceCore;
 use crate::logdir_policy::sink_for;
 use crate::service_session::ServiceSession;
+use crate::startup_trace::{mark, Stage};
 use crate::SERVICE_NAME;
 
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
@@ -70,6 +71,7 @@ define_windows_service!(ffi_service_main, service_main);
 /// SCM started the process (`nextfo-cli service run`); otherwise it returns
 /// an error (`ERROR_FAILED_SERVICE_CONTROLLER_CONNECT`).
 pub fn run_dispatcher() -> windows_service::Result<()> {
+    mark(Stage::Dispatcher, true);
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
 }
 
@@ -155,6 +157,12 @@ struct StatusUpdates {
 }
 
 impl StatusUpdates {
+    // Linearize stop acceptance with SCM publication. This never needs the core lock.
+    fn latch_stop(&self) {
+        let _publication = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+        self.stop.request();
+    }
+
     fn pending(&self) {
         let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(handle) = *handle {
@@ -301,7 +309,66 @@ fn finalize_core_owner<T, R>(
     after_drop(cleanup_failed)
 }
 
+struct PipeLifetime {
+    updates: Arc<StatusUpdates>,
+    events: mpsc::Sender<Event>,
+}
+
+impl Drop for PipeLifetime {
+    fn drop(&mut self) {
+        if !self.updates.stop.is_requested() {
+            self.updates.failed.store(true, Ordering::SeqCst);
+            self.updates.latch_stop();
+            let _ = self.events.send(Event::Stop);
+        }
+    }
+}
+
+// A dropped sender signals an accept failure or thread exit before submission.
+fn publish_after_listen(
+    spawned: bool,
+    ready: mpsc::Receiver<()>,
+    stop: &StopSignal,
+    publish: impl FnOnce() -> windows_service::Result<()>,
+) -> windows_service::Result<()> {
+    if !spawned || ready.recv().is_err() {
+        mark(Stage::AcceptIssued, false);
+        return Err(windows_service::Error::Winapi(std::io::Error::other(
+            "pipe listener unavailable",
+        )));
+    }
+    if stop.is_requested() {
+        return Ok(());
+    }
+    mark(Stage::RunningBegin, true);
+    let result = publish();
+    mark(Stage::RunningEnd, result.is_ok() && !stop.is_requested());
+    result
+}
+
+// Failed registration can still leave a partial owner. Preserve it until
+// the normal shutdown barrier, even if a stop arrived during registration.
+fn finish_registration<T>(
+    result: Result<T, Option<T>>,
+    stop: &StopSignal,
+    done: &AtomicBool,
+) -> Option<T> {
+    mark(Stage::NotifyEnd, result.is_ok());
+    let owner = match result {
+        Ok(notifier) => Some(notifier),
+        Err(partial) => {
+            eprintln!("nextfo-service: network-change notifications unavailable; resume events remain enabled");
+            partial
+        }
+    };
+    if !stop.is_requested() {
+        done.store(true, Ordering::Release);
+    }
+    owner
+}
+
 fn run_service() -> windows_service::Result<()> {
+    mark(Stage::ServiceEntry, true);
     let stop = StopSignal::new().map_err(windows_service::Error::Winapi)?;
     let updates = Arc::new(StatusUpdates {
         handle: Mutex::new(None),
@@ -321,7 +388,7 @@ fn run_service() -> windows_service::Result<()> {
                 if e == Event::Stop {
                     // Independent of the service main/core lock: a long
                     // business operation cannot prevent pipe cancellation.
-                    control_updates.stop.request();
+                    control_updates.latch_stop();
                     control_updates.pending();
                 }
                 let _ = control_tx.lock().unwrap_or_else(|p| p.into_inner()).send(e);
@@ -334,11 +401,23 @@ fn run_service() -> windows_service::Result<()> {
             None => ServiceControlHandlerResult::NotImplemented,
         }
     };
-    let handle = service_control_handler::register(SERVICE_NAME, handler)?;
+    let registered = service_control_handler::register(SERVICE_NAME, handler);
+    mark(Stage::Handler, registered.is_ok());
+    let handle = registered?;
     *updates.handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
     let reporter = PendingReporter::start(Arc::clone(&updates));
 
-    let server = match PipeServer::create_with_stop(stop.clone()) {
+    // Keep the existing administrative recovery path if access cannot be added.
+    // Ordinary clients still refuse any failed peer verification.
+    let verification = super::process_query::allow_verification();
+    mark(Stage::VerificationRights, verification.is_ok());
+    if verification.is_err() {
+        eprintln!("NextfoGuard: service identity query unavailable");
+    }
+
+    let pipe = PipeServer::create_with_stop(stop.clone());
+    mark(Stage::PipeCreated, pipe.is_ok());
+    let server = match pipe {
         Ok(s) => s,
         Err(_) => {
             drop(reporter);
@@ -355,56 +434,86 @@ fn run_service() -> windows_service::Result<()> {
     // existing directory reset to SYSTEM / Administrators. A reparse point
     // or a failed reset disables file logging (status: audit_degraded); the
     // service still runs so unlock stays reachable.
-    let log_setup = super::logdir::secure_audit_dir();
+    let dirs = super::logdir::secure_service_dirs();
+    let log_setup = dirs.logs;
     let log_dir = match &log_setup {
         crate::logdir_policy::LogSetup::Enabled(d) => Some(d.display().to_string()),
         crate::logdir_policy::LogSetup::Disabled(_) => None,
     };
     let audit = sink_for(&log_setup);
+    let registration_done = Arc::new(AtomicBool::new(false));
+    let host = WindowsHost::new(dirs.run)
+        .with_stop(stop.clone())
+        .with_registration(Arc::clone(&registration_done))
+        .with_store(dirs.config);
+    mark(Stage::WorkdirCleanup, true);
     let core = Arc::new(Mutex::new(
         ServiceCore::new_with_instance(
             RealGuard,
             // M5 PR-d2: real sessions (shared nextfo-session flow) with the
             // work directory under %ProgramData%\Nextfo\run; PR-e1: the
             // per-caller config under %ProgramData%\Nextfo\config.
-            ServiceSession::new(
-                WindowsHost::new(super::logdir::secure_run_dir())
-                    .with_stop(stop.clone())
-                    .with_store(super::logdir::secure_config_store()),
-            ),
+            ServiceSession::new(host),
             super::instance::generate(),
         )
         .with_audit_box(audit)
         .with_log_dir(log_dir),
     ));
+    mark(Stage::CoreReady, true);
     let timing_publication = crate::service_timing::initialize();
+    mark(
+        Stage::PrivateTimingReady,
+        timing_publication.is_some() || !crate::service_timing::candidate_build(),
+    );
+    let (listen_tx, listen_rx) = mpsc::sync_channel(1);
     let mut pipe_worker = {
         let core = Arc::clone(&core);
+        let lifetime = PipeLifetime {
+            updates: Arc::clone(&updates),
+            events: event_tx.clone(),
+        };
+        let thread = std::thread::Builder::new()
+            .name("nextfo-pipe".into())
+            .spawn(move || {
+                let _lifetime = lifetime;
+                mark(Stage::WorkerStart, true);
+                server.serve_ready(&core, move || {
+                    mark(Stage::AcceptIssued, true);
+                    let _ = listen_tx.send(());
+                });
+            });
+        if thread.is_err() {
+            mark(Stage::WorkerStart, false);
+        }
         JoinOnStop {
             stop: stop.clone(),
-            thread: Some(std::thread::spawn(move || server.serve(&core))),
+            thread: thread.ok(),
         }
     };
+    let running_status =
+        publish_after_listen(pipe_worker.thread.is_some(), listen_rx, &stop, || {
+            updates.running()
+        });
 
-    // Interface / address change notifications (read-only callbacks). If
-    // registration fails the service still runs; resume events still work.
-    let notify_tx = Mutex::new(event_tx);
-    let mut notifier = match ChangeNotifier::register(Box::new(move || {
-        let _ = notify_tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .send(Event::NetChange);
-    })) {
-        Ok(notifier) => Some(notifier),
-        Err(failure) => {
-            let _ = failure.error;
-            eprintln!("nextfo-service: network-change notifications unavailable; resume events remain enabled");
-            failure.owner
-        }
+    // Registration may take time. Status and authorized recovery stay available
+    // but pin_binary refuses new sessions until this attempt has settled.
+    let mut notifier = if running_status.is_ok() && !stop.is_requested() {
+        mark(Stage::NotifyBegin, true);
+        let notify_tx = Mutex::new(event_tx);
+        let registered = ChangeNotifier::register(Box::new(move || {
+            let _ = notify_tx
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .send(Event::NetChange);
+        }));
+        finish_registration(
+            registered.map_err(|failure| failure.owner),
+            &stop,
+            &registration_done,
+        )
+    } else {
+        None
     };
-
-    let running_status = updates.running();
-
     let start = Instant::now();
     let now_ms = || start.elapsed().as_millis() as u64;
     let mut debouncer = Debouncer::default();
@@ -484,7 +593,10 @@ fn run_service() -> windows_service::Result<()> {
 
     let complete = completed_status(
         updates.checkpoint.load(Ordering::SeqCst),
-        !worker_joined || cleanup_failed || updates.failed.load(Ordering::SeqCst),
+        running_status.is_err()
+            || !worker_joined
+            || cleanup_failed
+            || updates.failed.load(Ordering::SeqCst),
     )
     .ok_or_else(|| {
         windows_service::Error::Winapi(std::io::Error::other("service cleanup is incomplete"))
@@ -497,6 +609,66 @@ fn run_service() -> windows_service::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_degrades_without_losing_partial_owner_or_overriding_stop() {
+        for stopping in [false, true] {
+            for result in [Ok(1u8), Err(Some(2)), Err(None)] {
+                let stop = StopSignal::new().unwrap();
+                if stopping {
+                    stop.request();
+                }
+                let done = AtomicBool::new(false);
+                let owner = finish_registration(result, &stop, &done);
+                assert_eq!(owner, result.map(Some).unwrap_or_else(|partial| partial));
+                assert_eq!(done.load(Ordering::Acquire), !stopping);
+            }
+        }
+    }
+
+    #[test]
+    fn startup_publishes_only_for_successful_live_listener() {
+        for (spawned, issued, stopping) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, true),
+            (true, true, false),
+        ] {
+            let stop = StopSignal::new().unwrap();
+            let (tx, rx) = mpsc::sync_channel(1);
+            if issued {
+                tx.send(()).unwrap();
+            }
+            drop(tx);
+            if stopping {
+                stop.request();
+            }
+            let mut calls = 0;
+            let status = publish_after_listen(spawned, rx, &stop, || {
+                calls += 1;
+                Ok(())
+            });
+            assert_eq!(status.is_ok(), spawned && issued);
+            assert_eq!(calls, usize::from(spawned && issued && !stopping));
+        }
+    }
+    #[test]
+    fn unexpected_worker_exit_wakes_owner_and_fails_closed() {
+        let stop = StopSignal::new().unwrap();
+        let updates = Arc::new(StatusUpdates {
+            handle: Mutex::new(None),
+            stop: stop.clone(),
+            checkpoint: AtomicU32::new(1),
+            failed: AtomicBool::new(false),
+        });
+        let (events, rx) = mpsc::channel();
+        drop(PipeLifetime {
+            updates: Arc::clone(&updates),
+            events,
+        });
+        assert!(stop.is_requested() && updates.failed.load(Ordering::SeqCst));
+        assert_eq!(rx.try_recv(), Ok(Event::Stop));
+    }
 
     #[test]
     fn stop_diagnostic_is_bounded_and_names_the_waited_phase() {

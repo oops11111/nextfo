@@ -287,11 +287,50 @@ pub fn parse_subscription(text: &str) -> Result<ParseResult, SubError> {
     if text.len() > MAX_SUBSCRIPTION_BYTES {
         return Err(SubError::TooLarge);
     }
+    let text = text.trim_start_matches('\u{feff}').trim();
     if looks_like_share_links(text) {
-        parse_share_links(text)
-    } else {
-        parse_clash_yaml(text)
+        return parse_share_links(text);
     }
+    // A single Base64 envelope around a share-link list, possibly line-wrapped.
+    // Bound the input before allocation and never pass opaque credentials to YAML errors.
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-\r\n".contains(&b))
+    {
+        let compact = SecretBytes::from(
+            text.bytes()
+                .filter(|b| !matches!(b, b'\r' | b'\n'))
+                .collect::<Vec<_>>(),
+        );
+        let decoded = SecretBytes::from(
+            base64::decode(std::str::from_utf8(&compact).map_err(|_| SubError::NoProxies)?)
+                .map_err(|_| SubError::NoProxies)?,
+        );
+        let links = std::str::from_utf8(&decoded)
+            .map_err(|_| SubError::NoProxies)?
+            .trim_start_matches('\u{feff}');
+        if !looks_like_share_links(links) {
+            return Err(SubError::NoProxies);
+        }
+        return parse_share_links(links);
+    }
+    parse_clash_yaml(text)
+}
+
+#[test]
+fn outer_base64_subscription_is_bounded_and_not_recursive() {
+    let encoded = "c3M6Ly9hZXMtMTI4LWdjbTpmaXh0dXJlQGZyb250LmludmFsaWQ6NDQzI2RlbW8=";
+    let parsed =
+        parse_subscription(&format!("\u{feff}{}\r\n{}", &encoded[..24], &encoded[24..])).unwrap();
+    assert_eq!(parsed.nodes.len(), 1);
+    assert_eq!(parsed.nodes[0].name, "demo");
+    assert!(parse_subscription(
+        "YzNNNkx5OWhaWE10TVRJNExXZGpiVHBtYVhoMGRYSmxRR1p5YjI1MExtbHVkbUZzYVdRNk5EUXpJMlJsYlc4PQ=="
+    )
+    .is_err());
+    assert!(parse_subscription("bm90IGEgc3Vic2NyaXB0aW9u").is_err());
+    assert!(parse_subscription(&format!("{encoded}=")).is_err());
 }
 
 fn looks_like_share_links(text: &str) -> bool {

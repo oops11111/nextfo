@@ -19,13 +19,12 @@
 //! rule. It has no rule sets, no proxy groups, no DNS hijack, no TUN, and
 //! no external controller. The SOCKS inbound is bound to `127.0.0.1` only.
 //!
-//! A TUN profile (Windows) additionally emits the clash-rs v0.10.12 `tun`
+//! A TUN profile (Windows) additionally emits the clash-rs v0.11.0 `tun`
 //! fields that actually take effect on Windows (`enable`, `device-id`,
 //! `gateway`, `route-all`, `dns-hijack`, `mtu`), a `dns` block, and a
 //! single MATCH rule (TCP and UDP through the landing). It still binds a loopback SOCKS port as a readiness probe only.
 //! Unknown or Linux-only tun keys (`stack`, `auto-route`, `strict-route`,
-//! `so-mark`, `route-table`, `gateway-v6`) are never written. See
-//! `docs/m3-tun-clashrs-v0.10.12.md`.
+//! `so-mark`, `route-table`, `gateway-v6`) are never written.
 //!
 //! The returned text contains secrets taken from [`nextfo_core::Secret`]. It
 //! must only be written to a temporary file outside the source tree and must
@@ -40,21 +39,18 @@ use thiserror::Error;
 
 use crate::{ChainConfig, Inbound};
 
-/// Pinned clash-rs release tag. This is the only pin checked at
-/// runtime by default (the sidecar version-banner probe).
-pub const CLASH_RS_TAG: &str = "v0.10.12";
+/// Release tag required by the version probe. TUN also requires a build pin.
+pub const CLASH_RS_TAG: &str = "v0.11.0";
 /// Commit that [`CLASH_RS_TAG`] points to.
 ///
 /// Provenance pin only (P1-23): nothing at runtime can read a commit
 /// out of a binary, so this constant is not, and must not be presented
-/// as, a runtime check. The runtime identity gate uses a build or host
-/// SHA-256 digest (`ClashRsSidecar::set_expected_clash_rs_sha256`);
-/// no official binary digest is recorded in this repository, so none
-/// is hard-coded here.
-pub const CLASH_RS_COMMIT: &str = "2f62452678211746348b97e72fee0e78b8dc1b40";
+/// as, a runtime check. The TUN identity gate checks the staged executable
+/// against the SHA-256 compiled into the host.
+pub const CLASH_RS_COMMIT: &str = "e9820d3b296c9a2db4419c90b31080a1b8fc5561";
 /// Git URL of the clash-rs repository. Provenance only; see
 /// [`CLASH_RS_COMMIT`].
-pub const CLASH_RS_GIT_URL: &str = "https://github.com/Watfaq-legacy/clash-rs";
+pub const CLASH_RS_GIT_URL: &str = "https://github.com/Watfaq/clash-rs";
 
 /// Proxy name used for the landing node in generated configuration.
 pub const LANDING_PROXY_NAME: &str = "nextfo-landing";
@@ -67,7 +63,7 @@ pub const TUN_DEVICE_ID: &str = "dev://nextfo";
 pub const TUN_ADAPTER_NAME: &str = "nextfo";
 /// IPv4 gateway/prefix assigned to the TUN adapter.
 pub const TUN_GATEWAY: &str = "198.18.0.1/24";
-/// MTU written for the TUN adapter (v0.10.12 Windows default is 65535).
+/// MTU written for the TUN adapter.
 pub const TUN_MTU: u16 = 9000;
 
 /// Shadowsocks ciphers accepted for a front node. Only AEAD ciphers that the
@@ -1055,7 +1051,8 @@ mod tests {
         assert_eq!(get(front, "server").as_str(), Some("203.0.113.50"));
         assert!(!text.contains("fingerprint"));
         assert!(!text.contains("idle-session"));
-        assert_eq!(CLASH_RS_TAG, "v0.10.12");
+        assert_eq!(CLASH_RS_TAG, "v0.11.0");
+        assert_eq!(CLASH_RS_COMMIT, "e9820d3b296c9a2db4419c90b31080a1b8fc5561");
     }
 
     #[test]

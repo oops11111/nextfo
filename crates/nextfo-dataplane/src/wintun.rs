@@ -131,12 +131,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Bytes captured by one successful verification, never a path to reread.
-/// Private fields prevent staging arbitrary unchecked bytes through this type.
+/// Legacy snapshot retained only for verification regressions. TUN is embedded.
+#[cfg(test)]
 pub(crate) struct VerifiedWintunDll {
     bytes: Vec<u8>,
 }
 
+#[cfg(test)]
 impl VerifiedWintunDll {
     pub(crate) fn write_to(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
         writer.write_all(&self.bytes)
@@ -224,7 +225,8 @@ fn sha256_reader(reader: &mut impl Read, max_bytes: u64) -> io::Result<String> {
     Ok(out)
 }
 
-/// Retains exactly the bytes whose digest matched, for later session staging.
+/// Verify snapshot integrity independently of the standalone streaming verifier.
+#[cfg(test)]
 pub(crate) fn read_verified_wintun_dll(
     path: &Path,
     expected_hex: Option<&str>,

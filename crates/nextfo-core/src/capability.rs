@@ -121,11 +121,11 @@ pub fn protocol_name(kind: &ProxyKind) -> &'static str {
     }
 }
 /// Reason [`front_capabilities`] rejects Hysteria2 in every context: the
-/// pinned clash-rs v0.10.12 build cannot use Hysteria2 as a TCP-relay /
+/// pinned clash-rs build cannot use Hysteria2 as a TCP-relay /
 /// `connect-via` front (m2 trial report: "tcp relay not supported for
 /// Hysteria2"). Hysteria2 nodes are still parsed and stored; they are
 /// never admitted as fronts and never rendered into a profile.
-pub const HYSTERIA2_FRONT_REJECTED: &str = "hysteria2 is not a supported front: the pinned clash-rs v0.10.12 build does not support hysteria2 as a TCP-relay front";
+pub const HYSTERIA2_FRONT_REJECTED: &str = "hysteria2 is not a supported front: the pinned clash-rs build does not support hysteria2 as a TCP-relay front";
 
 pub fn front_capabilities(
     kind: &ProxyKind,

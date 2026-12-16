@@ -35,13 +35,26 @@ impl Operation {
         stop: &StopSignal,
         before_issue: impl FnOnce(),
     ) -> io::Result<()> {
+        Self::connect_notify(handle, stop, before_issue, || {})
+    }
+
+    pub fn connect_notify(
+        handle: BorrowedHandle<'_>,
+        stop: &StopSignal,
+        before_issue: impl FnOnce(),
+        ready: impl FnOnce(),
+    ) -> io::Result<()> {
         exchange(
             handle,
             Issue::Connect,
             Some(stop),
             None,
             before_issue,
-            |_| {},
+            |_| {
+                if !stop.is_requested() {
+                    ready();
+                }
+            },
         )
         .map(|_| ())
     }
@@ -237,6 +250,7 @@ fn exchange(
                 if let Some(stop) = stop {
                     stop.check()?;
                 }
+                after_issue(false);
                 return Ok(0);
             }
             return Err(error);
@@ -246,6 +260,7 @@ fn exchange(
         if let Some(stop) = stop {
             stop.check()?;
         }
+        after_issue(false);
         return Ok(0);
     }
     after_issue(ok == 0); // true means API actually returned ERROR_IO_PENDING

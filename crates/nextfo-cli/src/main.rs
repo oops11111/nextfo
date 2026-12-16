@@ -29,7 +29,6 @@ use std::sync::mpsc;
 use clap::{Parser, Subcommand};
 use nextfo_core::secret::SecretBytes;
 use nextfo_core::{LandingParams, ProxyKind, ProxyNode};
-use nextfo_dataplane::wintun::{resolve_wintun_path, verify_wintun_dll};
 use nextfo_dataplane::{ChainConfig, ClashRsSidecar, Dataplane, Inbound};
 use nextfo_exitfile::ExitFile;
 #[cfg(test)]
@@ -314,6 +313,19 @@ fn run_connect(
         );
         return ExitCode::from(1);
     }
+    if !via_service {
+        if wintun_dll.is_some()
+            || wintun_sha256.is_some()
+            || std::env::var_os("NEXTFO_WINTUN_DLL").is_some()
+        {
+            eprintln!("nextfo-cli: embedded Wintun does not accept external overrides.");
+            return ExitCode::from(2);
+        }
+        if !ClashRsSidecar::tun_build_pinned() {
+            eprintln!("nextfo-cli: TUN requires a SHA-256 pinned embedded Wintun build.");
+            return ExitCode::from(1);
+        }
+    }
     let stored_subscription = matches!(front_source, FrontSource::Stored);
     let sub_file = match front_source {
         FrontSource::File(p) => Some(p),
@@ -322,7 +334,7 @@ fn run_connect(
 
     if via_service {
         // Before any file is read: the service opens the files itself.
-        let local_only = wintun_sha256.is_some();
+        let local_only = wintun_sha256.is_some() || wintun_dll.is_some();
         let unlock_on_exit = match service_cmd::via_service_gate(&guard_gate, local_only) {
             Ok(u) => u,
             Err(msg) => {
@@ -414,21 +426,9 @@ fn run_connect(
             return ExitCode::from(1);
         }
     };
-    let Some(dll) = resolve_wintun_path(wintun_dll) else {
-        eprintln!(
-            "nextfo-cli: {}",
-            nextfo_dataplane::wintun::WintunError::MissingPath
-        );
-        return ExitCode::from(1);
-    };
-    if let Err(e) = verify_wintun_dll(&dll, wintun_sha256.as_deref()) {
-        eprintln!("nextfo-cli: {e}");
-        return ExitCode::from(1);
-    }
-
     #[cfg(not(windows))]
     {
-        let _ = (file, front, bin, dll, listen, guard_gate);
+        let _ = (file, front, bin, listen, guard_gate);
         eprintln!("nextfo-cli: TUN inbound is only supported on Windows.");
         ExitCode::from(1)
     }
@@ -454,12 +454,11 @@ fn run_connect(
                 file,
                 front,
                 bin,
-                dll,
                 listen,
                 unlock_on_exit,
                 (revision, check),
             ),
-            _ => run_connect_windows(file, front, bin, dll, listen, (revision, check)),
+            _ => run_connect_windows(file, front, bin, listen, (revision, check)),
         }
     }
 }
@@ -478,7 +477,6 @@ fn run_connect_windows_guarded(
     file: ExitFile,
     front: Option<ProxyNode>,
     bin: PathBuf,
-    dll: PathBuf,
     listen: String,
     unlock_on_exit: bool,
     binding: SourceBinding,
@@ -527,7 +525,7 @@ fn run_connect_windows_guarded(
             return ExitCode::from(1);
         }
     };
-    let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(prepared, bin, dll, binding.1);
+    let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(prepared, bin, binding.1);
     let mut detector = adapter_detector(if_index);
     let notifier_owner = std::cell::RefCell::new(None::<nextfo_netwatch::windows::ChangeNotifier>);
     let mut wait = |live: &mut dyn nextfo_session::LiveLan| -> Result<(), String> {
@@ -648,7 +646,6 @@ fn run_connect_windows(
     file: ExitFile,
     front: Option<ProxyNode>,
     bin: PathBuf,
-    dll: PathBuf,
     listen: String,
     binding: SourceBinding,
 ) -> ExitCode {
@@ -677,7 +674,7 @@ fn run_connect_windows(
             return ExitCode::from(1);
         }
     };
-    let (mut steps, _, _, _) = WindowsTunSteps::new(prepared, bin, dll, binding.1);
+    let (mut steps, _, _, _) = WindowsTunSteps::new(prepared, bin, binding.1);
     unguarded::run(&mut steps, stop, setup_scope, || {
         print_connect_banner(&file, front.as_ref())
     })
@@ -876,9 +873,9 @@ Usage:
   nextfo-cli smoke --exit-file <path> --sub-file <path> --front-id <hex>
              --listen 127.0.0.1:17890 [--clash-bin <path>] [--front-name <name>]
   nextfo-cli connect --exit-file <path> --tun [--clash-bin <path>]
-             [--wintun-dll <path>] [--listen 127.0.0.1:17890]
+             [--listen 127.0.0.1:17890]
   nextfo-cli connect --exit-file <path> --tun --sub-file <path> --front-id <hex>
-             [--front-name <name>] [--clash-bin <path>] [--wintun-dll <path>]
+             [--front-name <name>] [--clash-bin <path>]
   nextfo-cli connect --exit-file <path> --tun --guard --i-understand
              [--unlock-on-exit] [same options as connect]
   nextfo-cli guard unlock --i-understand
@@ -926,9 +923,8 @@ Commands:
                    front IPs bypass via the physical NIC; DNS is hijacked
                    through the sidecar; public IPv6 is unreachable; public
                    UDP (including QUIC 443) is dropped; DHCP stays on the
-                   LAN. wintun.dll is loaded from --wintun-dll or
-                   NEXTFO_WINTUN_DLL after a SHA-256 check (official
-                   0.14.1 amd64 by default). On Ctrl+C, TUN, routes, and
+                   LAN. The SHA-256 pinned sidecar embeds wintun.dll.
+                   External Wintun overrides are refused. On Ctrl+C, TUN, routes, and
                    DNS are restored. If another TUN/VPN already owns the
                    default route, connect refuses and does not modify
                    Clash Verge. Without --guard, network-change monitoring
@@ -1018,7 +1014,7 @@ Commands:
                    in this process. guard unlock --via-service still needs
                    --i-understand (sent as the explicit confirm field).
                    connect --via-service runs the session inside the
-                   service; its --clash-bin / --wintun-dll must be under
+                   service; its --clash-bin must be under
                    Program Files (default C:\\Program Files\\Nextfo\\) or
                    registered by an admin in %ProgramData%\\Nextfo\\service.json.
 
@@ -1105,10 +1101,10 @@ enum Command {
         /// `clash-rs` is looked up on PATH.
         #[arg(long)]
         clash_bin: Option<PathBuf>,
-        /// Path to an official wintun.dll (verified by SHA-256 before load).
+        /// Legacy override, refused with embedded Wintun.
         #[arg(long)]
         wintun_dll: Option<PathBuf>,
-        /// Expected SHA-256 of wintun.dll (default: official 0.14.1 amd64).
+        /// Legacy override, refused with embedded Wintun.
         #[arg(long)]
         wintun_sha256: Option<String>,
         /// Also install the M4 WFP guard (fail-closed): before TUN starts,

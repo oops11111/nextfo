@@ -96,6 +96,8 @@ pub enum Action {
     Install,
     /// Open the file picker (step 3).
     PickExitFile,
+    PickSubscription,
+    ImportSubscription(PathBuf),
     /// Send `import_landing` with this absolute path (step 3).
     Import(PathBuf),
     /// Send `update_subscription` with this URL (step 4). The URL is a
@@ -156,6 +158,7 @@ pub enum Problem {
     Service(Failure),
     /// Not a `.yaml` / `.yml` / `.json` file, or not an absolute path.
     BadFile,
+    BadSubscriptionFile,
     /// The local file-dialog worker was not created.
     PickerNotStarted,
     /// The subscription link is not an https URL.
@@ -173,6 +176,7 @@ impl Problem {
             Problem::Install(InstallError::Timeout) => Key::FrInstallTimeout,
             Problem::Install(_) => Key::FrInstallFailed,
             Problem::Service(f) => f.key(),
+            Problem::BadSubscriptionFile => Key::BadSubscriptionFile,
             Problem::BadFile => Key::FrBadFile,
             Problem::PickerNotStarted => Key::FrPickerNotStarted,
             Problem::BadUrl => Key::FrSubBadUrl,
@@ -184,7 +188,10 @@ impl Problem {
         match self {
             Problem::Install(e) => e.code(),
             Problem::Service(f) => f.code().map(str::to_string),
-            Problem::BadFile | Problem::BadUrl | Problem::PickerNotStarted => None,
+            Problem::BadFile
+            | Problem::BadSubscriptionFile
+            | Problem::BadUrl
+            | Problem::PickerNotStarted => None,
         }
     }
 }
@@ -206,11 +213,22 @@ pub enum Busy {
     Connect,
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Registration {
+    Missing,
+    Present,
+    Unknown,
+}
+
 /// First-run state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirstRun {
     step: Step,
+    #[cfg(windows)]
+    guard_repair: bool,
     installed: bool,
+    guard_hint: Option<Key>,
     busy: Option<Busy>,
     pending_file: Option<String>,
     exit: Option<ImportedExit>,
@@ -232,7 +250,10 @@ impl FirstRun {
     pub fn new() -> Self {
         Self {
             step: Step::Guard,
+            #[cfg(windows)]
+            guard_repair: false,
             installed: false,
+            guard_hint: None,
             busy: None,
             pending_file: None,
             exit: None,
@@ -242,6 +263,56 @@ impl FirstRun {
             problem: None,
             done: false,
         }
+    }
+
+    /// A completed user needs only the guard step when SCM confirms
+    /// removal. A failed pipe connection alone cannot authorize repair.
+    #[cfg(windows)]
+    pub(crate) fn startup(
+        needs_setup: bool,
+        real_backend: bool,
+        backend_started: bool,
+        query: impl FnOnce() -> Registration,
+    ) -> Option<Self> {
+        let mut fr = Self::new();
+        if needs_setup {
+            if real_backend && query() == Registration::Present {
+                fr.registered();
+            }
+        } else if real_backend && backend_started && query() == Registration::Missing {
+            fr.guard_repair = true;
+        } else {
+            return None;
+        }
+        Some(fr)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_guard_repair(&self) -> bool {
+        self.guard_repair
+    }
+
+    /// Recheck on each repair click, including retries after cancellation.
+    #[cfg(windows)]
+    pub(crate) fn request_install(
+        &mut self,
+        query: impl FnOnce() -> Registration,
+    ) -> Option<Action> {
+        if self.guard_repair && self.can_install() {
+            match query() {
+                Registration::Missing => {}
+                Registration::Present => {
+                    self.problem = None;
+                    self.registered();
+                    return None;
+                }
+                Registration::Unknown => {
+                    self.problem = Some(Problem::Service(Failure::Unconfirmed));
+                    return None;
+                }
+            }
+        }
+        self.install()
     }
 
     /// Current step.
@@ -324,7 +395,7 @@ impl FirstRun {
         }
         match self.busy {
             Some(Busy::Install) => Some(Key::FrInstalling),
-            _ if self.installed => Some(Key::FrWaitingService),
+            _ if self.installed => Some(self.guard_hint.unwrap_or(Key::FrWaitingService)),
             _ => None,
         }
     }
@@ -341,33 +412,52 @@ impl FirstRun {
         self.problem = Some(Problem::Service(Failure::WorkerNotStarted));
     }
 
-    /// Every status poll: step 1 completes only when the service
-    /// reports the guard actually blocking (provider and sublayer
-    /// present, at least one block filter, no guard read error). A
-    /// bare "the service answered" is not enough: the filters may
-    /// not be installed yet. A degraded audit log does not gate.
-    /// Later steps are not affected (a lost service shows up as a
-    /// failed call).
+    /// SCM registration is only a reason to avoid reinstallation.
+    /// It never proves that the pipe is ready or that traffic is protected.
+    #[cfg(windows)]
+    pub(crate) fn registered(&mut self) {
+        self.installed = true;
+    }
+
+    pub(crate) fn can_install(&self) -> bool {
+        self.step == Step::Guard && self.busy.is_none() && !self.installed
+    }
+
+    /// Require a verified status. A pristine, idle service is ready for
+    /// setup only. Protection is enabled separately at step 5.
     pub fn on_service(&mut self, status: Option<&StatusReport>) {
-        if self.step == Step::Guard && self.busy != Some(Busy::Install) {
-            let ready = status.is_some_and(|s| {
-                s.guard_error.is_none()
-                    && s.guard.as_ref().is_some_and(|g| {
-                        g.provider_present && g.sublayer_present && g.block_filters > 0
-                    })
-            });
-            if ready {
-                self.problem = None;
-                self.step = Step::Promise;
-            }
+        use nextfo_service::protocol::{SessionState, UiState};
+        if self.step != Step::Guard || self.busy == Some(Busy::Install) {
+            return;
+        }
+        let Some(s) = status else {
+            self.guard_hint = Some(Key::FrPipeUnavailable);
+            return;
+        };
+        self.installed = true;
+        self.problem = None;
+        self.guard_hint = Some(Key::FrGuardIncomplete);
+        if s.guard_error.is_some() {
+            return;
+        }
+        let Some(g) = s.guard.as_ref() else {
+            return;
+        };
+        let pristine =
+            g.is_clean() && s.session == SessionState::Idle && s.ui == UiState::Unprotected;
+        let blocking = g.provider_present && g.sublayer_present && g.block_filters > 0;
+        if pristine || blocking {
+            self.guard_hint = None;
+            self.step = Step::Promise;
         }
     }
 
     /// 「安装并授权」 (step 1 only; there is no other button there).
     pub fn install(&mut self) -> Option<Action> {
-        if self.step != Step::Guard || self.busy.is_some() {
+        if !self.can_install() {
             return None;
         }
+        self.guard_hint = None;
         self.busy = Some(Busy::Install);
         self.problem = None;
         Some(Action::Install)
@@ -403,9 +493,18 @@ impl FirstRun {
         Some(Action::PickExitFile)
     }
 
+    pub fn pick_subscription(&mut self) -> Option<Action> {
+        if self.step != Step::Accel || self.busy.is_some() {
+            return None;
+        }
+        self.busy = Some(Busy::Pick);
+        self.problem = None;
+        Some(Action::PickSubscription)
+    }
+
     /// Local worker creation failed; no dialog or picker result exists.
     pub fn picker_start_failed(&mut self) {
-        if self.step == Step::Exit && self.busy == Some(Busy::Pick) {
+        if matches!(self.step, Step::Exit | Step::Accel) && self.busy == Some(Busy::Pick) {
             self.busy = None;
             self.problem = Some(Problem::PickerNotStarted);
         }
@@ -418,6 +517,14 @@ impl FirstRun {
         }
         self.busy = None;
         let path = path?;
+        if self.step == Step::Accel {
+            if !is_subscription_file(&path) {
+                self.problem = Some(Problem::BadSubscriptionFile);
+                return None;
+            }
+            self.busy = Some(Busy::Subscribe);
+            return Some(Action::ImportSubscription(path));
+        }
         if !is_exit_file(&path) {
             self.problem = Some(Problem::BadFile);
             return None;
@@ -604,6 +711,15 @@ pub fn is_exit_file(path: &Path) -> bool {
             .and_then(OsStr::to_str)
             .map(str::to_ascii_lowercase)
             .is_some_and(|e| matches!(e.as_str(), "yaml" | "yml" | "json"))
+}
+
+pub fn is_subscription_file(path: &Path) -> bool {
+    path.to_str().is_some()
+        && (is_exit_file(path)
+            || (path.is_absolute()
+                && path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("txt"))))
 }
 
 /// `https://` followed by something, no whitespace.
@@ -895,8 +1011,8 @@ mod tests {
         assert_eq!(fr.problem().unwrap().key(), Key::FrInstallCancelled);
 
         // Installed, but the step completes only when the service
-        // reports the guard blocking: an answer alone, an unreadable
-        // guard, a guard with no block filter, or a guard read error
+        // reports a clean idle or blocking state. Missing guard data,
+        // partial objects or a guard read error
         // all keep step 1 waiting.
         fr.install();
         fr.install_finished(Ok(()));
@@ -931,6 +1047,42 @@ mod tests {
         }));
         assert_eq!(fr.step(), Step::Promise);
         assert_eq!(fr.problem(), None);
+    }
+
+    #[test]
+    fn fresh_guard_service_accepts_clean_idle_only_after_valid_status() {
+        use nextfo_service::protocol::{SessionState, UiState};
+        let mut fr = FirstRun::new();
+        let mut s = blocking_status();
+        s.guard = Some(GuardSummary::default());
+        fr.install().unwrap();
+        fr.on_service(Some(&s));
+        assert_eq!(fr.step(), Step::Guard);
+        fr.install_finished(Ok(()));
+        assert_eq!(fr.install(), None);
+        fr.on_service(None);
+        assert_eq!(fr.guard_line(), Some(Key::FrPipeUnavailable));
+        assert_eq!(fr.step(), Step::Guard);
+        s.guard_error = Some("unreadable".into());
+        fr.on_service(Some(&s));
+        assert_eq!(fr.step(), Step::Guard);
+        s.guard_error = None;
+        s.ui = UiState::Connecting;
+        fr.on_service(Some(&s));
+        assert_eq!(fr.step(), Step::Guard);
+        s.ui = UiState::Unprotected;
+        s.session = SessionState::Connected;
+        fr.on_service(Some(&s));
+        assert_eq!(fr.step(), Step::Guard);
+        s.session = SessionState::Idle;
+        s.guard.as_mut().unwrap().permit_filters = 1;
+        fr.on_service(Some(&s));
+        assert_eq!(fr.step(), Step::Guard);
+        s.guard = Some(GuardSummary::default());
+        fr.on_service(Some(&s));
+        assert_eq!(fr.step(), Step::Promise);
+        assert!(!fr.done);
+        assert_eq!(fr.install(), None);
     }
 
     #[test]
@@ -1063,7 +1215,26 @@ mod tests {
     }
 
     #[test]
-    fn acceleration_is_optional_and_only_from_a_subscription_link() {
+    fn local_front_picker_is_scoped_and_cancel_safe() {
+        assert_eq!(at(Step::Exit).pick_subscription(), None);
+        let mut fr = at(Step::Accel);
+        assert_eq!(fr.pick_subscription(), Some(Action::PickSubscription));
+        assert_eq!(fr.file_picked(None), None);
+        assert_eq!(fr.busy(), None);
+        fr.pick_subscription();
+        assert_eq!(fr.file_picked(Some(abs("bad.exe"))), None);
+        assert_eq!(fr.problem(), Some(Problem::BadSubscriptionFile));
+        fr.pick_subscription();
+        assert_eq!(
+            fr.file_picked(Some(abs("front.TXT"))),
+            Some(Action::ImportSubscription(abs("front.TXT")))
+        );
+        assert_eq!(fr.subscribe_finished(Ok((6, 0))), Some(Action::ListFronts));
+        assert_eq!(fr.step(), Step::Accel);
+    }
+
+    #[test]
+    fn acceleration_is_optional_and_can_use_https() {
         // Skip: 「跳过，直接连 VPS」.
         let mut fr = at(Step::Accel);
         fr.accel_continue();

@@ -63,7 +63,6 @@ fn observe_child(
 pub struct ClashRsSidecar {
     bin: PathBuf,
     expected_bin_sha256: Option<String>,
-    wintun_dll: Option<PathBuf>,
     child: Option<Child>,
     workdir: Option<PathBuf>,
     status: DataplaneStatus,
@@ -84,7 +83,6 @@ impl ClashRsSidecar {
         Self {
             bin: bin.into(),
             expected_bin_sha256: BUILD_CLASH_RS_SHA256.map(str::to_ascii_lowercase),
-            wintun_dll: None,
             child: None,
             workdir: None,
             status: DataplaneStatus::Stopped,
@@ -157,10 +155,10 @@ impl ClashRsSidecar {
         ready(self.child.as_mut().expect("owned child")).map_err(|error| self.rollback_start(error))
     }
 
-    /// Sets the official `wintun.dll` that will be checksum-verified and
-    /// copied next to the session `clash-rs` executable for a TUN start.
-    pub fn set_wintun_dll(&mut self, path: impl Into<PathBuf>) {
-        self.wintun_dll = Some(path.into());
+    /// TUN requires a final embedded-Wintun sidecar digest at build time.
+    /// This preflight reports its presence only. The copy is checked at start.
+    pub const fn tun_build_pinned() -> bool {
+        BUILD_CLASH_RS_SHA256.is_some()
     }
 
     /// Creates session directories under `base` instead of
@@ -184,8 +182,8 @@ impl ClashRsSidecar {
     /// CLI and service starts to the trusted digest of the final sidecar
     /// payload (exactly 64 ASCII hex digits). A runtime environment change
     /// cannot alter this pin. The setter can confirm it but cannot replace it.
-    /// With neither a build pin nor a host digest, the development default
-    /// checks only the version banner, which cannot prove binary identity.
+    /// This setter cannot enable TUN without a build pin. SOCKS development
+    /// builds can still check only the version banner when unpinned.
     pub fn set_expected_clash_rs_sha256(&mut self, digest: &str) -> Result<(), DataplaneError> {
         let digest = normalize_sha256_hex(digest).ok_or_else(|| {
             DataplaneError::StartFailed(
@@ -214,16 +212,10 @@ impl Dataplane for ClashRsSidecar {
                 "TUN inbound is only supported on Windows".into(),
             ));
         }
-        let verified_dll = if tun_mode {
-            let Some(dll) = self.wintun_dll.as_deref() else {
-                return Err(DataplaneError::StartFailed(
-                    "wintun.dll path is required for TUN; pass --wintun-dll".into(),
-                ));
-            };
-            Some(
-                crate::wintun::read_verified_wintun_dll(dll, None)
-                    .map_err(|e| DataplaneError::StartFailed(e.to_string()))?,
-            )
+        let tun_pin = if tun_mode {
+            Some(BUILD_CLASH_RS_SHA256.ok_or_else(|| {
+                DataplaneError::StartFailed("TUN requires the embedded Wintun build pin".into())
+            })?)
         } else {
             None
         };
@@ -234,6 +226,12 @@ impl Dataplane for ClashRsSidecar {
         }
 
         let listen = control_socks_addr(&chain.inbound)?;
+        let interface = self.outbound_interface.as_deref().filter(|s| !s.is_empty());
+        if tun_mode && interface.is_none() {
+            return Err(DataplaneError::StartFailed(
+                "physical outbound interface is required for TUN".into(),
+            ));
+        }
         // The scalar dns.listen config enables UDP only in pinned clash-rs.
         // Reserve that protocol while preparing, then release before spawn.
         // The existing bind race remains; TUN hijack uses the in-process resolver.
@@ -243,15 +241,7 @@ impl Dataplane for ClashRsSidecar {
             None
         };
         let yaml = if let Some(udp) = &dns_reservation {
-            let interface = self
-                .outbound_interface
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    DataplaneError::StartFailed(
-                        "physical outbound interface is required for TUN".into(),
-                    )
-                })?;
+            let interface = interface.expect("TUN interface checked before reservation");
             let port = udp
                 .local_addr()
                 .map_err(|_| DataplaneError::StartFailed("cannot read DNS listener port".into()))?
@@ -286,24 +276,20 @@ impl Dataplane for ClashRsSidecar {
 
         let protected = self.protected_base.is_some();
         let base = self.protected_base.clone();
-        let expected_bin_sha256 = self.expected_bin_sha256.clone();
         let (exe, config_path, image_pin) = self.initialize_workdir(
             || create_session_directory(base.as_deref()),
             |workdir| {
                 if !protected {
                     tighten_acl(workdir)?;
                 }
-                if tun_mode {
+                if let Some(pin) = tun_pin {
                     prepare_tun_session(
                         &binary,
-                        verified_dll.as_ref().expect("verified DLL"),
                         workdir,
                         protected,
                         yaml.as_bytes(),
-                        pinned,
-                        |candidate| {
-                            verify_clash_rs_binary(candidate, expected_bin_sha256.as_deref())
-                        },
+                        pin,
+                        verify_clash_rs_version,
                     )
                 } else {
                     let config_path = workdir.join(CONFIG_FILE);
@@ -315,8 +301,7 @@ impl Dataplane for ClashRsSidecar {
         let workdir = self.workdir.as_ref().expect("owned workdir");
 
         // No raw sidecar log file: upstream logs can contain node addresses.
-        // In v0.10.12, -l also requires a pre-existing file and disables its
-        // logging subscriber on open failure. Console output is discarded.
+        // Console output is discarded.
         let mut cmd = Command::new(&exe);
         cmd.arg("-d")
             .arg(workdir)
@@ -711,10 +696,10 @@ fn verify_clash_rs_version_with_timeout(
 
 /// Whether probe output names the pinned release as whole tokens
 /// (C-17): substring matching accepted adjacent versions such as
-/// `0.10.120` or `10.10.12`. Tokens are split on characters other
+/// `0.11.00` or `10.11.0`. Tokens are split on characters other
 /// than alphanumerics, `-` and `.`; the banner must contain the
-/// `clash-rs` token and the exact version token (`0.10.12` or
-/// `v0.10.12`).
+/// `clash-rs` token and the exact version token (`0.11.0` or
+/// `v0.11.0`).
 fn banner_matches_pinned_release(text: &str) -> bool {
     let version = CLASH_RS_TAG.strip_prefix('v').unwrap_or(CLASH_RS_TAG);
     let mut name = false;
@@ -851,44 +836,33 @@ fn copy_tun_sidecar_exe(source: &Path, dest: &Path) -> Result<(), DataplaneError
     Ok(())
 }
 
-fn prepare_tun_session<P>(
+fn prepare_tun_session(
     clash_bin: &Path,
-    wintun_dll: &crate::wintun::VerifiedWintunDll,
     workdir: &Path,
     protected: bool,
     yaml: &[u8],
-    pinned: bool,
-    probe: impl FnOnce(&Path) -> Result<P, DataplaneError>,
-) -> Result<(PathBuf, PathBuf, P), DataplaneError> {
+    build_pin: &str,
+    probe: impl FnOnce(&Path) -> Result<(), DataplaneError>,
+) -> Result<(PathBuf, PathBuf, Option<fs::File>), DataplaneError> {
     let exe_name = if cfg!(windows) {
         "clash-rs.exe"
     } else {
         "clash-rs"
     };
-    let dest_exe = launch_image_path(workdir.join(exe_name), pinned)?;
+    let dest_exe = launch_image_path(workdir.join(exe_name), true)?;
     copy_tun_sidecar_exe(clash_bin, &dest_exe)?;
-    // Probe the copy returned for startup before staging any secrets or DLL.
-    // The enclosing workdir owner rolls back if preparation fails.
-    let pin = probe(&dest_exe)?;
+    // A fresh TUN session contains exactly one executable before the probe.
+    // Refuse unexpected neighbors, including a planted external DLL.
+    let unexpected = || DataplaneError::StartFailed("unexpected TUN session contents".into());
+    for entry in fs::read_dir(workdir).map_err(|_| unexpected())? {
+        if entry.map_err(|_| unexpected())?.file_name() != exe_name {
+            return Err(unexpected());
+        }
+    }
+    // Keep the exact hashed image read-locked through the probe and spawn.
+    let pin = verify_clash_rs_binary_with(&dest_exe, Some(build_pin), probe)?;
     let config_path = workdir.join(CONFIG_FILE);
     write_secret_file(&config_path, yaml, protected)?;
-    let dest_dll = workdir.join("wintun.dll");
-    // Never reopen the caller's path after verification. The new destination
-    // inherits the session directory's security; refuse an existing entry.
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&dest_dll)
-        .map_err(|e| {
-            DataplaneError::StartFailed(format!("failed to stage verified wintun.dll: {e}"))
-        })?;
-    wintun_dll.write_to(&mut output).map_err(|e| {
-        DataplaneError::StartFailed(format!("failed to stage verified wintun.dll: {e}"))
-    })?;
-    drop(output);
-    if !protected {
-        tighten_acl(&dest_dll)?;
-    }
     Ok((dest_exe, config_path, pin))
 }
 
@@ -1489,13 +1463,8 @@ mod tests {
         let root = startup_fixture_path("pin-copy");
         fs::create_dir(&root).unwrap();
         let binary = root.join("synthetic-sidecar");
-        let dll = root.join("synthetic-data");
         fs::write(&binary, b"synthetic executable bytes").unwrap();
-        fs::write(&dll, b"synthetic data").unwrap();
         let digest = sha256_file_hex(&binary).unwrap();
-        let snapshot =
-            crate::wintun::read_verified_wintun_dll(&dll, Some(&sha256_file_hex(&dll).unwrap()))
-                .unwrap();
         for failure in ["digest", "prepare", "spawn"] {
             let mut sidecar = ClashRsSidecar::new(&binary);
             let workdir = root.join(failure);
@@ -1505,35 +1474,36 @@ mod tests {
                     Ok(workdir.clone())
                 },
                 |owned| {
-                    prepare_tun_session(
+                    let wrong = "0".repeat(64);
+                    let expected = if failure == "digest" { &wrong } else { &digest };
+                    let staged = prepare_tun_session(
                         &binary,
-                        &snapshot,
                         owned,
                         true,
                         b"synthetic profile",
-                        true,
-                        |dest| {
-                            assert!(dest.is_absolute());
-                            let wrong = "0".repeat(64);
-                            let expected = if failure == "digest" { &wrong } else { &digest };
-                            let checked =
-                                verify_clash_rs_binary_with(dest, Some(expected), |path| {
-                                    assert_ne!(failure, "digest");
-                                    assert_eq!(path.parent(), Some(owned));
-                                    assert_ne!(path, binary);
-                                    #[cfg(windows)]
-                                    assert_read_only_pin(path);
-                                    if failure == "prepare" {
-                                        fs::create_dir(owned.join(CONFIG_FILE)).unwrap();
-                                    }
-                                    Ok(())
-                                });
-                            if failure == "digest" {
-                                assert!(!owned.join(CONFIG_FILE).exists());
+                        expected,
+                        |path| {
+                            assert_ne!(failure, "digest", "wrong hash reached probe");
+                            assert!(path.is_absolute());
+                            assert_eq!(path.parent(), Some(owned));
+                            assert_ne!(path, binary);
+                            #[cfg(windows)]
+                            assert_read_only_pin(path);
+                            if failure == "prepare" {
+                                fs::create_dir(owned.join(CONFIG_FILE)).unwrap();
                             }
-                            checked
+                            Ok(())
                         },
-                    )
+                    );
+                    if failure == "digest" {
+                        assert!(!owned.join(CONFIG_FILE).exists());
+                        assert!(staged
+                            .as_ref()
+                            .unwrap_err()
+                            .to_string()
+                            .contains("digest does not match"));
+                    }
+                    staged
                 },
             );
             if failure == "spawn" {
@@ -1562,26 +1532,22 @@ mod tests {
     }
 
     #[test]
-    fn tun_session_probe_checks_final_exe_before_config_and_dll() {
+    fn tun_session_probe_checks_final_exe_before_config_without_external_dll() {
         let root = startup_fixture_path("staged-probe-success");
         fs::create_dir(&root).unwrap();
         let binary = root.join("synthetic-sidecar");
         let original = b"synthetic executable bytes, never executed";
         fs::write(&binary, original).unwrap();
-        let dll = root.join("synthetic-dll");
-        fs::write(&dll, b"synthetic DLL bytes, never loaded").unwrap();
-        let digest = crate::wintun::sha256_hex(&fs::read(&dll).unwrap());
-        let verified = crate::wintun::read_verified_wintun_dll(&dll, Some(&digest)).unwrap();
+        let digest = sha256_file_hex(&binary).unwrap();
         let workdir = root.join("owned-session");
         fs::create_dir(&workdir).unwrap();
         let mut probed = None;
-        let (exe, config, ()) = prepare_tun_session(
+        let (exe, config, pin) = prepare_tun_session(
             &binary,
-            &verified,
             &workdir,
             true,
             b"synthetic profile",
-            false,
+            &digest,
             |candidate| {
                 assert_eq!(candidate.parent(), Some(workdir.as_path()));
                 assert_ne!(candidate, binary);
@@ -1597,10 +1563,9 @@ mod tests {
         assert_eq!(probed.as_deref(), Some(exe.as_path()));
         assert_eq!(fs::read(exe).unwrap(), original);
         assert_eq!(fs::read(config).unwrap(), b"synthetic profile");
-        assert_eq!(
-            fs::read(workdir.join("wintun.dll")).unwrap(),
-            fs::read(dll).unwrap()
-        );
+        assert!(!workdir.join("wintun.dll").exists());
+        assert_eq!(fs::read_dir(&workdir).unwrap().count(), 2);
+        drop(pin);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1610,10 +1575,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let binary = root.join("synthetic-sidecar");
         fs::write(&binary, b"synthetic executable, never executed").unwrap();
-        let dll = root.join("synthetic-dll");
-        fs::write(&dll, b"synthetic DLL, never loaded").unwrap();
-        let digest = crate::wintun::sha256_hex(&fs::read(&dll).unwrap());
-        let verified = crate::wintun::read_verified_wintun_dll(&dll, Some(&digest)).unwrap();
+        let digest = sha256_file_hex(&binary).unwrap();
         let workdir = root.join("owned-session");
         let mut sidecar = ClashRsSidecar::new(&binary);
         let mut calls = 0;
@@ -1625,11 +1587,10 @@ mod tests {
             |owned| {
                 prepare_tun_session(
                     &binary,
-                    &verified,
                     owned,
                     true,
                     b"must not be written",
-                    false,
+                    &digest,
                     |candidate| {
                         calls += 1;
                         assert!(candidate.is_file());
@@ -1650,92 +1611,73 @@ mod tests {
         assert!(sidecar.workdir().is_none());
         assert!(!sidecar.has_cleanup_resources());
         assert_eq!(sidecar.status(), DataplaneStatus::Stopped);
-        assert!(binary.is_file() && dll.is_file());
+        assert!(binary.is_file());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn tun_verified_snapshot_stages_original_bytes_not_replaced_source() {
-        let root = startup_fixture_path("dll-snapshot");
+    fn tun_replaced_source_is_rejected_before_probe_or_profile() {
+        let root = startup_fixture_path("exe-source-replaced");
         fs::create_dir(&root).unwrap();
-        let source = root.join("synthetic-source");
         let binary = root.join("synthetic-sidecar");
         let workdir = root.join("owned-session");
         fs::create_dir(&workdir).unwrap();
-        let original = b"synthetic verified bytes, not a real DLL";
-        fs::write(&source, original).unwrap();
-        fs::write(&binary, b"synthetic sidecar, never executed").unwrap();
-        let digest = crate::wintun::sha256_hex(original);
-        let verified = crate::wintun::read_verified_wintun_dll(&source, Some(&digest)).unwrap();
-        fs::write(&source, b"replacement after verification").unwrap();
-        // Protected=true bypasses ACL/native helper execution in this isolated file test.
-        let (exe, _, ()) = prepare_tun_session(
-            &binary,
-            &verified,
-            &workdir,
-            true,
-            b"synthetic config",
-            false,
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert!(exe.is_file());
-        assert_eq!(fs::read(workdir.join("wintun.dll")).unwrap(), original);
-        assert_eq!(
-            crate::wintun::sha256_hex(&fs::read(workdir.join("wintun.dll")).unwrap()),
-            digest
-        );
-        assert_ne!(fs::read(&source).unwrap(), original);
+        fs::write(&binary, b"original embedded image").unwrap();
+        let expected = sha256_file_hex(&binary).unwrap();
+        fs::write(&binary, b"replacement").unwrap();
+        for pin in [&expected[..], "", "invalid"] {
+            let error = prepare_tun_session(&binary, &workdir, true, b"never written", pin, |_| {
+                panic!("pin mismatch reached probe")
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("SHA-256"));
+            assert!(!workdir.join(CONFIG_FILE).exists());
+            assert!(!workdir.join("wintun.dll").exists());
+            fs::remove_file(workdir.join(if cfg!(windows) {
+                "clash-rs.exe"
+            } else {
+                "clash-rs"
+            }))
+            .unwrap();
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn tun_verified_snapshot_never_overwrites_an_existing_destination() {
+    fn tun_session_refuses_preexisting_dll_before_probe_or_profile() {
         let root = startup_fixture_path("dll-collision");
         fs::create_dir(&root).unwrap();
-        let source = root.join("synthetic-source");
         let binary = root.join("synthetic-sidecar");
         let workdir = root.join("owned-session");
         fs::create_dir(&workdir).unwrap();
-        fs::write(&source, b"synthetic").unwrap();
         fs::write(&binary, b"synthetic, never executed").unwrap();
-        let verified = crate::wintun::read_verified_wintun_dll(
-            &source,
-            Some(&crate::wintun::sha256_hex(b"synthetic")),
-        )
-        .unwrap();
+        let digest = sha256_file_hex(&binary).unwrap();
         let destination = workdir.join("wintun.dll");
         fs::write(&destination, b"existing sentinel").unwrap();
         assert!(prepare_tun_session(
             &binary,
-            &verified,
             &workdir,
             true,
             b"synthetic config",
-            false,
-            |_| Ok(())
+            &digest,
+            |_| panic!("unexpected neighbor reached probe")
         )
         .is_err());
+        assert!(!workdir.join(CONFIG_FILE).exists());
         assert_eq!(fs::read(&destination).unwrap(), b"existing sentinel");
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn tun_sidecar_copy_never_overwrites_an_existing_destination() {
-        // C-5: create_new semantics for the executable copy, matching
-        // the DLL staging. A planted destination (file or symlink) is
+        // C-5: create_new semantics for the executable copy.
+        // A planted destination (file or symlink) is
         // refused untouched, and no config/DLL is staged.
         let root = startup_fixture_path("exe-collision");
         fs::create_dir(&root).unwrap();
         let binary = root.join("synthetic-sidecar");
         fs::write(&binary, b"synthetic sidecar, never executed").unwrap();
-        let dll = root.join("synthetic-dll");
-        fs::write(&dll, b"synthetic").unwrap();
-        let verified = crate::wintun::read_verified_wintun_dll(
-            &dll,
-            Some(&crate::wintun::sha256_hex(b"synthetic")),
-        )
-        .unwrap();
+        let digest = sha256_file_hex(&binary).unwrap();
         for planted in ["file", "symlink"] {
             let workdir = root.join(format!("owned-{planted}"));
             fs::create_dir(&workdir).unwrap();
@@ -1758,11 +1700,10 @@ mod tests {
             let mut probed = false;
             assert!(prepare_tun_session(
                 &binary,
-                &verified,
                 &workdir,
                 true,
                 b"synthetic config",
-                false,
+                &digest,
                 |_| {
                     probed = true;
                     Ok(())
@@ -1777,13 +1718,12 @@ mod tests {
         // Happy path: the copy is digest-equal to the source (C-5).
         let workdir = root.join("owned-clean");
         fs::create_dir(&workdir).unwrap();
-        let (exe, _, ()) = prepare_tun_session(
+        let (exe, _, pin) = prepare_tun_session(
             &binary,
-            &verified,
             &workdir,
             true,
             b"synthetic config",
-            false,
+            &digest,
             |_| Ok(()),
         )
         .unwrap();
@@ -1791,23 +1731,18 @@ mod tests {
             sha256_file_hex(&exe).unwrap(),
             sha256_file_hex(&binary).unwrap()
         );
+        drop(pin);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn tun_verified_snapshot_write_failure_uses_existing_owner_rollback() {
+    fn tun_unexpected_dll_directory_uses_existing_owner_rollback() {
         let root = startup_fixture_path("dll-rollback");
         fs::create_dir(&root).unwrap();
-        let source = root.join("synthetic-source");
         let binary = root.join("synthetic-sidecar");
         let workdir = root.join("owned-session");
-        fs::write(&source, b"synthetic").unwrap();
         fs::write(&binary, b"synthetic, never executed").unwrap();
-        let verified = crate::wintun::read_verified_wintun_dll(
-            &source,
-            Some(&crate::wintun::sha256_hex(b"synthetic")),
-        )
-        .unwrap();
+        let digest = sha256_file_hex(&binary).unwrap();
         let mut sidecar = ClashRsSidecar::new("unused");
         let result = sidecar.initialize_workdir(
             || {
@@ -1816,15 +1751,9 @@ mod tests {
             },
             |owned| {
                 fs::create_dir(owned.join("wintun.dll")).unwrap();
-                prepare_tun_session(
-                    &binary,
-                    &verified,
-                    owned,
-                    true,
-                    b"synthetic config",
-                    false,
-                    |_| Ok(()),
-                )
+                prepare_tun_session(&binary, owned, true, b"synthetic config", &digest, |_| {
+                    Ok(())
+                })
             },
         );
         assert!(result.is_err());
@@ -2049,20 +1978,21 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn tun_verified_snapshot_mismatch_rejects_start_before_resources() {
+    fn tun_host_digest_cannot_substitute_for_compile_time_pin() {
+        if option_env!("NEXTFO_BUILD_CLASH_RS_SHA256").is_some() {
+            return;
+        }
         let root = startup_fixture_path("checksum-rejection");
         fs::create_dir(&root).unwrap();
-        let dll = root.join("synthetic-input.dll");
-        fs::write(&dll, b"synthetic non-DLL checksum mismatch").unwrap();
         let binary = root.join("never-created-sidecar.exe");
         let protected = root.join("never-created-session-root");
         let mut dp = ClashRsSidecar::new(&binary);
-        dp.set_wintun_dll(dll);
+        dp.set_expected_clash_rs_sha256(&"ab".repeat(32)).unwrap();
         dp.protected_base = Some(protected.clone());
 
         let error = dp.start(&ss_chain(Inbound::tun_default())).unwrap_err();
 
-        assert!(error.to_string().contains("wintun.dll checksum mismatch"));
+        assert!(error.to_string().contains("embedded Wintun build pin"));
         assert_eq!(dp.status(), DataplaneStatus::Stopped);
         assert_eq!(dp.passive_child(), super::ChildObservation::NotStarted);
         assert!(dp.child.is_none());
@@ -2070,7 +2000,7 @@ mod tests {
         assert!(!dp.has_cleanup_resources());
         assert!(!protected.exists());
         assert!(!binary.exists());
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2082,7 +2012,9 @@ mod tests {
             .expect_err("tun must fail closed");
         let msg = err.to_string();
         assert!(
-            msg.contains("Windows") || msg.contains("wintun"),
+            msg.contains("Windows")
+                || msg.contains("embedded Wintun build pin")
+                || msg.contains("physical outbound interface is required for TUN"),
             "unexpected error: {err}"
         );
         assert_eq!(dp.status(), DataplaneStatus::Stopped);
@@ -2113,10 +2045,10 @@ mod tests {
             &b""[..],
             &b"clash-rs 0.0.0"[..],
             // C-17: adjacent versions must not substring-match.
-            &b"clash-rs 0.10.120"[..],
-            &b"clash-rs 10.10.12"[..],
-            &b"clash-rs v0.10.120"[..],
-            &b"notclash-rs 0.10.12"[..],
+            &b"clash-rs 0.11.00"[..],
+            &b"clash-rs 10.11.0"[..],
+            &b"clash-rs v0.11.00"[..],
+            &b"notclash-rs 0.11.0"[..],
             &b"unrelated output"[..],
             &b"\xff\xfe"[..],
         ] {
@@ -2130,17 +2062,17 @@ mod tests {
     #[test]
     fn banner_matching_requires_exact_version_token() {
         for good in [
-            "clash-rs 0.10.12",
-            "clash-rs v0.10.12 (commit fixture)",
-            "clash-rs/0.10.12",
+            "clash-rs 0.11.0",
+            "clash-rs v0.11.0 (commit fixture)",
+            "clash-rs/0.11.0",
         ] {
             assert!(super::banner_matches_pinned_release(good), "{good}");
         }
         for bad in [
-            "clash-rs 0.10.120",
-            "clash-rs 10.10.12",
-            "clash-rs 0.10.1",
-            "other 0.10.12",
+            "clash-rs 0.11.00",
+            "clash-rs 10.11.0",
+            "clash-rs 0.11.1",
+            "other 0.11.0",
             "clash-rs",
         ] {
             assert!(!super::banner_matches_pinned_release(bad), "{bad}");
@@ -2164,7 +2096,7 @@ mod tests {
         let good = fake_bin(
             &dir,
             "good",
-            "#!/bin/sh\necho 'clash-rs 0.10.12 (commit fixture)'\n",
+            "#!/bin/sh\necho 'clash-rs 0.11.0 (commit fixture)'\n",
         );
         assert!(verify_clash_rs_version(&good).is_ok());
         // Wrong release answering the flag: fatal, no fallback.
@@ -2175,7 +2107,7 @@ mod tests {
         let long_only = fake_bin(
             &dir,
             "long-only",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'clash-rs 0.10.12'; else exit 2; fi\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'clash-rs 0.11.0'; else exit 2; fi\n",
         );
         assert!(verify_clash_rs_version(&long_only).is_ok());
         // Both spellings rejected.
@@ -2227,7 +2159,7 @@ mod tests {
             &dir,
             "foreign",
             &format!(
-                "#!/bin/sh\ntouch '{}'\necho 'clash-rs 0.10.12'\n",
+                "#!/bin/sh\ntouch '{}'\necho 'clash-rs 0.11.0'\n",
                 marker.display()
             ),
         );
@@ -2425,7 +2357,7 @@ mod tests {
 
     fn assert_allowed_addresses(text: &str) {
         for cap in ipv4_candidates(text) {
-            // Skip version-like dotted numbers that are not IPv4 (e.g. "0.10.12").
+            // Skip version-like dotted numbers that are not IPv4 (e.g. "0.11.0").
             if cap.parse::<std::net::Ipv4Addr>().is_err() {
                 continue;
             }

@@ -49,7 +49,7 @@ fn fixed_fault_pending_disconnect_rejects_refresh_and_new_resources_until_real_r
     require_service(&trace, "pending-has-no-probe", matches!(report.result, Some(Response::Check { report }) if report.egress == EgressCheck::NoSession));
     require_service(&trace, "new-connect-refused", fixed_service_call(&mut core, &mut conn, &mut id, Request::Connect { params: params() }).error.is_some());
     require_service(&trace, "second-cleanup-still-fails", fixed_service_call(&mut core, &mut conn, &mut id, Request::Disconnect).error.is_some());
-    require_service(&trace, "failed-owner-retained", core.session().host.live_pins.get() == 2 && core.session().cleanup_pending());
+    require_service(&trace, "failed-owner-retained", core.session().host.live_pins.get() == 1 && core.session().cleanup_pending());
     require_service(&trace, "third-cleanup-completes", fixed_service_call(&mut core, &mut conn, &mut id, Request::Disconnect).error.is_none());
     require_service(&trace, "no-recreate-refresh-http-or-unlock", core.session().host.started.len() == 1 && core.session().host.fetched.is_empty() && !core.session().host.log.iter().any(|e| e == "refresh") && core.guard().unlock_calls == 0);
     require_service(&trace, "released-after-completion-only", core.session().host.live_pins.get() == 0 && !core.session().cleanup_pending());
@@ -73,7 +73,7 @@ fn fixed_fault_stop_at_start_completion_boundaries_retries_owner_and_keeps_guard
         flag.store(true, Ordering::SeqCst);
         for _ in 0..2 {
             let stopped = core.on_stop();
-            require_service(&trace, "failed-stop-not-clean", stopped.disconnect_error.is_some() && core.session().cleanup_pending() && core.session().host.live_pins.get() == 2);
+            require_service(&trace, "failed-stop-not-clean", stopped.disconnect_error.is_some() && core.session().cleanup_pending() && core.session().host.live_pins.get() == 1);
             require_service(&trace, "stop-keeps-block", core.guard().installed && core.guard().unlock_calls == 0);
         }
         let stopped = core.on_stop();
@@ -116,7 +116,7 @@ fn fixed_fault_multiple_reconnects_ignore_original_owner_before_mutating_backend
         *mailbox.lock().unwrap() = Some(original);
         for _ in 0..2 { fixed_service_call(&mut core, &mut conn, &mut id, Request::Diagnose); }
         require_service(&trace, "old-event-cannot-change-current-facts", core.revision() == revision && core.session().is_running() && !core.session().cleanup_pending() && core.session().owner.as_ref().is_some_and(|k| k.same(&owner)) && core.session().probe_target == target);
-        require_service(&trace, "no-old-event-side-effects", core.session().host.fetched.is_empty() && core.guard().unlock_calls == 0 && core.session().host.started.len() == 3 && core.session().host.live_pins.get() == 2);
+        require_service(&trace, "no-old-event-side-effects", core.session().host.fetched.is_empty() && core.guard().unlock_calls == 0 && core.session().host.started.len() == 3 && core.session().host.live_pins.get() == 1);
         *mailbox.lock().unwrap() = None;
     }
 }

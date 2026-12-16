@@ -23,7 +23,7 @@ fn direct_probe(core: &mut ProbeFaultCore, conn: &mut crate::core::Connection, i
     report
 }
 fn retained_probe_owner(core: &ProbeFaultCore) {
-    assert!(core.session().cleanup_pending() && core.session().running.is_some() && core.session().host.live_pins.get() == 2,
+    assert!(core.session().cleanup_pending() && core.session().running.is_some() && core.session().host.live_pins.get() == 1,
         "event=ChildUnavailable expected=OwnerRetained actual=OwnerMissing");
     assert!(!core.session().host.log.iter().any(|e| e == "stop" || e == "refresh") && core.guard().unlock_calls == 0,
         "event=ObserveOwner expected=NoRestoreRefreshOrUnlock actual=SideEffectObserved");

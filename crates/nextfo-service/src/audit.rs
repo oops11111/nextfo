@@ -39,6 +39,8 @@ pub enum AuditOp {
     Connect,
     /// `disconnect`.
     Disconnect,
+    /// Administrative session drain, separate from WFP removal.
+    PrepareUninstall,
     /// `unlock`.
     Unlock,
     /// `retry` (v2).
@@ -51,8 +53,11 @@ pub enum AuditOp {
     OpenLogDir,
     /// `update_subscription` (PR-e2). The URL is never recorded.
     UpdateSubscription,
+    /// Local read; never audit path or content.
+    ImportSubscription,
     /// `list_fronts` (M6 PR-c). Only the count is recorded, never names or ids.
     ListFronts,
+    WatchFront,
     /// An over-long line whose request type could not be recovered from
     /// its first 512 bytes (S-4). Fixed category only: no line content,
     /// length beyond the limit, or guessed type is recorded, so a
@@ -98,6 +103,9 @@ pub enum AuditOutcome {
     },
     /// `check` answered (the report itself is not logged).
     Checked,
+    FrontWatch {
+        state: crate::protocol::FrontHealth,
+    },
     /// The log directory path was returned.
     LogDirReturned,
     /// Rejected or failed; only the error code is kept.

@@ -1,8 +1,7 @@
 //! Windows TUN preflight, route/DNS snapshot, exceptions, and restore.
 //!
-//! clash-rs v0.10.12 does not restore routes or DNS on Windows
-//! (`maybe_routes_clean_up` is a no-op) and does not add landing/front
-//! bypass routes. This module does that work and always attempts restore
+//! Nextfo owns Windows route and DNS recovery and the landing/front
+//! bypass routes. This module always attempts restore
 //! on [`WindowsTunGuard::restore`] and on drop.
 //!
 //! Addresses are not written to logs. Failures name the *kind* of route
@@ -74,6 +73,14 @@ impl std::error::Error for TunSessionError {}
 /// [`SystemRunner`]; tests use a fake so they never touch the routing table,
 /// DNS settings or adapters of the machine running them.
 pub trait Runner: Send + Sync {
+    /// Fakes already report the DNS mode in their synthetic snapshots.
+    fn classify_dns(&self, _nic: &mut PhysicalNic) -> Result<(), TunSessionError> {
+        Ok(())
+    }
+    /// Real writes require an independent readback before releasing ownership.
+    fn verify_dns(&self, _nic: &PhysicalNic) -> Result<(), TunSessionError> {
+        Ok(())
+    }
     /// Runs `program` with `args` and returns its output.
     fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output>;
 }
@@ -82,7 +89,17 @@ pub trait Runner: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemRunner;
 
+#[path = "restore_dns.rs"]
+mod restore_dns;
 impl Runner for SystemRunner {
+    fn classify_dns(&self, nic: &mut PhysicalNic) -> Result<(), TunSessionError> {
+        restore_dns::classify(nic)
+    }
+    fn verify_dns(&self, nic: &PhysicalNic) -> Result<(), TunSessionError> {
+        let now = read_physical_nic_with(self, nic.index, &nic.alias)
+            .map_err(|_| TunSessionError::DnsSnapshotUnavailable)?;
+        restore_dns::verify(nic, &now)
+    }
     fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output> {
         crate::windows_helper::run(program, args)
     }
@@ -1154,7 +1171,9 @@ impl WindowsTunGuard {
             .chain(&self.extra_dns_nics)
             .take(self.dns_applied_prefix + 1)
         {
-            if let Err(e) = restore_one_dns(self.runner.as_ref(), nic) {
+            if let Err(e) = restore_one_dns(self.runner.as_ref(), nic)
+                .and_then(|()| self.runner.verify_dns(nic))
+            {
                 errors.push(e.to_string());
             }
         }
@@ -1452,40 +1471,26 @@ if ($cfg -and $cfg.IPv4DefaultGateway) {{
 }}
 $dns = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue
 $dnsAddrs = @()
-$dhcp = $true
-if ($dns) {{
-  $dnsAddrs = @($dns.ServerAddresses)
-  try {{
-    $if = Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4
-    $dhcp = ($if.Dhcp -eq 'Enabled')
-  }} catch {{}}
-}}
+if ($dns) {{ $dnsAddrs = @($dns.ServerAddresses) }}
 $dns6 = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue
 $dns6Addrs = @()
-$dhcp6 = $true
-if ($dns6) {{
-  $dns6Addrs = @($dns6.ServerAddresses)
-  try {{
-    $if6 = Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6
-    $dhcp6 = ($if6.Dhcp -eq 'Enabled')
-  }} catch {{}}
-}}
+if ($dns6) {{ $dns6Addrs = @($dns6.ServerAddresses) }}
 [pscustomobject]@{{
   identity = [string]$adapter.InterfaceGuid
   alias = [string]$adapter.Name
   gateway = $gw
   subnets = @($addrs)
   dns = @($dnsAddrs)
-  dhcpDns = $dhcp
   dns6 = @($dns6Addrs)
-  dhcpDns6 = $dhcp6
 }} | ConvertTo-Json -Compress
 # Explicit success: silenced lookups above must not leak into the exit code.
 exit 0
 "#
     );
     let text = powershell(runner, &script)?;
-    parse_nic_json(index, alias, text.trim())
+    let mut nic = parse_nic_json(index, alias, text.trim())?;
+    runner.classify_dns(&mut nic)?;
+    Ok(nic)
 }
 
 fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic, TunSessionError> {
@@ -1547,7 +1552,7 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
             dns_v6.push(ip);
         }
     }
-    // If DHCP is enabled we always restore via DHCP, even if servers were listed.
+    // Fixture modes only. Production replaces these with per-family DNS settings.
     let dns_v4_dhcp = nic.dhcp_dns.unwrap_or(true);
     let dns_v6_dhcp = nic.dhcp_dns6.unwrap_or(true);
     subnets.sort();

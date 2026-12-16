@@ -3,10 +3,9 @@
 //!
 //! - Client files: [`super::fs_trust::read_client_file`] for the caller SID.
 //! - Binaries: [`super::fs_trust::pin_verified_binary`] against the Program
-//!   Files roots plus `%ProgramData%\Nextfo\service.json`; wintun.dll must
-//!   also match the official SHA-256. Both pins are held for the session.
+//!   Files roots plus `%ProgramData%\Nextfo\service.json`. The sidecar pin is held for the session.
 //! - Work files: the clash-rs session directory (profile with secrets, the
-//!   copied clash-rs.exe and wintun.dll) and the first-hop cache live in
+//!   copied clash-rs.exe with embedded Wintun) and the first-hop cache live in
 //!   `%ProgramData%\Nextfo\run`, created / reset to SYSTEM + Administrators
 //!   at service start, never in the (possibly user-writable) `%TEMP%`.
 //! - Per-caller config (`import_landing`): `%ProgramData%\Nextfo\config\<SID>\`
@@ -56,8 +55,41 @@ pub fn config_dir() -> PathBuf {
     program_data_dir().join("config")
 }
 
+/// Presence, even after a crash, means the MSI may not assume clean DNS
+/// or routes. Never store adapter data, user identity or secrets here.
+pub const SESSION_PENDING: &str = "network-restore.pending";
+struct RestoreMarker(PathBuf);
+impl RestoreMarker {
+    fn begin(dir: &std::path::Path) -> std::io::Result<Self> {
+        let path = dir.join(SESSION_PENDING);
+        let file = std::fs::File::create_new(&path)?;
+        file.sync_all()?;
+        Ok(Self(path))
+    }
+    fn clear(&self) -> Result<(), String> {
+        match std::fs::remove_file(&self.0) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("cleanup confirmation unavailable".into()),
+        }
+    }
+}
+#[test]
+fn restore_marker_survives_owner_loss_until_explicit_cleanup() {
+    let root = std::env::temp_dir().join(format!("nextfo-marker-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let marker = RestoreMarker::begin(&root).unwrap();
+    assert!(RestoreMarker::begin(&root).is_err());
+    drop(marker);
+    assert!(RestoreMarker::begin(&root).is_err());
+    RestoreMarker(root.join(SESSION_PENDING)).clear().unwrap();
+    RestoreMarker::begin(&root).unwrap().clear().unwrap();
+    std::fs::remove_dir(&root).unwrap();
+}
+
 /// A running service session.
 pub struct Running {
+    marker: RestoreMarker,
     session: Option<ActiveSession>,
     steps: WindowsTunSteps,
     detector: AdapterDetector,
@@ -68,6 +100,7 @@ pub struct Running {
 pub struct WindowsHost {
     run_dir: Option<PathBuf>,
     store: Option<ConfigStore>,
+    registration_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -77,6 +110,7 @@ impl WindowsHost {
     /// from a crash (they hold a profile with secrets) are removed.
     pub fn new(run_dir: Option<PathBuf>) -> Self {
         if let Some(dir) = &run_dir {
+            crate::startup_trace::count(crate::startup_trace::Counter::DirectoryScan);
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for e in entries.flatten() {
                     let is_plain_dir = std::fs::symlink_metadata(e.path())
@@ -91,6 +125,7 @@ impl WindowsHost {
         Self {
             run_dir,
             store: None,
+            registration_done: None,
             cancelled: std::sync::Arc::new(|| false),
         }
     }
@@ -99,6 +134,26 @@ impl WindowsHost {
     pub fn with_store(mut self, store: Option<ConfigStore>) -> Self {
         self.store = store;
         self
+    }
+
+    pub(super) fn with_registration(
+        mut self,
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.registration_done = Some(done);
+        self
+    }
+
+    fn ensure_registration_finished(&self) -> Result<(), String> {
+        if (self.cancelled)()
+            || self
+                .registration_done
+                .as_ref()
+                .is_some_and(|flag| !flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err("session startup unavailable".into());
+        }
+        Ok(())
     }
 
     pub fn with_stop(mut self, stop: super::pipe::StopSignal) -> Self {
@@ -187,23 +242,17 @@ impl SessionHost for WindowsHost {
             BinKind::ClashRs => std::env::var("ProgramFiles")
                 .ok()
                 .map(|pf| format!("{pf}\\Nextfo\\clash-rs.exe")),
-            BinKind::Wintun => None,
         }
     }
 
-    fn pin_binary(&mut self, path: &str, kind: BinKind) -> Result<PinnedFile, String> {
+    fn pin_binary(&mut self, path: &str, _kind: BinKind) -> Result<PinnedFile, String> {
+        self.ensure_registration_finished()?;
+        if !nextfo_dataplane::ClashRsSidecar::tun_build_pinned() {
+            return Err("TUN requires a SHA-256 pinned embedded Wintun build".into());
+        }
         let config = service_config_path();
         let roots = trust_roots(config.to_str().unwrap_or_default())?;
-        let pin = pin_verified_binary(path, &roots).map_err(|e| match kind {
-            BinKind::ClashRs => e.to_string(),
-            BinKind::Wintun => e.to_string().replace("--clash-bin", "--wintun-dll"),
-        })?;
-        if kind == BinKind::Wintun {
-            nextfo_dataplane::wintun::verify_wintun_dll(std::path::Path::new(path), None).map_err(
-                |_| "--wintun-dll is not the official wintun.dll (SHA-256 mismatch)".to_string(),
-            )?;
-        }
-        Ok(pin)
+        pin_verified_binary(path, &roots).map_err(|e| e.to_string())
     }
 
     fn start(&mut self, plan: SessionPlan<PinnedFile>) -> Result<Running, StartFailure<Running>> {
@@ -252,15 +301,14 @@ impl SessionHost for WindowsHost {
                 }
             })
         });
-        let (mut steps, hop, lan, if_index) = WindowsTunSteps::new(
-            prepared,
-            PathBuf::from(&plan.clash_bin),
-            PathBuf::from(&plan.wintun_dll),
-            source_check,
-        );
+        let (mut steps, hop, lan, if_index) =
+            WindowsTunSteps::new(prepared, PathBuf::from(&plan.clash_bin), source_check);
+        let marker = RestoreMarker::begin(&run_dir)
+            .map_err(|_| StartFailure::without_owner("network cleanup is unconfirmed"))?;
         steps.set_protected_base(run_dir);
         // Own steps and pins before flow.start can produce any side effect.
         let mut running = Running {
+            marker,
             session: None,
             steps,
             detector: adapter_detector(if_index),
@@ -286,7 +334,7 @@ impl SessionHost for WindowsHost {
                     Some(first) => format!("{}: {first}", outcome_text(&outcome)),
                     None => outcome_text(&outcome),
                 };
-                if running.steps.has_cleanup_resources() {
+                if running.steps.has_cleanup_resources() || running.marker.clear().is_err() {
                     Err(StartFailure::with_owner(message, running))
                 } else {
                     Err(StartFailure::without_owner(message))
@@ -326,7 +374,8 @@ impl SessionHost for WindowsHost {
         let Some(session) = running.session.take() else {
             // A previous stop consumed only the active policy handle.
             // Routes/DNS/profile and binary pins still belong to Running.
-            return nextfo_session::TunSteps::restore(&mut running.steps);
+            nextfo_session::TunSteps::restore(&mut running.steps)?;
+            return running.marker.clear();
         };
         let mut quiet = |_line: String| {};
         let mut warns: Vec<String> = Vec::new();
@@ -342,7 +391,7 @@ impl SessionHost for WindowsHost {
             &mut |w| warns.push(w),
         );
         match outcome {
-            Outcome::StoppedBlockKept => Ok(()),
+            Outcome::StoppedBlockKept => running.marker.clear(),
             other => Err(outcome_text(&other)),
         }
     }
@@ -393,6 +442,25 @@ impl SessionHost for WindowsHost {
 #[cfg(test)]
 mod operation_tests {
     use super::*;
+    #[test]
+    fn registration_gate_is_closed_until_settled_and_cannot_override_stop() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let stop = super::super::pipe::StopSignal::new().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let host = WindowsHost::new(None)
+            .with_stop(stop.clone())
+            .with_registration(done.clone());
+        assert!(host.ensure_registration_finished().is_err());
+        done.store(true, Ordering::Release);
+        assert!(host.ensure_registration_finished().is_ok());
+        stop.request();
+        done.store(true, Ordering::Release);
+        assert!(host.ensure_registration_finished().is_err());
+    }
+
     #[test]
     fn http_scope_reuses_probe_and_subscription_inherits_stop() {
         use nextfo_core::operation::{OperationContext, OperationFailure, PROBE_BUDGET};

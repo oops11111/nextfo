@@ -158,6 +158,40 @@ fn expired_transport_preserves_known_stage_and_clears_mutation_uncertainty() {
     }
 }
 
+#[test]
+fn startup_never_falls_back_after_open_hello_or_snapshot_failure() {
+    for phase in 0..3 {
+        let mut s = Script::response(Ok(status()));
+        if phase == 0 { s.open = Some(protocol()); }
+        if phase == 1 { s.hello = Some(protocol()); }
+        let mut f = fixture(vec![s]);
+        let clock = f.clock.clone();
+        let deadline = clock.now() + Duration::from_millis(75);
+        assert!(startup_exchange(&mut f, &clock, "fixture", deadline).is_err());
+        assert_eq!(f.count, 1);
+        assert_eq!(f.log.borrow()[0], Event::Open(0, deadline));
+        assert_eq!(f.log.borrow().iter().any(|e| matches!(e, Event::Request(..))), phase == 2);
+    }
+}
+
+#[test]
+fn startup_rejects_late_snapshot_and_redacts_timely_snapshot() {
+    for ms in [74, 75] {
+        let mut s = Script::response(Ok(snapshot_reply()));
+        s.ms = [10, 10, ms - 20];
+        let mut f = fixture(vec![s]);
+        let clock = f.clock.clone();
+        let deadline = clock.now() + Duration::from_millis(75);
+        let result = startup_exchange(&mut f, &clock, "fixture", deadline);
+        if ms == 75 {
+            assert_eq!(result.unwrap_err(), timeout(FailureStage::Read));
+        } else {
+            assert!(!format!("{:?}", result.unwrap()).contains("SENSITIVE"));
+        }
+        assert_eq!(f.count, 1);
+    }
+}
+
 fn run_snapshot(f: &mut Factory) -> SnapshotRead { let clock=f.clock.clone(); snapshot_with(f,&clock,"fixture") }
 fn snapshot_reply() -> Response {
     let Response::Status { status } = status() else { unreachable!() };

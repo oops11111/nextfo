@@ -416,7 +416,7 @@ fn update<T>(f: impl FnOnce(&mut Capture) -> T) -> Option<T> {
     Some(f(&mut c))
 }
 #[cfg(windows)]
-fn now() -> Option<u64> {
+pub(crate) fn now() -> Option<u64> {
     #[link(name = "kernel32")]
     extern "system" {
         fn QueryPerformanceCounter(value: *mut i64) -> i32;
@@ -430,7 +430,7 @@ fn now() -> Option<u64> {
     (unsafe { QueryPerformanceCounter(&mut value) } != 0 && value >= 0).then_some(value as u64)
 }
 #[cfg(not(windows))]
-fn now() -> Option<u64> {
+pub(crate) fn now() -> Option<u64> {
     #[cfg(test)]
     if let Some(tick) = fake_now() {
         return Some(tick);

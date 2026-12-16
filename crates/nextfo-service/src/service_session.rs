@@ -16,7 +16,7 @@
 //!    [`crate::fs_trust`]);
 //! 3. the landing must be connect-ready; the front is picked with the shared
 //!    `nextfo_session::front` rules;
-//! 4. clash-rs and wintun.dll are pinned and verified
+//! 4. clash-rs with embedded Wintun is pinned and verified
 //!    ([`SessionHost::pin_binary`]: admin-only location and ACL, pinned with
 //!    read-only sharing until the session ends);
 //! 5. [`SessionHost::start`] runs phase 1 → TUN / routes → phase 2 → DNS.
@@ -146,8 +146,51 @@ pub fn fronts_from_bytes(bytes: &[u8]) -> Result<nextfo_sub::ParseResult, Sessio
         ));
     }
     let text = std::str::from_utf8(bytes).map_err(|_| failed("subscription file is not UTF-8"))?;
-    nextfo_sub::parse_subscription(text)
-        .map_err(|_| failed("subscription file could not be parsed (details withheld)"))
+    let mut parsed = nextfo_sub::parse_subscription(text)
+        .map_err(|_| failed("subscription file could not be parsed (details withheld)"))?;
+    // Some providers return account notices disguised as localhost proxies.
+    let mut ignored = 0;
+    parsed.nodes.retain(|node| {
+        let host = node
+            .server
+            .trim()
+            .trim_end_matches('.')
+            .trim_matches(['[', ']']);
+        let local = host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| {
+                let ip = match ip {
+                    IpAddr::V6(v) => v.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+                    _ => ip,
+                };
+                ip.is_loopback() || ip.is_unspecified()
+            });
+        if local {
+            ignored += 1;
+        }
+        !local
+    });
+    parsed
+        .skipped
+        .extend((0..ignored).map(|_| nextfo_sub::SkippedNode {
+            name: None,
+            type_name: "local".into(),
+            reason: "loopback or unspecified endpoint".into(),
+        }));
+    Ok(parsed)
+}
+
+fn subscription_summary(bytes: &[u8]) -> Result<SubscriptionSummary, SessionError> {
+    let parsed = fronts_from_bytes(bytes)?;
+    let (usable, skipped) = nextfo_session::front::classify_fronts(&parsed);
+    if usable.is_empty() {
+        return Err(failed(
+            "the subscription has no usable fronts; the stored copy was kept",
+        ));
+    }
+    Ok(SubscriptionSummary {
+        usable_fronts: usable.len(),
+        skipped: skipped.len(),
+    })
 }
 
 /// Which binary a path is for.
@@ -155,8 +198,6 @@ pub fn fronts_from_bytes(bytes: &[u8]) -> Result<nextfo_sub::ParseResult, Sessio
 pub enum BinKind {
     /// The clash-rs executable.
     ClashRs,
-    /// wintun.dll.
-    Wintun,
 }
 
 /// What the host gets to start a session.
@@ -170,9 +211,7 @@ pub struct SessionPlan<P> {
     pub front: Option<ProxyNode>,
     /// Verified clash-rs path.
     pub clash_bin: String,
-    /// Verified wintun.dll path.
-    pub wintun_dll: String,
-    /// Pins of both binaries; the host keeps them until the session ends.
+    /// Executable pin held by the host until the session ends.
     pub pins: Vec<P>,
     /// The exit file's `check_url` (egress probe), if any.
     /// Hosts receive a protected value and must not log the address.
@@ -481,17 +520,12 @@ fn caller_store(caller: Option<&CallerIdentity>) -> Result<&str, SessionError> {
         .ok_or_else(|| failed("caller identity unknown; no per-user config"))
 }
 
-/// Path of `wintun.dll` next to `clash_bin`.
-pub fn wintun_next_to(clash_bin: &str) -> Option<String> {
-    let cut = clash_bin.rfind(['\\', '/'])?;
-    Some(format!("{}\\wintun.dll", &clash_bin[..cut]))
-}
-
 /// The service's session backend.
 pub struct ServiceSession<H: SessionHost> {
     plan_authority: nextfo_session::plan::PlanAuthority,
     observation_context: Option<crate::diagnostics::ObservationContext>,
     owner: Option<crate::diagnostics::OwnerKey>,
+    watch_sources: Option<nextfo_session::plan::SourceRevision>,
     setup_context: Option<crate::diagnostics::ObservationContext>,
     host: H,
     running: Option<(H::Running, RedactContext)>,
@@ -501,12 +535,67 @@ pub struct ServiceSession<H: SessionHost> {
 }
 
 impl<H: SessionHost> ServiceSession<H> {
+    fn start_bound(
+        &mut self,
+        params: &ConnectParams,
+        caller: Option<&CallerIdentity>,
+        replacement: bool,
+    ) -> Result<(), SessionError> {
+        if self.cleanup_pending {
+            return Err(failed(
+                "session cleanup is pending; retry cleanup before connecting",
+            ));
+        }
+        if self.running.is_some() {
+            return Err(failed("a session is already running"));
+        }
+        if params.wintun_dll.is_some() {
+            return Err(failed("external Wintun overrides are not supported"));
+        }
+        self.plan_authority.session_changed();
+        let plan = self.plan(params, caller)?;
+        if replacement && self.watch_sources.as_ref() != Some(&plan.revision) {
+            return Err(failed("front or landing changed; choose again"));
+        }
+        let revision = plan.revision.clone();
+        let mut secrets = redact_context(&plan.landing, plan.front.as_ref());
+        // Share one protected copy between redaction and probing. Cleanup
+        // may still require redaction after the probe target is cleared.
+        secrets.check_url = plan.check_url.clone().map(Arc::new);
+        let target = (secrets.check_url.clone(), plan.landing.server.clone());
+        self.owner = Some(crate::diagnostics::OwnerKey::default());
+        self.setup_context = self.observation_context.clone();
+        match self.host.start(plan) {
+            Ok(r) => {
+                self.watch_sources = Some(revision);
+                self.running = Some((r, secrets));
+                self.probe_target = Some(target);
+                Ok(())
+            }
+            Err(StartFailure { message, cleanup }) => {
+                let detail = secrets.redact_msg(&message);
+                if let Some(owner) = cleanup {
+                    self.running = Some((owner, secrets));
+                    self.cleanup_pending = true;
+                } else {
+                    self.owner = None;
+                    self.setup_context = None;
+                }
+                self.probe_target = None;
+                Err(failed(format!(
+                    "session start failed: {detail}; any Nextfo block stays"
+                )))
+            }
+        }
+    }
+
     /// A backend over `host`, no session.
     pub fn new(host: H) -> Self {
         Self {
             plan_authority: Default::default(),
             observation_context: None,
             owner: None,
+            watch_sources: None,
             setup_context: None,
             host,
             running: None,
@@ -657,18 +746,9 @@ impl<H: SessionHost> ServiceSession<H> {
                 .default_binary(BinKind::ClashRs)
                 .ok_or_else(|| failed("no clash-rs binary configured for the service"))?,
         };
-        let wintun_dll = match &params.wintun_dll {
-            Some(p) => p.clone(),
-            None => wintun_next_to(&clash_bin)
-                .ok_or_else(|| failed("no wintun.dll configured for the service"))?,
-        };
         let clash_pin = self
             .host
             .pin_binary(&clash_bin, BinKind::ClashRs)
-            .map_err(failed)?;
-        let wintun_pin = self
-            .host
-            .pin_binary(&wintun_dll, BinKind::Wintun)
             .map_err(failed)?;
         Ok(SessionPlan {
             ticket,
@@ -677,8 +757,7 @@ impl<H: SessionHost> ServiceSession<H> {
             landing: file.landing,
             front,
             clash_bin,
-            wintun_dll,
-            pins: vec![clash_pin, wintun_pin],
+            pins: vec![clash_pin],
             check_url: file.check_url,
         })
     }
@@ -771,46 +850,37 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         params: &ConnectParams,
         caller: Option<&CallerIdentity>,
     ) -> Result<(), SessionError> {
-        if self.cleanup_pending {
-            return Err(failed(
-                "session cleanup is pending; retry cleanup before connecting",
-            ));
-        }
-        if self.running.is_some() {
-            return Err(failed("a session is already running"));
-        }
-        self.plan_authority.session_changed();
-        let plan = self.plan(params, caller)?;
-        let mut secrets = redact_context(&plan.landing, plan.front.as_ref());
-        // Share one protected copy between redaction and probing. Cleanup
-        // may still require redaction after the probe target is cleared.
-        secrets.check_url = plan.check_url.clone().map(Arc::new);
-        let target = (secrets.check_url.clone(), plan.landing.server.clone());
-        self.owner = Some(crate::diagnostics::OwnerKey::default());
-        self.setup_context = self.observation_context.clone();
-        match self.host.start(plan) {
-            Ok(r) => {
-                self.running = Some((r, secrets));
-                self.probe_target = Some(target);
-                Ok(())
-            }
-            Err(StartFailure { message, cleanup }) => {
-                let detail = secrets.redact_msg(&message);
-                if let Some(owner) = cleanup {
-                    self.running = Some((owner, secrets));
-                    self.cleanup_pending = true;
-                } else {
-                    self.owner = None;
-                    self.setup_context = None;
-                }
-                self.probe_target = None;
-                Err(failed(format!(
-                    "session start failed: {detail}; any Nextfo block stays"
-                )))
-            }
-        }
+        self.start_bound(params, caller, false)
     }
 
+    fn connect_replacement(
+        &mut self,
+        params: &ConnectParams,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<(), SessionError> {
+        self.start_bound(params, caller, true)
+    }
+
+    fn watch_sources_current(&mut self, caller: Option<&CallerIdentity>) -> bool {
+        let (Ok(sid), Some(revision)) = (caller_store(caller), self.watch_sources.as_ref()) else {
+            return false;
+        };
+        let Some(subscription) = revision.subscription else {
+            return false;
+        };
+        [
+            (StoreItem::Landing, revision.landing),
+            (StoreItem::SubscriptionCopy, subscription),
+        ]
+        .into_iter()
+        .all(|(item, hash)| {
+            self.host
+                .store_read(sid, item)
+                .ok()
+                .flatten()
+                .is_some_and(|bytes| source_revision(&SecretBytes::from(bytes)) == hash)
+        })
+    }
     fn disconnect(&mut self) -> Result<(), SessionError> {
         let Some((running, secrets)) = self.running.as_mut() else {
             return Ok(());
@@ -874,6 +944,24 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         })
     }
 
+    fn import_subscription(
+        &mut self,
+        path: &str,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<SubscriptionSummary, SessionError> {
+        let dir = caller_store(caller)?;
+        let bytes = self
+            .host
+            .read_client_file(path, Some(dir))
+            .map(SecretBytes::from)
+            .map_err(|e| failed(format!("subscription file refused: {e}")))?;
+        let summary = subscription_summary(&bytes)?;
+        self.host
+            .store_subscription(dir, &bytes, None)
+            .map_err(|_| failed("subscription store failed"))?;
+        Ok(summary)
+    }
+
     fn update_subscription(
         &mut self,
         url: Option<&SecretUrl>,
@@ -911,20 +999,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                     secrets,
                 ))
             })?;
-        let parsed = fronts_from_bytes(&bytes)?;
-        let (usable, skipped) = nextfo_session::front::classify_fronts(&parsed);
-        if usable.is_empty() {
-            return Err(failed(
-                "the subscription has no usable fronts; the stored copy was kept",
-            ));
-        }
+        let summary = subscription_summary(&bytes)?;
         self.host
             .store_subscription(dir, &bytes, is_new.then_some(url.as_bytes()))
             .map_err(|e| failed(redact_borrowed(&e, secrets)))?;
-        Ok(SubscriptionSummary {
-            usable_fronts: usable.len(),
-            skipped: skipped.len(),
-        })
+        Ok(summary)
     }
 
     fn list_fronts(&mut self, caller: Option<&CallerIdentity>) -> Result<FrontList, SessionError> {
@@ -1051,7 +1130,7 @@ mod tests {
         stop_error: Option<String>,
         stop_results: std::collections::VecDeque<Result<(), String>>,
         refresh_result: Option<Result<LanRefresh, String>>,
-        started: Vec<(String, Option<String>, String, String, usize)>,
+        started: Vec<(String, Option<String>, String, usize)>,
         live_pins: std::rc::Rc<std::cell::Cell<usize>>,
         store: BTreeMap<(String, &'static str), Vec<u8>>,
         url_read_error: Option<String>,
@@ -1167,7 +1246,6 @@ mod tests {
                 plan.landing.name.clone(),
                 plan.front.as_ref().map(|f| f.name.clone()),
                 plan.clash_bin.clone(),
-                plan.wintun_dll.clone(),
                 plan.pins.len(),
             ));
             let mut result = self
@@ -1625,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn single_hop_connect_reads_as_caller_pins_both_binaries_and_starts() {
+    fn single_hop_connect_reads_as_caller_pins_only_the_embedded_sidecar_and_starts() {
         let user = standard_user();
         let mut s = ServiceSession::new(host_for(&user.sid));
         s.connect(&params(), Some(&user)).unwrap();
@@ -1636,18 +1714,16 @@ mod tests {
             vec![
                 format!("read {EXIT_PATH}"),
                 r"pin C:\Program Files\Nextfo\clash-rs.exe".to_string(),
-                r"pin C:\Program Files\Nextfo\wintun.dll".to_string(),
                 "start".to_string(),
             ]
         );
-        let (landing, front, bin, dll, pins) = &h.started[0];
+        let (landing, front, bin, pins) = &h.started[0];
         assert_eq!(landing, "my-vps");
         assert!(front.is_none());
         assert_eq!(bin, r"C:\Program Files\Nextfo\clash-rs.exe");
-        assert_eq!(dll, r"C:\Program Files\Nextfo\wintun.dll");
-        assert_eq!(*pins, 2);
+        assert_eq!(*pins, 1);
         // Pins are held while the session runs, released after stop.
-        assert_eq!(h.live_pins.get(), 2);
+        assert_eq!(h.live_pins.get(), 1);
         s.disconnect().unwrap();
         assert!(!s.is_running());
         assert_eq!(s.host().live_pins.get(), 0);
@@ -1665,10 +1741,9 @@ mod tests {
             ..params()
         };
         s.connect(&p, Some(&user)).unwrap();
-        let (_, front, bin, dll, _) = &s.host().started[0];
+        let (_, front, bin, _) = &s.host().started[0];
         assert_eq!(front.as_deref(), Some("ss-plain"));
         assert_eq!(bin, r"D:\Tools\clash-rs.exe");
-        assert_eq!(dll, r"D:\Tools\wintun.dll");
     }
 
     #[test]
@@ -1763,7 +1838,8 @@ mod tests {
     #[test]
     fn untrusted_binary_refuses_before_start() {
         let user = standard_user();
-        for kind in [BinKind::ClashRs, BinKind::Wintun] {
+        {
+            let kind = BinKind::ClashRs;
             let mut h = host_for(&user.sid);
             h.refuse_bin = Some(kind);
             let mut s = ServiceSession::new(h);
@@ -1916,7 +1992,7 @@ mod tests {
             ErrorCode::Failed
         );
         assert!(core.session().cleanup_pending());
-        assert_eq!(core.session().host().live_pins.get(), 2);
+        assert_eq!(core.session().host().live_pins.get(), 1);
         let Response::Status { status } = call(&mut core, Request::Status).result.unwrap() else {
             panic!()
         };
@@ -2021,7 +2097,7 @@ mod tests {
             ErrorCode::ForbiddenNotElevatedAdmin
         );
         assert!(!core.session().host().log.iter().any(|line| line == "stop"));
-        assert_eq!(core.session().host().live_pins.get(), 2);
+        assert_eq!(core.session().host().live_pins.get(), 1);
         assert_eq!(
             core.handle(&mut elevated, RequestLine::new(3, Request::Retry))
                 .line
@@ -2146,7 +2222,7 @@ mod tests {
             .error
             .is_some());
         assert!(core.on_stop().disconnect_error.is_some());
-        assert_eq!(core.session().host().live_pins.get(), 2);
+        assert_eq!(core.session().host().live_pins.get(), 1);
         assert!(core.on_stop().disconnect_error.is_none());
         assert_eq!(core.session().host().live_pins.get(), 0);
         assert_eq!(
@@ -2178,7 +2254,7 @@ mod tests {
             assert!(session.cleanup_pending() && !session.is_running());
             assert_eq!(
                 session.host().live_pins.get(),
-                2,
+                1,
                 "failed cleanup must retain the same pinned resources"
             );
             assert!(session.connect(&params(), Some(&user)).is_err());
@@ -2333,13 +2409,13 @@ mod tests {
             ErrorCode::Failed
         );
         assert_eq!(core.session().host().started.len(), 1);
-        assert_eq!(core.session().host().live_pins.get(), 2);
+        assert_eq!(core.session().host().live_pins.get(), 1);
         assert_eq!(
             call(&mut core, Request::Retry).result,
             Some(Response::Connected)
         );
         assert_eq!(core.session().host().started.len(), 2);
-        assert_eq!(core.session().host().live_pins.get(), 2);
+        assert_eq!(core.session().host().live_pins.get(), 1);
         assert!(core.session().host().fetched.is_empty());
         assert_eq!(core.guard().unlock_calls, 0);
         call(&mut core, Request::Disconnect);
@@ -2347,12 +2423,18 @@ mod tests {
     }
 
     #[test]
-    fn wintun_default_is_next_to_clash_rs() {
-        assert_eq!(
-            wintun_next_to(r"C:\Program Files\Nextfo\clash-rs.exe").as_deref(),
-            Some(r"C:\Program Files\Nextfo\wintun.dll")
+    fn external_wintun_refused_before_source_io_or_start() {
+        let user = standard_user();
+        let mut s = ServiceSession::new(host_for(&user.sid));
+        let p = ConnectParams {
+            wintun_dll: Some("override.dll".into()),
+            ..params()
+        };
+        assert!(
+            matches!(s.connect(&p, Some(&user)), Err(SessionError::Failed(m)) if m == "external Wintun overrides are not supported")
         );
-        assert_eq!(wintun_next_to("clash-rs.exe"), None);
+        assert!(s.host().log.is_empty());
+        assert!(s.host().started.is_empty());
     }
 
     #[test]
@@ -2482,6 +2564,94 @@ mod tests {
     }
 
     #[test]
+    fn local_front_wire_import_allowed_while_fetch_blocked() {
+        use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+        use crate::protocol::{ErrorCode, Request, RequestLine, Response, PROTOCOL_VERSION};
+        let user = standard_user();
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            ServiceSession::new(host_for(&user.sid)),
+        );
+        let mut conn = Connection::with_caller(Some(user));
+        core.handle(
+            &mut conn,
+            RequestLine::new(
+                1,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "fixture".into(),
+                },
+            ),
+        );
+        let req = RequestLine::new(
+            2,
+            Request::ImportSubscription {
+                path: SUB_PATH.into(),
+            },
+        );
+        let req = serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap();
+        assert!(matches!(
+            core.handle(&mut conn, req).line.result,
+            Some(Response::SubscriptionUpdated {
+                usable_fronts: 1..,
+                ..
+            })
+        ));
+        let fetch = core.handle(
+            &mut conn,
+            RequestLine::new(3, Request::UpdateSubscription { url: None }),
+        );
+        assert_eq!(fetch.line.error.unwrap().code, ErrorCode::BlockedNoSession);
+        assert!(core.session().host().fetched.is_empty());
+        assert!(core.session().host().started.is_empty());
+        assert_eq!(core.guard().unlock_calls, 0);
+    }
+    #[test]
+    fn local_front_import_is_offline_and_preserves_last_good_copy() {
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        h.http.insert(
+            SUB_URL.into(),
+            Ok(b"c3M6Ly9hZXMtMTI4LWdjbTpmaXh0dXJlQGZyb250LmludmFsaWQ6NDQzI2RlbW8=".to_vec()),
+        );
+        let mut s = ServiceSession::new(h);
+        assert!(s
+            .import_subscription(SUB_PATH, Some(&elevated_admin()))
+            .is_err());
+        assert!(s.import_subscription(SUB_PATH, None).is_err());
+        assert!(s.host().fetched.is_empty());
+        assert_eq!(
+            s.update_subscription(Some(&sub_url()), Some(&user))
+                .unwrap()
+                .usable_fronts,
+            1
+        );
+        assert_eq!(s.list_fronts(Some(&user)).unwrap().fronts[0].name, "demo");
+        let n = s.import_subscription(SUB_PATH, Some(&user)).unwrap();
+        assert!(n.usable_fronts > 0);
+        let before = s.list_fronts(Some(&user)).unwrap();
+        assert!(s.import_subscription(EXIT_PATH, Some(&user)).is_err());
+        for body in [
+            "not a subscription",
+            "ss://aes-128-gcm:fixture@localhost:443#notice",
+        ] {
+            s.host.files.insert(
+                SUB_PATH.into(),
+                (user.sid.clone(), body.as_bytes().to_vec()),
+            );
+            assert!(s.import_subscription(SUB_PATH, Some(&user)).is_err());
+        }
+        assert_eq!(s.host().fetched.len(), 1);
+        assert_eq!(s.list_fronts(Some(&user)).unwrap().fronts, before.fronts);
+        assert_eq!(
+            s.host().store.get(&(user.sid.clone(), "subscription.url")),
+            Some(&SUB_URL.as_bytes().to_vec())
+        );
+    }
+    #[test]
     fn update_subscription_fetches_validates_and_stores_per_caller() {
         let user = standard_user();
         let mut h = host_for(&user.sid);
@@ -2608,6 +2778,38 @@ mod tests {
         assert!(s.connect(&both, Some(&user)).is_err());
         s.connect(&p, Some(&user)).unwrap();
         assert_eq!(s.host().started[0].1.as_deref(), Some("ss-plain"));
+    }
+
+    #[test]
+    fn watch_revalidates_both_sources_before_replacing_a_guarded_session() {
+        let user = standard_user();
+        for item in [StoreItem::Landing, StoreItem::SubscriptionCopy] {
+            let mut s = ServiceSession::new(host_for(&user.sid));
+            s.host.store.insert(
+                (user.sid.clone(), StoreItem::Landing.file_name()),
+                EXIT.as_bytes().to_vec(),
+            );
+            s.host.store.insert(
+                (user.sid.clone(), StoreItem::SubscriptionCopy.file_name()),
+                SUB.as_bytes().to_vec(),
+            );
+            let p = ConnectParams {
+                stored_subscription: true,
+                front_ref: Some(front_ref(&subscription_revision(SUB.as_bytes()), 0)),
+                ..imported()
+            };
+            s.connect(&p, Some(&user)).unwrap();
+            assert!(s.watch_sources_current(Some(&user)));
+            s.disconnect().unwrap();
+            s.host
+                .store
+                .get_mut(&(user.sid.clone(), item.file_name()))
+                .unwrap()
+                .push(b'\n');
+            assert!(!s.watch_sources_current(Some(&user)));
+            assert!(s.connect_replacement(&p, Some(&user)).is_err());
+            assert_eq!(s.host().started.len(), 1);
+        }
     }
 
     #[test]

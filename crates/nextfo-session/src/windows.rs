@@ -48,7 +48,9 @@ impl GuardOps for RealGuard {
 pub fn adapter_detector(if_index: u32) -> AdapterDetector {
     AdapterDetector {
         enumerate: Box::new(|| {
-            nextfo_netwatch::windows::enumerate_adapters().map_err(|e| e.to_string())
+            nextfo_netwatch::windows::enumerate_adapters()
+                .map(session_adapters)
+                .map_err(|e| e.to_string())
         }),
         tun_name: TUN_ADAPTER_NAME.to_string(),
         only_if_index: Some(if_index),
@@ -143,7 +145,7 @@ pub fn prepare(
     // the preflight snapshot is the fallback.
     let lan = match nextfo_netwatch::windows::enumerate_adapters() {
         Ok(adapters) => select_lan(&AdapterLan {
-            adapters,
+            adapters: session_adapters(adapters),
             tun_name: TUN_ADAPTER_NAME.to_string(),
             only_if_index: Some(nic.index),
         }),
@@ -336,6 +338,9 @@ impl WindowsTunSteps {
         Ok(())
     }
     fn start_dataplane(&mut self) -> Result<(), String> {
+        if !ClashRsSidecar::tun_build_pinned() {
+            return Err("TUN requires the embedded Wintun build pin".into());
+        }
         self.validate_current()?;
         let nic = self
             .nic
@@ -354,17 +359,14 @@ impl WindowsTunSteps {
         self.running = true;
         Ok(())
     }
-    /// Steps for `prepared`. `landing_host` / `front_host` are the original
-    /// (unpinned) hosts, used for the bypass routes. `clash_bin` must already
-    /// have passed the caller's binary policy.
+    /// Steps for `prepared`. The caller vets the source binary. The sidecar
+    /// checks the staged executable against its embedded-Wintun build pin.
     pub fn new(
         prepared: Prepared,
         clash_bin: PathBuf,
-        wintun_dll: PathBuf,
         source_check: Box<dyn Fn() -> Result<SourceRevision, String> + Send>,
     ) -> (Self, FirstHopInput, LanSelection, u32) {
         let mut dataplane = ClashRsSidecar::new(clash_bin);
-        dataplane.set_wintun_dll(wintun_dll);
         dataplane.set_outbound_interface(prepared.plan.egress().alias.clone());
         dataplane.set_dns_policy(prepared.plan.dns());
         let if_index = prepared.nic.index;
@@ -666,12 +668,23 @@ mod tests {
         let (mut steps, hop, lan, _) = WindowsTunSteps::new(
             prepared,
             PathBuf::from("must-not-execute"),
-            PathBuf::from("must-not-read"),
             Box::new(move || Ok(revision.clone())),
         );
         steps.physical_fixture = Some(physical);
 
         (steps, hop, lan, authority)
+    }
+
+    #[test]
+    fn unpinned_tun_stops_before_route_ownership_or_source_read() {
+        if option_env!("NEXTFO_BUILD_CLASH_RS_SHA256").is_some() {
+            return;
+        }
+        let (mut steps, _, _, _) = fixture_steps();
+        steps.source_check = Box::new(|| panic!("must not read sources"));
+        assert!(steps.start_unguarded().unwrap_err().contains("build pin"));
+        assert!(steps.routes.is_none() && steps.nic.is_some());
+        assert!(!steps.has_cleanup_resources());
     }
 
     fn active_fixture() -> (WindowsTunSteps, crate::plan::PlanAuthority) {
@@ -787,5 +800,72 @@ mod tests {
         assert!(!steps.recorded_dns_applied);
         assert!(steps.routes.is_some());
         assert!(steps.check_dataplane().is_err());
+    }
+}
+
+/// Match the physical NIC snapshot in tun_windows::parse_nic_json.
+/// Drop IPv6 link-local addresses before masking, for both setup and refresh.
+/// Leave every other prefix and all adapter eligibility checks intact.
+pub fn session_adapters(
+    mut adapters: Vec<nextfo_netwatch::AdapterInfo>,
+) -> Vec<nextfo_netwatch::AdapterInfo> {
+    for adapter in &mut adapters {
+        adapter
+            .addresses
+            .retain(|(ip, _)| !matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local()));
+    }
+    adapters
+}
+#[cfg(test)]
+mod r10_tests {
+    use super::*;
+    fn adapter() -> nextfo_netwatch::AdapterInfo {
+        nextfo_netwatch::AdapterInfo {
+            if_index: 3,
+            friendly_name: "fixture".into(),
+            description: "Ethernet".into(),
+            if_type: 6,
+            oper_up: true,
+            tunnel_type: 0,
+            addresses: vec![
+                (IpAddr::from([192, 168, 1, 2]), 24),
+                ("fe80::1".parse().unwrap(), 64),
+                ("fd00::1".parse().unwrap(), 64),
+            ],
+        }
+    }
+    #[test]
+    fn r10_link_local_does_not_change_lan_but_real_drift_does() {
+        let mut a = adapter();
+        let expected = select_lan(&StaticLan(vec![a.addresses[0], a.addresses[2]])).accepted;
+        let observe = |a| {
+            select_lan(&AdapterLan {
+                adapters: session_adapters(vec![a]),
+                tun_name: TUN_ADAPTER_NAME.into(),
+                only_if_index: Some(3),
+            })
+            .accepted
+        };
+        assert_eq!(observe(a.clone()), expected);
+        a.addresses[0].1 = 25;
+        assert_ne!(observe(a.clone()), expected);
+        a.addresses.remove(0);
+        assert_ne!(observe(a), expected);
+    }
+    #[test]
+    fn r10_preserves_other_scopes_and_adapter_filter() {
+        let mut a = adapter();
+        a.addresses.push((IpAddr::from([169, 254, 1, 1]), 16));
+        let mut expected = a.clone();
+        expected.addresses.remove(1);
+        assert_eq!(session_adapters(vec![a.clone()]), vec![expected]);
+        a.oper_up = false;
+        assert!(select_lan(&AdapterLan {
+            adapters: session_adapters(vec![a]),
+            tun_name: TUN_ADAPTER_NAME.into(),
+            only_if_index: Some(3)
+        })
+        .accepted
+        .is_empty());
     }
 }

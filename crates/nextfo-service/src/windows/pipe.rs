@@ -102,7 +102,12 @@ impl PipeServer {
     }
 
     fn create_named(name: &str, stop: StopSignal) -> io::Result<Self> {
-        let sd = SecurityDescriptor::from_sddl(PIPE_SDDL)?;
+        let descriptor = SecurityDescriptor::from_sddl(PIPE_SDDL);
+        crate::startup_trace::mark(
+            crate::startup_trace::Stage::PipeSecurity,
+            descriptor.is_ok(),
+        );
+        let sd = descriptor?;
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: sd.0,
@@ -193,15 +198,63 @@ impl PipeServer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn serve<G: crate::core::GuardBackend, S: crate::core::SessionBackend>(
+        &self,
+        core: &Mutex<crate::core::ServiceCore<G, S>>,
+    ) {
+        self.serve_ready(core, || {});
+    }
+
     /// Serves serially until stopped. A close-after-reply gets a bounded,
     /// cancellable grace period for the peer to consume its rejection and
     /// close; no request received during this drain is dispatched.
-    pub(crate) fn serve<G, S>(&self, core: &Mutex<crate::core::ServiceCore<G, S>>)
-    where
+    pub(crate) fn serve_ready<G, S>(
+        &self,
+        core: &Mutex<crate::core::ServiceCore<G, S>>,
+        ready: impl FnOnce(),
+    ) where
         G: crate::core::GuardBackend,
         S: crate::core::SessionBackend,
     {
-        while self.accept().is_ok() && !self.stop.is_requested() {
+        let mut first = Some(ready);
+        while !self.stop.is_requested() {
+            let result = if first.is_some() {
+                // SAFETY: self owns the handle until exchange drains all pending I/O.
+                let handle =
+                    unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.handle) };
+                Operation::connect_notify(
+                    handle,
+                    &self.stop,
+                    || {},
+                    || {
+                        if let Some(ready) = first.take() {
+                            ready();
+                        }
+                    },
+                )
+            } else {
+                self.accept()
+            };
+            if let Err(error) = result {
+                // A polling client may open and close the instance before the
+                // first ConnectNamedPipe. Reuse only a successfully reset
+                // instance. Never retry cancellation or unrelated failures.
+                if error.raw_os_error()
+                    != Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32)
+                    || self.stop.is_requested()
+                {
+                    break;
+                }
+                // SAFETY: accept has drained its I/O. This worker owns the handle.
+                if unsafe { DisconnectNamedPipe(self.handle) } == 0 {
+                    break;
+                }
+                continue;
+            }
+            if self.stop.is_requested() {
+                break;
+            }
             let io = self.io();
             let served = crate::server::serve_connection_until(
                 core,
@@ -320,6 +373,46 @@ impl Drop for RevertGuard {
             std::process::abort();
         }
     }
+}
+
+/// Only a custom action running as elevated LocalSystem may
+/// change network policy via the local MSI path.
+pub fn system_installer_identity() -> bool {
+    use windows_sys::Win32::{
+        Security::{DuplicateToken, SecurityIdentification, TOKEN_DUPLICATE},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut thread = std::ptr::null_mut();
+    // SAFETY: require both effective thread and host to be elevated SYSTEM.
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut thread) } != 0 {
+        if !token_identity(&OwnedToken(thread))
+            .is_ok_and(|c| c.sid == "S-1-5-18" && c.is_elevated_admin())
+        {
+            return false;
+        }
+    } else if io::Error::last_os_error().raw_os_error()
+        != Some(windows_sys::Win32::Foundation::ERROR_NO_TOKEN as i32)
+    {
+        return false;
+    }
+    let mut primary = std::ptr::null_mut();
+    let mut dup = std::ptr::null_mut();
+    // SAFETY: Opened tokens are owned exactly once on each success.
+    unsafe {
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut primary,
+        ) == 0
+        {
+            return false;
+        }
+        let primary = OwnedToken(primary);
+        if DuplicateToken(primary.0, SecurityIdentification, &mut dup) == 0 {
+            return false;
+        }
+    }
+    token_identity(&OwnedToken(dup)).is_ok_and(|c| c.sid == "S-1-5-18" && c.is_elevated_admin())
 }
 
 struct OwnedToken(HANDLE);

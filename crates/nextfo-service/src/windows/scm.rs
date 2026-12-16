@@ -85,6 +85,13 @@ pub fn install(executable: &Path) -> windows_service::Result<()> {
     // the original error; if the rollback delete itself fails, that
     // is reported too instead of swallowed, so the operator knows a
     // registration may remain.
+    // Bind the own-process token to this specific service before first start.
+    // SID type adds an identity, not any SCM control rights.
+    if let Err(e) =
+        service.set_config_service_sid_info(windows_service::service::ServiceSidType::Unrestricted)
+    {
+        return Err(rollback_delete_error("service-sid", e, service.delete()));
+    }
     if let Err(e) = service.set_description(
         "Nextfo Guard: fail-closed WFP guard and local control pipe. Stopping it does not unlock.",
     ) {
@@ -94,7 +101,11 @@ pub fn install(executable: &Path) -> windows_service::Result<()> {
             service.delete(),
         ));
     }
-    if let Err(e) = service.start::<&str>(&[]) {
+    use crate::startup_trace::{mark, Stage};
+    mark(Stage::StartRequested, true);
+    let start = service.start::<&str>(&[]);
+    mark(Stage::StartReturned, start.is_ok());
+    if let Err(e) = start {
         return Err(rollback_delete_error("start", e, service.delete()));
     }
     Ok(())
@@ -236,6 +247,15 @@ pub fn uninstall() -> windows_service::Result<bool> {
         sleep(Duration::from_millis(500));
     }
     Ok(false)
+}
+
+/// Bounded UI startup polling only. Running is not proof of identity or protection.
+pub fn startup_pending() -> windows_service::Result<Option<bool>> {
+    Ok(match query()? {
+        InstalledState::Installed(ServiceState::StartPending) => Some(true),
+        InstalledState::Installed(ServiceState::Running) => Some(false),
+        _ => None,
+    })
 }
 
 /// Reads the installed state (read-only).

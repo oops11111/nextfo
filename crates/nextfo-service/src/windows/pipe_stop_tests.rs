@@ -530,3 +530,21 @@ fn overlap_measurement_uses_strict_intersection_and_round_ids() {
     assert_eq!(overlap.paired, 3);
     assert_eq!(overlap.micros, [2000]); // touching endpoints are not overlap
 }
+
+#[test]
+#[ignore = "explicit local test, unique disposable pipe and fake service core"]
+fn early_client_close_must_not_remove_listener() {
+    let (name, stop, server) = fixture();
+    // Service has created the pipe but has not entered accept yet.
+    drop(open(&name));
+    let worker = std::thread::spawn(move || server.serve(&core()));
+    let result = super::super::pipe_client::connect_named(&name, Duration::from_secs(2))
+        .map_err(|_| "listener lost")
+        .and_then(|mut client| {
+            client.hello("nextfo-test").map_err(|_| "hello failed")?;
+            client.call(Request::Status).map_err(|_| "status failed")
+        });
+    stop.request();
+    worker.join().unwrap();
+    assert!(matches!(result.unwrap(), Response::Status { .. }));
+}

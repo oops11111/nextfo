@@ -8,6 +8,7 @@ use std::os::windows::io::AsHandle;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::startup_trace::{mark, Stage};
 use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
@@ -87,7 +88,9 @@ pub struct PipeClient {
 impl PipeClient {
     /// Hello shares the initial opening deadline.
     pub fn hello(&mut self, name: &str) -> Result<String, ClientError> {
-        self.inner.hello(name)
+        let result = self.inner.hello(name);
+        mark(Stage::Hello, result.is_ok());
+        result
     }
 
     /// Short first requests share open + hello's absolute deadline. Long
@@ -98,7 +101,18 @@ impl PipeClient {
             *self.deadline.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now() + budget;
         }
         self.first_request = false;
-        self.inner.call(request)
+        let observe = matches!(request, Request::ReadSnapshot | Request::Status);
+        let result = self.inner.call(request);
+        if observe {
+            mark(
+                Stage::StatusReply,
+                matches!(
+                    result,
+                    Ok(Response::Status { .. } | Response::Snapshot { .. })
+                ),
+            );
+        }
+        result
     }
 }
 
@@ -120,9 +134,27 @@ pub(super) fn connect_named(name: &str, budget: Duration) -> io::Result<PipeClie
     connect_named_until(name, Instant::now() + budget)
 }
 fn connect_named_until(name: &str, deadline: Instant) -> io::Result<PipeClient> {
-    let file = open_pipe_file(name, deadline, None)?;
+    connect_named_qos(name, deadline, None)
+}
+/// Limit the elevated installer's token to identification, even before
+/// the usual SCM, LocalSystem and process-image checks have completed.
+pub fn connect_uninstaller() -> io::Result<PipeClient> {
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+    connect_named_qos(
+        PIPE_NAME,
+        Instant::now() + Duration::from_secs(8),
+        Some(SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT),
+    )
+}
+fn connect_named_qos(name: &str, deadline: Instant, qos: Option<u32>) -> io::Result<PipeClient> {
+    mark(Stage::OpenBegin, true);
+    let opened = open_pipe_file(name, deadline, qos);
+    mark(Stage::OpenEnd, opened.is_ok());
+    let file = opened?;
     if name == PIPE_NAME {
-        verify_pipe_server(&file)?;
+        let verified = verify_pipe_server(&file);
+        mark(Stage::PeerVerified, verified.is_ok());
+        verified?;
     }
     let deadline = Arc::new(Mutex::new(deadline));
     let transport = Transport {

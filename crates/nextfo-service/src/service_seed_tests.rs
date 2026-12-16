@@ -252,7 +252,7 @@ fn seeded_core_sequences_exercise_actual_owner_probe_and_cleanup_gates() {
                 "pins-exactly-follow-real-retained-owner",
                 core.session().host.live_pins.get()
                     == if core.session().running.is_some() {
-                        2
+                        1
                     } else {
                         0
                     },

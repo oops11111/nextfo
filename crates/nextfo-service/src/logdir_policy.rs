@@ -1,4 +1,6 @@
-//! Startup decision for the audit log directory (platform-independent).
+//! Audit directory policy and shared service startup. The service uses the
+//! pinned checks in `service_dirs`. The single-directory API below remains
+//! available for callers requiring an unconditional reset.
 //!
 //! `%ProgramData%` is writable by standard users, so `%ProgramData%\Nextfo`
 //! (and `…\logs`) may already exist, created by someone else, possibly as a
@@ -30,6 +32,10 @@ use std::path::{Path, PathBuf};
 use crate::audit::{
     AuditSink, DisabledSink, RotatingFileSink, AUDIT_FILE, DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES,
 };
+
+#[cfg(any(windows, test))]
+#[path = "service_dir_policy.rs"]
+pub(crate) mod service_dirs;
 
 /// What is at a path (links are not followed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

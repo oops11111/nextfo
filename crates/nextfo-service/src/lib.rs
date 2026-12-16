@@ -67,6 +67,8 @@ pub mod protocol;
 pub mod server;
 pub mod service_session;
 mod service_timing;
+#[doc(hidden)]
+pub mod startup_trace;
 
 #[cfg(windows)]
 pub mod windows;

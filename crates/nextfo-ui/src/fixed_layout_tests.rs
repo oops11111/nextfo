@@ -5,6 +5,17 @@ fn painted_texts(
     lang: Lang,
     filename: Option<&str>,
 ) -> Vec<(String, egui::Rect, egui::Rect)> {
+    render_at(scene, lang, filename, Vec2::from(WINDOW_SIZE), 1.25, None)
+}
+
+fn render_at(
+    scene: Scene,
+    lang: Lang,
+    filename: Option<&str>,
+    size: Vec2,
+    scale: f32,
+    state: Option<UiState>,
+) -> Vec<(String, egui::Rect, egui::Rect)> {
     fn collect(
         shape: &egui::epaint::Shape,
         clip: egui::Rect,
@@ -37,7 +48,8 @@ fn painted_texts(
             assert!(fr
                 .file_picked(Some(std::env::temp_dir().join(filename)))
                 .is_some());
-            fr.import_finished(Ok(LandingSummary { check_url_present: None,
+            fr.import_finished(Ok(LandingSummary {
+                check_url_present: None,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             }));
@@ -48,9 +60,15 @@ fn painted_texts(
             app.first_run = Some(fr);
         }
     }
+    if let Some(state) = state {
+        app.vm.show(View::Main);
+        app.vm
+            .apply_status(Some(crate::model::tests::status(state, 2)));
+    }
     let ctx = egui::Context::default();
     install_fonts(&ctx);
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::from(WINDOW_SIZE));
+    setup_style(&ctx);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
     let mut painted = Vec::new();
     for frame in 0..3 {
         let mut input = egui::RawInput {
@@ -59,7 +77,7 @@ fn painted_texts(
             ..Default::default()
         };
         let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
-        viewport.native_pixels_per_point = Some(1.25);
+        viewport.native_pixels_per_point = Some(scale);
         viewport.inner_rect = Some(screen);
         let mut output = ctx.run_ui(input, |ui| app.draw_ui(ui));
         if frame == 2 {
@@ -78,12 +96,104 @@ fn painted_texts(
     painted
 }
 
+#[test]
+fn responsive_dashboard_keeps_state_and_action_visible_and_wraps_at_720() {
+    for (width, height, dpi) in [
+        (480., 560., 1.0),
+        (519., 580., 1.5),
+        (520., 670., 1.25),
+        (719., 670., 1.5),
+        (720., 560., 2.),
+        (840., 670., 1.25),
+    ] {
+        for lang in [Lang::Zh, Lang::En] {
+            let size = Vec2::new(width, height);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for (state, title, action) in [
+                (UiState::Protected, Key::StateProtected, Key::BtnDisconnect),
+                (
+                    UiState::Unprotected,
+                    Key::StateUnprotected,
+                    Key::BtnEnableConnect,
+                ),
+                (
+                    UiState::Connecting,
+                    Key::StateConnecting,
+                    Key::BtnDisconnect,
+                ),
+            ] {
+                let painted =
+                    render_at(Scene::ExitResidentLong, lang, None, size, dpi, Some(state));
+                let find = |key: Key| {
+                    painted
+                        .iter()
+                        .find(|(t, b, clip)| {
+                            t == key.text(lang)
+                                && screen.expand(1.5).contains_rect(*b)
+                                && clip.expand(1.5).contains_rect(*b)
+                        })
+                        .unwrap_or_else(|| panic!("missing {key:?} at {size:?} {lang:?} {state:?}"))
+                        .1
+                };
+                let head = find(title);
+                let primary = find(action);
+                assert!(primary.top() > head.bottom());
+                assert!(
+                    (primary.center().x - width / 2.).abs() < 4.,
+                    "primary alignment {size:?} {primary:?}"
+                );
+                let left = find(Key::CardExit);
+                let right = find(Key::ActAccel);
+                assert_eq!(
+                    (left.center().y - right.center().y).abs() < 3.,
+                    width >= 720.
+                );
+                let first = find(Key::ActDiagnostics);
+                let last = find(Key::ActionAccel);
+                assert_eq!(
+                    (first.center().y - last.center().y).abs() < 3.,
+                    width >= 720.
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_panel_actions_and_confirmations_survive_dpi_and_list_overflow() {
+    for lang in [Lang::En, Lang::Zh] {
+        for scene in SCENES {
+            let size = Vec2::from(MIN_SIZE);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let painted = render_at(scene, lang, None, size, 1.5, None);
+            for key in required_labels(scene) {
+                assert!(
+                    painted.iter().any(|(text, b, clip)| text == key.text(lang)
+                        && screen.expand(2.).contains_rect(*b)
+                        && clip.expand(2.).contains_rect(*b)),
+                    "{scene:?} {key:?} {lang:?}"
+                );
+            }
+        }
+    }
+}
+
 fn required_labels(scene: Scene) -> Vec<Key> {
     match scene {
-        Scene::AccelEmpty => vec![Key::FrUpdateSub, Key::FrSkipAccel],
-        Scene::FirstError => vec![Key::FrUpdateSub, Key::FrSkipAccel, Key::ErrUnconfirmed],
-        Scene::AccelFirst150 => vec![Key::FrUpdateSub, Key::FrContinue, Key::FrSkipAccel],
-        Scene::AccelResident150 => vec![Key::PanelBack, Key::FrUpdateSub],
+        Scene::AccelEmpty => vec![Key::ImportSubscription, Key::FrUpdateSub, Key::FrSkipAccel],
+        Scene::FirstError => vec![
+            Key::ImportSubscription,
+            Key::FrUpdateSub,
+            Key::FrSkipAccel,
+            Key::ErrUnconfirmed,
+        ],
+        Scene::AccelFirst150 => vec![
+            Key::ImportSubscription,
+            Key::FrUpdateSub,
+            Key::FrContinue,
+            Key::FrSkipAccel,
+        ],
+        Scene::AccelResident150 => vec![Key::PanelBack, Key::ImportSubscription, Key::FrUpdateSub],
         Scene::ExitFirstLong => vec![
             Key::FrFileName,
             Key::FrProtocol,
@@ -107,7 +217,12 @@ fn required_labels(scene: Scene) -> Vec<Key> {
             Key::DiagCleanup,
             Key::DiagCleanupConsent,
         ],
-        Scene::Diagnostics => vec![Key::PanelBack, Key::DiagRefresh, Key::DiagCleanup],
+        Scene::Diagnostics => vec![
+            Key::PanelBack,
+            Key::DiagCopy,
+            Key::DiagRefresh,
+            Key::DiagCleanup,
+        ],
     }
 }
 

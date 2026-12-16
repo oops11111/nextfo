@@ -1,8 +1,5 @@
-//! `%ProgramData%\Nextfo\logs` for the audit log, created with a protected
-//! DACL (SYSTEM and Administrators only) so other users cannot read, plant,
-//! or rewrite audit files. An existing directory is checked and reset by
-//! [`secure_audit_dir`] ([`crate::logdir_policy`]). Only the service calls
-//! it; tests use a temp dir and never reset ACLs.
+//! Secure one pinned service tree with a protected root and separate
+//! results for file logging, work directories and configuration.
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -18,13 +15,18 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    WRITE_DAC, WRITE_OWNER,
 };
 
 use super::pipe::SecurityDescriptor;
 use crate::audit::{FILE_ATTRIBUTE_REPARSE_POINT, LOG_DIR_SDDL};
-use crate::logdir_policy::{is_audit_file_name, secure_log_dirs, DirOps, LogSetup, PathProbe};
+use crate::logdir_policy::{
+    is_audit_file_name,
+    service_dirs::{self, Ops},
+    DirOps, LogDirRefusal as Refusal, LogSetup, PathProbe,
+};
 
 /// Owner Administrators + protected DACL for an existing log directory.
 pub const RESET_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -48,81 +50,92 @@ impl Drop for Handle {
     }
 }
 
-/// Sets owner + protected DACL on the object at `p` itself: opened with
-/// `FILE_FLAG_OPEN_REPARSE_POINT`, and refused if that object is a reparse
-/// point, so a link swapped in after the probe is never followed.
+use crate::startup_trace::{count, Counter};
+
+#[path = "logdir_acl.rs"]
+mod acl;
+
+struct Pin {
+    handle: Handle,
+    identity: (u32, u32, u32),
+    dir: bool,
+    managed: bool,
+}
+
+fn identity(h: &Handle, dir: bool) -> io::Result<(u32, u32, u32)> {
+    // SAFETY: valid handle, initialized POD output buffer.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h.0, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != dir
+        || (!dir && info.nNumberOfLinks != 1)
+        || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+    {
+        return Err(io::Error::other("unsafe service path"));
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+impl Pin {
+    fn open(path: &Path, dir: bool, managed: bool, access: u32, share: u32) -> io::Result<Self> {
+        let w = wide_path(path);
+        // SAFETY: valid terminated path. The final component cannot be
+        // traversed, and each parent stays pinned without delete sharing.
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                access | FILE_READ_ATTRIBUTES,
+                share,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = Handle(h);
+        let identity = identity(&handle, dir)?;
+        Ok(Self {
+            handle,
+            identity,
+            dir,
+            managed,
+        })
+    }
+    fn validate(&self) -> io::Result<()> {
+        if identity(&self.handle, self.dir)? != self.identity {
+            return Err(io::Error::other("service object changed"));
+        }
+        Ok(())
+    }
+}
+
+// The subscription journal already holds an exclusive writer. Preserve
+// write sharing for that path, but never allow delete or multiple links.
 pub fn reset_acl_no_follow(p: &Path, is_dir: bool) -> io::Result<()> {
-    let sd = SecurityDescriptor::from_sddl(if is_dir {
+    let target = SecurityDescriptor::from_sddl(if is_dir {
         RESET_DIR_SDDL
     } else {
         RESET_FILE_SDDL
     })?;
-    let w = wide_path(p);
-    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
-    if is_dir {
-        flags |= FILE_FLAG_BACKUP_SEMANTICS;
-    }
-    // SAFETY: NUL-terminated path; no security attributes; no template.
-    let h = unsafe {
-        CreateFileW(
-            w.as_ptr(),
-            READ_CONTROL | WRITE_DAC | WRITE_OWNER,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            flags,
-            std::ptr::null_mut(),
-        )
-    };
-    if h == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let h = Handle(h);
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: valid handle and out pointer.
-    if unsafe { GetFileInformationByHandle(h.0, &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "reparse point",
-        ));
-    }
-    let mut owner: PSID = std::ptr::null_mut();
-    let mut owner_defaulted = 0;
-    let mut present = 0;
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut dacl_defaulted = 0;
-    // SAFETY: `sd` is a valid descriptor; out pointers are valid and point
-    // into `sd`, which outlives the SetSecurityInfo call.
-    unsafe {
-        if GetSecurityDescriptorOwner(sd.as_ptr(), &mut owner, &mut owner_defaulted) == 0
-            || GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut dacl, &mut dacl_defaulted)
-                == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    if owner.is_null() || present == 0 || dacl.is_null() {
-        return Err(io::Error::other("bad reset descriptor"));
-    }
-    // SAFETY: valid handle opened with WRITE_DAC | WRITE_OWNER.
-    let rc = unsafe {
-        SetSecurityInfo(
-            h.0,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION
-                | DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
-            owner,
-            std::ptr::null_mut(),
-            dacl,
-            std::ptr::null(),
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::from_raw_os_error(rc as i32));
+    let pin = Pin::open(
+        p,
+        is_dir,
+        true,
+        READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )?;
+    acl::reset(&pin, &target)?;
+    if !acl::is_already_secured(&pin, &target)? {
+        return Err(io::Error::other("ACL readback failed"));
     }
     Ok(())
 }
@@ -157,6 +170,7 @@ impl DirOps for RealDirOps {
     }
     fn audit_files(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
         let mut out = Vec::new();
+        count(Counter::DirectoryScan);
         for e in std::fs::read_dir(dir)? {
             let e = e?;
             if e.file_name().to_str().is_some_and(is_audit_file_name) {
@@ -168,47 +182,119 @@ impl DirOps for RealDirOps {
     }
 }
 
-/// Service startup: secure `%ProgramData%\Nextfo` and `…\logs`.
-pub fn secure_audit_dir() -> LogSetup {
-    let dir = audit_dir();
-    let mut levels = Vec::new();
-    if let Some(parent) = dir.parent() {
-        levels.push(parent.to_path_buf());
-    }
-    levels.push(dir);
-    secure_log_dirs(&mut RealDirOps, &levels)
+pub(crate) struct ServiceDirsResult {
+    pub logs: LogSetup,
+    pub run: Option<PathBuf>,
+    pub config: Option<crate::config_store::ConfigStore>,
 }
 
-/// Service startup: secure `%ProgramData%\Nextfo\run`, the session work
-/// directory (clash-rs profile, copied binaries, first-hop cache), with the
-/// same create / reset rules as the log directory. `None` (connect refused)
-/// if it is a reparse point or cannot be secured.
-pub fn secure_run_dir() -> Option<PathBuf> {
-    let dir = super::session_host::run_dir();
-    let mut levels = Vec::new();
-    if let Some(parent) = dir.parent() {
-        levels.push(parent.to_path_buf());
-    }
-    levels.push(dir);
-    match secure_log_dirs(&mut RealDirOps, &levels) {
-        LogSetup::Enabled(d) => Some(d),
+pub(crate) fn secure_service_dirs() -> ServiceDirsResult {
+    let root = super::session_host::program_data_dir();
+    let [logs, run, config] = service_dirs::setup(ServiceOps::new(&root), &root);
+    let enabled = |setup| match setup {
+        LogSetup::Enabled(path) => Some(path),
         LogSetup::Disabled(_) => None,
+    };
+    ServiceDirsResult {
+        logs,
+        run: enabled(run),
+        config: enabled(config)
+            .map(|dir| crate::config_store::ConfigStore::new(dir, protected_subdir)),
     }
 }
 
-/// `%ProgramData%\Nextfo\config` secured like the run directory, as a
-/// store with protected per-SID directories; `None` if it could not be
-/// secured (import / imported-landing connect are then refused).
-pub fn secure_config_store() -> Option<crate::config_store::ConfigStore> {
-    let dir = super::session_host::config_dir();
-    let mut levels = Vec::new();
-    if let Some(parent) = dir.parent() {
-        levels.push(parent.to_path_buf());
+struct ServiceOps {
+    _ancestors: Vec<Pin>,
+    directory: SecurityDescriptor,
+    file: SecurityDescriptor,
+}
+
+impl ServiceOps {
+    fn new(root: &Path) -> Result<Self, Refusal> {
+        let text = root.to_str().ok_or(Refusal::ProbeFailed)?;
+        crate::fs_trust::check_path_text(text).map_err(|_| Refusal::ProbeFailed)?;
+        let mut components = crate::fs_trust::component_prefixes(text);
+        components.pop(); // Nextfo itself is checked once by setup.
+        let mut ancestors = Vec::new();
+        for path in components {
+            ancestors.push(
+                Pin::open(
+                    Path::new(&path),
+                    true,
+                    false,
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                )
+                .map_err(|_| Refusal::ProbeFailed)?,
+            );
+        }
+        Ok(Self {
+            _ancestors: ancestors,
+            directory: SecurityDescriptor::from_sddl(RESET_DIR_SDDL)
+                .map_err(|_| Refusal::ResetFailed)?,
+            file: SecurityDescriptor::from_sddl(RESET_FILE_SDDL)
+                .map_err(|_| Refusal::ResetFailed)?,
+        })
     }
-    levels.push(dir);
-    match secure_log_dirs(&mut RealDirOps, &levels) {
-        LogSetup::Enabled(d) => Some(crate::config_store::ConfigStore::new(d, protected_subdir)),
-        LogSetup::Disabled(_) => None,
+    fn target(&self, pin: &Pin) -> &SecurityDescriptor {
+        if pin.dir {
+            &self.directory
+        } else {
+            &self.file
+        }
+    }
+}
+
+struct Entries(std::fs::ReadDir);
+impl Iterator for Entries {
+    type Item = Result<(PathBuf, bool), Refusal>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|entry| {
+            let entry = entry.map_err(|_| Refusal::ProbeFailed)?;
+            // Reject ambiguous Win32 names instead of inspecting an alias.
+            let name = entry.file_name();
+            let text = name.to_str().ok_or(Refusal::ProbeFailed)?;
+            if text.ends_with(['.', ' ']) || text.contains(':') {
+                return Err(Refusal::ProbeFailed);
+            }
+            let kind = entry.file_type().map_err(|_| Refusal::ProbeFailed)?;
+            if kind.is_symlink() {
+                return Err(Refusal::ReparsePoint);
+            }
+            Ok((entry.path(), kind.is_dir()))
+        })
+    }
+}
+
+impl Ops for ServiceOps {
+    type Pin = Pin;
+    type Entries = Entries;
+    fn open(&mut self, p: &Path, dir: bool, managed: bool) -> Result<Option<Pin>, Refusal> {
+        let access = if managed {
+            READ_CONTROL | WRITE_DAC | WRITE_OWNER
+        } else {
+            READ_CONTROL
+        };
+        match Pin::open(p, dir, managed, access, FILE_SHARE_READ) {
+            Ok(pin) => Ok(Some(pin)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Refusal::ProbeFailed),
+        }
+    }
+    fn create(&mut self, p: &Path) -> Result<(), Refusal> {
+        create_with_descriptor(p, &self.directory).map_err(|_| Refusal::CreateFailed)
+    }
+    fn is_already_secured(&mut self, pin: &Pin) -> Result<bool, Refusal> {
+        acl::is_already_secured(pin, self.target(pin)).map_err(|_| Refusal::ProbeFailed)
+    }
+    fn reset(&mut self, pin: &Pin) -> Result<(), Refusal> {
+        acl::reset(pin, self.target(pin)).map_err(|_| Refusal::ResetFailed)
+    }
+    fn scan(&mut self, p: &Path) -> Result<Entries, Refusal> {
+        count(Counter::DirectoryScan);
+        std::fs::read_dir(p)
+            .map(Entries)
+            .map_err(|_| Refusal::ProbeFailed)
     }
 }
 
@@ -228,12 +314,17 @@ pub fn audit_dir() -> PathBuf {
 /// left as it is (the startup path probes and resets it separately).
 pub fn create_protected_dir(dir: &Path, sddl: &str) -> io::Result<()> {
     let sd = SecurityDescriptor::from_sddl(sddl)?;
+    create_with_descriptor(dir, &sd)
+}
+
+fn create_with_descriptor(dir: &Path, sd: &SecurityDescriptor) -> io::Result<()> {
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.as_ptr(),
         bInheritHandle: 0,
     };
     let wide = wide_path(dir);
+    count(Counter::AclWrite);
     // SAFETY: NUL-terminated path and valid security attributes.
     if unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } == 0 {
         // SAFETY: trivially safe.

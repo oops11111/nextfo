@@ -47,3 +47,8 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "c
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
 nextfo-p01-owner-launcher = { path = "../../tools/p01-owner-launcher" }
+
+# Build separately for the local x64 MSI. Never loaded by the installed service.
+[[example]]
+name = "msi_remove"
+crate-type = ["cdylib"]

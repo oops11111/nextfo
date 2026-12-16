@@ -31,7 +31,7 @@ fn passive_recorded_setup_is_partial_until_both_steps_completed_and_never_does_w
         assert_eq!(s.host.log, log);
         assert!(s.host.fetched.is_empty());
         assert_eq!(s.host.resolved, 0);
-        assert_eq!(s.host.live_pins.get(), 2);
+        assert_eq!(s.host.live_pins.get(), 1);
     }
 }
 
@@ -69,7 +69,7 @@ fn current_exit_and_inspection_error_without_public_identity_invalidate_once_ret
         assert!(!s.passive_observation().invalidated);
         assert_eq!(s.egress_probe(), (EgressCheck::NoSession, None));
         assert!(s.host.fetched.is_empty());
-        assert_eq!(s.host.live_pins.get(), 2);
+        assert_eq!(s.host.live_pins.get(), 1);
         assert!(!s.host.log.iter().any(|l| l == "stop"));
         s.disconnect().unwrap();
         assert_eq!(s.host.live_pins.get(), 0);

@@ -757,8 +757,8 @@ pub(crate) fn via_connect(params: ConnectParams) -> ExitCode {
 }
 
 /// `connect --via-service` preconditions, checked before any file is read:
-/// the service only runs guarded sessions, and the sidecar / wintun options
-/// are not part of the protocol yet. Returns `unlock_on_exit`.
+/// the service only runs guarded sessions, and external Wintun overrides
+/// are refused. Returns `unlock_on_exit`.
 pub(crate) fn via_service_gate(
     gate: &crate::connect_guard::Gate,
     local_only_options: bool,
@@ -776,7 +776,7 @@ pub(crate) fn via_service_gate(
     };
     if local_only_options {
         return Err(
-            "--wintun-sha256 is not supported with --via-service (the service only accepts the official wintun.dll). Nothing was changed."
+            "--wintun-sha256 and --wintun-dll are not supported with embedded Wintun. Nothing was changed."
                 .into(),
         );
     }
@@ -801,6 +801,9 @@ pub(crate) fn connect_params(
     clash_bin: Option<&std::path::Path>,
     wintun_dll: Option<&std::path::Path>,
 ) -> Result<ConnectParams, String> {
+    if wintun_dll.is_some() {
+        return Err("external Wintun overrides are not supported".into());
+    }
     Ok(ConnectParams {
         exit_file: exit_file.map(absolute).transpose()?.unwrap_or_default(),
         imported_landing: exit_file.is_none(),
@@ -813,7 +816,7 @@ pub(crate) fn connect_params(
         // The service accepts these only from admin-controlled locations
         // (Program Files or its admin-owned config); see docs/policy.
         clash_bin: clash_bin.map(absolute).transpose()?,
-        wintun_dll: wintun_dll.map(absolute).transpose()?,
+        wintun_dll: None,
     })
 }
 
@@ -846,6 +849,20 @@ mod tests {
             true
         )
         .is_err());
+    }
+
+    #[test]
+    fn legacy_wintun_override_cannot_enter_a_v2_request() {
+        let result = connect_params(
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(std::path::Path::new("private-override.dll")),
+        );
+        assert!(matches!(result, Err(m) if m == "external Wintun overrides are not supported"));
     }
 
     #[test]

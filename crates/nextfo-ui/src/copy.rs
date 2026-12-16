@@ -119,20 +119,49 @@ copy_table! {
     ImportTime => "导入时间", "Imported at";
     ExitPanelNext => "新文件从下次连接起使用", "A new file is used from the next connection";
     AccelPanelTitle => "加速（可选）", "Acceleration (optional)";
-    AccelSaved => "已保存的订阅链接", "Saved subscription link";
-    AccelInputHint => "新的订阅链接（https；留空则用已保存的链接更新）", "New subscription link (https; leave empty to update from the saved link)";
+    AccelSaved => "加速节点", "Acceleration";
+    AccelInputHint => "留空更新会使用上次的 HTTPS 链接，并更改本地节点。", "Updating with an empty field uses the saved HTTPS link and replaces local nodes.";
     AccelNodes => "节点数", "Nodes";
     AccelUpdated => "最近更新", "Last update";
     SubFailed => "最近一次更新失败。继续用上次节点，不会改走直连", "The last update failed. The previous nodes stay in use; no fallback to a direct connection";
     SubFailedNote => "加速订阅更新失败：继续用上次节点，不会改走直连", "Subscription update failed: the previous nodes stay in use; no fallback to a direct connection";
     AccelNone => "不使用加速（直连 VPS）", "No acceleration (straight to the VPS)";
     AccelExperimental => "实验", "Experimental";
+    WatchEnable => "自动检测并换节点（仅本次连接）", "Auto-check and switch nodes this session";
+    WatchReady => "已启用，等待检测", "Waiting for next check";
+    WatchRunning => "正在检测节点", "Checking node";
+    WatchHealthy => "节点检测通过", "Node check passed";
+    WatchSuspect => "检测失败，等待重试", "Check failed, retrying";
+    WatchSwitched => "已换节点，等待验证", "Node changed, awaiting check";
+    WatchTrying => "连接失败，将试下一个节点", "Start failed, trying next node";
+    WatchUnknown => "未能确认，保留节点", "Inconclusive, keeping node";
+    WatchStopped => "状态未确认，自动检测已停止", "Unconfirmed, auto-check stopped";
+    WatchExhausted => "无可用节点，自动检测已停止", "No nodes left, auto-check stopped";
     AccelChoiceNote => "选择节点是实验功能，默认不使用；从下次连接起生效", "Choosing a node is experimental and off by default; it applies from the next connection";
     AccelUnlisted => "个节点未列出", "more nodes not listed";
-    AccelNoList => "还没有可选的节点；先更新订阅", "No nodes to choose yet; update the subscription first";
+    AccelNoList => "还没有节点，请更新订阅或导入节点文件", "No nodes yet. Update or import a file.";
 
     // Secondary actions (last row).
     ActImportExit => "导入出口文件", "Import exit file";
+    Brand => "Nextfo Guard", "Nextfo Guard";
+    DiagProtection => "保护状态", "Protection";
+    DiagLatency => "响应时间", "Latency";
+    DiagUptime => "运行时间", "Uptime";
+    DiagPath => "连接链路", "Connection path";
+    DiagTraffic => "实时流量", "Live traffic";
+    DiagNoData => "无数据", "Unavailable";
+    DiagFilters => "Nextfo WFP 策略数", "Nextfo WFP filters";
+    FilterPermit => "通行", "Permit";
+    FilterBlock => "阻断", "Block";
+    DiagCopy => "Copy 诊断", "Copy diagnostics";
+    GuardReady => "守卫已就绪，保护未开启", "Fail-closed protection ready";
+    GuardActive => "失败关闭保护已开启", "Fail-closed protection active";
+    NoLandingYet => "尚未保护", "Not protected yet";
+    ImportToStart => "请先导入出口文件", "Import a landing file to begin";
+    LandingFile => "出口文件", "Exit file";
+    ActionAccel => "加速", "Accel";
+    TestExit => "检测出口", "Test connectivity";
+    LabelUnavailable => "等待确认", "Unconfirmed";
     ActDiagnostics => "诊断", "Diagnostics";
     DiagRefresh => "刷新诊断", "Refresh diagnostics";
     DiagCleanup => "重试清理", "Retry cleanup";
@@ -198,6 +227,33 @@ copy_table! {
     ErrAlreadyConnected => "已有连接会话", "A session is already connected";
     ErrConfirmRequired => "此操作需要先确认", "This needs confirmation first";
     ErrNothingToRetry => "还没有可重试的连接", "Nothing to retry yet";
+    ImportOwner => "文件所有权不一致。请用当前身份新建文件。", "Save a new copy under your own account.";
+    ImportAcl => "文件可由别的身份改动。请在受保护的文件夹新建文件。", "Other accounts can write this file. Save it in a private folder.";
+    ImportRead => "服务无法读取文件，请选择本机文件。", "Cannot read file. Select a downloaded local copy.";
+    ImportSize => "文件超过 4 MiB，请选择一个出口文件。", "File exceeds 4 MiB. Select one exit configuration.";
+    ImportPath => "请选择本机普通文件，不支持网络文件或链接。", "Select a regular local file, not a link or network path.";
+    ImportSub => "这是订阅文件，请在第 3 步选择出口文件。", "This is a subscription. Select one exit configuration.";
+    ImportParse => "出口文件无效，请检查 YAML 或 JSON。", "Check the YAML or JSON format and required fields.";
+    ImportIdentity => "服务无法确认当前身份。", "The service could not identify your account.";
+    ImportStore => "服务文件夹不可用，请检查保护状态。", "The service configuration directory is unavailable.";
+    ImportDir => "服务无法新建文件夹。", "Cannot create the per-user configuration folder.";
+    ImportWrite => "文件已解析，但服务无法保存。", "Parsed the file but could not write the configuration.";
+    ImportReplace => "文件已解析，但服务无法更新旧文件。", "Parsed the file but could not replace the old configuration.";
+    ConnLanding => "已导入的出口不可用", "Imported exit unavailable";
+    ConnClash => "clash-rs 文件检查失败", "clash-rs file check failed";
+    ConnWintun => "Wintun 文件检查失败", "Wintun file check failed";
+    ConnCleanup => "上次会话尚未清理", "Session cleanup pending";
+    ConnRunDir => "服务运行文件夹检查失败", "Service work directory check failed";
+    ConnOtherTun => "默认路由已由别的隧道接管", "Another tunnel owns the default route";
+    ConnRoute => "无法确认网卡默认路由", "Physical default route unavailable";
+    ConnResolve => "第一跳地址解析失败", "First hop resolution failed";
+    ConnGuardOne => "守卫第一阶段失败", "Guard phase one failed";
+    ConnTun => "TUN 启动失败", "TUN startup failed";
+    ConnGuardTwo => "守卫第 2 阶段失败", "Guard phase two failed";
+    ConnDns => "DNS 设置失败", "DNS setup failed";
+    ConnRestore => "路由或 DNS 恢复失败", "Route or DNS restore failed";
+    ConnStart => "会话启动失败，阶段未知", "Session startup failed at an unknown stage";
+    ConnWinHash => "Wintun 文件验证未通过", "Wintun integrity check failed";
     ErrRejected => "服务拒绝请求或回复无效", "The service rejected the request or the reply was invalid";
 
     // Emergency unlock overlay.
@@ -238,6 +294,8 @@ copy_table! {
     FrGuardBody => "守卫是一个 Windows 服务，由它维持阻断。安装时 Windows 会请求管理员权限。", "The guard is a Windows service that keeps the block in place. Windows asks for administrator rights while it installs.";
     FrInstall => "安装并授权", "Install and authorize";
     FrInstalling => "正在安装，请在 Windows 弹窗中确认", "Installing; confirm in the Windows prompt";
+    FrPipeUnavailable => "未能通过管道确认服务状态，正在重试。请勿重复安装。", "Cannot verify the service over the pipe. Retrying. Do not reinstall.";
+    FrGuardIncomplete => "服务已响应，请检查守卫状态。", "Service responded but guard state is incomplete or unreadable.";
     FrWaitingService => "已安装，正在等待守卫服务响应", "Installed; waiting for the guard service to answer";
     FrInstallCancelled => "你取消了管理员授权，守卫未安装", "You declined administrator rights; the guard is not installed";
     FrInstallCliMissing => "找不到 nextfo-cli.exe（应与本界面在同一文件夹）", "nextfo-cli.exe not found (it belongs in the same folder as this window)";
@@ -270,10 +328,16 @@ copy_table! {
     FrPickerNotStarted => "文件选择未启动，请重试", "File selection did not start. Please try again";
     FrBadFile => "请选择 .yaml、.yml 或 .json 文件", "Choose a .yaml, .yml or .json file";
 
-    // Step 4: optional acceleration, only from a subscription link.
+    // Step 4: optional acceleration, from an HTTPS link or local file.
     FrAccelTitle => "添加加速订阅并选节点", "Add an acceleration subscription";
-    FrAccelBody => "加速只来自订阅链接；不添加也可以直接连 VPS。", "Acceleration only comes from a subscription link; without one you connect straight to your VPS.";
+    FrAccelBody => "使用订阅链接或导入本地文件，也可跳过并直连 VPS。", "Enter a link, import a local file or skip to connect directly to your VPS.";
     FrSubUrlHint => "订阅链接（https）", "Subscription link (https)";
+    ImportSubscription => "导入节点文件", "Import file";
+    FrontSaved => "已保存", "Saved";
+    BadSubscriptionFile => "请选择 YAML、YML、JSON 或 TXT 文件", "Choose a YAML, YML, JSON or TXT file";
+    FrontRefused => "文件无法读取或权限不安全，请检查文件权限。", "Check file access or save a private copy.";
+    FrontInvalid => "未找到可用的加速节点，请检查订阅。", "No usable nodes found. Check the subscription.";
+    FrontFetch => "无法获取订阅，请检查链接和网络。", "Download failed. Check the link and network.";
     FrUpdateSub => "更新订阅", "Update subscription";
     FrSubBadUrl => "订阅链接须以 https 开头，且不含空格", "The subscription link must start with https and contain no spaces";
     FrSubUsable => "可用节点", "Usable nodes";

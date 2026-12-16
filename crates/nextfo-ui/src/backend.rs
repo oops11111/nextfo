@@ -3,11 +3,12 @@
 //! that polls `status` and runs commands off the UI thread.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nextfo_service::client::{ClientError, FailureKind};
 use nextfo_service::protocol::{
-    ConnectParams, LandingSummary, Request, Response, SecretUrl, StatusReport, UNLOCK_CONFIRM,
+    ConnectParams, FrontHealth, LandingSummary, Request, Response, SecretUrl, StatusReport,
+    UNLOCK_CONFIRM,
 };
 
 use crate::model::{Command, Failure, FrontsView, Outcome};
@@ -69,6 +70,18 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// One request / reply exchange with the service.
 pub trait Backend {
+    /// None means not in a usable SCM startup state. Only the native
+    /// backend observes SCM, and only once at launch or in the short window.
+    fn startup_pending(&mut self) -> Result<Option<bool>, Failure> {
+        Ok(None)
+    }
+
+    fn startup_read(
+        &mut self,
+        _deadline: Instant,
+    ) -> Result<(DiagnosticRead, StatusReport), Failure> {
+        Err(Failure::Unreachable)
+    }
     fn diagnose(&mut self) -> DiagnosticRead {
         unavailable_diagnostic()
     }
@@ -107,6 +120,22 @@ pub trait Backend {
 pub struct PipeBackend;
 
 impl Backend for PipeBackend {
+    #[cfg(windows)]
+    fn startup_pending(&mut self) -> Result<Option<bool>, Failure> {
+        nextfo_service::windows::scm::startup_pending().map_err(|_| Failure::Unreachable)
+    }
+
+    fn startup_read(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(DiagnosticRead, StatusReport), Failure> {
+        nextfo_service::diagnostic_client::startup_snapshot_until(&client_name(), deadline).map_err(
+            |err| match err {
+                ReadFailure::Rejected(code) => Failure::Rejected(code),
+                ReadFailure::Transport(f) => failure_of(ClientError::Failed(f)),
+            },
+        )
+    }
     fn snapshot(&mut self) -> nextfo_service::diagnostic_client::SnapshotRead {
         nextfo_service::diagnostic_client::snapshot(&client_name())
     }
@@ -119,7 +148,20 @@ impl Backend for PipeBackend {
         if matches!(request, Request::Unlock { .. }) {
             return Err(Failure::Protocol);
         }
-        nextfo_service::client::call_pipe(request, &client_name()).map_err(failure_of)
+        let classify: fn(ClientError) -> Failure =
+            if matches!(&request, Request::ImportLanding { .. }) {
+                import_failure
+            } else if matches!(&request, Request::Connect { .. } | Request::Retry) {
+                connect_failure
+            } else if matches!(
+                &request,
+                Request::ImportSubscription { .. } | Request::UpdateSubscription { .. }
+            ) {
+                subscription_failure
+            } else {
+                failure_of
+            };
+        nextfo_service::client::call_pipe(request, &client_name()).map_err(classify)
     }
 
     fn unlock(&mut self) -> Result<(), Failure> {
@@ -148,6 +190,113 @@ pub fn client_name() -> String {
     format!("nextfo-ui {}", env!("CARGO_PKG_VERSION"))
 }
 
+fn subscription_failure(e: ClientError) -> Failure {
+    use crate::copy::Key;
+    if let ClientError::Rejected(p) = &e {
+        if p.code == nextfo_service::protocol::ErrorCode::Failed {
+            let m = p.message.as_str();
+            if m.starts_with("subscription file refused: ") {
+                return Failure::Subscription(Key::FrontRefused);
+            }
+            if m.starts_with("subscription fetch failed:") {
+                return Failure::Subscription(Key::FrontFetch);
+            }
+            if m.starts_with("subscription URL refused:")
+                || m == "no subscription URL stored for this user; give one"
+            {
+                return Failure::Subscription(Key::FrSubBadUrl);
+            }
+            if m == "subscription file could not be parsed (details withheld)"
+                || m == "the subscription has no usable fronts; the stored copy was kept"
+            {
+                return Failure::Subscription(Key::FrontInvalid);
+            }
+        }
+    }
+    failure_of(e)
+}
+fn connect_failure(e: ClientError) -> Failure {
+    use crate::model::ConnectIssue as C;
+    use nextfo_service::protocol::ErrorCode;
+    let ClientError::Rejected(p) = &e else {
+        return failure_of(e);
+    };
+    if p.code != ErrorCode::Failed {
+        return failure_of(e);
+    }
+    let msg = p.message.as_str();
+    let issue = if let Some(detail) = msg
+        .strip_prefix("session start failed: ")
+        .and_then(|t| t.strip_suffix("; any Nextfo block stays"))
+    {
+        if detail.starts_with("the service work directory could not be secured; connect refused") {
+            C::RunDir
+        } else if detail.starts_with(
+            "refusing to start TUN: another TUN/VPN adapter already owns the default route (",
+        ) {
+            C::OtherTun
+        } else if detail.starts_with("cannot locate the physical default route: ") {
+            C::Route
+        } else if detail.contains("first-hop resolution failed; nothing was started.") {
+            C::Resolve
+        } else if detail.starts_with("guard phase 1 failed; TUN not started") {
+            C::GuardOne
+        } else if detail.starts_with("TUN start failed") {
+            C::Tun
+        } else if detail.starts_with("guard phase 2 failed") {
+            C::GuardTwo
+        } else if detail.starts_with("DNS setup failed") {
+            C::Dns
+        } else if detail.starts_with("restoring routes / DNS failed") {
+            C::Restore
+        } else {
+            C::Start
+        }
+    } else {
+        match msg {
+            "--wintun-dll is not the official wintun.dll (SHA-256 mismatch)" => C::WinHash,
+            m if m.starts_with("imported landing unreadable: ") => C::Landing,
+            "no imported landing for this user; import one first" => C::Landing,
+            "exit file could not be parsed (details withheld)" => C::Landing,
+            "the landing is parsed only and not enabled for connect" => C::Landing,
+            m if m.starts_with("--clash-bin ") => C::Clash,
+            "no clash-rs binary configured for the service" => C::Clash,
+            m if m.starts_with("--wintun-dll ") => C::Wintun,
+            "no wintun.dll configured for the service" => C::Wintun,
+            "session cleanup is pending; retry cleanup before connecting" => C::Cleanup,
+            _ => return failure_of(e),
+        }
+    };
+    Failure::Connect(issue)
+}
+
+// Only import replies with exact known messages get a local category.
+// Neither unknown strings nor any service-provided text is displayed.
+fn import_failure(e: ClientError) -> Failure {
+    use crate::model::ImportIssue;
+    use nextfo_service::protocol::ErrorCode;
+    if let ClientError::Rejected(p) = &e {
+        if p.code == ErrorCode::Failed {
+            let issue=match p.message.as_str(){
+"exit file refused: file must be owned by the requesting user or by Administrators"=> ImportIssue::Owner,
+"exit file refused: file grants write access to an untrusted account; refused"|"exit file refused: file has no access control list; refused"=> ImportIssue::Acl,
+"exit file refused: file could not be opened or inspected"=> ImportIssue::Read,
+"exit file refused: file is too large"=> ImportIssue::Size,
+"exit file refused: file is a symlink or other reparse point; refused"|"exit file refused: path is not a regular file"|"exit file refused: file path is empty"|"exit file refused: file path must be an absolute local path (X:\\...)"|"exit file refused: network, device and \\\\?\\ paths are not accepted"|"exit file refused: file path must not contain . or .. components"|"exit file refused: file path contains a stream separator or control character"=> ImportIssue::Path,
+"this is a subscription; the landing comes only from an exit file"=> ImportIssue::Sub,
+"exit file could not be parsed (details withheld)"=> ImportIssue::Parse,
+"caller identity unknown; no per-user config"|"could not store the landing: caller identity is not a valid SID"=> ImportIssue::Identity,
+"could not store the landing: the service config directory could not be secured"|"could not store the landing: the config store contains a reparse point; refused"|"could not store the landing: the config store could not be inspected"=> ImportIssue::Store,
+"could not store the landing: could not create the per-user config directory"=> ImportIssue::Dir,
+"could not store the landing: could not write the config item"|"could not store the landing: could not write the config item or remove its temporary"|"could not store the landing: item too large"=> ImportIssue::Write,
+"could not store the landing: could not replace the config item"=> ImportIssue::Replace,
+_=>return failure_of(e)
+};
+            return Failure::Import(issue);
+        }
+    }
+    failure_of(e)
+}
 fn failure_of(e: ClientError) -> Failure {
     match e {
         ClientError::Failed(f) if f.outcome_unknown => Failure::Unknown,
@@ -278,6 +427,7 @@ pub enum DataCall {
     /// `update_subscription` with a new URL (secret; masked in `Debug`), or
     /// with the stored one (`None`).
     Subscribe(Option<SecretUrl>),
+    ImportSubscription(String),
     /// `list_fronts` (names, opaque ids and protocols only).
     ListFronts,
 }
@@ -303,8 +453,13 @@ pub fn run_data_call(backend: &mut dyn Backend, call: DataCall) -> DataReply {
                 Err(f) => Err(f),
             })
         }
-        DataCall::Subscribe(url) => {
-            DataReply::Subscribed(match backend.call(Request::UpdateSubscription { url }) {
+        call @ (DataCall::Subscribe(_) | DataCall::ImportSubscription(_)) => {
+            let request = match call {
+                DataCall::Subscribe(url) => Request::UpdateSubscription { url },
+                DataCall::ImportSubscription(path) => Request::ImportSubscription { path },
+                _ => unreachable!(),
+            };
+            DataReply::Subscribed(match backend.call(request) {
                 Ok(Response::SubscriptionUpdated {
                     usable_fronts,
                     skipped,
@@ -346,6 +501,7 @@ fn poll_with_budget(backend: &mut dyn Backend, budget: Duration) -> Result<Statu
 /// Messages from the worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
+    Watched(Result<(FrontHealth, String), Failure>),
     Diagnostic(DiagnosticRead),
     /// A poll result.
     Status(Result<StatusReport, Failure>),
@@ -360,6 +516,10 @@ pub enum Update {
 /// Messages from the UI to the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
+    Watch {
+        front_ref: String,
+        stamp: SnapshotStamp,
+    },
     /// Explicit recovery: fresh passive preflight, then the original Disconnect once.
     Cleanup,
     /// Run a command, then poll.
@@ -371,8 +531,111 @@ pub enum Job {
     SetFront(Option<String>),
     /// Poll now.
     Refresh,
+    /// The installation command completed. The timestamp includes queue delay.
+    StartupRefresh(Instant),
     /// Stop the worker.
     Stop,
+}
+
+#[derive(Debug)]
+struct StartupWindow {
+    deadline: Instant,
+    step: u8,
+    observed_pending: bool,
+}
+
+impl StartupWindow {
+    fn new(start: Instant) -> Self {
+        Self {
+            deadline: start + nextfo_service::client::LOCAL_BUDGET,
+            step: 0,
+            observed_pending: false,
+        }
+    }
+    fn delay(&mut self, now: Instant) -> Result<Duration, Failure> {
+        let remaining = self.deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(Failure::Timeout);
+        }
+        let delay = Duration::from_millis([50, 100, 200][self.step.min(2) as usize]);
+        self.step = self.step.saturating_add(1);
+        Ok(delay.min(remaining))
+    }
+}
+
+// Only the startup path uses this single exchange. A queued control wins
+// even during a backoff interval. No budget reset and no command retry.
+fn startup_poll(
+    backend: &mut dyn Backend,
+    window: &mut StartupWindow,
+    now: impl Fn() -> Instant,
+    mut interrupted: impl FnMut(Duration) -> bool,
+) -> Option<Result<(DiagnosticRead, StatusReport), Failure>> {
+    loop {
+        if now() >= window.deadline {
+            return Some(Err(Failure::Timeout));
+        }
+        let state = if std::mem::take(&mut window.observed_pending) {
+            Ok(Some(true))
+        } else {
+            backend.startup_pending()
+        };
+        match state {
+            Ok(Some(true)) => match window.delay(now()) {
+                Ok(d) if interrupted(d) => return None,
+                Ok(_) => {}
+                Err(e) => return Some(Err(e)),
+            },
+            Ok(Some(false)) => {
+                if now() >= window.deadline {
+                    return Some(Err(Failure::Timeout));
+                }
+                if interrupted(Duration::ZERO) {
+                    return None;
+                }
+                return Some(backend.startup_read(window.deadline));
+            }
+            Ok(None) => return Some(Err(Failure::Unreachable)),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "startup_poll_tests.rs"]
+mod startup_poll_tests;
+
+// A refresh on this ticket shares the pending read. Keep the original
+// wake-up time even when refresh requests arrive during a delay.
+fn wait_startup(
+    jobs: &Receiver<Ticketed<Job>>,
+    ticket: u64,
+    queued: &mut Option<Ticketed<Job>>,
+    delay: Duration,
+) -> bool {
+    let until = Instant::now() + delay;
+    // Bound draining a saturated channel while giving a queued stop
+    // priority over starting another pipe exchange.
+    let mut drained = 0;
+    loop {
+        match jobs.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Ticketed {
+                ticket: t,
+                value: Job::Refresh | Job::StartupRefresh(_),
+            }) if t == ticket => {
+                drained += 1;
+                if drained >= 32 && Instant::now() >= until {
+                    return false;
+                }
+            }
+            Ok(job) => {
+                *queued = Some(job);
+                return true;
+            }
+            Err(RecvTimeoutError::Disconnected) => return true,
+            Err(RecvTimeoutError::Timeout) => return false,
+        }
+    }
 }
 
 /// The worker loop: polls every `interval`, runs jobs as they arrive and
@@ -389,6 +652,8 @@ pub fn run_worker(
     use std::sync::mpsc::TryRecvError;
     let mut front: Option<String> = None;
     let mut backoff = PollBackoff::default();
+    let mut startup: Option<StartupWindow> = None;
+    let mut first_poll = true;
     let mut recovery: Option<(std::time::Instant, u8)> = None;
     let mut ticket = 0;
     let mut queued = None;
@@ -420,7 +685,42 @@ pub fn run_worker(
                 continue;
             }
             ticket = incoming;
+            // A real job supersedes passive startup work. The normal
+            // recovery budget and dispatch semantics always take precedence.
+            if !matches!(job, Job::Refresh | Job::StartupRefresh(_)) {
+                startup = None;
+                first_poll = false;
+            }
             match job {
+                Job::Watch { front_ref, stamp } => {
+                    // Manual work already queued wins. Never retry a mutation
+                    // with an uncertain result or issue a direct connection.
+                    let reply = match jobs.try_recv() {
+                        Ok(job) => {
+                            queued = Some(job);
+                            Err(Failure::Busy)
+                        }
+                        Err(TryRecvError::Disconnected) => return,
+                        Err(TryRecvError::Empty)
+                            if recovery.is_some() || front.as_ref() != Some(&front_ref) =>
+                        {
+                            Err(Failure::StateUnconfirmed)
+                        }
+                        Err(TryRecvError::Empty) => match backend
+                            .call(Request::WatchFront { front_ref, stamp })
+                        {
+                            Ok(Response::FrontWatch { state, front_ref }) => Ok((state, front_ref)),
+                            Ok(_) => Err(Failure::Protocol),
+                            Err(f) => Err(f),
+                        },
+                    };
+                    if reply == Err(Failure::Unknown) {
+                        recovery = Some((std::time::Instant::now(), 0));
+                    }
+                    if !publish(ticket, Update::Watched(reply)) {
+                        return;
+                    }
+                }
                 Job::Cleanup => {
                     let read = backend.diagnose();
                     let pending = cleanup_pending_confirmed(&read);
@@ -470,13 +770,45 @@ pub fn run_worker(
                     }
                 }
                 Job::SetFront(f) => front = f,
+                Job::StartupRefresh(start) => {
+                    first_poll = false;
+                    if recovery.is_none() {
+                        startup.get_or_insert_with(|| StartupWindow::new(start));
+                    }
+                }
                 Job::Refresh => {}
                 Job::Stop => unreachable!(),
             }
             continue;
         }
         let mut captured_status = None;
-        if recovery.is_none() {
+        let mut startup_error = None;
+        if first_poll && recovery.is_none() {
+            first_poll = false;
+            let start = Instant::now();
+            if matches!(backend.startup_pending(), Ok(Some(true))) {
+                startup = Some(StartupWindow {
+                    observed_pending: true,
+                    ..StartupWindow::new(start)
+                });
+            }
+        }
+        if let Some(window) = startup.as_mut() {
+            let attempt = startup_poll(backend, window, Instant::now, |delay| {
+                wait_startup(jobs, ticket, &mut queued, delay)
+            });
+            let Some(result) = attempt else { continue };
+            startup = None;
+            match result {
+                Ok((read, status)) => {
+                    if !publish(ticket, Update::Diagnostic(read)) {
+                        return;
+                    }
+                    captured_status = Some(status);
+                }
+                Err(e) => startup_error = Some(e),
+            }
+        } else if recovery.is_none() {
             let snapshot = backend.snapshot();
             captured_status = snapshot.status;
             let read = snapshot.diagnostic;
@@ -498,7 +830,9 @@ pub fn run_worker(
             .as_ref()
             .map(|(start, _)| Duration::from_secs(6).saturating_sub(start.elapsed()))
             .unwrap_or(nextfo_service::client::LOCAL_BUDGET);
-        let status = if let Some(status) = captured_status {
+        let status = if let Some(e) = startup_error {
+            Err(e)
+        } else if let Some(status) = captured_status {
             Ok(sanitize_status(status))
         } else if budget.is_zero() {
             Err(Failure::Timeout)
@@ -807,6 +1141,28 @@ mod tests {
     }
 
     #[test]
+    fn import_subscription_uses_only_the_local_request() {
+        let mut fake = FakeBackend::default();
+        fake.replies.push_back(Ok(Response::SubscriptionUpdated {
+            usable_fronts: 6,
+            skipped: 0,
+        }));
+        let path = r"C:\fixture\fronts.yaml".to_owned();
+        assert_eq!(
+            run_data_call(&mut fake, DataCall::ImportSubscription(path.clone())),
+            DataReply::Subscribed(Ok((6, 0)))
+        );
+        assert_eq!(fake.seen, [Request::ImportSubscription { path }]);
+        let err = ClientError::Rejected(nextfo_service::protocol::ProtocolError::new(
+            ErrorCode::Failed,
+            "subscription fetch failed: PRIVATE",
+        ));
+        assert_eq!(
+            subscription_failure(err),
+            Failure::Subscription(crate::copy::Key::FrontFetch)
+        );
+    }
+    #[test]
     fn first_run_calls_carry_the_path_and_url() {
         let mut fake = FakeBackend::default();
         fake.replies.push_back(Ok(Response::Imported {
@@ -1111,5 +1467,280 @@ mod tests {
         let (up_tx, up_rx) = mpsc::channel();
         drop(up_rx);
         run_worker(&mut fake, &job_rx, &up_tx, &|| {}, Duration::from_millis(1));
+    }
+}
+#[cfg(test)]
+mod import_failure_tests {
+    use super::*;
+    use nextfo_service::protocol::{ErrorCode, ProtocolError};
+    fn rejected(code: ErrorCode, text: &str) -> ClientError {
+        ClientError::Rejected(ProtocolError::new(code, text))
+    }
+    #[test]
+    fn import_reason_is_scoped_and_private() {
+        let msg = "exit file refused: file could not be opened or inspected";
+        assert_eq!(
+            import_failure(rejected(ErrorCode::Failed, msg)).code(),
+            Some("I03")
+        );
+        assert_eq!(
+            failure_of(rejected(ErrorCode::Failed, msg)),
+            Failure::Rejected(ErrorCode::Failed)
+        );
+        assert_eq!(
+            import_failure(rejected(ErrorCode::BadRequest, msg)),
+            Failure::Rejected(ErrorCode::BadRequest)
+        );
+        let other = import_failure(rejected(ErrorCode::Failed, &format!("{msg} PRIVATE_TEST")));
+        assert_eq!(other, Failure::Rejected(ErrorCode::Failed));
+        assert!(!format!("{other:?}").contains("PRIVATE_TEST"));
+    }
+    #[test]
+    fn import_known_categories() {
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file must be owned by the requesting user or by Administrators"
+            ))
+            .code(),
+            Some("I01")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file grants write access to an untrusted account; refused"
+            ))
+            .code(),
+            Some("I02")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file has no access control list; refused"
+            ))
+            .code(),
+            Some("I02")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file could not be opened or inspected"
+            ))
+            .code(),
+            Some("I03")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file is too large"
+            ))
+            .code(),
+            Some("I04")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file is a symlink or other reparse point; refused"
+            ))
+            .code(),
+            Some("I05")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: path is not a regular file"
+            ))
+            .code(),
+            Some("I05")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file path is empty"
+            ))
+            .code(),
+            Some("I05")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file path must be an absolute local path (X:\\...)"
+            ))
+            .code(),
+            Some("I05")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: network, device and \\\\?\\ paths are not accepted"
+            ))
+            .code(),
+            Some("I05")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file path must not contain . or .. components"
+            ))
+            .code(),
+            Some("I05")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file refused: file path contains a stream separator or control character"
+            ))
+            .code(),
+            Some("I05")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "this is a subscription; the landing comes only from an exit file"
+            ))
+            .code(),
+            Some("I06")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "exit file could not be parsed (details withheld)"
+            ))
+            .code(),
+            Some("I07")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "caller identity unknown; no per-user config"
+            ))
+            .code(),
+            Some("I08")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "could not store the landing: caller identity is not a valid SID"
+            ))
+            .code(),
+            Some("I08")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "could not store the landing: the service config directory could not be secured"
+            ))
+            .code(),
+            Some("I09")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "could not store the landing: the config store contains a reparse point; refused"
+            ))
+            .code(),
+            Some("I09")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "could not store the landing: the config store could not be inspected"
+            ))
+            .code(),
+            Some("I09")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "could not store the landing: could not create the per-user config directory"
+            ))
+            .code(),
+            Some("I10")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "could not store the landing: could not write the config item"
+            ))
+            .code(),
+            Some("I11")
+        );
+        assert_eq!(import_failure(rejected(ErrorCode::Failed,"could not store the landing: could not write the config item or remove its temporary")).code(),Some("I11"));
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "could not store the landing: item too large"
+            ))
+            .code(),
+            Some("I11")
+        );
+        assert_eq!(
+            import_failure(rejected(
+                ErrorCode::Failed,
+                "could not store the landing: could not replace the config item"
+            ))
+            .code(),
+            Some("I12")
+        );
+    }
+}
+
+#[cfg(test)]
+mod connect_failure_tests {
+    use super::*;
+    use nextfo_service::protocol::{ErrorCode, ProtocolError};
+    fn rejected(code: ErrorCode, msg: &str) -> ClientError {
+        ClientError::Rejected(ProtocolError::new(code, msg))
+    }
+    #[test]
+    fn stages() {
+        for (msg,code) in [
+("imported landing unreadable: ", "C01"),
+("no imported landing for this user; import one first", "C01"),
+("exit file could not be parsed (details withheld)", "C01"),
+("the landing is parsed only and not enabled for connect", "C01"),
+("--clash-bin ", "C02"),
+("no clash-rs binary configured for the service", "C02"),
+("--wintun-dll ", "C03"),
+("no wintun.dll configured for the service", "C03"),
+("session cleanup is pending; retry cleanup before connecting", "C04"),
+("session start failed: the service work directory could not be secured; connect refused: PRIVATE_TEST; any Nextfo block stays", "C05"),
+("session start failed: refusing to start TUN: another TUN/VPN adapter already owns the default route (: PRIVATE_TEST; any Nextfo block stays", "C06"),
+("session start failed: cannot locate the physical default route: : PRIVATE_TEST; any Nextfo block stays", "C07"),
+("session start failed: first-hop resolution failed; nothing was started.: PRIVATE_TEST; any Nextfo block stays", "C08"),
+("session start failed: guard phase 1 failed; TUN not started: PRIVATE_TEST; any Nextfo block stays", "C09"),
+("session start failed: TUN start failed: PRIVATE_TEST; any Nextfo block stays", "C10"),
+("session start failed: guard phase 2 failed: PRIVATE_TEST; any Nextfo block stays", "C11"),
+("session start failed: DNS setup failed: PRIVATE_TEST; any Nextfo block stays", "C12"),
+("session start failed: restoring routes / DNS failed: PRIVATE_TEST; any Nextfo block stays", "C13"),
+("session start failed: PRIVATE_TEST; any Nextfo block stays", "C14"),
+("--wintun-dll is not the official wintun.dll (SHA-256 mismatch)", "C15"),
+] {
+let f=connect_failure(rejected(ErrorCode::Failed,msg));
+assert_eq!(f.code(),Some(code));
+assert!(!format!("{f:?}").contains("PRIVATE_TEST"));
+}
+    }
+    #[test]
+    fn scope() {
+        let msg = "--clash-bin path could not be inspected";
+        assert_eq!(
+            failure_of(rejected(ErrorCode::Failed, msg)),
+            Failure::Rejected(ErrorCode::Failed)
+        );
+        assert_eq!(
+            connect_failure(rejected(ErrorCode::BadRequest, msg)),
+            Failure::Rejected(ErrorCode::BadRequest)
+        );
+        for text in [
+            "PRIVATE_TEST",
+            "session start failed: TUN start failed",
+            "TUN start failed",
+        ] {
+            assert_eq!(
+                connect_failure(rejected(ErrorCode::Failed, text)),
+                Failure::Rejected(ErrorCode::Failed)
+            );
+        }
     }
 }

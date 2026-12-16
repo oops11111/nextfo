@@ -12,6 +12,7 @@ pub mod pipe;
 pub mod pipe_client;
 mod pipe_operation;
 mod pipe_stop;
+mod process_query;
 pub mod real;
 pub mod scm;
 pub mod service;

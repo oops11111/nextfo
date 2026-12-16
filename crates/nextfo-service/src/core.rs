@@ -36,6 +36,9 @@
 use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, sanitize_sid, CallerIdentity, Op};
 use crate::diagnostics as d;
+use crate::protocol::FrontHealth;
+#[path = "front_watch.rs"]
+mod front_watch;
 use crate::protocol::{
     confirm_ok, request_mutates, version_accepted, BlockReason, CheckReport, ConnectParams,
     CountryCode, EgressCheck, ErrorCode, FirstHopCheck, FrontEntry, GuardCheck, GuardSummary,
@@ -102,6 +105,20 @@ pub trait SessionBackend {
     fn passive_observation(&mut self) -> d::BackendObservation {
         d::BackendObservation::default()
     }
+    /// Verify both stored source digests against the active session's frozen inputs.
+    fn watch_sources_current(&mut self, _caller: Option<&CallerIdentity>) -> bool {
+        false
+    }
+    /// Full guarded start, additionally tied to the previous source digests.
+    fn connect_replacement(
+        &mut self,
+        _params: &ConnectParams,
+        _caller: Option<&CallerIdentity>,
+    ) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "automatic front replacement unavailable".into(),
+        ))
+    }
     /// Starts a guarded session for `caller` (the pipe client; files named
     /// in `params` are opened only if the caller may use them). On error the
     /// block (if any) stays.
@@ -141,6 +158,15 @@ pub trait SessionBackend {
     /// First-hop state for `check`. Default: unknown.
     fn first_hop_check(&mut self, _connected: bool) -> FirstHopCheck {
         FirstHopCheck::Unknown
+    }
+    fn import_subscription(
+        &mut self,
+        _path: &str,
+        _caller: Option<&CallerIdentity>,
+    ) -> Result<SubscriptionSummary, SessionError> {
+        Err(SessionError::Unsupported(
+            "local subscription import unavailable".into(),
+        ))
     }
     /// Fetches the caller's front subscription (`url`, or the stored one),
     /// validates it as a subscription and stores it. Error texts never
@@ -336,12 +362,16 @@ enum SessionOwner {
 
 /// The service-side state machine.
 pub struct ServiceCore<G, S> {
+    // Outlives the last MSI request and SCM stop budget. A failed MSI cannot
+    // leave a permanently fenced running service.
+    uninstall_until: Option<std::time::Instant>,
     guard: G,
     session: S,
     state: SessionState,
     unlock_on_exit: bool,
     /// Owner of the current session; see [`SessionOwner`].
     session_owner: SessionOwner,
+    watch: front_watch::Window,
     audit: Box<dyn AuditSink>,
     /// Parameters of the last authorized connect / retry attempt.
     last_params: Option<ConnectParams>,
@@ -372,14 +402,17 @@ impl<G, S> std::fmt::Debug for ServiceCore<G, S> {
 fn audit_op(req: &Request) -> Option<AuditOp> {
     match req {
         Request::Connect { .. } => Some(AuditOp::Connect),
+        Request::PrepareUninstall { .. } => Some(AuditOp::PrepareUninstall),
         Request::Disconnect => Some(AuditOp::Disconnect),
         Request::Unlock { .. } => Some(AuditOp::Unlock),
         Request::Retry => Some(AuditOp::Retry),
         Request::ImportLanding { .. } => Some(AuditOp::ImportLanding),
         Request::Check { .. } => Some(AuditOp::Check),
         Request::OpenLogDir => Some(AuditOp::OpenLogDir),
+        Request::ImportSubscription { .. } => Some(AuditOp::ImportSubscription),
         Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
         Request::ListFronts => Some(AuditOp::ListFronts),
+        Request::WatchFront { .. } => Some(AuditOp::WatchFront),
         Request::Hello { .. } | Request::Status | Request::Diagnose | Request::ReadSnapshot => None,
     }
 }
@@ -402,6 +435,7 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
             connect_ready: landing.connect_ready,
         },
         (Some(Response::Check { .. }), _) => AuditOutcome::Checked,
+        (Some(Response::FrontWatch { state, .. }), _) => AuditOutcome::FrontWatch { state: *state },
         (Some(Response::SubscriptionUpdated { usable_fronts, .. }), _) => {
             AuditOutcome::SubscriptionUpdated {
                 usable_fronts: *usable_fronts,
@@ -425,11 +459,13 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
     }
     pub fn new_with_instance(guard: G, session: S, instance: Option<d::InstanceId>) -> Self {
         let mut core = Self {
+            uninstall_until: None,
             guard,
             session,
             state: SessionState::Idle,
             unlock_on_exit: false,
             session_owner: SessionOwner::None,
+            watch: Default::default(),
             audit: Box::new(NullSink),
             last_params: None,
             connecting: false,
@@ -658,7 +694,11 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         &mut self,
         params: ConnectParams,
         caller: Option<&CallerIdentity>,
+        replacement: bool,
     ) -> Result<(), ProtocolError> {
+        if !replacement {
+            self.watch = Default::default();
+        }
         if !self.advance_diagnostics() {
             return Err(ProtocolError::new(
                 ErrorCode::Failed,
@@ -668,7 +708,11 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         self.diagnostic_failure = None;
         self.last_params = Some(params.clone());
         self.connecting = true;
-        let r = self.session.connect(&params, caller);
+        let r = if replacement {
+            self.session.connect_replacement(&params, caller)
+        } else {
+            self.session.connect(&params, caller)
+        };
         self.connecting = false;
         self.bump();
         match r {
@@ -787,7 +831,49 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             };
         }
 
+        if self
+            .uninstall_until
+            .is_some_and(|end| std::time::Instant::now() < end)
+            && !matches!(
+                &req.request,
+                Request::PrepareUninstall { .. }
+                    | Request::Hello { .. }
+                    | Request::Status
+                    | Request::ReadSnapshot
+                    | Request::Diagnose
+            )
+        {
+            return err(ErrorCode::Failed, "uninstall in progress".into());
+        }
         match req.request {
+            Request::PrepareUninstall { confirm } => {
+                if !confirm_ok(&confirm) {
+                    return err(ErrorCode::ConfirmRequired, CONFIRM_REQUIRED_MSG.into());
+                }
+                if let Err(e) = authorize(Op::Unlock, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                self.watch = Default::default();
+                self.last_params = None;
+                if self.state == SessionState::Connected || self.session.cleanup_pending() {
+                    self.advance_diagnostics();
+                    if self.session.disconnect().is_err() || self.session.cleanup_pending() {
+                        self.note_diagnostic_failure(
+                            d::FailureStage::Restore,
+                            d::FailureKind::Failed,
+                        );
+                        return err(ErrorCode::Failed, "session restoration incomplete".into());
+                    }
+                    self.state = SessionState::Idle;
+                    self.session_owner = SessionOwner::None;
+                    self.block_reason = Some(BlockReason::KeptAfterDisconnect);
+                    self.unlock_on_exit = false;
+                    self.bump();
+                }
+                self.uninstall_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(180));
+                ok(Response::Disconnected { block_kept: true })
+            }
             Request::Hello { version, .. } => {
                 if !version_accepted(version) {
                     return Reply {
@@ -845,6 +931,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 })
             }
             Request::Connect { params } => {
+                if params.wintun_dll.is_some() {
+                    return err(
+                        ErrorCode::BadRequest,
+                        "external Wintun overrides are not supported".into(),
+                    );
+                }
                 if self.session.cleanup_pending() {
                     return err(
                         ErrorCode::Failed,
@@ -886,7 +978,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(op, conn.caller()) {
                     return err(e.code, e.message);
                 }
-                match self.start_session(params, conn.caller()) {
+                match self.start_session(params, conn.caller(), false) {
                     Ok(()) => ok(Response::Connected),
                     Err(e) => err(e.code, e.message),
                 }
@@ -936,7 +1028,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         }
                     }
                 }
-                match self.start_session(params, conn.caller()) {
+                match self.start_session(params, conn.caller(), false) {
                     Ok(()) => ok(Response::Connected),
                     Err(e) => err(e.code, e.message),
                 }
@@ -949,6 +1041,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Ok(landing) => ok(Response::Imported { landing }),
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
+            }
+            Request::WatchFront { front_ref, stamp } => {
+                match self.watch_front(conn.caller(), front_ref, stamp, std::time::Instant::now()) {
+                    Ok(response) => ok(response),
+                    Err(e) => err(e.code, e.message),
                 }
             }
             Request::Check { egress } => {
@@ -995,6 +1093,19 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         egress_country,
                     },
                 })
+            }
+            Request::ImportSubscription { path } => {
+                if let Err(e) = authorize(Op::UpdateSubscription, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                match self.session.import_subscription(&path, conn.caller()) {
+                    Ok(s) => ok(Response::SubscriptionUpdated {
+                        usable_fronts: s.usable_fronts,
+                        skipped: s.skipped,
+                    }),
+                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
+                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
             }
             Request::UpdateSubscription { url } => {
                 if let Err(e) = authorize(Op::UpdateSubscription, conn.caller()) {
@@ -1070,6 +1181,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = self.check_session_owner(conn.caller()) {
                     return err(e.code, e.message);
                 }
+                self.watch = Default::default();
                 let cleanup_was_pending = self.session.cleanup_pending();
                 self.advance_diagnostics();
                 match self.session.disconnect() {
@@ -1125,6 +1237,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         "a session is running; disconnect first".into(),
                     );
                 }
+                self.watch = Default::default();
                 match self.guard.unlock() {
                     Ok(u) => {
                         self.block_reason = None;
@@ -1162,6 +1275,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
     /// Service stop / shutdown: stop the session, keep the block. Never calls
     /// [`GuardBackend::unlock`].
     pub fn on_stop(&mut self) -> StopReport {
+        self.watch = Default::default();
         let mut report = StopReport {
             session_stopped: false,
             disconnect_error: None,
@@ -1256,7 +1370,10 @@ pub(crate) mod fakes {
         pub fail_update: bool,
         pub lists: usize,
         pub fail_list: bool,
+        pub watch_list: Option<Vec<FrontEntry>>,
         pub probes: usize,
+        pub probe_result: Option<EgressCheck>,
+        pub sources_changed: bool,
     }
 
     impl SessionBackend for FakeSession {
@@ -1375,9 +1492,22 @@ pub(crate) mod fakes {
             })
         }
 
+        fn watch_sources_current(&mut self, _: Option<&CallerIdentity>) -> bool {
+            !self.sources_changed
+        }
+        fn connect_replacement(
+            &mut self,
+            params: &ConnectParams,
+            caller: Option<&CallerIdentity>,
+        ) -> Result<(), SessionError> {
+            self.connect(params, caller)
+        }
         fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
             self.probes += 1;
-            (EgressCheck::MatchesLanding, CountryCode::parse("NL"))
+            (
+                self.probe_result.unwrap_or(EgressCheck::MatchesLanding),
+                CountryCode::parse("NL"),
+            )
         }
 
         fn list_fronts(
@@ -1389,6 +1519,13 @@ pub(crate) mod fakes {
                 return Err(SessionError::Failed(
                     "no stored subscription for this user; update it first".into(),
                 ));
+            }
+            if let Some(fronts) = self.watch_list.clone() {
+                return Ok(FrontList {
+                    fronts,
+                    skipped: 0,
+                    unlisted: 0,
+                });
             }
             Ok(FrontList {
                 fronts: vec![
@@ -1419,6 +1556,7 @@ mod tests {
     use crate::protocol::{GuardSummary, UNLOCK_CONFIRM};
     include!("core_diagnostics_tests.rs");
     include!("core_snapshot_tests.rs");
+    include!("front_watch_tests.rs");
 
     type Core = ServiceCore<FakeGuard, FakeSession>;
 
@@ -1474,10 +1612,30 @@ mod tests {
         r.line.error.as_ref().expect("error reply").code
     }
 
+    mod uninstall_tests {
+        include!("uninstall_tests.rs");
+    }
+
     fn unlock() -> Request {
         Request::Unlock {
             confirm: UNLOCK_CONFIRM.into(),
         }
+    }
+
+    #[test]
+    fn v2_rejects_external_wintun_before_session_or_guard_changes() {
+        let mut core = ServiceCore::new(FakeGuard::default(), FakeSession::default());
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        for value in ["", "private-override.dll"] {
+            let mut p = params(false);
+            p.wintun_dll = Some(value.into());
+            let reply = send(&mut core, &mut user, Request::Connect { params: p }).line;
+            let err = reply.error.unwrap();
+            assert_eq!(err.code, ErrorCode::BadRequest);
+            assert_eq!(err.message, "external Wintun overrides are not supported");
+        }
+        assert!(core.session().connects.is_empty());
+        assert_eq!(core.guard().unlock_calls, 0);
     }
 
     #[test]

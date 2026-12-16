@@ -86,37 +86,37 @@ pub enum Shape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
-/// Palette (spec: 米纸底, 石灰 / 钢蓝 / 青绿 / 赭红, amber triangle).
+/// Dark dashboard colours in sRGB.
 pub mod palette {
     use super::Rgb;
-    /// 米纸 background.
-    pub const PAPER: Rgb = Rgb(0xF5, 0xF0, 0xE6);
+    /// Charcoal background.
+    pub const PAPER: Rgb = Rgb(0x12, 0x14, 0x17);
     /// Card background.
-    pub const CARD: Rgb = Rgb(0xFB, 0xF8, 0xF2);
+    pub const CARD: Rgb = Rgb(0x1C, 0x20, 0x26);
     /// Body text.
-    pub const INK: Rgb = Rgb(0x2B, 0x2A, 0x27);
+    pub const INK: Rgb = Rgb(0xF5, 0xF7, 0xFB);
     /// Secondary text.
-    pub const MUTED: Rgb = Rgb(0x6F, 0x6B, 0x63);
+    pub const MUTED: Rgb = Rgb(0xA4, 0xAD, 0xBA);
     /// 石灰 (unprotected).
-    pub const STONE: Rgb = Rgb(0x8C, 0x8A, 0x84);
+    pub const STONE: Rgb = Rgb(0x87, 0x92, 0xA4);
     /// 钢蓝 (connecting).
-    pub const STEEL_BLUE: Rgb = Rgb(0x3E, 0x6A, 0x8F);
+    pub const STEEL_BLUE: Rgb = Rgb(0x83, 0xB8, 0xFF);
     /// 青绿 (protected).
-    pub const TEAL: Rgb = Rgb(0x1E, 0x80, 0x72);
+    pub const TEAL: Rgb = Rgb(0x10, 0xB9, 0x81);
     /// 赭红 (blocked).
-    pub const OCHRE_RED: Rgb = Rgb(0xA3, 0x46, 0x2F);
+    pub const OCHRE_RED: Rgb = Rgb(0xFF, 0x8B, 0x74);
     /// Deeper 赭红 banner (link failed / guard unreadable).
-    pub const OCHRE_DEEP: Rgb = Rgb(0x7E, 0x33, 0x22);
+    pub const OCHRE_DEEP: Rgb = Rgb(0x65, 0x2E, 0x23);
     /// Lighter 赭红 banner (you disconnected / found at startup).
-    pub const OCHRE_LIGHT: Rgb = Rgb(0xF2, 0xDD, 0xD5);
+    pub const OCHRE_LIGHT: Rgb = Rgb(0x79, 0x38, 0x2C);
     /// Text on the light banner (same hue).
-    pub const OCHRE_TEXT: Rgb = Rgb(0x6E, 0x2A, 0x1C);
+    pub const OCHRE_TEXT: Rgb = Rgb(0xFF, 0xD6, 0xCC);
     /// Amber (unlock overlay triangle only).
     pub const AMBER: Rgb = Rgb(0xD1, 0x9A, 0x1E);
     /// White.
     pub const WHITE: Rgb = Rgb(0xFF, 0xFF, 0xFF);
     /// Focus ring.
-    pub const FOCUS_BLUE: Rgb = Rgb(0x2F, 0x6F, 0xD6);
+    pub const FOCUS_BLUE: Rgb = Rgb(0xAA, 0x9A, 0xFF);
 }
 
 impl Resident {
@@ -378,10 +378,121 @@ impl CheckLine {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportIssue {
+    Owner,
+    Acl,
+    Read,
+    Size,
+    Path,
+    Sub,
+    Parse,
+    Identity,
+    Store,
+    Dir,
+    Write,
+    Replace,
+}
+impl ImportIssue {
+    fn key(self) -> Key {
+        match self {
+            Self::Owner => Key::ImportOwner,
+            Self::Acl => Key::ImportAcl,
+            Self::Read => Key::ImportRead,
+            Self::Size => Key::ImportSize,
+            Self::Path => Key::ImportPath,
+            Self::Sub => Key::ImportSub,
+            Self::Parse => Key::ImportParse,
+            Self::Identity => Key::ImportIdentity,
+            Self::Store => Key::ImportStore,
+            Self::Dir => Key::ImportDir,
+            Self::Write => Key::ImportWrite,
+            Self::Replace => Key::ImportReplace,
+        }
+    }
+    fn code(self) -> &'static str {
+        match self {
+            Self::Owner => "I01",
+            Self::Acl => "I02",
+            Self::Read => "I03",
+            Self::Size => "I04",
+            Self::Path => "I05",
+            Self::Sub => "I06",
+            Self::Parse => "I07",
+            Self::Identity => "I08",
+            Self::Store => "I09",
+            Self::Dir => "I10",
+            Self::Write => "I11",
+            Self::Replace => "I12",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectIssue {
+    Landing,
+    Clash,
+    Wintun,
+    Cleanup,
+    RunDir,
+    OtherTun,
+    Route,
+    Resolve,
+    GuardOne,
+    Tun,
+    GuardTwo,
+    Dns,
+    Restore,
+    Start,
+    WinHash,
+}
+impl ConnectIssue {
+    fn key(self) -> Key {
+        match self {
+            Self::Landing => Key::ConnLanding,
+            Self::Clash => Key::ConnClash,
+            Self::Wintun => Key::ConnWintun,
+            Self::Cleanup => Key::ConnCleanup,
+            Self::RunDir => Key::ConnRunDir,
+            Self::OtherTun => Key::ConnOtherTun,
+            Self::Route => Key::ConnRoute,
+            Self::Resolve => Key::ConnResolve,
+            Self::GuardOne => Key::ConnGuardOne,
+            Self::Tun => Key::ConnTun,
+            Self::GuardTwo => Key::ConnGuardTwo,
+            Self::Dns => Key::ConnDns,
+            Self::Restore => Key::ConnRestore,
+            Self::Start => Key::ConnStart,
+            Self::WinHash => Key::ConnWinHash,
+        }
+    }
+    fn code(self) -> &'static str {
+        match self {
+            Self::Landing => "C01",
+            Self::Clash => "C02",
+            Self::Wintun => "C03",
+            Self::Cleanup => "C04",
+            Self::RunDir => "C05",
+            Self::OtherTun => "C06",
+            Self::Route => "C07",
+            Self::Resolve => "C08",
+            Self::GuardOne => "C09",
+            Self::Tun => "C10",
+            Self::GuardTwo => "C11",
+            Self::Dns => "C12",
+            Self::Restore => "C13",
+            Self::Start => "C14",
+            Self::WinHash => "C15",
+        }
+    }
+}
+
 /// Why a command did not happen (fixed texts only; the service's message is
 /// never shown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
+    Import(ImportIssue),
+    Connect(ConnectIssue),
+    Subscription(Key),
     /// The explicit administrator prompt was declined before a child started.
     ElevationCancelled,
     /// The adjacent privileged CLI could not be started.
@@ -410,6 +521,9 @@ impl Failure {
     /// Text.
     pub fn key(self) -> Key {
         match self {
+            Failure::Import(issue) => issue.key(),
+            Failure::Connect(issue) => issue.key(),
+            Failure::Subscription(key) => key,
             Failure::ElevationCancelled => Key::ErrUnlockCancelled,
             Failure::ElevationFailed => Key::ErrUnlockStart,
             Failure::WorkerNotStarted => Key::ErrWorkerNotStarted,
@@ -434,6 +548,8 @@ impl Failure {
     /// fixed text so a report can name it.
     pub fn code(self) -> Option<&'static str> {
         match self {
+            Failure::Import(issue) => Some(issue.code()),
+            Failure::Connect(issue) => Some(issue.code()),
             Failure::Rejected(c) => Some(error_code_name(c)),
             _ => None,
         }
@@ -688,6 +804,7 @@ pub enum PanelProblem {
     PickerNotStarted,
     /// Not a `.yaml` / `.yml` / `.json` file.
     BadFile,
+    BadSubscriptionFile,
     /// Not an https link.
     BadUrl,
     /// A service call failed.
@@ -699,6 +816,7 @@ impl PanelProblem {
     pub fn key(self) -> Key {
         match self {
             PanelProblem::PickerNotStarted => Key::FrPickerNotStarted,
+            PanelProblem::BadSubscriptionFile => Key::BadSubscriptionFile,
             PanelProblem::BadFile => Key::FrBadFile,
             PanelProblem::BadUrl => Key::FrSubBadUrl,
             PanelProblem::Service(f) => f.key(),
@@ -1230,9 +1348,20 @@ impl ViewModel {
         true
     }
 
+    pub fn panel_pick_subscription(&mut self) -> bool {
+        if self.view != View::AccelPanel || !self.panel_idle() {
+            return false;
+        }
+        self.panel_busy = Some(PanelBusy::Pick);
+        self.panel_problem = None;
+        true
+    }
+
     /// No dialog or result exists after a local worker-start rejection.
     pub fn panel_picker_start_failed(&mut self) {
-        if self.view == View::ExitPanel && self.panel_busy == Some(PanelBusy::Pick) {
+        if matches!(self.view, View::ExitPanel | View::AccelPanel)
+            && self.panel_busy == Some(PanelBusy::Pick)
+        {
             self.panel_busy = None;
             self.panel_problem = Some(PanelProblem::PickerNotStarted);
         }
@@ -1245,6 +1374,14 @@ impl ViewModel {
         }
         self.panel_busy = None;
         let path = path?;
+        if self.view == View::AccelPanel {
+            if !crate::first_run::is_subscription_file(&path) {
+                self.panel_problem = Some(PanelProblem::BadSubscriptionFile);
+                return None;
+            }
+            self.panel_busy = Some(PanelBusy::Subscribe);
+            return Some(path);
+        }
         if !is_exit_file(&path) {
             self.panel_problem = Some(PanelProblem::BadFile);
             return None;
@@ -2906,6 +3043,24 @@ pub(crate) mod tests {
         assert!(vm.apply_outcome(Outcome::Done(Command::UpdateSubscription), 6));
         assert!(!vm.meta.sub_failed);
         assert_eq!(vm.meta.sub_updated_at, Some(6));
+    }
+
+    #[test]
+    fn local_subscription_cancel_or_failure_preserves_choice() {
+        let mut vm = vm_in(UiState::Protected);
+        vm.show(View::AccelPanel);
+        vm.meta.front_ref = Some("old".into());
+        assert!(vm.panel_pick_subscription());
+        vm.show(View::ExitPanel);
+        assert_eq!(vm.view(), View::AccelPanel);
+        assert_eq!(vm.panel_picked(None), None);
+        assert_eq!(vm.panel_busy(), None);
+        assert!(vm.panel_pick_subscription());
+        let path = std::env::current_dir().unwrap().join("fronts.yaml");
+        assert_eq!(vm.panel_picked(Some(path.clone())), Some(path));
+        assert_eq!(vm.panel_busy(), Some(PanelBusy::Subscribe));
+        assert!(!vm.panel_subscribed(Err(Failure::Unreachable), 1));
+        assert_eq!(vm.meta.front_ref.as_deref(), Some("old"));
     }
 
     #[test]

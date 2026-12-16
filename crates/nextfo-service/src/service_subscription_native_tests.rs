@@ -546,7 +546,6 @@ fn subscription_isolation_offline_denied_leaves_and_wrong_order_never_fetch() {
             landing: landing.landing,
             front: None,
             clash_bin: String::new(),
-            wintun_dll: String::new(),
             pins: Vec::new(),
             check_url: None,
         })

@@ -126,17 +126,33 @@ pub struct ConnectParams {
     /// `%ProgramFiles%\Nextfo\clash-rs.exe`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clash_bin: Option<String>,
-    /// wintun.dll for the service (same location rule as `clash_bin`, plus
-    /// the official SHA-256); default `wintun.dll` next to the clash-rs
-    /// binary.
+    /// Legacy v2 field. Any override is refused with embedded Wintun.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wintun_dll: Option<String>,
+}
+
+/// Coarse result of one opted-in front health tick. No network identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontHealth {
+    Healthy,
+    Suspect,
+    Switched,
+    Trying,
+    Exhausted,
+    Unknown,
+    Waiting,
 }
 
 /// Client requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Explicitly mutating. Only valid for the current owner's protected two-hop selection.
+    WatchFront {
+        front_ref: String,
+        stamp: crate::diagnostics::SnapshotStamp,
+    },
     /// Must be the first request on a connection.
     Hello {
         /// Client protocol version.
@@ -158,6 +174,11 @@ pub enum Request {
     /// Stop the session. The WFP block stays unless the session was started
     /// with `unlock_on_exit`.
     Disconnect,
+    /// Quiesce before explicit full MSI removal. No implicit guard unlock.
+    PrepareUninstall {
+        /// The same acknowledgement required for an administrator unlock.
+        confirm: String,
+    },
     /// Remove every Nextfo WFP object. Requires `confirm` == [`UNLOCK_CONFIRM`].
     Unlock {
         /// Explicit confirmation text.
@@ -180,6 +201,11 @@ pub enum Request {
     },
     /// The audit log directory path (v2); the client opens it.
     OpenLogDir,
+    /// Import the caller's local subscription without a network fetch (v2).
+    ImportSubscription {
+        /// Absolute local path; the service verifies the caller and file.
+        path: String,
+    },
     /// Fetch the caller's front subscription (PR-e2). With `url`, the URL
     /// is validated (https only) and, after a successful fetch, stored in
     /// the caller's protected config; without it the stored URL is used.
@@ -553,6 +579,10 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    FrontWatch {
+        state: FrontHealth,
+        front_ref: String,
+    },
     /// Additive v2 pair; the existing DTOs and reply shapes remain unchanged.
     Snapshot {
         diagnostic: crate::diagnostics::DiagnosticReport,
@@ -894,6 +924,7 @@ pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
         if let Some(op) = match value.get("request")?.get("type")?.as_str()? {
             "connect" => Some(AuditOp::Connect),
             "disconnect" => Some(AuditOp::Disconnect),
+            "prepare_uninstall" => Some(AuditOp::PrepareUninstall),
             "unlock" => Some(AuditOp::Unlock),
             "retry" => Some(AuditOp::Retry),
             "import_landing" => Some(AuditOp::ImportLanding),
@@ -901,6 +932,7 @@ pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
             "open_log_dir" => Some(AuditOp::OpenLogDir),
             "update_subscription" => Some(AuditOp::UpdateSubscription),
             "list_fronts" => Some(AuditOp::ListFronts),
+            "watch_front" => Some(AuditOp::WatchFront),
             _ => None,
         } {
             return Some(op);
@@ -934,6 +966,7 @@ fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
     match name {
         "connect" => Some(AuditOp::Connect),
         "disconnect" => Some(AuditOp::Disconnect),
+        "prepare_uninstall" => Some(AuditOp::PrepareUninstall),
         "unlock" => Some(AuditOp::Unlock),
         "retry" => Some(AuditOp::Retry),
         "import_landing" => Some(AuditOp::ImportLanding),
@@ -941,6 +974,7 @@ fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
         "open_log_dir" => Some(AuditOp::OpenLogDir),
         "update_subscription" => Some(AuditOp::UpdateSubscription),
         "list_fronts" => Some(AuditOp::ListFronts),
+        "watch_front" => Some(AuditOp::WatchFront),
         _ => None,
     }
 }

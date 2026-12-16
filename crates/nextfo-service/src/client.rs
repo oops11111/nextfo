@@ -93,9 +93,12 @@ pub fn request_budget(request: &Request) -> Duration {
     match request {
         Request::Connect { .. }
         | Request::Retry
+        | Request::ImportSubscription { .. }
         | Request::UpdateSubscription { .. }
+        | Request::WatchFront { .. }
         | Request::Check { egress: true }
         | Request::Disconnect
+        | Request::PrepareUninstall { .. }
         | Request::Unlock { .. }
         | Request::ImportLanding { .. } => BUSINESS_BUDGET,
         _ => LOCAL_BUDGET,
@@ -114,14 +117,19 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
                 Response::Connected
             )
             | (Request::Disconnect, Response::Disconnected { .. })
+            | (
+                Request::PrepareUninstall { .. },
+                Response::Disconnected { block_kept: true }
+            )
             | (Request::Unlock { .. }, Response::Unlocked { .. })
             | (Request::ImportLanding { .. }, Response::Imported { .. })
             | (Request::Check { .. }, Response::Check { .. })
             | (Request::OpenLogDir, Response::LogDir { .. })
             | (
-                Request::UpdateSubscription { .. },
+                Request::UpdateSubscription { .. } | Request::ImportSubscription { .. },
                 Response::SubscriptionUpdated { .. }
             )
+            | (Request::WatchFront { .. }, Response::FrontWatch { .. })
             | (Request::ListFronts, Response::Fronts { .. })
     )
 }
