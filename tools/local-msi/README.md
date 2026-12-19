@@ -1,4 +1,4 @@
-# Nextfo local MSI authoring (Fix17)
+# Nextfo local MSI authoring (Fix20)
 
 These Windows x64 authoring and readback tools accompany the Rust host. The
 workspace build alone does not supply the reviewed recipient materials or a
@@ -14,13 +14,19 @@ the staging tree or any user configuration.
   Use a consistent x64 toolchain and CRT configuration.
 * Compile make.rs and verify.rs with rustc --edition 2021 -D warnings -O.
   Stage Nextfo.ico, msi_remove.dll, the approved input/ tree and its ordered
-  relative paths in list.txt. Run make.exe Nextfo-Fix17-x64.msi and verify.exe
+  relative paths in list.txt. Run make.exe Nextfo-Fix20-x64.msi and verify.exe
   there. Independently compare every expanded CAB entry with its reviewed input.
-  The product and package codes are specific to this test build. Allocate new
-  codes for changed packages.
+  The builder generates fresh product and package codes per local build.
+  A fresh install checks the actual resolved application directory in a
+  deferred SYSTEM action. Only a missing or empty trusted directory under
+  the native Program Files root is eligible, with no registered guard or
+  existing machine-wide Nextfo product. There is no recursive overwrite.
 
 Only full removal schedules the privileged drain, WFP unlock and SCM removal.
-The commit action removes recognized machine-owned files. External import
+Before removing the service the installer checks whether all managed data
+can be removed. The commit action validates and pins the entire tree again
+before deleting recognized machine-owned files. If a later filesystem
+operation fails, retry full removal after resolving the reported conflict. External import
 sources and UI preferences stay in place. If the recovery marker is stale,
 investigate the pending network cleanup before retrying. Do not discard it.
 A failed removal may leave a stopped or removed service. Retry after checking

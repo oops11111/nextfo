@@ -36,7 +36,7 @@ unsafe fn cell(db: u32, table: &str, col: &str, key: &str, value: &str) -> Strin
 fn main() {
     let path = std::env::current_dir()
         .unwrap()
-        .join("Nextfo-Fix17-x64.msi");
+        .join("Nextfo-Fix20-x64.msi");
     unsafe {
         let mut h = 0;
         ok(MsiOpenPackageExW(
@@ -73,7 +73,7 @@ fn main() {
             "19"
         );
         let prop = |k| cell(db, "Property", "Value", "Property", k);
-        assert_eq!(prop("ProductVersion"), "0.1.17");
+        assert_eq!(prop("ProductVersion"), "0.1.20");
         assert_eq!(prop("MsiLogging"), "iwearmo");
         assert_eq!(prop("ProductName"), "跨步 Nextfo");
         assert_eq!(prop("MSIRESTARTMANAGERCONTROL"), "DisableShutdown");
@@ -82,10 +82,23 @@ fn main() {
                 .parse::<u16>()
                 .unwrap()
         };
+        let check = "NextfoCheckInstall";
+        let setter = "NextfoSetTarget";
+        for (name, ty, source, target) in [
+            (check, "3073", "GuardAction", check),
+            (setter, "51", check, "[APPDIR]"),
+        ] {
+            for (col, expected) in [("Type",ty),("Source",source),("Target",target)] {
+                assert_eq!(cell(db,"CustomAction",col,"Action",name),expected);
+            }
+            assert_eq!(cell(db,"InstallExecuteSequence","Condition","Action",name),"NOT Installed");
+        }
         let order = [
             "InstallValidate",
             "NextfoRejectMaintenance",
             "InstallInitialize",
+            setter,
+            check,
             "NextfoRequireRollback",
             action,
             commit,
@@ -113,6 +126,15 @@ fn main() {
             "Action",
             "NextfoRejectMaintenance",
         );
+        // An unconditional directory-exists launch gate would reject trusted
+        // empty folders before the deferred action could inspect them.
+        let mut view = 0;
+        let old = w("SELECT `Condition` FROM `LaunchCondition` WHERE `Condition`='Installed OR NOT OLDNEXTFO'");
+        ok(MsiDatabaseOpenViewW(db, old.as_ptr(), &mut view));
+        ok(MsiViewExecute(view, 0));
+        let mut row = 0;
+        assert_eq!(MsiViewFetch(view, &mut row), 259); // ERROR_NO_MORE_ITEMS
+        ok(MsiCloseHandle(view));
         let launch = "Installed OR NOT HASGUARD";
         assert!(!cell(db, "LaunchCondition", "Description", "Condition", launch).is_empty());
         for (installed, remove, upgrading, registered, should_run, refuse, allowed) in [
@@ -140,6 +162,7 @@ fn main() {
                 ok(MsiSetPropertyW(h, w(key).as_ptr(), w("").as_ptr()));
             }
             for (expr, expected) in [
+                ("NOT Installed", i32::from(installed.is_empty())),
                 (gate.as_str(), 0),
                 (c.as_str(), should_run),
                 (m.as_str(), refuse),

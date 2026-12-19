@@ -3,6 +3,8 @@
 #![cfg(windows)]
 #[path = "msi_remove/cleanup.rs"]
 mod cleanup;
+#[path = "msi_remove/install.rs"]
+mod install;
 use nextfo_service::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
 use std::{
     ffi::OsStr,
@@ -640,19 +642,23 @@ pub extern "system" fn NextfoRemoveGuard(install: u32) -> u32 {
 pub extern "system" fn NextfoCommitCleanup(install: u32) -> u32 {
     execute(install, true)
 }
+fn authorized_action(install: u32, commit: bool) -> bool {
+    // SAFETY: session handle supplied by Windows Installer. Reject immediate,
+    // rollback and out-of-phase execution before touching system state.
+    const SCHEDULED: i32 = 16;
+    const ROLLBACK: i32 = 17;
+    const COMMIT: i32 = 18;
+    let correct_phase = unsafe {
+        MsiGetMode(install, ROLLBACK) == 0
+            && (MsiGetMode(install, COMMIT) != 0) == commit
+            && (commit || MsiGetMode(install, SCHEDULED) != 0)
+    };
+
+    correct_phase && nextfo_service::windows::pipe::system_installer_identity()
+}
 fn execute(install: u32, commit: bool) -> u32 {
     std::panic::catch_unwind(|| {
-        // SAFETY: session handle supplied by Windows Installer. Reject immediate,
-        // rollback and out-of-phase execution before touching system state.
-        const SCHEDULED: i32 = 16;
-        const ROLLBACK: i32 = 17;
-        const COMMIT: i32 = 18;
-        let correct_phase = unsafe {
-            MsiGetMode(install, ROLLBACK) == 0
-                && (MsiGetMode(install, COMMIT) != 0) == commit
-                && (commit || MsiGetMode(install, SCHEDULED) != 0)
-        };
-        if !correct_phase || !nextfo_service::windows::pipe::system_installer_identity() {
+        if !authorized_action(install, commit) {
             report(install, Failure::Identity);
             return 1603;
         }

@@ -195,7 +195,7 @@ fn child(parent: Kind, name: &str) -> Option<Kind> {
     }
 }
 
-fn open(path: &Path, access: u32) -> io::Result<File> {
+pub(super) fn open(path: &Path, access: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | access)
         .share_mode(FILE_SHARE_READ)
@@ -210,7 +210,7 @@ fn safe(info: &BY_HANDLE_FILE_INFORMATION, dir: bool) -> bool {
         && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0)
 }
 
-fn check(file: &File, dir: bool) -> Result<(), ()> {
+pub(super) fn check(file: &File, dir: bool) -> Result<(), ()> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: live handle and writable POD output buffer.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
@@ -271,7 +271,7 @@ fn dispose(pin: File, dir: bool) -> Result<(), ()> {
     (ok != 0).then_some(()).ok_or(())
 }
 
-fn pin_ancestors(data: &Path) -> Result<Vec<File>, ()> {
+pub(super) fn pin_ancestors(data: &Path) -> Result<Vec<File>, ()> {
     let text = data.to_str().ok_or(())?;
     fs_trust::check_path_text(text).map_err(|_| ())?;
     let mut ancestors = Vec::new();
@@ -352,10 +352,10 @@ pub(super) fn cleanup() -> Result<(), ()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn temp(label: &str) -> PathBuf {
+    pub(crate) fn temp(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "nextfo-cleanup-{}-{label}-{}",
             std::process::id(),
