@@ -420,6 +420,17 @@ impl WindowsTunSteps {
             .map_err(|e| e.to_string())
     }
     /// Recorded completion and dirty ledger only; never live NIC/DNS health.
+    /// Compare with the landing actually pinned into this generation's chain,
+    /// including when the first hop is an experimental front.
+    pub fn pinned_landing(&self) -> Option<IpAddr> {
+        let host = self.plan.chain().landing.server.trim();
+        host.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host)
+            .parse()
+            .ok()
+    }
+
     pub fn child_handle(&self) -> Option<std::os::windows::io::OwnedHandle> {
         self.dataplane.child_handle()
     }
@@ -677,6 +688,12 @@ mod tests {
         steps.physical_fixture = Some(physical);
 
         (steps, hop, lan, authority)
+    }
+
+    #[test]
+    fn probe_target_is_the_domain_address_pinned_before_tun() {
+        let (steps, _) = active_fixture();
+        assert_eq!(steps.pinned_landing(), Some(IpAddr::from([192, 0, 2, 9])));
     }
 
     #[test]
