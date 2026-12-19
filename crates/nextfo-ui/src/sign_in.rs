@@ -176,6 +176,30 @@ mod tests {
         a.handle_status(Ok(s));
     }
     #[test]
+    fn release_click_cancels_auto_connect_and_cannot_queue_twice() {
+        let (mut a, rx) = ready(None);
+        a.release_now();
+        assert!(rx.try_recv().is_err());
+        snapshot(&mut a, UiState::Protected, false);
+        assert_eq!(a.release_action(), Some(Key::ReleaseNow));
+        a.release_now();
+        a.release_now();
+        assert!(!a.login.waiting());
+        assert_eq!(rx.try_recv().unwrap().value, Job::ReleaseProtection);
+        assert!(rx.try_recv().is_err());
+        let (mut a, rx) = ready(None);
+        snapshot(
+            &mut a,
+            UiState::Blocked {
+                reason: BlockReason::FoundAtStartup,
+            },
+            true,
+        );
+        a.release_now();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn login_direct_only_once_and_waits_for_cold_start() {
         for ui in [
             UiState::Unprotected,

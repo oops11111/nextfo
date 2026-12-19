@@ -905,6 +905,39 @@ impl NextfoApp {
         }
     }
 
+    fn release_action(&self) -> Option<Key> {
+        use crate::model::{BlockKind, Resident};
+        if !self.backend_started
+            || self.exiting
+            || self.first_run.is_some()
+            || self.vm.view() != View::Main
+            || !self.vm.unlock_available()
+            || !self.vm.first_run_connect_enabled()
+            || self.watch.pending
+        {
+            return None;
+        }
+        match self.vm.resident() {
+            Some(Resident::Protected) => Some(Key::ReleaseNow),
+            Some(Resident::Blocked(kind)) if kind != BlockKind::GuardUnreadable => {
+                Some(Key::ReleaseBlocked)
+            }
+            _ => None,
+        }
+    }
+    fn release_now(&mut self) {
+        if self.release_action().is_none() {
+            return;
+        }
+        self.login.cancel();
+        self.stop_watch();
+        if let Some(ticket) = self.vm.start_ticketed(Command::Unlock) {
+            if self.queue(Job::ReleaseProtection).is_err() {
+                self.vm.command_not_queued(ticket, Command::Unlock);
+            }
+        }
+    }
+
     fn submit_unlock(&mut self) {
         if !self.backend_started {
             return;

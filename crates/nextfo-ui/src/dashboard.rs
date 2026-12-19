@@ -681,7 +681,17 @@ impl NextfoApp {
                     ui.add_space(gap);
                 }
                 self.secondary_row(ui, k);
-                self.login_controls(ui);
+                ui.horizontal_wrapped(|ui| {
+                    self.login_controls(ui);
+                    if let Some(key) = self.release_action() {
+                        let button = egui::Button::new(
+                            RichText::new(key.text(self.vm.lang)).color(c(palette::OCHRE_RED)),
+                        );
+                        if ui.add(button).clicked() {
+                            self.release_now();
+                        }
+                    }
+                });
                 ui.add_space(gap);
                 ui.separator();
                 let lang = self.vm.lang;

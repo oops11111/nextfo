@@ -20,6 +20,7 @@ pub const INSTALL_PARAMETERS: &str = "service install --i-understand";
 
 /// Only the explicitly confirmed emergency action uses this command.
 pub const UNLOCK_PARAMETERS: &str = "guard unlock --i-understand --via-service";
+pub const RELEASE_PARAMETERS: &str = "guard release --i-understand --via-service";
 
 /// How long an elevated child may run before the wait gives up.
 /// The child is not killed on timeout: only our handle is closed, the
@@ -217,11 +218,28 @@ pub fn unlock_guard(
     ui_exe: &Path,
     peek: &dyn Fn(&Path) -> bool,
 ) -> Result<(), crate::model::Failure> {
+    elevate_guard(elevator, ui_exe, peek, UNLOCK_PARAMETERS)
+}
+
+pub fn release_guard(
+    elevator: &dyn Elevator,
+    ui_exe: &Path,
+    peek: &dyn Fn(&Path) -> bool,
+) -> Result<(), crate::model::Failure> {
+    elevate_guard(elevator, ui_exe, peek, RELEASE_PARAMETERS)
+}
+
+fn elevate_guard(
+    elevator: &dyn Elevator,
+    ui_exe: &Path,
+    peek: &dyn Fn(&Path) -> bool,
+    params: &'static str,
+) -> Result<(), crate::model::Failure> {
     use crate::model::Failure;
     let cli = cli_next_to(ui_exe)
         .filter(|p| p.is_absolute() && peek(p))
         .ok_or(Failure::ElevationFailed)?;
-    match elevator.run_elevated(&cli, UNLOCK_PARAMETERS, ELEVATE_WAIT_BUDGET) {
+    match elevator.run_elevated(&cli, params, ELEVATE_WAIT_BUDGET) {
         Ok(0) => Ok(()),
         // A nonzero CLI exit may follow an issued service mutation, and
         // so may a timed-out wait: the result goes through the existing
@@ -401,6 +419,18 @@ mod tests {
         } else {
             PathBuf::from("/opt/nextfo/nextfo-ui.exe")
         }
+    }
+
+    #[test]
+    fn release_only_elevates_the_fixed_service_command_once() {
+        let fake = FakeElevator::new(Err(ElevateError::Cancelled));
+        assert_eq!(
+            release_guard(&fake, &ui_exe(), &|_| true),
+            Err(crate::model::Failure::ElevationCancelled)
+        );
+        let calls = fake.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "guard release --i-understand --via-service");
     }
 
     #[test]

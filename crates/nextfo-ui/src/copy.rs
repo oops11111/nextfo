@@ -192,6 +192,8 @@ copy_table! {
     ActCheck => "检查", "Check";
     ActLogDir => "日志文件夹", "Log folder";
     ActUnlock => "紧急解除", "Emergency unlock";
+    ReleaseNow => "断开并解除保护", "Disconnect and turn off protection";
+    ReleaseBlocked => "解除保护", "Turn off protection";
 
     // Protected window footer.
     FooterProtected => "你的 VPS 运营方可以看到出口流量", "Your VPS operator can see your exit traffic";

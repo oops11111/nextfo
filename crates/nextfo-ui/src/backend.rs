@@ -94,6 +94,9 @@ pub trait Backend {
     }
     /// Sends `request`, returns the reply.
     fn call(&mut self, request: Request) -> Result<Response, Failure>;
+    fn release_protection(&mut self) -> Result<(), Failure> {
+        Err(Failure::ElevationFailed)
+    }
     /// Explicit confirmed unlock; production supplies an elevated adjacent CLI.
     fn unlock(&mut self) -> Result<(), Failure> {
         match self.call(request_for(Command::Unlock, None))? {
@@ -145,7 +148,10 @@ impl Backend for PipeBackend {
     fn call(&mut self, request: Request) -> Result<Response, Failure> {
         // Confirmed UI Unlock has a separate privileged dispatch, never an
         // ordinary-token attempt (including after elevation fails).
-        if matches!(request, Request::Unlock { .. }) {
+        if matches!(
+            request,
+            Request::Unlock { .. } | Request::ReleaseProtection { .. }
+        ) {
             return Err(Failure::Protocol);
         }
         let classify: fn(ClientError) -> Failure =
@@ -178,6 +184,16 @@ impl Backend for PipeBackend {
         {
             Err(Failure::ElevationFailed)
         }
+    }
+
+    #[cfg(windows)]
+    fn release_protection(&mut self) -> Result<(), Failure> {
+        let exe = std::env::current_exe().map_err(|_| Failure::ElevationFailed)?;
+        crate::elevate::release_guard(
+            &crate::elevate::ShellRunas,
+            &exe,
+            &crate::elevate::cli_looks_valid,
+        )
     }
 
     fn status(&mut self, budget: Duration) -> Result<Response, Failure> {
@@ -414,6 +430,24 @@ fn run_command_observed(
     }
 }
 
+fn release_once(backend: &mut dyn Backend) -> Outcome {
+    use nextfo_service::protocol::{SessionState, UiState};
+    if let Err(error) = backend.release_protection() {
+        return Outcome::Failed(Command::Unlock, error);
+    }
+    match poll_status(backend) {
+        Ok(s)
+            if s.ui == UiState::Unprotected
+                && s.session == SessionState::Idle
+                && s.guard_error.is_none()
+                && s.guard.as_ref().is_some_and(|g| g.is_clean()) =>
+        {
+            Outcome::Done(Command::Unlock)
+        }
+        _ => Outcome::Failed(Command::Unlock, Failure::Unknown),
+    }
+}
+
 fn reply_matches(cmd: Command, resp: &Response) -> bool {
     match (cmd, resp) {
         // A disconnect that dropped the block is not a success: the
@@ -524,6 +558,8 @@ pub enum Update {
 /// Messages from the UI to the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
+    /// One explicit elevation for a serialized disconnect and release.
+    ReleaseProtection,
     Watch {
         front_ref: String,
         stamp: SnapshotStamp,
@@ -742,6 +778,15 @@ pub fn run_worker(
                     };
                     if matches!(outcome, Outcome::Failed(_, Failure::Unknown)) {
                         recovery = Some((std::time::Instant::now(), 0));
+                    }
+                    if !publish(ticket, Update::Outcome(outcome)) {
+                        return;
+                    }
+                }
+                Job::ReleaseProtection => {
+                    let outcome = release_once(backend);
+                    if matches!(outcome, Outcome::Failed(_, Failure::Unknown)) {
+                        recovery = Some((Instant::now(), 0));
                     }
                     if !publish(ticket, Update::Outcome(outcome)) {
                         return;
