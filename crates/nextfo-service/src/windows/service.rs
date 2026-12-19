@@ -44,7 +44,7 @@ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 /// SCM hint, not a deadline after which it is safe to abandon a worker.
 const STOP_WAIT_HINT: Duration = Duration::from_secs(5);
 /// Idle wake-up of the event loop when nothing is pending.
-const IDLE_TICK: Duration = Duration::from_secs(60);
+const IDLE_TICK: Duration = Duration::from_secs(1);
 
 /// Events for the service main loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,7 +521,8 @@ fn run_service() -> windows_service::Result<()> {
         let wait = debouncer
             .deadline()
             .map(|d| Duration::from_millis(d.saturating_sub(now_ms())))
-            .unwrap_or(IDLE_TICK);
+            .unwrap_or(IDLE_TICK)
+            .min(IDLE_TICK);
         match event_rx.recv_timeout(wait) {
             Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(Event::NetChange | Event::Resume) => debouncer.event(now_ms()),
@@ -529,6 +530,12 @@ fn run_service() -> windows_service::Result<()> {
         }
         if stop.is_requested() {
             break;
+        }
+        // Don't queue behind an active request or delay stop admission.
+        if let Ok(mut owner) = core.try_lock() {
+            if !stop.is_requested() {
+                owner.reap_exited_child();
+            }
         }
         if debouncer.fire_if_due(now_ms()) {
             // Re-detect + one-transaction re-apply inside the session;
