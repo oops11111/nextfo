@@ -229,13 +229,6 @@ pub(super) fn draw_glyph(p: &egui::Painter, center: Pos2, size: f32, g: Glyph, c
         }
     }
 }
-fn cols(width: f32) -> (usize, usize) {
-    if width >= 720. {
-        (3, 4)
-    } else {
-        (1, 2)
-    }
-}
 fn icon(ui: &mut egui::Ui, g: Glyph, size: f32, color: Color32) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     draw_glyph(ui.painter(), r.center(), size, g, color);
@@ -280,22 +273,12 @@ impl NextfoApp {
         ui.separator();
     }
 
-    fn hero(&mut self, ui: &mut egui::Ui, compact: bool) {
+    fn hero(&mut self, ui: &mut egui::Ui) {
         let state = self.vm.resident();
         let lang = self.vm.lang;
-        let narrow = ui.ctx().content_rect().width() < 520.;
-        let size = if narrow {
-            42.
-        } else if compact {
-            48.
-        } else {
-            74.
-        };
+        let size = 42.;
         ui.vertical_centered(|ui| {
-            let (r, _) = ui.allocate_exact_size(
-                Vec2::splat(size + if compact { 8. } else { 30. }),
-                Sense::hover(),
-            );
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(size + 8.), Sense::hover());
             let col = match state {
                 Some(Resident::Protected) => c(palette::TEAL),
                 Some(r) => c(r.shape().color()),
@@ -325,13 +308,7 @@ impl NextfoApp {
             }
             ui.label(
                 RichText::new(self.vm.state_word().text(lang))
-                    .size(if narrow {
-                        25.
-                    } else if compact {
-                        28.
-                    } else {
-                        36.
-                    })
+                    .size(25.)
                     .strong()
                     .color(c(palette::INK)),
             );
@@ -398,7 +375,7 @@ impl NextfoApp {
         }
     }
 
-    fn sources(&mut self, ui: &mut egui::Ui, wide: bool, short: bool) {
+    fn sources(&mut self, ui: &mut egui::Ui) {
         let lang = self.vm.lang;
         let t = |k: Key| k.text(lang);
         let m = &self.vm.meta;
@@ -465,34 +442,16 @@ impl NextfoApp {
                 m.has_subscription() && !m.sub_failed,
             ),
         ];
-        let h = if wide {
-            72.
-        } else if short {
-            38.
-        } else {
-            54.
-        };
-        let gap = if wide {
-            12.
-        } else if short {
-            4.
-        } else {
-            6.
-        };
         let mut clicked = None;
-        let w = if wide {
-            (ui.available_width() - gap * 2.) / 3.
-        } else {
-            ui.available_width()
-        };
-        let render = |ui: &mut egui::Ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(gap);
+        let w = ui.available_width();
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.);
             for (g, title, value, extra, s, good) in entries {
                 let button = egui::Button::new("")
                     .fill(c(palette::CARD))
                     .stroke(border())
                     .corner_radius(12)
-                    .min_size(vec2(w, h));
+                    .min_size(vec2(w, 38.));
                 let resp = ui.add_enabled(s.enabled, button);
                 let r = resp.rect;
                 let p = ui.painter();
@@ -507,16 +466,14 @@ impl NextfoApp {
                 let x = r.left() + 50.;
                 let y = r.center().y;
                 p.text(
-                    pos2(x, if wide { y - 12. } else { y }),
+                    pos2(x, y),
                     Align2::LEFT_CENTER,
                     t(title),
                     FontId::proportional(12.),
                     c(palette::MUTED),
                 );
-                let area = Rect::from_min_max(
-                    pos2(if wide { x } else { x + 103. }, r.top()),
-                    pos2(r.right() - 38., r.bottom()),
-                );
+                let area =
+                    Rect::from_min_max(pos2(x + 103., r.top()), pos2(r.right() - 38., r.bottom()));
                 let galley = p.layout(
                     value.to_owned(),
                     FontId::proportional(14.),
@@ -528,20 +485,15 @@ impl NextfoApp {
                 if overflow {
                     clip.max.x -= 16.;
                 }
-                let label_y = if wide { y + 10. } else { y };
-                let px = if wide {
-                    area.left()
-                } else {
-                    (area.right() - galley.size().x).max(area.left())
-                };
+                let px = (area.right() - galley.size().x).max(area.left());
                 p.with_clip_rect(clip).galley(
-                    pos2(px, label_y - galley.size().y / 2.),
+                    pos2(px, y - galley.size().y / 2.),
                     galley,
                     c(palette::INK),
                 );
                 if overflow {
                     p.text(
-                        pos2(area.right(), label_y),
+                        pos2(area.right(), y),
                         Align2::RIGHT_CENTER,
                         "…",
                         FontId::proportional(14.),
@@ -573,28 +525,23 @@ impl NextfoApp {
                 let hint = format!("{} · {}\n{}", t(s.label), value, extra);
                 resp.on_hover_text(&hint).on_disabled_hover_text(&hint);
             }
-        };
-        if wide {
-            ui.horizontal(render);
-        } else {
-            ui.vertical(render);
-        }
+        });
         if let Some(s) = clicked {
             self.dispatch_secondary(s);
         }
     }
 
-    fn secondary_row(&mut self, ui: &mut egui::Ui, n: usize) {
+    fn secondary_rows(&mut self, ui: &mut egui::Ui) {
         let lang = self.vm.lang;
         let mut clicked = None;
-        let w = (ui.available_width() - (n - 1) as f32 * 8.) / n as f32;
+        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
         for slots in [
             (SecondaryAction::Diagnostics, Glyph::Diag),
             (SecondaryAction::OpenUnlock, Glyph::Unlock),
             (SecondaryAction::ExitFilePanel, Glyph::File),
             (SecondaryAction::AccelPanel, Glyph::Speed),
         ]
-        .chunks(n)
+        .chunks(2)
         {
             ui.horizontal(|ui| {
                 for &(action, glyph) in slots {
@@ -616,15 +563,13 @@ impl NextfoApp {
                             .stroke(border())
                             .corner_radius(8);
                     let response = ui.add_enabled(s.enabled, btn);
-                    if w > 180. || (lang == Lang::Zh && w > 135.) {
-                        draw_glyph(
-                            ui.painter(),
-                            response.rect.left_center() + vec2(18., 0.),
-                            16.,
-                            glyph,
-                            if s.enabled { color } else { c(palette::STONE) },
-                        );
-                    }
+                    draw_glyph(
+                        ui.painter(),
+                        response.rect.left_center() + vec2(18., 0.),
+                        16.,
+                        glyph,
+                        if s.enabled { color } else { c(palette::STONE) },
+                    );
                     #[cfg(test)]
                     if s.action == SecondaryAction::OpenUnlock {
                         ui_submit_integration_tests::record_hit(
@@ -644,43 +589,21 @@ impl NextfoApp {
         }
     }
     pub(super) fn dashboard(&mut self, ui: &mut egui::Ui) {
-        let width = ui.ctx().content_rect().width();
-        let (n, k) = cols(width);
-        let wide = n == 3;
-        let available = ui.available_height();
-        let compact = !wide || available < 525. || self.vm.banner().is_some();
-        let short = available < 540.;
-        let gap = if short { 3. } else { 13. };
-        if short {
-            ui.spacing_mut().item_spacing.y = 3.;
-        }
-        let extra = (available - if wide { 536. } else { 580. }).max(0.);
-        ui.add_space(gap + extra * 0.43);
-        self.hero(ui, compact);
+        let gap = 3.;
+        ui.spacing_mut().item_spacing.y = gap;
         ui.add_space(gap);
-        let pinned = (!wide && short) || self.vm.banner().is_some() && (!wide || short);
-        if pinned {
-            self.main_button(ui);
-            ui.add_space(3.);
-        }
+        self.hero(ui);
+        ui.add_space(gap);
+        self.main_button(ui);
+        ui.add_space(gap);
         egui::ScrollArea::vertical()
-            .id_salt(("dashboard-body", wide, pinned))
+            .id_salt("dashboard-body")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if pinned {
-                    self.failure_line(ui);
-                }
-                if wide {
-                    ui.add_space(8.);
-                }
-                self.sources(ui, wide, short);
+                self.failure_line(ui);
+                self.sources(ui);
                 ui.add_space(gap);
-                if !pinned {
-                    self.main_button(ui);
-                    self.failure_line(ui);
-                    ui.add_space(gap);
-                }
-                self.secondary_row(ui, k);
+                self.secondary_rows(ui);
                 ui.horizontal_wrapped(|ui| {
                     self.login_controls(ui);
                     if let Some(key) = self.release_action() {
