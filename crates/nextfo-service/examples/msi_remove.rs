@@ -25,6 +25,7 @@ enum Failure {
     Guard,
     Restore,
     Data,
+    DataBusy,
     Identity,
     Query,
     Stop,
@@ -35,6 +36,7 @@ type Result<T> = std::result::Result<T, Failure>;
 
 trait Removal {
     fn prepare(&mut self) -> Result<()>;
+    fn preflight(&mut self) -> Result<()>;
     fn restored(&mut self) -> Result<()>;
     fn unlock(&mut self) -> Result<()>;
     fn exited(&mut self) -> Result<()>;
@@ -70,6 +72,10 @@ fn remove(ops: &mut impl Removal) -> Result<()> {
         }
         false
     };
+    // Inspect before the exclusive restoration fence is created. A data
+    // issue must not strand a drained user offline, so still verify recovery
+    // and explicitly unlock before reporting it. Do not remove the service.
+    let data = ops.preflight();
     ops.restored()?;
     if present {
         ops.verify()?;
@@ -86,6 +92,7 @@ fn remove(ops: &mut impl Removal) -> Result<()> {
     }
     ops.unlock()?;
     ops.check_clean()?;
+    data?;
     if present {
         if running {
             ops.stop()?;
@@ -155,6 +162,9 @@ mod tests {
         fn prepare(&mut self) -> Result<()> {
             self.step("drain", Failure::Restore)
         }
+        fn preflight(&mut self) -> Result<()> {
+            self.step("inventory", Failure::DataBusy)
+        }
         fn restored(&mut self) -> Result<()> {
             self.step("restore", Failure::Restore)
         }
@@ -217,12 +227,43 @@ mod tests {
         assert_eq!(
             f.calls,
             [
-                "open", "verify", "state", "drain", "restore", "verify", "state", "unlock", "pre",
-                "stop", "state", "state", "exit", "post", "verify", "state", "delete", "absent",
-                "absent", "final"
+                "open",
+                "verify",
+                "state",
+                "drain",
+                "inventory",
+                "restore",
+                "verify",
+                "state",
+                "unlock",
+                "pre",
+                "stop",
+                "state",
+                "state",
+                "exit",
+                "post",
+                "verify",
+                "state",
+                "delete",
+                "absent",
+                "absent",
+                "final"
             ]
         );
     }
+    #[test]
+    fn blocked_data_removal_keeps_service_and_allows_retry_after_verified_unlock() {
+        let mut f = fake(&[Running, Running]);
+        f.fail = Some("inventory");
+        assert_eq!(remove(&mut f), Err(Failure::DataBusy));
+        assert!(f.calls.ends_with(&["unlock", "pre"]));
+        assert!(!f.calls.contains(&"stop"));
+        assert!(!f.calls.contains(&"delete"));
+        f.fail = None;
+        f.states = [Running, Running, Stopped].into();
+        assert_eq!(remove(&mut f), Ok(()));
+    }
+
     #[test]
     fn absent_stopped_or_stopping() {
         for states in [&[][..], &[Stopped], &[StopPending, Stopped]] {
@@ -388,6 +429,12 @@ impl Removal for Local {
         }
         self.deadline = Instant::now() + Duration::from_secs(45);
         info(self.install, "session drain ok");
+        Ok(())
+    }
+    fn preflight(&mut self) -> Result<()> {
+        info(self.install, "managed data preflight begin");
+        cleanup::preflight().map_err(|_| Failure::DataBusy)?;
+        info(self.install, "managed data preflight ok");
         Ok(())
     }
     fn restored(&mut self) -> Result<()> {
@@ -559,6 +606,7 @@ fn report(install: u32, error: Failure) {
     let msg=match error{
         Failure::Guard=>"无法确认网络保护已解除。请重试卸载。会话已清理时可在管理员终端运行 nextfo-cli guard unlock --i-understand 后重试。 (U01)",
         Failure::Restore=>"无法确认会话、路由、DNS 和隧道已恢复。已暂停卸载，请检查守卫服务后重试。 (U07)",
+        Failure::DataBusy=>"守卫规则已解除，未删除服务或数据。请关闭占用程序，检查未知文件或权限后重试卸载。 (U09)",
         Failure::Data=>"服务已移除，数据清理未完成。请关闭占用的程序并检查未识别文件后重试。 (U08)",
         Failure::Identity=>"守卫服务与本安装包不匹配，未删除服务。 (U02)",
         Failure::Query=>"无法核实守卫服务状态，请检查管理员权限。 (U03)",
