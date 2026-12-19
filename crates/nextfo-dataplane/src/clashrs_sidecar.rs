@@ -72,6 +72,14 @@ pub struct ClashRsSidecar {
 }
 
 impl ClashRsSidecar {
+    /// Duplicate this exact process handle, so a later PID reuse cannot
+    /// validate a stale operation.
+    #[cfg(windows)]
+    pub fn child_handle(&self) -> Option<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::AsHandle;
+        self.child.as_ref()?.as_handle().try_clone_to_owned().ok()
+    }
+
     pub fn passive_child(&mut self) -> ChildObservation {
         observe_child(self.child.as_mut().map(Child::try_wait))
     }

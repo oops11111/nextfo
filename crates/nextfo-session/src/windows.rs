@@ -420,6 +420,10 @@ impl WindowsTunSteps {
             .map_err(|e| e.to_string())
     }
     /// Recorded completion and dirty ledger only; never live NIC/DNS health.
+    pub fn child_handle(&self) -> Option<std::os::windows::io::OwnedHandle> {
+        self.dataplane.child_handle()
+    }
+
     pub fn passive_observation(&mut self) -> PassiveTunObservation {
         use nextfo_dataplane::clashrs_sidecar::ChildObservation as C;
         let (routes, dns) = self

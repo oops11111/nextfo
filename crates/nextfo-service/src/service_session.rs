@@ -352,6 +352,14 @@ pub trait SessionHost {
     /// HTTP GET of `url` (no proxy, routing table decides; at most
     /// `max_bytes`; status 200 only). Never opens a WFP permit.
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError>;
+
+    /// An active subscription fetch must stay bound to the same child.
+    fn subscription_context(
+        &self,
+        _running: &Self::Running,
+    ) -> Option<nextfo_core::operation::OperationContext> {
+        None
+    }
     /// Called only for an explicit check after core protection gates.
     fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
         nextfo_core::operation::OperationContext::with_budget(
@@ -987,6 +995,26 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         let parts = validate_subscription_url(url)
             .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
         let secrets = [url, parts.host.as_str()];
+        let stopped = || failed("subscription session unavailable; the stored copy was kept");
+        let context = match &self.running {
+            Some((running, _)) => Some(
+                self.host
+                    .subscription_context(running)
+                    .ok_or_else(stopped)?,
+            ),
+            None => None,
+        };
+        let ensure_current = || {
+            if context.as_ref().is_some_and(|ctx| ctx.remaining().is_err()) {
+                return Err(stopped());
+            }
+            Ok(())
+        };
+        ensure_current()?;
+        #[cfg(windows)]
+        let _scope = context
+            .clone()
+            .map(nextfo_dataplane::windows_helper::enter_context);
         let bytes = self
             .host
             .http_get(url, MAX_CLIENT_FILE_BYTES as usize)
@@ -1000,6 +1028,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 ))
             })?;
         let summary = subscription_summary(&bytes)?;
+        ensure_current()?;
         self.host
             .store_subscription(dir, &bytes, is_new.then_some(url.as_bytes()))
             .map_err(|e| failed(redact_borrowed(&e, secrets)))?;
@@ -1361,6 +1390,20 @@ mod tests {
             }
             result
         }
+        fn subscription_context(
+            &self,
+            _: &Running,
+        ) -> Option<nextfo_core::operation::OperationContext> {
+            let state = self.process_state.clone();
+            Some(nextfo_core::operation::OperationContext::setup(Arc::new(
+                move || {
+                    state
+                        .as_ref()
+                        .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst) != 0)
+                },
+            )))
+        }
+
         fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
             #[cfg(windows)]
             self.probe_deadlines
@@ -2651,6 +2694,24 @@ mod tests {
             Some(&SUB_URL.as_bytes().to_vec())
         );
     }
+    #[test]
+    fn subscription_cannot_commit_after_sidecar_exit() {
+        use std::sync::atomic::AtomicU8;
+        for after in [0, 1, 2] {
+            let user = standard_user();
+            let mut h = host_for(&user.sid);
+            h.http.insert(SUB_URL.into(), Ok(SUB.as_bytes().to_vec()));
+            h.process_state = Some(Arc::new(AtomicU8::new(0)));
+            h.state_after_http = Some(after);
+            let mut s = ServiceSession::new(h);
+            s.connect(&params(), Some(&user)).unwrap();
+            let result = s.update_subscription(Some(&sub_url()), Some(&user));
+            assert_eq!(s.host().fetched.len(), 1);
+            assert_eq!(result.is_ok(), after == 0);
+            assert_eq!(s.host().store.is_empty(), after != 0);
+        }
+    }
+
     #[test]
     fn update_subscription_fetches_validates_and_stores_per_caller() {
         let user = standard_user();
