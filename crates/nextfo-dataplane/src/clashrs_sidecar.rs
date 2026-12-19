@@ -18,6 +18,9 @@ use crate::clashrs_config::render_with_tun_runtime;
 use crate::clashrs_config::{render_clash_rs_config, CLASH_RS_TAG};
 use crate::{ChainConfig, Dataplane, DataplaneError, DataplaneStatus, Inbound};
 
+#[cfg(windows)]
+mod tun_job;
+
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const TUN_READY_TIMEOUT: Duration = Duration::from_secs(45);
 // Usable TUN readiness is distinct from SOCKS readiness and adapter LUID lookup.
@@ -64,6 +67,8 @@ pub struct ClashRsSidecar {
     bin: PathBuf,
     expected_bin_sha256: Option<String>,
     child: Option<Child>,
+    #[cfg(windows)]
+    tun_job: Option<tun_job::TunJob>,
     workdir: Option<PathBuf>,
     status: DataplaneStatus,
     protected_base: Option<PathBuf>,
@@ -77,10 +82,17 @@ impl ClashRsSidecar {
     #[cfg(windows)]
     pub fn child_handle(&self) -> Option<std::os::windows::io::OwnedHandle> {
         use std::os::windows::io::AsHandle;
+        if let Some(job) = &self.tun_job {
+            return job.root_handle().ok();
+        }
         self.child.as_ref()?.as_handle().try_clone_to_owned().ok()
     }
 
     pub fn passive_child(&mut self) -> ChildObservation {
+        #[cfg(windows)]
+        if let Some(job) = &self.tun_job {
+            return job.root();
+        }
         observe_child(self.child.as_mut().map(Child::try_wait))
     }
     /// Creates a sidecar that will invoke `bin` on [`Dataplane::start`].
@@ -92,6 +104,8 @@ impl ClashRsSidecar {
             bin: bin.into(),
             expected_bin_sha256: BUILD_CLASH_RS_SHA256.map(str::to_ascii_lowercase),
             child: None,
+            #[cfg(windows)]
+            tun_job: None,
             workdir: None,
             status: DataplaneStatus::Stopped,
             protected_base: None,
@@ -110,13 +124,13 @@ impl ClashRsSidecar {
 
     /// Checks the actual child process, without logging its output or configuration.
     pub fn check_running(&mut self) -> Result<(), String> {
-        match self.child.as_mut().map(Child::try_wait) {
-            Some(Ok(None)) => Ok(()),
-            Some(Ok(Some(_))) | None => {
+        match self.passive_child() {
+            ChildObservation::Running => Ok(()),
+            ChildObservation::Exited | ChildObservation::NotStarted => {
                 self.status = DataplaneStatus::Stopped;
                 Err("clash-rs dataplane exited; restoring routes and DNS".into())
             }
-            Some(Err(_)) => {
+            ChildObservation::Unknown => {
                 Err("cannot inspect clash-rs dataplane; restoring routes and DNS".into())
             }
         }
@@ -130,6 +144,10 @@ impl ClashRsSidecar {
     /// Ownership, not liveness: a stopped process may still own a profile
     /// whose deletion failed. Used when returning a failed-start owner.
     pub fn has_cleanup_resources(&self) -> bool {
+        #[cfg(windows)]
+        if self.tun_job.is_some() {
+            return true;
+        }
         self.child.is_some() || self.workdir.is_some()
     }
 
@@ -210,7 +228,7 @@ impl ClashRsSidecar {
 
 impl Dataplane for ClashRsSidecar {
     fn start(&mut self, chain: &ChainConfig) -> Result<(), DataplaneError> {
-        if self.child.is_some() || self.workdir.is_some() {
+        if self.has_cleanup_resources() {
             self.stop()?;
         }
 
@@ -308,6 +326,45 @@ impl Dataplane for ClashRsSidecar {
         )?;
         let workdir = self.workdir.as_ref().expect("owned workdir");
 
+        #[cfg(windows)]
+        if tun_mode {
+            let launched = tun_job::TunJob::spawn(
+                &exe,
+                workdir,
+                &config_path,
+                image_pin,
+                yaml.as_bytes(),
+                dns_reservation,
+            );
+            let job = launched.map_err(|_| {
+                self.rollback_start(DataplaneError::StartFailed(
+                    "isolated TUN process creation failed".into(),
+                ))
+            })?;
+            self.tun_job = Some(job);
+            let job = self.tun_job.as_ref().expect("owned TUN job");
+            let ready = wait_socks_with(
+                &setup_context(),
+                &SystemClock,
+                TUN_READY_TIMEOUT,
+                &mut || job.root() == ChildObservation::Running,
+                &mut |budget| TcpStream::connect_timeout(&listen, budget).is_ok(),
+            )
+            .and_then(|()| {
+                crate::tun_windows::wait_tun_ready(WINDOWS_USABLE_TUN_READY_TIMEOUT, &mut || {
+                    match job.root() {
+                        ChildObservation::Running => Ok(()),
+                        _ => Err("child unavailable".into()),
+                    }
+                })
+                .map_err(|error| DataplaneError::StartFailed(error.to_string()))
+            });
+            ready.map_err(|error| self.rollback_start(error))?;
+            self.status = DataplaneStatus::Running;
+            return Ok(());
+        }
+
+        // On Windows, only non-TUN inbounds use an ordinary Child.
         // No raw sidecar log file: upstream logs can contain node addresses.
         // Console output is discarded.
         let mut cmd = Command::new(&exe);
@@ -339,21 +396,7 @@ impl Dataplane for ClashRsSidecar {
                     DataplaneError::StartFailed(format!("failed to spawn clash-rs: {e}"))
                 })
             },
-            |child| {
-                wait_until_ready(listen, child, ready)?;
-                #[cfg(windows)]
-                if tun_mode {
-                    crate::tun_windows::wait_tun_ready(
-                        WINDOWS_USABLE_TUN_READY_TIMEOUT,
-                        &mut || match child.try_wait() {
-                            Ok(None) => Ok(()),
-                            _ => Err("child unavailable".into()),
-                        },
-                    )
-                    .map_err(|error| DataplaneError::StartFailed(error.to_string()))?;
-                }
-                Ok(())
-            },
+            |child| wait_until_ready(listen, child, ready),
         )?;
 
         self.status = DataplaneStatus::Running;
@@ -364,6 +407,11 @@ impl Dataplane for ClashRsSidecar {
         #[cfg(windows)]
         let _cleanup = crate::windows_helper::enter_cleanup();
         let context = cleanup_context();
+        #[cfg(windows)]
+        if let Some(job) = self.tun_job.as_mut() {
+            terminate_with(job, &context, &SystemClock)?;
+            self.tun_job.take();
+        }
         if let Some(child) = self.child.as_mut() {
             terminate_with(child, &context, &SystemClock)?;
         }
@@ -419,6 +467,14 @@ impl Drop for ClashRsSidecar {
 
 impl ClashRsSidecar {
     fn final_cleanup(&mut self, report: &mut dyn FnMut(&'static str)) {
+        #[cfg(windows)]
+        if let Some(job) = self.tun_job.as_mut() {
+            while job.exited() != Ok(true) {
+                let _ = job.kill();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.tun_job.take();
+        }
         if let Some(child) = self.child.as_mut() {
             // Last owner cannot abandon a live child. Exceptional OS failure
             // can keep this stack waiting; ordinary stop remains bounded.
@@ -870,7 +926,18 @@ fn prepare_tun_session(
     // Keep the exact hashed image read-locked through the probe and spawn.
     let pin = verify_clash_rs_binary_with(&dest_exe, Some(build_pin), probe)?;
     let config_path = workdir.join(CONFIG_FILE);
-    write_secret_file(&config_path, yaml, protected)?;
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&config_path)
+        .and_then(|mut file| file.write_all(yaml))
+        .map_err(|_| {
+            DataplaneError::StartFailed("failed to create temporary TUN profile".into())
+        })?;
+    if !protected {
+        tighten_acl(&config_path)?;
+    }
     Ok((dest_exe, config_path, pin))
 }
 

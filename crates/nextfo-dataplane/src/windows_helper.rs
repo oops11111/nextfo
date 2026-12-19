@@ -172,7 +172,7 @@ pub fn system_helper(program: &str) -> io::Result<PathBuf> {
 }
 
 /// Windows argv quoting, including backslashes before quote/end.
-fn quote(arg: &str) -> String {
+pub(crate) fn quote(arg: &str) -> String {
     let mut result = String::from("\"");
     let mut slashes = 0;
     for ch in arg.chars() {
@@ -195,25 +195,39 @@ fn quote(arg: &str) -> String {
     result
 }
 
-struct Attributes {
+pub(crate) struct Attributes {
     _storage: Vec<usize>,
     _handles: Box<[HANDLE]>,
-    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _job: Option<Box<HANDLE>>,
+    pub(crate) list: LPPROC_THREAD_ATTRIBUTE_LIST,
 }
 impl Attributes {
     fn new(handles: &[HANDLE]) -> io::Result<Self> {
+        Self::build(handles, None)
+    }
+
+    pub(crate) fn for_tun(null_device: HANDLE, job: HANDLE) -> io::Result<Self> {
+        Self::build(&[null_device], Some(Box::new(job)))
+    }
+
+    fn build(handles: &[HANDLE], job: Option<Box<HANDLE>>) -> io::Result<Self> {
+        let count = 1 + u32::from(job.is_some());
         let handles: Box<[HANDLE]> = handles.into();
         unsafe {
             let mut bytes = 0;
-            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes);
+            InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes);
+            if bytes == 0 {
+                return Err(failure("attribute sizing failed"));
+            }
             let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
             let list = storage.as_mut_ptr().cast();
-            if InitializeProcThreadAttributeList(list, 1, 0, &mut bytes) == 0 {
+            if InitializeProcThreadAttributeList(list, count, 0, &mut bytes) == 0 {
                 return Err(failure("helper handle whitelist failed"));
             }
             let result = Self {
                 _storage: storage,
                 _handles: handles,
+                _job: job,
                 list,
             };
             if UpdateProcThreadAttribute(
@@ -227,6 +241,22 @@ impl Attributes {
             ) == 0
             {
                 return Err(failure("helper handle whitelist failed"));
+            }
+            if let Some(job) = result._job.as_deref() {
+                // Windows keeps the pointer until the attribute list is destroyed.
+                // The sole job handle stays in the parent; it is not whitelisted.
+                if UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                    std::ptr::from_ref(job).cast(),
+                    size_of::<HANDLE>(),
+                    null_mut(),
+                    null(),
+                ) == 0
+                {
+                    return Err(failure("atomic job assignment unavailable"));
+                }
             }
             Ok(result)
         }
