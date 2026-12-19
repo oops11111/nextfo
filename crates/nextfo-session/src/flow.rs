@@ -70,6 +70,11 @@ pub trait TunSteps {
     fn start_tun(&mut self) -> Result<u64, String>;
     /// Points the physical NIC DNS at the hijack target.
     fn finish_setup(&mut self) -> Result<(), String>;
+    /// A process-only gate at setup boundaries, independent of the active
+    /// session's throttled adapter health checks.
+    fn check_setup_process(&mut self) -> Result<(), String> {
+        self.check_dataplane()
+    }
     /// Checks child liveness; mocks without a child are healthy by default.
     fn check_dataplane(&mut self) -> Result<(), String> {
         Ok(())
@@ -304,6 +309,12 @@ pub fn start(
         Ok(p) => p,
         Err(e) => return Err(fail(steps, warn, "guard phase 2", e.to_string())),
     };
+    let require_live = |steps: &mut dyn TunSteps, warn: &mut dyn FnMut(String)| {
+        steps
+            .check_setup_process()
+            .map_err(|why| fail(steps, warn, "dataplane liveness", why))
+    };
+    require_live(steps, warn)?;
     match guard.apply(&phase2) {
         Ok(report) => say(format!(
             "guard phase 2: {} filter(s) installed (TUN permitted by LUID)",
@@ -315,9 +326,11 @@ pub fn start(
     if let Err(why) = steps.validate_plan(first_hop, lan) {
         return Err(fail(steps, warn, "plan validation", why));
     }
+    require_live(steps, warn)?;
     if let Err(why) = steps.finish_setup() {
         return Err(fail(steps, warn, "DNS setup", why));
     }
+    require_live(steps, warn)?;
     Ok(ActiveSession {
         reapplier: LanReapplier::new(guard_input(first_hop, lan, Some(luid)), debouncer),
     })
@@ -761,6 +774,13 @@ mod tests {
     }
 
     impl TunSteps for FakeSteps {
+        fn check_setup_process(&mut self) -> Result<(), String> {
+            // The injected "check_dataplane" fault belongs to the wait
+            // phase. Setup faults use the phase-counting fixture below.
+            self.tun_up
+                .then_some(())
+                .ok_or_else(|| "not started".into())
+        }
         fn refresh_retryable(&self) -> bool {
             self.fail != Some("fatal_refresh")
         }
@@ -894,6 +914,67 @@ mod tests {
         );
         lines.extend(errs);
         (out, lines)
+    }
+
+    #[test]
+    fn startup_exit_cannot_publish_a_dead_session_or_advance_the_next_phase() {
+        struct Startup {
+            fail_at: usize,
+            checks: usize,
+            dns: usize,
+            restored: usize,
+        }
+        impl TunSteps for Startup {
+            fn start_tun(&mut self) -> Result<u64, String> {
+                Ok(TUN)
+            }
+            fn check_dataplane(&mut self) -> Result<(), String> {
+                self.checks += 1;
+                if self.checks == self.fail_at {
+                    Err("process unavailable".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn finish_setup(&mut self) -> Result<(), String> {
+                self.dns += 1;
+                Ok(())
+            }
+            fn restore(&mut self) -> Result<(), String> {
+                self.restored += 1;
+                Ok(())
+            }
+        }
+        let fixture = std::net::Ipv4Addr::from([192, 0, 2, 10]);
+        let hop = first_hop_input(&landing("fixture.invalid"), &[fixture.into()], None);
+        for fail_at in 1..=3 {
+            let mut g = FakeGuard::default();
+            let mut s = Startup {
+                fail_at,
+                checks: 0,
+                dns: 0,
+                restored: 0,
+            };
+            let result = start(
+                &mut g,
+                &mut s,
+                &hop,
+                &lan(),
+                Debouncer::default(),
+                &mut |_| {},
+                &mut |_| {},
+            );
+            assert!(matches!(
+                result,
+                Err(Outcome::FailedBlockKept {
+                    step: "dataplane liveness"
+                })
+            ));
+            assert_eq!(g.applied.len(), if fail_at == 1 { 1 } else { 2 });
+            assert_eq!(s.dns, usize::from(fail_at == 3));
+            assert_eq!((s.checks, s.restored, g.cleanups), (fail_at, 1, 0));
+            assert!(g.installed);
+        }
     }
 
     #[test]

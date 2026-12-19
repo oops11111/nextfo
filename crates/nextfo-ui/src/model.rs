@@ -444,6 +444,7 @@ pub enum ConnectIssue {
     Restore,
     Start,
     WinHash,
+    Supervision,
 }
 impl ConnectIssue {
     fn key(self) -> Key {
@@ -463,6 +464,7 @@ impl ConnectIssue {
             Self::Restore => Key::ConnRestore,
             Self::Start => Key::ConnStart,
             Self::WinHash => Key::ConnWinHash,
+            Self::Supervision => Key::ConnSupervision,
         }
     }
     fn code(self) -> &'static str {
@@ -482,6 +484,7 @@ impl ConnectIssue {
             Self::Restore => "C13",
             Self::Start => "C14",
             Self::WinHash => "C15",
+            Self::Supervision => "C16",
         }
     }
 }

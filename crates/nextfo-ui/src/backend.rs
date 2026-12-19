@@ -241,6 +241,12 @@ fn connect_failure(e: ClientError) -> Failure {
             C::Resolve
         } else if detail.starts_with("guard phase 1 failed; TUN not started") {
             C::GuardOne
+        } else if detail == "data plane supervision unavailable"
+            || detail.starts_with("dataplane liveness failed")
+            || (detail.starts_with("TUN start failed:")
+                && detail.ends_with("dataplane start failed: isolated TUN process creation failed"))
+        {
+            C::Supervision
         } else if detail.starts_with("TUN start failed") {
             C::Tun
         } else if detail.starts_with("guard phase 2 failed") {
@@ -1715,6 +1721,9 @@ mod connect_failure_tests {
 ("session start failed: restoring routes / DNS failed: PRIVATE_TEST; any Nextfo block stays", "C13"),
 ("session start failed: PRIVATE_TEST; any Nextfo block stays", "C14"),
 ("--wintun-dll is not the official wintun.dll (SHA-256 mismatch)", "C15"),
+("session start failed: data plane supervision unavailable; any Nextfo block stays", "C16"),
+("session start failed: dataplane liveness failed: PRIVATE_TEST; any Nextfo block stays", "C16"),
+("session start failed: TUN start failed: TUN start failed: dataplane start failed: isolated TUN process creation failed; any Nextfo block stays", "C16"),
 ] {
 let f=connect_failure(rejected(ErrorCode::Failed,msg));
 assert_eq!(f.code(),Some(code));

@@ -47,5 +47,7 @@ cargo build --workspace
 
 - 命令行：`nextfo-cli`
 - 服务显示名：`Nextfo Guard`（内部短名 `NextfoGuard`）
-- 数据平面进程名：`nextfo-dataplane`
-- 建议管道名：`\\.\pipe\NextfoGuard`
+- 数据面进程名：`clash-rs.exe`，由 `nextfo-dataplane` 管理
+- 守卫管道：`\\.\pipe\NextfoGuard`（协议 v2）
+
+各进程的职责、启动顺序和故障处理见[运行架构](docs/design/runtime-process-boundary.md)。

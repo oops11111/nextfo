@@ -504,6 +504,10 @@ impl TunSteps for WindowsTunSteps {
         Ok(luid)
     }
 
+    fn check_setup_process(&mut self) -> Result<(), String> {
+        self.dataplane.check_running()
+    }
+
     fn check_dataplane(&mut self) -> Result<(), String> {
         if self.invalidated {
             return Err("connection plan invalidated; cleanup required".into());
