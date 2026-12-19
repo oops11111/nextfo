@@ -4,16 +4,19 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use windows_service::service::{
-    ServiceAccess, ServiceDependency, ServiceErrorControl, ServiceInfo, ServiceStartType,
-    ServiceState, ServiceType,
+    ServiceAccess, ServiceDependency, ServiceErrorControl, ServiceExitCode, ServiceInfo,
+    ServiceStartType, ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+use windows_sys::Win32::Foundation::{
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
+};
 
 use crate::fs_trust::BinRefusal;
 use crate::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
@@ -61,7 +64,8 @@ pub fn service_info(executable: &Path) -> ServiceInfo {
     }
 }
 
-fn is_not_installed(e: &windows_service::Error) -> bool {
+/// Identifies confirmed SCM absence, distinct from pending deletion or access denied.
+pub fn is_not_installed(e: &windows_service::Error) -> bool {
     matches!(e, windows_service::Error::Winapi(io)
         if io.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32))
 }
@@ -213,40 +217,152 @@ fn verify_install_executable(executable: &Path) -> windows_service::Result<()> {
     Ok(())
 }
 
-/// Stops (if running) and deletes the service (Administrator). Stopping does
-/// not unlock: the WFP block stays until `guard unlock --i-understand`.
-/// Returns whether the deletion completed within a few seconds (otherwise it
-/// is only marked for deletion). A failed stop is returned as an error
-/// (S-11): the service keeps running, and the caller must not report a
-/// clean removal. Deletion is still attempted first, so the entry is
-/// marked for deletion when the SCM allows it.
-pub fn uninstall() -> windows_service::Result<bool> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let service = manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    )?;
-    let mut stop_error = None;
-    if service.query_status()?.current_state != ServiceState::Stopped {
-        if let Err(e) = service.stop() {
-            stop_error = Some(e);
-        }
-    }
-    service.delete()?;
-    if let Some(e) = stop_error {
-        return Err(e);
-    }
-    drop(service);
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        if let Err(e) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
-            if is_not_installed(&e) {
-                return Ok(true);
+type ResultScm<T> = windows_service::Result<T>;
+
+fn removal_error(reason: &'static str) -> windows_service::Error {
+    windows_service::Error::Winapi(io::Error::other(reason))
+}
+
+// The process handle must be obtained while Running: windows-service only
+// publishes process_id for Running. A pre-existing StopPending is retried
+// after Stopped instead of sending another control or racing deletion.
+fn stop_then_delete<H>(
+    mut status: impl FnMut() -> ResultScm<(ServiceState, Option<u32>, ServiceExitCode)>,
+    pin: impl FnOnce(u32) -> ResultScm<H>,
+    stop: impl FnOnce() -> ResultScm<()>,
+    mut exited: impl FnMut(&H) -> ResultScm<bool>,
+    mut wait: impl FnMut() -> ResultScm<()>,
+    delete: impl FnOnce() -> ResultScm<()>,
+) -> ResultScm<()> {
+    let (state, pid, _) = status()?;
+    match state {
+        ServiceState::Running => {
+            let pid = pid
+                .filter(|v| *v != 0)
+                .ok_or_else(|| removal_error("missing service PID"))?;
+            let process = pin(pid)?;
+            if !matches!(status()?, (ServiceState::Running, Some(current), _) if current == pid) {
+                return Err(removal_error("service changed before stop"));
+            }
+            stop()?;
+            loop {
+                match status()? {
+                    (ServiceState::Stopped, _, ServiceExitCode::NO_ERROR) => break,
+                    (ServiceState::StopPending, _, _) => wait()?,
+                    (ServiceState::Running, Some(current), _) if current == pid => wait()?,
+                    _ => return Err(removal_error("service failed to stop cleanly")),
+                }
+            }
+            while !exited(&process)? {
+                wait()?;
             }
         }
-        sleep(Duration::from_millis(500));
+        ServiceState::Stopped => (),
+        _ => {
+            return Err(removal_error(
+                "service transition in progress; retry when stable",
+            ))
+        }
     }
-    Ok(false)
+    if status()?.0 != ServiceState::Stopped {
+        return Err(removal_error("service changed before deletion"));
+    }
+    delete()
+}
+
+fn pin_process(pid: u32) -> ResultScm<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+    // SAFETY: request only the right to wait, and take unique ownership on success.
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return Err(windows_service::Error::Winapi(io::Error::last_os_error()));
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+fn process_exited(process: &OwnedHandle) -> ResultScm<bool> {
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::WaitForSingleObject,
+    };
+    // SAFETY: the process remains pinned throughout this non-blocking wait.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(windows_service::Error::Winapi(io::Error::last_os_error())),
+    }
+}
+
+fn marked_for_deletion(e: &windows_service::Error) -> bool {
+    matches!(e, windows_service::Error::Winapi(io)
+        if io.raw_os_error() == Some(ERROR_SERVICE_MARKED_FOR_DELETE as i32))
+}
+
+fn confirm_removal(
+    mut open: impl FnMut() -> ResultScm<()>,
+    mut wait: impl FnMut() -> bool,
+) -> ResultScm<bool> {
+    loop {
+        match open() {
+            Err(e) if is_not_installed(&e) => return Ok(true),
+            Err(e) if marked_for_deletion(&e) => (),
+            Err(e) => return Err(e),
+            Ok(()) => (),
+        }
+        if !wait() {
+            return Ok(false);
+        }
+    }
+}
+
+/// Stops and deletes the service (Administrator). A failed stop never
+/// authorizes deletion. Only confirmed removal allows the CLI to unlock.
+pub fn uninstall() -> windows_service::Result<bool> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
+    ) {
+        Err(e) if marked_for_deletion(&e) => return Ok(false),
+        other => other?,
+    };
+    let start = Instant::now();
+    stop_then_delete(
+        || {
+            let s = service.query_status()?;
+            Ok((s.current_state, s.process_id, s.exit_code))
+        },
+        pin_process,
+        || service.stop().map(|_| ()),
+        process_exited,
+        || {
+            if start.elapsed() >= Duration::from_secs(30) {
+                return Err(removal_error("service stop timed out"));
+            }
+            sleep(Duration::from_millis(200));
+            Ok(())
+        },
+        || match service.delete() {
+            Err(e) if marked_for_deletion(&e) => Ok(()),
+            other => other,
+        },
+    )?;
+    drop(service);
+    let start = Instant::now();
+    confirm_removal(
+        || {
+            manager
+                .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
+                .map(drop)
+        },
+        || {
+            if start.elapsed() >= Duration::from_secs(5) {
+                return false;
+            }
+            sleep(Duration::from_millis(200));
+            true
+        },
+    )
 }
 
 /// Bounded UI startup polling only. Running is not proof of identity or protection.
@@ -271,6 +387,79 @@ pub fn query() -> windows_service::Result<InstalledState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_refuses_failed_stop_timeout_restart_and_late_process_exit() {
+        use ServiceState::*;
+        let running = (Running, Some(7), ServiceExitCode::NO_ERROR);
+        let pending = (StopPending, None, ServiceExitCode::NO_ERROR);
+        let stopped = (Stopped, None, ServiceExitCode::NO_ERROR);
+        let failed = (Stopped, None, ServiceExitCode::Win32(1));
+        let changed = (Running, Some(8), ServiceExitCode::NO_ERROR);
+        for (observations, stop_ok, exited, success) in [
+            (vec![pending], false, true, false),
+            (vec![running, running], false, true, false),
+            (vec![running, running, pending], true, true, false),
+            (vec![running, running, stopped], true, false, false),
+            (vec![running, running, failed], true, true, false),
+            (vec![running, changed], true, true, false),
+            (vec![running, running, stopped, changed], true, true, false),
+            (
+                vec![running, running, pending, stopped, stopped],
+                true,
+                true,
+                true,
+            ),
+            (vec![stopped, stopped], false, false, true),
+        ] {
+            let mut statuses = observations.iter().copied();
+            let mut deleted = false;
+            let mut waits = 0;
+            let result = stop_then_delete(
+                || Ok(statuses.next().unwrap_or(pending)),
+                Ok,
+                || {
+                    if stop_ok {
+                        Ok(())
+                    } else {
+                        Err(removal_error("stop failed"))
+                    }
+                },
+                |pid| {
+                    assert_eq!(*pid, 7);
+                    Ok(exited)
+                },
+                || {
+                    waits += 1;
+                    if waits > 1 {
+                        Err(removal_error("timeout"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    deleted = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(deleted, success, "{observations:?}");
+            assert_eq!(result.is_ok(), success, "{observations:?}");
+        }
+    }
+
+    #[test]
+    fn removal_requires_absence_not_a_delete_marker_or_an_unreadable_service() {
+        let code = |n: u32| windows_service::Error::Winapi(io::Error::from_raw_os_error(n as i32));
+        assert!(!confirm_removal(|| Err(code(ERROR_SERVICE_MARKED_FOR_DELETE)), || false).unwrap());
+        assert!(!confirm_removal(|| Ok(()), || false).unwrap());
+        assert!(confirm_removal(|| Err(code(5)), || unreachable!()).is_err());
+        let mut results = [
+            Err(code(ERROR_SERVICE_MARKED_FOR_DELETE)),
+            Err(code(ERROR_SERVICE_DOES_NOT_EXIST)),
+        ]
+        .into_iter();
+        assert!(confirm_removal(|| results.next().unwrap(), || true).unwrap());
+    }
 
     #[test]
     fn rollback_delete_failure_is_reported_with_fixed_categories() {

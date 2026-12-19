@@ -23,12 +23,12 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_IP_LOCAL_INTERFACE,
     FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-    FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-    FWPM_PROVIDER0, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT,
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-    FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT64,
-    FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
-    FWP_VALUE0, FWP_VALUE0_0,
+    FWPM_FILTER_FLAG_DISABLED, FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SUBLAYER0,
+    FWPM_SUBLAYER_FLAG_PERSISTENT, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0,
+    FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE,
+    FWP_UINT16, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
 };
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -265,13 +265,25 @@ fn read_filter(filter: &FWPM_FILTER0) -> EnumeratedFilter {
     } else {
         "other"
     };
+    let observed = ObservedFilter {
+        key: Guid::from_u128(filter.filterKey.to_u128()),
+        provider,
+        sublayer: Guid::from_u128(filter.subLayerKey.to_u128()),
+    };
+    // Cleanup deliberately accepts any one match. Positive evidence requires
+    // all three identities and the actual rule shape on the expected layer.
+    let default_block = observed.provider == Some(PROVIDER_KEY)
+        && observed.sublayer == SUBLAYER_KEY
+        && crate::ids::is_nextfo_filter_key(observed.key)
+        && family != "other"
+        && action == "block"
+        && filter.numFilterConditions == 0
+        && filter.flags.contains(FWPM_FILTER_FLAG_PERSISTENT)
+        && !filter.flags.contains(FWPM_FILTER_FLAG_DISABLED);
     EnumeratedFilter {
-        observed: ObservedFilter {
-            key: Guid::from_u128(filter.filterKey.to_u128()),
-            provider,
-            sublayer: Guid::from_u128(filter.subLayerKey.to_u128()),
-        },
+        observed,
         status: StatusFilter {
+            default_block,
             name,
             family,
             action,
@@ -594,4 +606,55 @@ pub fn apply_rules(rules: &[Rule], fault: Option<usize>) -> Result<ApplyReport, 
     let result = txn_flow::apply(&mut backend, rules, fault);
     drop(backend);
     result
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::*;
+    use crate::rules::{RuleKind, Tier};
+
+    #[test]
+    fn only_the_enabled_unconditional_owned_connect_rule_counts() {
+        for (family, expected) in [(Family::V4, "v4"), (Family::V6, "v6")] {
+            let rule = Rule {
+                index: 3,
+                action: Action::Block,
+                family,
+                tier: Tier::DefaultBlock,
+                kind: RuleKind::Default,
+                label: "all",
+                conditions: vec![],
+            };
+            let mut storage = FilterStorage::default();
+            let filter = build_filter(&rule, &mut storage);
+            let found = read_filter(&filter).status;
+            assert_eq!(found.family, expected);
+            assert!(found.default_block);
+            // Leave the display name intact in every counterexample.
+            let mut changed = filter;
+            changed.numFilterConditions = 1;
+            assert!(!read_filter(&changed).status.default_block);
+            changed = filter;
+            changed.flags |= FWPM_FILTER_FLAG_DISABLED;
+            assert!(!read_filter(&changed).status.default_block);
+            changed = filter;
+            changed.flags = Default::default();
+            assert!(!read_filter(&changed).status.default_block);
+            changed = filter;
+            changed.providerKey = null_mut();
+            assert!(!read_filter(&changed).status.default_block);
+            changed = filter;
+            changed.subLayerKey = GUID::zeroed();
+            assert!(!read_filter(&changed).status.default_block);
+            changed = filter;
+            changed.layerKey = GUID::zeroed();
+            assert!(!read_filter(&changed).status.default_block);
+            changed = filter;
+            changed.filterKey = GUID::zeroed();
+            assert!(!read_filter(&changed).status.default_block);
+            changed = filter;
+            changed.action.r#type = FWP_ACTION_PERMIT;
+            assert!(!read_filter(&changed).status.default_block);
+        }
+    }
 }

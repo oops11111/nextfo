@@ -23,12 +23,46 @@ fn reply(state: FrontHealth, front_ref: String) -> Response {
 }
 
 impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
-    fn watch_blocking(&mut self) -> Result<(), ProtocolError> {
-        if self
-            .guard
-            .status()
-            .is_ok_and(|g| g.provider_present && g.sublayer_present && g.block_filters > 0)
+    /// The worker owns cleanup even when the UI closes. Retain the opt-in
+    /// watch's handoff, but never start another front on a timer alone.
+    #[cfg(any(windows, test))]
+    pub(crate) fn reap_exited_child(&mut self) {
+        if self.state != SessionState::Connected {
+            return;
+        }
+        let (obs, current) = self.observe_owner();
+        if !current
+            || obs.process != d::ProcessObservation::Exited
+            || !self.session.cleanup_pending()
+            || !matches!(
+                self.diagnostic_failure,
+                Some(d::DiagnosticFailure {
+                    stage: d::FailureStage::DataPlane,
+                    kind: d::FailureKind::Exited
+                })
+            )
         {
+            return;
+        }
+
+        // observe_owner already invalidated the old generation. A failed
+        // restore is left to an explicit owner/admin retry.
+        if self.session.disconnect().is_err() || self.session.cleanup_pending() {
+            self.note_diagnostic_failure(d::FailureStage::Restore, d::FailureKind::Failed);
+        } else {
+            self.state = SessionState::Idle;
+            self.unlock_on_exit = false;
+            self.watch.retrying = self
+                .last_params
+                .as_ref()
+                .is_some_and(|p| p.front_ref.is_some() && !p.unlock_on_exit);
+            self.watch.last = None;
+        }
+        self.bump();
+    }
+
+    fn watch_blocking(&mut self) -> Result<(), ProtocolError> {
+        if self.guard.status().is_ok_and(|g| g.blocking_shape()) {
             Ok(())
         } else {
             Err(refused())

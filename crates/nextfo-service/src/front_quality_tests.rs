@@ -204,7 +204,7 @@ fn guard_gate_is_fail_closed_for_every_session_phase() {
         provider_present: true,
         sublayer_present: true,
         permit_filters: 1,
-        block_filters: 1,
+        block_filters: 2,
     };
     for phase in [
         SessionPhase::Idle,
@@ -262,7 +262,7 @@ fn admission_equivalence_classes_allow_only_the_two_contract_pairings() {
     for provider in [false, true] {
         for sublayer in [false, true] {
             for permits in [0, 1, usize::MAX] {
-                for blocks in [0, 1, usize::MAX] {
+                for blocks in [0, 1, 2, usize::MAX] {
                     let guard = GuardSummary {
                         provider_present: provider,
                         sublayer_present: sublayer,
@@ -274,7 +274,7 @@ fn admission_equivalence_classes_allow_only_the_two_contract_pairings() {
                     for phase in phases {
                         let expected = match phase {
                             SessionPhase::Idle if clean => Ok(MeasureScope::All),
-                            SessionPhase::Connected if provider && sublayer && blocks != 0 => {
+                            SessionPhase::Connected if provider && sublayer && blocks >= 2 => {
                                 Ok(MeasureScope::Current)
                             }
                             _ => Err(QualityErrorCode::BlockedNoSession),

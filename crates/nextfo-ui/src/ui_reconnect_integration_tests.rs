@@ -1042,7 +1042,7 @@ fn pointer_run(deadline_release: bool, late_result: bool) {
                             provider_present: true,
                             sublayer_present: true,
                             permit_filters: 1,
-                            block_filters: 1,
+                            block_filters: 2,
                         }
                     });
                     return Ok(Response::Status { status: s });

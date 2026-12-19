@@ -413,6 +413,28 @@ impl SessionHost for WindowsHost {
         self.store()?.write_subscription(sid, copy, new_url)
     }
 
+    fn subscription_context(
+        &self,
+        running: &Running,
+    ) -> Option<nextfo_core::operation::OperationContext> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject,
+        };
+        let child = running.steps.child_handle()?;
+        let parent = self.http_context();
+        if parent.is_cleanup() {
+            return None;
+        }
+        let deadline = parent.deadline();
+        let cancel = std::sync::Arc::new(move || {
+            // SAFETY: the closure owns the duplicated handle for every poll.
+            parent.remaining().is_err()
+                || unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } != WAIT_TIMEOUT
+        });
+        Some(nextfo_core::operation::OperationContext::setup(cancel).capped(deadline))
+    }
+
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
         let context = self.http_context();
         if context.is_cleanup() {
@@ -422,8 +444,8 @@ impl SessionHost for WindowsHost {
         super::winhttp::get_with_context(url, max_bytes, &context)
     }
 
-    fn resolve_host(&mut self, host: &str) -> Vec<std::net::IpAddr> {
-        nextfo_dataplane::windows_dns::resolve(host).unwrap_or_default()
+    fn landing_for_probe(&mut self, running: &Running, _: &str) -> Vec<std::net::IpAddr> {
+        running.steps.pinned_landing().into_iter().collect()
     }
 
     fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {

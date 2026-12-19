@@ -54,6 +54,25 @@ fn table(db: u32, name: &str, keys: &str, fields: &str, types: &str, rows: &str)
     };
     assert_eq!(e, 0, "import {name}");
 }
+// These local test builds are separate products, with no in-place upgrade.
+// Allocate fresh Windows Installer identities for each changed package.
+#[link(name = "ole32")]
+extern "system" {
+    fn CoCreateGuid(guid: *mut [u32; 4]) -> i32;
+    fn StringFromGUID2(guid: *const [u32; 4], text: *mut u16, capacity: i32) -> i32;
+}
+
+fn new_code() -> String {
+    let mut guid = [0; 4];
+    let mut text = [0; 39];
+    // SAFETY: GUID is 16 bytes, DWORD aligned. Output includes a terminator.
+    unsafe {
+        assert_eq!(CoCreateGuid(&mut guid), 0);
+        assert_eq!(StringFromGUID2(&guid, text.as_mut_ptr(), 39), 39);
+    }
+    String::from_utf16(&text[..38]).unwrap()
+}
+
 fn main() {
     unsafe {
         let name = c(&std::env::args().nth(1).unwrap());
@@ -165,7 +184,9 @@ fn main() {
         }
         assert_eq!(cab.len(), size);
         fs::write("data.cab", &cab).unwrap();
-        t!("Property","Property","Property Value","s72 l0","ProductName\tNextfo\nARPPRODUCTICON\tNextfo.ico\nProductVersion\t0.1.17\nProductLanguage\t1033\nProductCode\t{3E864156-F8B2-46A5-94EC-D3164FB09836}\nManufacturer\tNextfo\nALLUSERS\t1\nLIMITUI\t1\nMsiLogging\tiwearmo\nMSIRESTARTMANAGERCONTROL\tDisableShutdown\nARPNOMODIFY\t1\nARPNOREPAIR\t1\nINSTALLLEVEL\t1");
+        let product = new_code();
+        let package = new_code();
+        t!("Property","Property","Property Value","s72 l0",&format!("ProductName\tNextfo\nARPPRODUCTICON\tNextfo.ico\nProductVersion\t0.1.20\nProductLanguage\t1033\nProductCode\t{product}\nManufacturer\tNextfo\nALLUSERS\t1\nLIMITUI\t1\nMsiLogging\tiwearmo\nMSIRESTARTMANAGERCONTROL\tDisableShutdown\nARPNOMODIFY\t1\nARPNOREPAIR\t1\nINSTALLLEVEL\t1"));
         t!(
             "Directory",
             "Directory",
@@ -216,22 +237,15 @@ fn main() {
             "s72 s255 S20 S20 I4 I4 I4 I4 S255",
             ""
         );
-        t!("RegLocator","Signature_","Signature_ Root Key Name Type","s72 i2 s255 S255 I2","GuardReg\t2\tSYSTEM\\CurrentControlSet\\Services\\NextfoGuard\tImagePath\t18\nPFRoot\t2\tSOFTWARE\\Microsoft\\Windows\\CurrentVersion\tProgramFilesDir\t16");
-        t!(
-            "DrLocator",
-            "Signature_ Parent Path",
-            "Signature_ Parent Path Depth",
-            "s72 S72 L255 I2",
-            "ExistingDir\tPFRoot\tNextfo\t0"
-        );
+        t!("RegLocator","Signature_","Signature_ Root Key Name Type","s72 i2 s255 S255 I2","GuardReg\t2\tSYSTEM\\CurrentControlSet\\Services\\NextfoGuard\tImagePath\t18");
         t!(
             "AppSearch",
             "Property Signature_",
             "Property Signature_",
             "s72 s72",
-            "HASGUARD\tGuardReg\nOLDNEXTFO\tExistingDir"
+            "HASGUARD\tGuardReg"
         );
-        t!("LaunchCondition","Condition","Condition Description","s255 l255","VersionNT64 >= 603\tA modern x64 Windows system is required.\nInstalled OR NOT HASGUARD\tNextfoGuard is registered. Remove the previous installation first.\nInstalled OR NOT OLDNEXTFO\tExisting Nextfo directory found. Use a clean test machine.");
+        t!("LaunchCondition","Condition","Condition Description","s255 l255","VersionNT64 >= 603\tA modern x64 Windows system is required.\nInstalled OR NOT HASGUARD\tNextfoGuard is registered. Remove the previous installation first.");
         t!("Icon", "Name", "Name Data", "s72 v0", "");
         for sql in [
             "UPDATE `Property` SET `Value`='跨步 Nextfo' WHERE `Property`='ProductName'",
@@ -253,7 +267,7 @@ fn main() {
         // Only the cached Binary stream can supply code to the deferred action.
         t!("Binary", "Name", "Name Data", "s72 v0", "");
         t!("CustomAction","Action","Action Type Source Target","s72 i2 S72 S255",
-            "NextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tUse full uninstall to remove NextfoGuard before reinstalling.");
+            "NextfoSetTarget\t51\tNextfoCheckInstall\t[APPDIR]\nNextfoCheckInstall\t3073\tGuardAction\tNextfoCheckInstall\nNextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tUse full uninstall to remove NextfoGuard before reinstalling.");
         let mut action_view = 0;
         ok(MsiDatabaseOpenViewA(
             db,
@@ -270,6 +284,7 @@ fn main() {
         MsiCloseHandle(action_view);
         MsiCloseHandle(action_record);
         let mut seq = String::new();
+        seq += "NextfoSetTarget\tNOT Installed\t710\nNextfoCheckInstall\tNOT Installed\t720\n";
         // InstallValidate 600, InstallInitialize 700, RemoveFiles 1100.
         seq+="NextfoRejectMaintenance\tInstalled AND (UPGRADINGPRODUCTCODE OR ((HASGUARD OR &Main=2) AND NOT (REMOVE~=\"ALL\")))\t650\n";
         seq +=
@@ -299,10 +314,10 @@ fn main() {
         ok(MsiGetSummaryInformationA(db, null(), 10, &mut s));
         for (k, x) in [
             (2, "Installation Database"),
-            (3, "Nextfo Fix17"),
+            (3, "Nextfo Fix20"),
             (4, "Nextfo"),
             (7, "x64;1033"),
-            (9, "{F129E36C-3808-46FB-B221-1A3E5AB4E201}"),
+            (9, package.as_str()),
         ] {
             ok(MsiSummaryInfoSetPropertyA(
                 s,

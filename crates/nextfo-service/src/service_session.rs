@@ -352,6 +352,14 @@ pub trait SessionHost {
     /// HTTP GET of `url` (no proxy, routing table decides; at most
     /// `max_bytes`; status 200 only). Never opens a WFP permit.
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError>;
+
+    /// An active subscription fetch must stay bound to the same child.
+    fn subscription_context(
+        &self,
+        _running: &Self::Running,
+    ) -> Option<nextfo_core::operation::OperationContext> {
+        None
+    }
     /// Called only for an explicit check after core protection gates.
     fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
         nextfo_core::operation::OperationContext::with_budget(
@@ -359,9 +367,9 @@ pub trait SessionHost {
             std::sync::Arc::new(|| false),
         )
     }
-    /// Resolves a landing host name (egress probe comparison). Default:
-    /// unknown.
-    fn resolve_host(&mut self, _host: &str) -> Vec<IpAddr> {
+    /// The comparison target must belong to the same running plan. Never
+    /// resolve through the TUN's synthetic DNS after startup.
+    fn landing_for_probe(&mut self, _running: &Self::Running, _host: &str) -> Vec<IpAddr> {
         Vec::new()
     }
     /// Whether a first-hop cache exists (for `check`); `None` if unknown.
@@ -987,6 +995,26 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         let parts = validate_subscription_url(url)
             .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
         let secrets = [url, parts.host.as_str()];
+        let stopped = || failed("subscription session unavailable; the stored copy was kept");
+        let context = match &self.running {
+            Some((running, _)) => Some(
+                self.host
+                    .subscription_context(running)
+                    .ok_or_else(stopped)?,
+            ),
+            None => None,
+        };
+        let ensure_current = || {
+            if context.as_ref().is_some_and(|ctx| ctx.remaining().is_err()) {
+                return Err(stopped());
+            }
+            Ok(())
+        };
+        ensure_current()?;
+        #[cfg(windows)]
+        let _scope = context
+            .clone()
+            .map(nextfo_dataplane::windows_helper::enter_context);
         let bytes = self
             .host
             .http_get(url, MAX_CLIENT_FILE_BYTES as usize)
@@ -1000,6 +1028,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 ))
             })?;
         let summary = subscription_summary(&bytes)?;
+        ensure_current()?;
         self.host
             .store_subscription(dir, &bytes, is_new.then_some(url.as_bytes()))
             .map_err(|e| failed(redact_borrowed(&e, secrets)))?;
@@ -1025,7 +1054,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 .enumerate()
                 .map(|(i, n)| FrontEntry {
                     id: front_ref(&revision, i),
-                    name: short_name(&n.name),
+                    name: if crate::front_label::needs_alias(n) {
+                        format!("{} #{}", n.kind.protocol_key(), i + 1)
+                    } else {
+                        short_name(&n.name)
+                    },
                     protocol: nextfo_session::front::kind_type_name(&n.kind).into(),
                 })
                 .collect(),
@@ -1077,7 +1110,12 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         let landing: Vec<IpAddr> = match server.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
-            Err(_) => self.host.resolve_host(server),
+            Err(_) => {
+                let Some((running, _)) = self.running.as_ref() else {
+                    return (EgressCheck::NoSession, None);
+                };
+                self.host.landing_for_probe(running, server)
+            }
         };
         if context.remaining().is_err() {
             return (EgressCheck::Failed, None);
@@ -1361,6 +1399,20 @@ mod tests {
             }
             result
         }
+        fn subscription_context(
+            &self,
+            _: &Running,
+        ) -> Option<nextfo_core::operation::OperationContext> {
+            let state = self.process_state.clone();
+            Some(nextfo_core::operation::OperationContext::setup(Arc::new(
+                move || {
+                    state
+                        .as_ref()
+                        .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst) != 0)
+                },
+            )))
+        }
+
         fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
             #[cfg(windows)]
             self.probe_deadlines
@@ -1403,7 +1455,7 @@ mod tests {
                 )
             })
         }
-        fn resolve_host(&mut self, host: &str) -> Vec<IpAddr> {
+        fn landing_for_probe(&mut self, _: &Running, host: &str) -> Vec<IpAddr> {
             self.resolved += 1;
             #[cfg(windows)]
             self.probe_deadlines
@@ -2652,6 +2704,24 @@ mod tests {
         );
     }
     #[test]
+    fn subscription_cannot_commit_after_sidecar_exit() {
+        use std::sync::atomic::AtomicU8;
+        for after in [0, 1, 2] {
+            let user = standard_user();
+            let mut h = host_for(&user.sid);
+            h.http.insert(SUB_URL.into(), Ok(SUB.as_bytes().to_vec()));
+            h.process_state = Some(Arc::new(AtomicU8::new(0)));
+            h.state_after_http = Some(after);
+            let mut s = ServiceSession::new(h);
+            s.connect(&params(), Some(&user)).unwrap();
+            let result = s.update_subscription(Some(&sub_url()), Some(&user));
+            assert_eq!(s.host().fetched.len(), 1);
+            assert_eq!(result.is_ok(), after == 0);
+            assert_eq!(s.host().store.is_empty(), after != 0);
+        }
+    }
+
+    #[test]
     fn update_subscription_fetches_validates_and_stores_per_caller() {
         let user = standard_user();
         let mut h = host_for(&user.sid);
@@ -2810,6 +2880,29 @@ mod tests {
             assert!(s.connect_replacement(&p, Some(&user)).is_err());
             assert_eq!(s.host().started.len(), 1);
         }
+    }
+
+    #[test]
+    fn audit_review_front_label_hides_link() {
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        let raw_label = "https://example.invalid/mock";
+        let data = SUB.replace("ss-plain", raw_label);
+        h.http.insert(SUB_URL.into(), Ok(data.as_bytes().to_vec()));
+        let mut s = ServiceSession::new(h);
+        s.update_subscription(Some(&sub_url()), Some(&user))
+            .unwrap();
+        let list = s.list_fronts(Some(&user)).unwrap();
+        let (index, item) = list
+            .fronts
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| {
+                resolve_front_ref(data.as_bytes(), &entry.id).unwrap().name == raw_label
+            })
+            .unwrap();
+        assert_eq!(item.name, format!("ss #{}", index + 1));
+        assert!(list.fronts.iter().all(|f| !f.name.contains("://")));
     }
 
     #[test]

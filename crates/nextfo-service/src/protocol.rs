@@ -338,6 +338,12 @@ pub struct GuardSummary {
 }
 
 impl GuardSummary {
+    /// Sanity check on the v2 service response. The native backend verifies
+    /// both default rules before reducing them to the wire counts below.
+    pub fn blocking_shape(&self) -> bool {
+        self.provider_present && self.sublayer_present && self.block_filters >= 2
+    }
+
     /// True when no Nextfo WFP object is present.
     pub fn is_clean(&self) -> bool {
         !self.provider_present
@@ -347,14 +353,21 @@ impl GuardSummary {
     }
 }
 
-impl From<&GuardStatus> for GuardSummary {
-    fn from(s: &GuardStatus) -> Self {
-        Self {
+impl TryFrom<&GuardStatus> for GuardSummary {
+    type Error = &'static str;
+
+    fn try_from(s: &GuardStatus) -> Result<Self, Self::Error> {
+        // v2 peers may interpret *any* nonzero count as protection. Never
+        // publish an ambiguous count, and never report remnants as clean.
+        if !s.is_clean() && !s.has_default_blocks() {
+            return Err("incomplete Nextfo default blocks");
+        }
+        Ok(Self {
             provider_present: s.provider_present,
             sublayer_present: s.sublayer_present,
             permit_filters: s.filters.iter().filter(|f| f.action == "permit").count(),
             block_filters: s.filters.iter().filter(|f| f.action == "block").count(),
-        }
+        })
     }
 }
 
@@ -918,26 +931,9 @@ fn no_unknown_fields(sent: &Value, known: &Value) -> bool {
 /// smuggles a second type string inside an earlier field can mislabel the
 /// op, but the rejection itself is always recorded with the caller SID.
 pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
-    use crate::audit::AuditOp;
     let line = strip_eol(line);
     if let Ok(value) = serde_json::from_slice::<Value>(line) {
-        if let Some(op) = match value.get("request")?.get("type")?.as_str()? {
-            "connect" => Some(AuditOp::Connect),
-            "disconnect" => Some(AuditOp::Disconnect),
-            "prepare_uninstall" => Some(AuditOp::PrepareUninstall),
-            "unlock" => Some(AuditOp::Unlock),
-            "retry" => Some(AuditOp::Retry),
-            "import_landing" => Some(AuditOp::ImportLanding),
-            "check" => Some(AuditOp::Check),
-            "open_log_dir" => Some(AuditOp::OpenLogDir),
-            "update_subscription" => Some(AuditOp::UpdateSubscription),
-            "list_fronts" => Some(AuditOp::ListFronts),
-            "watch_front" => Some(AuditOp::WatchFront),
-            _ => None,
-        } {
-            return Some(op);
-        }
-        return None;
+        return audit_op_name(value.get("request")?.get("type")?.as_str()?);
     }
     audit_op_from_prefix(line)
 }
@@ -946,7 +942,6 @@ pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
 /// could not be parsed as JSON (over-long or truncated). Only the first
 /// 512 bytes are read; nothing past the type string is inspected.
 fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
-    use crate::audit::AuditOp;
     let head = &line[..line.len().min(512)];
     let request_at = find_subslice(head, b"\"request\"")?;
     let after = &head[request_at + b"\"request\"".len()..];
@@ -962,7 +957,11 @@ fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
         return None;
     }
     let end = rest[1..].iter().position(|b| *b == b'"')?;
-    let name = std::str::from_utf8(&rest[1..1 + end]).ok()?;
+    audit_op_name(std::str::from_utf8(&rest[1..1 + end]).ok()?)
+}
+
+fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
+    use crate::audit::AuditOp;
     match name {
         "connect" => Some(AuditOp::Connect),
         "disconnect" => Some(AuditOp::Disconnect),
@@ -970,6 +969,7 @@ fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
         "unlock" => Some(AuditOp::Unlock),
         "retry" => Some(AuditOp::Retry),
         "import_landing" => Some(AuditOp::ImportLanding),
+        "import_subscription" => Some(AuditOp::ImportSubscription),
         "check" => Some(AuditOp::Check),
         "open_log_dir" => Some(AuditOp::OpenLogDir),
         "update_subscription" => Some(AuditOp::UpdateSubscription),
@@ -1228,6 +1228,28 @@ mod tests {
     }
 
     #[test]
+    fn audit_review_rejected_import_is_attributed() {
+        use crate::audit::AuditOp;
+        let valid =
+            br#"{"v":2,"id":1,"request":{"type":"import_subscription","path":"fake.yaml"}}"#;
+        let missing = br#"{"v":2,"id":1,"request":{"type":"import_subscription"}}"#;
+        let truncated =
+            br#"{"v":2,"id":1,"request":{"type":"import_subscription","path":"incomplete"#;
+        assert!(matches!(decode_request(valid), Decoded::Request(_)));
+        assert!(!matches!(decode_request(missing), Decoded::Request(_)));
+        let mut oversized = truncated.to_vec();
+        oversized.resize(MAX_LINE_BYTES + 1, b'x');
+        for input in [valid.as_slice(), missing, truncated, &oversized] {
+            assert_eq!(audit_op_of(input), Some(AuditOp::ImportSubscription));
+        }
+        assert_eq!(
+            audit_op_of(br#"{"request":{"type":"import_subscription_typo"}}"#),
+            None
+        );
+        assert_eq!(audit_op_of(br#"{"request":{"type":"import_subscr"#), None);
+    }
+
+    #[test]
     fn audit_op_of_reads_only_the_type() {
         use crate::audit::AuditOp;
         assert_eq!(
@@ -1420,7 +1442,7 @@ mod tests {
 
     #[test]
     fn guard_summary_counts_only() {
-        let st = GuardStatus {
+        let mut st = GuardStatus {
             provider_present: true,
             sublayer_present: true,
             filters: vec![
@@ -1428,16 +1450,26 @@ mod tests {
                     name: "Nextfo: permit first-hop 203.0.113.10 (v4)".into(),
                     family: "v4",
                     action: "permit",
+                    default_block: false,
                 },
                 nextfo_guard::status::StatusFilter {
                     name: "Nextfo: block all (v4)".into(),
                     family: "v4",
                     action: "block",
+                    default_block: true,
                 },
             ],
         };
-        let s = GuardSummary::from(&st);
-        assert_eq!((s.permit_filters, s.block_filters), (1, 1));
+        assert!(GuardSummary::try_from(&st).is_err());
+        st.filters.push(st.filters[1].clone());
+        assert!(GuardSummary::try_from(&st).is_err());
+        st.filters[2].family = "v6";
+        st.filters[2].default_block = false;
+        assert!(GuardSummary::try_from(&st).is_err());
+        st.filters[2].default_block = true;
+        let s = GuardSummary::try_from(&st).unwrap();
+        assert_eq!((s.permit_filters, s.block_filters), (1, 2));
+        assert!(s.blocking_shape());
         assert!(!s.is_clean());
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("203.0.113"), "{json}");

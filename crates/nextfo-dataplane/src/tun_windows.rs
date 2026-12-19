@@ -1469,10 +1469,10 @@ $gw = $null
 if ($cfg -and $cfg.IPv4DefaultGateway) {{
   $gw = $cfg.IPv4DefaultGateway.NextHop
 }}
-$dns = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue
+$dns = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction Stop
 $dnsAddrs = @()
 if ($dns) {{ $dnsAddrs = @($dns.ServerAddresses) }}
-$dns6 = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue
+$dns6 = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction Stop
 $dns6Addrs = @()
 if ($dns6) {{ $dns6Addrs = @($dns6.ServerAddresses) }}
 [pscustomobject]@{{
@@ -1501,16 +1501,14 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
         alias: String,
         gateway: Option<String>,
         subnets: Vec<String>,
-        dns: Vec<String>,
+        dns: Vec<std::net::Ipv4Addr>,
         dhcp_dns: Option<bool>,
-        #[serde(default)]
-        dns6: Vec<String>,
+        dns6: Vec<std::net::Ipv6Addr>,
         #[serde(default)]
         dhcp_dns6: Option<bool>,
     }
-    let nic: Nic = serde_json::from_str(trimmed).map_err(|e| {
-        TunSessionError::Command(format!("failed to parse physical NIC snapshot: {e}"))
-    })?;
+    let nic: Nic = serde_json::from_str(trimmed)
+        .map_err(|_| TunSessionError::Command("failed to parse physical NIC snapshot".into()))?;
     if nic.identity.trim().is_empty() || nic.alias != alias {
         return Err(TunSessionError::AdapterChanged);
     }
@@ -1540,18 +1538,9 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
             subnets.push((addr, prefix_len));
         }
     }
-    let mut dns_v4 = Vec::new();
-    for d in nic.dns {
-        if let Ok(ip) = d.parse::<IpAddr>() {
-            dns_v4.push(ip);
-        }
-    }
-    let mut dns_v6 = Vec::new();
-    for d in nic.dns6 {
-        if let Ok(ip) = d.parse::<IpAddr>() {
-            dns_v6.push(ip);
-        }
-    }
+    // The snapshot is the restore source. Never shorten a list on a parse error.
+    let dns_v4 = nic.dns.into_iter().map(IpAddr::V4).collect();
+    let dns_v6 = nic.dns6.into_iter().map(IpAddr::V6).collect();
     // Fixture modes only. Production replaces these with per-family DNS settings.
     let dns_v4_dhcp = nic.dhcp_dns.unwrap_or(true);
     let dns_v6_dhcp = nic.dhcp_dns6.unwrap_or(true);
@@ -1934,7 +1923,7 @@ mod tests {
     use super::*;
     #[test]
     fn physical_snapshot_requires_adapter_identity_and_matching_alias() {
-        let json = r#"{"identity":"fixture-guid","alias":"fixture","gateway":"192.0.2.1","subnets":[],"dns":[],"dhcpDns":true}"#;
+        let json = r#"{"identity":"fixture-guid","alias":"fixture","gateway":"192.0.2.1","subnets":[],"dns":[],"dns6":[],"dhcpDns":true}"#;
         assert_eq!(
             parse_nic_json(12, "fixture", json).unwrap().identity,
             "fixture-guid"
@@ -1947,6 +1936,35 @@ mod tests {
             &json.replace("\"identity\":\"fixture-guid\",", "")
         )
         .is_err());
+    }
+    #[test]
+    fn dns_snapshot_rejects_partial_and_wrong_family_lists() {
+        let mut sample = serde_json::json!({
+            "identity": "synthetic", "alias": "fake", "subnets": [],
+            "dns": ["192.0.2.8", "192.0.2.4"], "dns6": ["2001:db8::8", "2001:db8::4"]
+        });
+        let parse = |value: &serde_json::Value| parse_nic_json(5, "fake", &value.to_string());
+        let nic = parse(&sample).unwrap();
+        assert_eq!(
+            nic.dns_v4.iter().map(IpAddr::to_string).collect::<Vec<_>>(),
+            ["192.0.2.8", "192.0.2.4"]
+        );
+        assert_eq!(
+            nic.dns_v6.iter().map(IpAddr::to_string).collect::<Vec<_>>(),
+            ["2001:db8::8", "2001:db8::4"]
+        );
+        for (family, bad) in [
+            ("dns6", "fe80::53%5"),
+            ("dns", "bad"),
+            ("dns", "::1"),
+            ("dns6", "192.0.2.4"),
+        ] {
+            let mut broken = sample.clone();
+            broken[family][1] = bad.into();
+            assert!(parse(&broken).is_err());
+        }
+        sample.as_object_mut().unwrap().remove("dns6");
+        assert!(parse(&sample).is_err());
     }
     include!("readiness_fault_tests.rs");
     use std::collections::VecDeque;
@@ -2488,7 +2506,7 @@ mod tests {
         );
         fake.push(
             0,
-            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dhcpDns":true}"#,
+            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dns6":[],"dhcpDns":true}"#,
             b"",
         );
         let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
@@ -2644,7 +2662,7 @@ mod tests {
             0,
             serde_json::json!({
                 "identity": identity, "alias": "fixture", "subnets": [],
-                "dns": [], "dhcpDns": dhcp
+                "dns": [], "dns6": [], "dhcpDns": dhcp
             })
             .to_string()
             .as_bytes(),
@@ -2718,7 +2736,7 @@ mod tests {
             fake.push(
                 0,
                 serde_json::json!({
-                    "identity": "same-guid", "alias": alias, "subnets": [], "dns": []
+                    "identity": "same-guid", "alias": alias, "subnets": [], "dns": [], "dns6": []
                 })
                 .to_string()
                 .as_bytes(),
@@ -2736,7 +2754,7 @@ mod tests {
         fake.push(0, br#"[{"physical":true,"metric":21,"destination":"0.0.0.0/0","ifIndex":14,"alias":"B","description":"fixture","mediaType":"802.3"}]"#, b"");
         fake.push(
             0,
-            br#"{"identity":"same-guid","alias":"B","subnets":[],"dns":[]}"#,
+            br#"{"identity":"same-guid","alias":"B","subnets":[],"dns":[],"dns6":[]}"#,
             b"",
         );
         assert!(guard.apply_physical_dns_hijack_target().is_err());
@@ -2835,12 +2853,12 @@ mod tests {
         );
         fake.push(
             0,
-            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dhcpDns":true}"#,
+            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dns6":[],"dhcpDns":true}"#,
             b"",
         );
         fake.push(
             0,
-            br#"{"identity":"third-guid","alias":"USB LAN","gateway":"192.168.3.1","subnets":["192.168.3.5/24"],"dns":[],"dhcpDns":true}"#,
+            br#"{"identity":"third-guid","alias":"USB LAN","gateway":"192.168.3.1","subnets":["192.168.3.5/24"],"dns":[],"dns6":[],"dhcpDns":true}"#,
             b"",
         );
         // Hijack writes (IPv4 then IPv6 per NIC): 12 ok, 13 ok, 14 fails.

@@ -195,7 +195,7 @@ fn child(parent: Kind, name: &str) -> Option<Kind> {
     }
 }
 
-fn open(path: &Path, access: u32) -> io::Result<File> {
+pub(super) fn open(path: &Path, access: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | access)
         .share_mode(FILE_SHARE_READ)
@@ -210,7 +210,7 @@ fn safe(info: &BY_HANDLE_FILE_INFORMATION, dir: bool) -> bool {
         && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0)
 }
 
-fn check(file: &File, dir: bool) -> Result<(), ()> {
+pub(super) fn check(file: &File, dir: bool) -> Result<(), ()> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: live handle and writable POD output buffer.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
@@ -221,7 +221,15 @@ fn absent(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
 }
 
-fn remove_owned(path: &Path, kind: Kind, trusted: fn(&File) -> bool) -> Result<(), ()> {
+// Validate the full tree before any deletion. Keep every approved handle
+// open through the commit pass. A busy, unknown or linked sibling vetoes
+// the entire plan, regardless of directory enumeration order.
+fn plan_owned(
+    path: &Path,
+    kind: Kind,
+    trusted: fn(&File) -> bool,
+    plan: &mut Vec<(File, bool)>,
+) -> Result<(), ()> {
     let pin = match open(path, DELETE | READ_CONTROL) {
         Ok(file) => file,
         Err(e) if kind == Kind::Product && absent(&e) => return Ok(()),
@@ -233,24 +241,21 @@ fn remove_owned(path: &Path, kind: Kind, trusted: fn(&File) -> bool) -> Result<(
         return Err(());
     }
     if dir {
-        let mut incomplete = false;
         for entry in fs::read_dir(path).map_err(|_| ())? {
             let entry = entry.map_err(|_| ())?;
-            let Some(next) = entry
+            let next = entry
                 .file_name()
                 .to_str()
                 .and_then(|name| child(kind, name))
-            else {
-                incomplete = true;
-                continue;
-            };
-            // Independent siblings still get a chance to remove managed copies.
-            incomplete |= remove_owned(&entry.path(), next, trusted).is_err();
-        }
-        if incomplete {
-            return Err(());
+                .ok_or(())?;
+            plan_owned(&entry.path(), next, trusted, plan)?;
         }
     }
+    plan.push((pin, dir));
+    Ok(())
+}
+
+fn dispose(pin: File, dir: bool) -> Result<(), ()> {
     check(&pin, dir)?;
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: delete the exact checked object while all ancestors are still
@@ -266,7 +271,7 @@ fn remove_owned(path: &Path, kind: Kind, trusted: fn(&File) -> bool) -> Result<(
     (ok != 0).then_some(()).ok_or(())
 }
 
-fn pin_ancestors(data: &Path) -> Result<Vec<File>, ()> {
+pub(super) fn pin_ancestors(data: &Path) -> Result<Vec<File>, ()> {
     let text = data.to_str().ok_or(())?;
     fs_trust::check_path_text(text).map_err(|_| ())?;
     let mut ancestors = Vec::new();
@@ -317,7 +322,13 @@ fn fence_at(data: &Path, trusted: fn(&File) -> bool) -> Result<Vec<File>, ()> {
 fn clean_at(data: &Path, trusted: fn(&File) -> bool) -> Result<(), ()> {
     let _pins = pin_ancestors(data)?;
     let root = data.join("Nextfo");
-    remove_owned(&root, Kind::Product, trusted)?;
+    let mut plan = Vec::new();
+    plan_owned(&root, Kind::Product, trusted, &mut plan)?;
+    // Postorder drops each child handle before marking its parent. A late
+    // filesystem failure leaves the remaining entries for the next attempt.
+    for (file, dir) in plan {
+        dispose(file, dir)?;
+    }
     // A pending deletion or denied lookup is not absence.
     match open(&root, 0) {
         Err(e) if absent(&e) => Ok(()),
@@ -325,15 +336,26 @@ fn clean_at(data: &Path, trusted: fn(&File) -> bool) -> Result<(), ()> {
     }
 }
 
+pub(super) fn preflight() -> Result<(), ()> {
+    let data = program_data()?;
+    let _pins = pin_ancestors(&data)?;
+    plan_owned(
+        &data.join("Nextfo"),
+        Kind::Product,
+        private_to_service,
+        &mut Vec::new(),
+    )
+}
+
 pub(super) fn cleanup() -> Result<(), ()> {
     clean_at(&program_data()?, private_to_service)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn temp(label: &str) -> PathBuf {
+    pub(crate) fn temp(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "nextfo-cleanup-{}-{label}-{}",
             std::process::id(),
@@ -449,11 +471,16 @@ mod tests {
             .unwrap();
         assert!(clean_at(&base, |_| true).is_err());
         drop(lock);
-        assert!(!managed.exists());
+        assert_eq!(
+            fs::read(&managed).unwrap(),
+            b"data",
+            "refused tree must stay intact"
+        );
         assert!(busy.exists() && linked.exists() && other.exists());
         fs::remove_file(linked).unwrap();
         fs::remove_file(other).unwrap();
         clean_at(&base, |_| true).unwrap();
+        assert!(!managed.exists());
         assert_eq!(fs::read(&source).unwrap(), b"data");
         fs::remove_file(source).unwrap();
         fs::remove_dir(base).unwrap();

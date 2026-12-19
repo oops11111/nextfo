@@ -4,7 +4,8 @@ use super::*;
 use crate::model::{Failure, Resident};
 use nextfo_service::diagnostic_client::DiagnosticRead;
 use nextfo_service::diagnostics::{
-    DiagnosticSession, Freshness, GuardObservation, ProcessObservation, SnapshotStamp,
+    DiagnosticFailure, DiagnosticSession, FailureKind, FailureStage, Freshness, GuardObservation,
+    ProcessObservation, SnapshotStamp,
 };
 use nextfo_service::protocol::FrontHealth;
 use std::time::{Duration, Instant};
@@ -115,6 +116,18 @@ impl NextfoApp {
             && r.cleanup_pending
             && r.session == DiagnosticSession::CleanupPending
             && r.process == ProcessObservation::Exited;
+        let reaped = blocked
+            && r.session == DiagnosticSession::Idle
+            && !r.cleanup_pending
+            && r.process == ProcessObservation::NotStarted
+            && (self.watch.changed || stamp.generation - previous.generation <= 1)
+            && matches!(
+                r.last_failure,
+                Some(DiagnosticFailure {
+                    stage: FailureStage::DataPlane,
+                    kind: FailureKind::Exited
+                })
+            );
         let trying = self.watch.trying
             && blocked
             && r.process == ProcessObservation::NotStarted
@@ -122,7 +135,7 @@ impl NextfoApp {
             && r.session == DiagnosticSession::Idle;
         let active = self.vm.resident() == Some(Resident::Protected)
             && crate::backend::eligible_stamp(self.vm.diagnostic()?).is_some();
-        (exited || ((trying || active) && (self.watch.changed || stamp == previous)))
+        (exited || reaped || ((trying || active) && (self.watch.changed || stamp == previous)))
             .then(|| stamp.clone())
     }
 
@@ -280,6 +293,35 @@ mod tests {
         assert_eq!(app.vm.chosen_front_name(), Some("b"));
         assert_eq!(app.saved_meta.front_ref.as_deref(), Some("b"));
         assert!(app.watch.due.is_none());
+    }
+
+    #[test]
+    fn watch_accepts_only_confirmed_reaped_exit() {
+        let (mut app, _) = fixture();
+        let now = Instant::now();
+        app.start_watch(now);
+        app.vm.apply_status(Some(status(
+            UiState::Blocked {
+                reason: BlockReason::ConnectFailed,
+            },
+            2,
+        )));
+        let DiagnosticRead::Detailed(mut r) = diagnostic(1, 2) else {
+            unreachable!()
+        };
+        r.process = ProcessObservation::NotStarted;
+        r.session = DiagnosticSession::Idle;
+        r.cleanup_pending = false;
+        r.last_failure = None;
+        app.vm
+            .apply_diagnostic(0, DiagnosticRead::Detailed(r.clone()));
+        assert!(app.watch_stamp().is_none());
+        r.last_failure = Some(DiagnosticFailure {
+            stage: FailureStage::DataPlane,
+            kind: FailureKind::Exited,
+        });
+        app.vm.apply_diagnostic(0, DiagnosticRead::Detailed(r));
+        assert_eq!(app.watch_stamp(), Some(stamp(1, 2)));
     }
 
     #[test]

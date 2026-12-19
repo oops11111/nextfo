@@ -351,7 +351,7 @@ mod tests {
         let show = |s| filter_counts(&crate::model::Link::Status(s), Lang::En);
         assert_eq!(
             show(status.clone()).as_deref(),
-            Some("Permit 0  ·  Block 1")
+            Some("Permit 0  ·  Block 2")
         );
         status.guard_error = Some("unavailable".into());
         assert_eq!(show(status), None);
