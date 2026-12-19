@@ -132,6 +132,27 @@ mod watch_cases {
         }
     }
     #[test]
+    fn supervisor_requires_current_exit_even_after_an_unreadable_observation() {
+        let (mut c, _) = start();
+        observe(&mut c, d::ProcessObservation::Exited, true);
+        let stale = c.session.observation.clone();
+        observe(&mut c, d::ProcessObservation::Unknown, true);
+        c.reap_exited_child();
+        assert!(c.session.cleanup_pending);
+        assert_eq!(c.session.disconnects, 0);
+        c.session.observation = stale;
+        c.reap_exited_child();
+        assert_eq!(c.session.disconnects, 0, "reject prior generation");
+        observe(&mut c, d::ProcessObservation::Exited, false);
+        c.reap_exited_child();
+        c.reap_exited_child();
+        assert_eq!(c.state(), SessionState::Idle);
+        assert_eq!(c.session.disconnects, 1);
+        assert_eq!(c.guard.unlock_calls, 0);
+        assert_eq!(c.session.connects.len(), 1);
+    }
+
+    #[test]
     fn idle_reaper_restores_once_and_preserves_authorized_watch() {
         let (mut c, _) = start();
         c.reap_exited_child();

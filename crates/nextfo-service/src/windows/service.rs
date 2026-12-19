@@ -50,6 +50,7 @@ const IDLE_TICK: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Event {
     Stop,
+    ProcessWake,
     NetChange,
     Resume,
 }
@@ -442,7 +443,11 @@ fn run_service() -> windows_service::Result<()> {
     };
     let audit = sink_for(&log_setup);
     let registration_done = Arc::new(AtomicBool::new(false));
+    let process_tx = event_tx.clone();
     let host = WindowsHost::new(dirs.run)
+        .with_process_wake(Arc::new(move || {
+            let _ = process_tx.send(Event::ProcessWake);
+        }))
         .with_stop(stop.clone())
         .with_registration(Arc::clone(&registration_done))
         .with_store(dirs.config);
@@ -517,14 +522,24 @@ fn run_service() -> windows_service::Result<()> {
     let start = Instant::now();
     let now_ms = || start.elapsed().as_millis() as u64;
     let mut debouncer = Debouncer::default();
+    let mut process_pending = false;
     while running_status.is_ok() && !stop.is_requested() {
+        // A pipe call can still own the core when the exact process signals.
+        // Keep the wake pending while busy. Never wait on the core from the
+        // process thread or consume a notification as proof of death.
+        let tick = if process_pending {
+            Duration::from_millis(25)
+        } else {
+            IDLE_TICK
+        };
         let wait = debouncer
             .deadline()
             .map(|d| Duration::from_millis(d.saturating_sub(now_ms())))
-            .unwrap_or(IDLE_TICK)
-            .min(IDLE_TICK);
+            .unwrap_or(tick)
+            .min(tick);
         match event_rx.recv_timeout(wait) {
             Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Event::ProcessWake) => process_pending = true,
             Ok(Event::NetChange | Event::Resume) => debouncer.event(now_ms()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -535,6 +550,7 @@ fn run_service() -> windows_service::Result<()> {
         if let Ok(mut owner) = core.try_lock() {
             if !stop.is_requested() {
                 owner.reap_exited_child();
+                process_pending = false;
             }
         }
         if debouncer.fire_if_due(now_ms()) {

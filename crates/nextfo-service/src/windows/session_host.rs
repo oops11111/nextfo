@@ -23,6 +23,7 @@ use nextfo_session::windows::{
 use nextfo_session::{ActiveSession, AdapterDetector, Outcome};
 
 use super::fs_trust::{pin_verified_binary, read_client_file, trust_roots, PinnedFile};
+use super::process_watch::{while_running, ProcessWatch, Wake};
 use crate::config_store::ConfigStore;
 use crate::core::LanRefresh;
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
@@ -89,6 +90,8 @@ fn restore_marker_survives_owner_loss_until_explicit_cleanup() {
 
 /// A running service session.
 pub struct Running {
+    // Retire this observer before the owner of the underlying process.
+    watch: Option<ProcessWatch>,
     marker: RestoreMarker,
     session: Option<ActiveSession>,
     steps: WindowsTunSteps,
@@ -98,6 +101,7 @@ pub struct Running {
 
 /// The real host.
 pub struct WindowsHost {
+    process_wake: Option<Wake>,
     run_dir: Option<PathBuf>,
     store: Option<ConfigStore>,
     registration_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -123,6 +127,7 @@ impl WindowsHost {
             }
         }
         Self {
+            process_wake: None,
             run_dir,
             store: None,
             registration_done: None,
@@ -158,6 +163,11 @@ impl WindowsHost {
 
     pub fn with_stop(mut self, stop: super::pipe::StopSignal) -> Self {
         self.cancelled = std::sync::Arc::new(move || stop.is_requested());
+        self
+    }
+
+    pub(super) fn with_process_wake(mut self, wake: Wake) -> Self {
+        self.process_wake = Some(wake);
         self
     }
 
@@ -256,6 +266,10 @@ impl SessionHost for WindowsHost {
     }
 
     fn start(&mut self, plan: SessionPlan<PinnedFile>) -> Result<Running, StartFailure<Running>> {
+        let wake = self
+            .process_wake
+            .clone()
+            .ok_or_else(|| StartFailure::without_owner("data plane supervision unavailable"))?;
         let _operation = nextfo_dataplane::windows_helper::enter_context(
             nextfo_core::operation::OperationContext::setup(self.cancelled.clone()),
         );
@@ -308,6 +322,7 @@ impl SessionHost for WindowsHost {
         steps.set_protected_base(run_dir);
         // Own steps and pins before flow.start can produce any side effect.
         let mut running = Running {
+            watch: None,
             marker,
             session: None,
             steps,
@@ -327,6 +342,21 @@ impl SessionHost for WindowsHost {
         match result {
             Ok(session) => {
                 running.session = Some(session);
+                let observer = running
+                    .steps
+                    .child_handle()
+                    .and_then(|child| ProcessWatch::arm(child, wake).ok());
+                let Some(observer) = observer else {
+                    // The session already owns a WFP policy and network state.
+                    // Never return a working session without its exit observer.
+                    let failure = "data plane supervision unavailable";
+                    return Err(if self.stop(&mut running).is_ok() {
+                        StartFailure::without_owner(failure)
+                    } else {
+                        StartFailure::with_owner(failure, running)
+                    });
+                };
+                running.watch = Some(observer);
                 Ok(running)
             }
             Err(outcome) => {
@@ -370,6 +400,7 @@ impl SessionHost for WindowsHost {
     }
 
     fn stop(&mut self, running: &mut Running) -> Result<(), String> {
+        drop(running.watch.take());
         let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
         let Some(session) = running.session.take() else {
             // A previous stop consumed only the active policy handle.
@@ -417,22 +448,7 @@ impl SessionHost for WindowsHost {
         &self,
         running: &Running,
     ) -> Option<nextfo_core::operation::OperationContext> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::{
-            Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject,
-        };
-        let child = running.steps.child_handle()?;
-        let parent = self.http_context();
-        if parent.is_cleanup() {
-            return None;
-        }
-        let deadline = parent.deadline();
-        let cancel = std::sync::Arc::new(move || {
-            // SAFETY: the closure owns the duplicated handle for every poll.
-            parent.remaining().is_err()
-                || unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } != WAIT_TIMEOUT
-        });
-        Some(nextfo_core::operation::OperationContext::setup(cancel).capped(deadline))
+        while_running(self.http_context(), running.steps.child_handle())
     }
 
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
@@ -448,11 +464,15 @@ impl SessionHost for WindowsHost {
         running.steps.pinned_landing().into_iter().collect()
     }
 
-    fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
-        nextfo_core::operation::OperationContext::with_budget(
+    fn active_probe_context(
+        &mut self,
+        running: &Running,
+    ) -> Option<nextfo_core::operation::OperationContext> {
+        let parent = nextfo_core::operation::OperationContext::with_budget(
             nextfo_core::operation::PROBE_BUDGET,
             self.cancelled.clone(),
-        )
+        );
+        while_running(parent, running.steps.child_handle())
     }
 
     fn first_hop_cache_present(&mut self) -> Option<bool> {

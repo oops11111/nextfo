@@ -39,6 +39,9 @@ use crate::diagnostics as d;
 use crate::protocol::FrontHealth;
 #[path = "front_watch.rs"]
 mod front_watch;
+#[cfg(any(windows, test))]
+#[path = "process_supervisor.rs"]
+mod process_supervisor;
 use crate::protocol::{
     confirm_ok, request_mutates, version_accepted, BlockReason, CheckReport, ConnectParams,
     CountryCode, EgressCheck, ErrorCode, FirstHopCheck, FrontEntry, GuardCheck, GuardSummary,

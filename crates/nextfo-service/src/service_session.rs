@@ -360,13 +360,12 @@ pub trait SessionHost {
     ) -> Option<nextfo_core::operation::OperationContext> {
         None
     }
-    /// Called only for an explicit check after core protection gates.
-    fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
-        nextfo_core::operation::OperationContext::with_budget(
-            nextfo_core::operation::PROBE_BUDGET,
-            std::sync::Arc::new(|| false),
-        )
-    }
+    /// A probe must remain bound to the live session after the core gates.
+    /// None refuses I/O when the process cannot be observed.
+    fn active_probe_context(
+        &mut self,
+        running: &Self::Running,
+    ) -> Option<nextfo_core::operation::OperationContext>;
     /// The comparison target must belong to the same running plan. Never
     /// resolve through the TUN's synthetic DNS after startup.
     fn landing_for_probe(&mut self, _running: &Self::Running, _host: &str) -> Vec<IpAddr> {
@@ -1090,7 +1089,12 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         if parse_url(url).is_err() {
             return (EgressCheck::Failed, None);
         }
-        let context = self.host.probe_context();
+        let Some((running, _)) = self.running.as_ref() else {
+            return (EgressCheck::NoSession, None);
+        };
+        let Some(context) = self.host.active_probe_context(running) else {
+            return (EgressCheck::Failed, None);
+        };
         #[cfg(windows)]
         let _operation = nextfo_dataplane::windows_helper::enter_context(context.clone());
         if context.remaining().is_err() {
@@ -1110,12 +1114,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         let landing: Vec<IpAddr> = match server.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
-            Err(_) => {
-                let Some((running, _)) = self.running.as_ref() else {
-                    return (EgressCheck::NoSession, None);
-                };
-                self.host.landing_for_probe(running, server)
-            }
+            Err(_) => self.host.landing_for_probe(running, server),
         };
         if context.remaining().is_err() {
             return (EgressCheck::Failed, None);
@@ -1446,14 +1445,17 @@ mod tests {
             }
             Ok(body)
         }
-        fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
+        fn active_probe_context(
+            &mut self,
+            _: &Running,
+        ) -> Option<nextfo_core::operation::OperationContext> {
             self.probe_scopes += 1;
-            self.probe_override.clone().unwrap_or_else(|| {
+            Some(self.probe_override.clone().unwrap_or_else(|| {
                 nextfo_core::operation::OperationContext::with_budget(
                     nextfo_core::operation::PROBE_BUDGET,
                     std::sync::Arc::new(|| false),
                 )
-            })
+            }))
         }
         fn landing_for_probe(&mut self, _: &Running, host: &str) -> Vec<IpAddr> {
             self.resolved += 1;

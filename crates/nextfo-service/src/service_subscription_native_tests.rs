@@ -215,9 +215,9 @@ where
         }
         Ok(bytes)
     }
-    fn probe_context(&mut self) -> OperationContext {
+    fn active_probe_context(&mut self, _: &()) -> Option<OperationContext> {
         self.deny();
-        OperationContext::setup(Arc::new(|| true))
+        None
     }
     fn landing_for_probe(&mut self, _: &(), _: &str) -> Vec<IpAddr> {
         self.deny();
@@ -552,7 +552,7 @@ fn subscription_isolation_offline_denied_leaves_and_wrong_order_never_fetch() {
         .is_err());
     assert!(host.refresh(&mut ()).is_err());
     assert!(host.stop(&mut ()).is_err());
-    assert!(host.probe_context().remaining().is_err());
+    assert!(host.active_probe_context(&()).is_none());
     assert!(host.landing_for_probe(&(), "fixture.invalid").is_empty());
     assert!(host.first_hop_cache_present().is_none());
     assert!(host
