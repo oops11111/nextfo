@@ -174,6 +174,11 @@ pub enum Request {
     /// Stop the session. The WFP block stays unless the session was started
     /// with `unlock_on_exit`.
     Disconnect,
+    /// Restore an active session, then remove and verify protection in one admin request.
+    ReleaseProtection {
+        /// The same explicit acknowledgement as Unlock.
+        confirm: String,
+    },
     /// Quiesce before explicit full MSI removal. No implicit guard unlock.
     PrepareUninstall {
         /// The same acknowledgement required for an administrator unlock.
@@ -857,7 +862,10 @@ pub fn decode_request(line: &[u8]) -> Decoded {
         }
     }
     let request = value.get("request");
-    if request.and_then(|r| r.get("type")).and_then(Value::as_str) == Some("unlock") {
+    if matches!(
+        request.and_then(|r| r.get("type")).and_then(Value::as_str),
+        Some("unlock" | "release_protection")
+    ) {
         let confirm = request
             .and_then(|r| r.get("confirm"))
             .and_then(Value::as_str);
@@ -966,7 +974,7 @@ fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
         "connect" => Some(AuditOp::Connect),
         "disconnect" => Some(AuditOp::Disconnect),
         "prepare_uninstall" => Some(AuditOp::PrepareUninstall),
-        "unlock" => Some(AuditOp::Unlock),
+        "unlock" | "release_protection" => Some(AuditOp::Unlock),
         "retry" => Some(AuditOp::Retry),
         "import_landing" => Some(AuditOp::ImportLanding),
         "import_subscription" => Some(AuditOp::ImportSubscription),
@@ -1172,6 +1180,9 @@ mod tests {
                 },
             },
             Request::Disconnect,
+            Request::ReleaseProtection {
+                confirm: UNLOCK_CONFIRM.into(),
+            },
             Request::Unlock {
                 confirm: UNLOCK_CONFIRM.into(),
             },

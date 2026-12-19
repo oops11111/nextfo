@@ -411,7 +411,7 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::Connect { .. } => Some(AuditOp::Connect),
         Request::PrepareUninstall { .. } => Some(AuditOp::PrepareUninstall),
         Request::Disconnect => Some(AuditOp::Disconnect),
-        Request::Unlock { .. } => Some(AuditOp::Unlock),
+        Request::Unlock { .. } | Request::ReleaseProtection { .. } => Some(AuditOp::Unlock),
         Request::Retry => Some(AuditOp::Retry),
         Request::ImportLanding { .. } => Some(AuditOp::ImportLanding),
         Request::Check { .. } => Some(AuditOp::Check),
@@ -843,6 +843,67 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         &self.session
     }
 
+    // This runs under the same serialized owner for the entire request.
+    // Do not dispatch Disconnect (which may auto-unlock) and then Unlock.
+    fn release_protection(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        confirm: &str,
+    ) -> Result<Response, ProtocolError> {
+        if !confirm_ok(confirm) {
+            return Err(ProtocolError::new(
+                ErrorCode::ConfirmRequired,
+                CONFIRM_REQUIRED_MSG,
+            ));
+        }
+        authorize(Op::Unlock, caller)?;
+        self.check_session_owner(caller)?;
+        let failed = |message| ProtocolError::new(ErrorCode::Failed, message);
+        if self.state == SessionState::Connected && !self.session.cleanup_pending() {
+            let _ = self.observe_owner();
+        }
+        if self.session.cleanup_pending() {
+            return Err(failed(
+                "session cleanup is pending; confirm cleanup before release",
+            ));
+        }
+        if !matches!(self.guard.status(), Ok(guard) if guard.blocking_shape()) {
+            return Err(failed("active protection could not be confirmed"));
+        }
+
+        self.watch = Default::default();
+        self.last_params = None;
+        self.advance_diagnostics();
+        self.bump();
+        if self.state == SessionState::Connected {
+            if self.session.disconnect().is_err() || self.session.cleanup_pending() {
+                self.note_diagnostic_failure(d::FailureStage::Restore, d::FailureKind::Failed);
+                if self.session.cleanup_pending() {
+                    self.block_reason = Some(BlockReason::ConnectFailed);
+                }
+                return Err(failed(
+                    "session restoration incomplete; protection was not released",
+                ));
+            }
+            self.state = SessionState::Idle;
+            self.session_owner = SessionOwner::None;
+            self.unlock_on_exit = false;
+            self.block_reason = Some(BlockReason::KeptAfterDisconnect);
+        }
+        let result = self
+            .guard
+            .unlock()
+            .map_err(|_| failed("guard release failed"))?;
+        if !matches!(self.guard.status(), Ok(guard) if guard.is_clean()) {
+            return Err(failed("guard release could not be verified"));
+        }
+        self.block_reason = None;
+        Ok(Response::Unlocked {
+            filters_deleted: result.filters_deleted,
+            was_noop: result.was_noop,
+        })
+    }
+
     fn handle_inner(&mut self, conn: &mut Connection, req: RequestLine) -> Reply {
         let id = req.id;
         let ok = |r| Reply {
@@ -1265,6 +1326,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                             SessionError::Failed(m) => err(ErrorCode::Failed, m),
                         }
                     }
+                }
+            }
+            Request::ReleaseProtection { confirm } => {
+                match self.release_protection(conn.caller(), &confirm) {
+                    Ok(response) => ok(response),
+                    Err(error) => err(error.code, error.message),
                 }
             }
             Request::Unlock { confirm } => {
@@ -1731,6 +1798,10 @@ mod tests {
 
     fn code(r: &Reply) -> ErrorCode {
         r.line.error.as_ref().expect("error reply").code
+    }
+
+    mod release_protection {
+        include!("release_tests.rs");
     }
 
     mod uninstall_tests {

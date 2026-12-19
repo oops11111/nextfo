@@ -99,6 +99,7 @@ pub fn request_budget(request: &Request) -> Duration {
         | Request::Check { egress: true }
         | Request::Disconnect
         | Request::PrepareUninstall { .. }
+        | Request::ReleaseProtection { .. }
         | Request::Unlock { .. }
         | Request::ImportLanding { .. } => BUSINESS_BUDGET,
         _ => LOCAL_BUDGET,
@@ -122,6 +123,16 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
                 Response::Disconnected { block_kept: true }
             )
             | (Request::Unlock { .. }, Response::Unlocked { .. })
+            | (
+                Request::ReleaseProtection { .. },
+                Response::Unlocked {
+                    was_noop: false,
+                    ..
+                } | Response::Unlocked {
+                    was_noop: true,
+                    filters_deleted: 0
+                }
+            )
             | (Request::ImportLanding { .. }, Response::Imported { .. })
             | (Request::Check { .. }, Response::Check { .. })
             | (Request::OpenLogDir, Response::LogDir { .. })
