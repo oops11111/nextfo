@@ -241,6 +241,8 @@ fn connect_failure(e: ClientError) -> Failure {
             C::Resolve
         } else if detail.starts_with("guard phase 1 failed; TUN not started") {
             C::GuardOne
+        } else if detail == "TUN start failed: TUN start failed: dataplane start failed: restricted sidecar token launch failed" {
+            C::RestrictedLaunch
         } else if detail == "data plane supervision unavailable"
             || detail.starts_with("dataplane liveness failed")
             || (detail.starts_with("TUN start failed:")
@@ -1724,6 +1726,9 @@ mod connect_failure_tests {
 ("session start failed: data plane supervision unavailable; any Nextfo block stays", "C16"),
 ("session start failed: dataplane liveness failed: PRIVATE_TEST; any Nextfo block stays", "C16"),
 ("session start failed: TUN start failed: TUN start failed: dataplane start failed: isolated TUN process creation failed; any Nextfo block stays", "C16"),
+("session start failed: TUN start failed: TUN start failed: dataplane start failed: restricted sidecar token launch failed; any Nextfo block stays", "C17"),
+("session start failed: TUN start failed: PRIVATE_TEST restricted sidecar token launch failed; any Nextfo block stays", "C10"),
+("session start failed: TUN start failed: dataplane start failed: restricted sidecar token launch failed PRIVATE_TEST; any Nextfo block stays", "C10"),
 ] {
 let f=connect_failure(rejected(ErrorCode::Failed,msg));
 assert_eq!(f.code(),Some(code));

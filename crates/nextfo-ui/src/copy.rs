@@ -255,6 +255,7 @@ copy_table! {
     ConnStart => "会话启动失败，阶段未知", "Session startup failed at an unknown stage";
     ConnWinHash => "Wintun 文件验证未通过", "Wintun integrity check failed";
     ConnSupervision => "无法确认隧道进程正在运行，请检查守卫状态", "Cannot verify the tunnel process is running. Check guard status";
+    ConnRestrictedLaunch => "无法以受限权限启动隧道进程", "Cannot start the tunnel process with restricted privileges";
     ErrRejected => "服务拒绝请求或回复无效", "The service rejected the request or the reply was invalid";
 
     // Emergency unlock overlay.

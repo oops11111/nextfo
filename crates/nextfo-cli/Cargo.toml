@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Command-line interface for Nextfo"
 
+[features]
+# Staged Windows candidate. Enforces the same policy in the service and direct TUN.
+restricted-sidecar = ["nextfo-dataplane/restricted-sidecar"]
+
 [[bin]]
 name = "nextfo-cli"
 path = "src/main.rs"

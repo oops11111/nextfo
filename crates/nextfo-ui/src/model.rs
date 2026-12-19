@@ -445,6 +445,7 @@ pub enum ConnectIssue {
     Start,
     WinHash,
     Supervision,
+    RestrictedLaunch,
 }
 impl ConnectIssue {
     fn key(self) -> Key {
@@ -465,6 +466,7 @@ impl ConnectIssue {
             Self::Start => Key::ConnStart,
             Self::WinHash => Key::ConnWinHash,
             Self::Supervision => Key::ConnSupervision,
+            Self::RestrictedLaunch => Key::ConnRestrictedLaunch,
         }
     }
     fn code(self) -> &'static str {
@@ -485,6 +487,7 @@ impl ConnectIssue {
             Self::Start => "C14",
             Self::WinHash => "C15",
             Self::Supervision => "C16",
+            Self::RestrictedLaunch => "C17",
         }
     }
 }

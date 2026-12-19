@@ -37,7 +37,27 @@ NextfoGuard（nextfo-cli.exe service run）
 | 服务仍运行，数据面异常退出 | 服务负责恢复路由和 DNS。失败保留待清理状态。退出通知自身不能选新节点、改走直连或解锁。 |
 | 服务进程突然终止 | 最后一个 Job 句柄关闭时由 [Windows Job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) 终止成员。持久 WFP 策略与恢复记录独立存在。下次守卫启动时尝试恢复，不能据此推定网络已恢复。 |
 
-停止时先取消并回收监听线程。监听线程不持有服务核心锁。普通停止有预算，最后持有者析构时若系统始终无法确认退出，仍可能等待。Job 只处理进程生命周期，当前数据面沿用宿主令牌，没有实现降权沙箱。进程存活也不能证明流量已通过预期出口。
+停止时先取消并回收监听线程。监听线程不持有服务核心锁。普通停止有预算，最后持有者析构时若系统始终无法确认退出，仍可能等待。Job 只处理进程生命周期。进程存活也不能证明流量已通过预期出口。
+
+## Windows 数据面降权候选
+
+默认构建沿用宿主令牌。使用 Cargo 特性 `nextfo-cli/restricted-sidecar` 编译的 Windows 候选对以下两处强制降权，运行时没有开关或失败降级选项。
+
+| 启动路径 | 候选行为 |
+|---|---|
+| 已核对文件身份的版本探测 | `-v` 和 `--version` 使用相同的令牌策略和截止时间。只有参数被拒绝才尝试另一种写法。 |
+| 服务与独立 CLI 的 Windows TUN 子进程 | 创建前验证受限令牌，创建时加入私有 Job。保留文件固定、标准流白名单、退出观察和恢复流程。 |
+| 守卫及系统助手 | 保持原有权限和调用边界。独立的非 TUN smoke 进程不在本轮降权范围内。 |
+
+数据面从当前进程主令牌派生子令牌，不使用管道调用者的身份。使用 [CreateRestrictedToken](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken) 的 `DISABLE_MAX_PRIVILEGE`，再用 [GetTokenInformation](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-gettokeninformation) 核对类型及特权列表。允许空列表或仅有 `SeChangeNotifyPrivilege`。额外特权即使处于禁用状态也被拒绝。通过 [CreateProcessAsUserW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw) 启动，失败时不改用宿主令牌。界面将对应的固定错误显示为 C17。
+
+本轮只缩减令牌特权。服务模式仍使用 LocalSystem 的用户和组身份，按这些身份授予的对象访问权限可能仍然有效。不能将其视为低权限账户或完整沙箱。
+
+### 如何辨认构建
+
+离线构建时使用 `cargo build --locked --offline --release -p nextfo-cli -p nextfo-ui --features nextfo-cli/restricted-sidecar`。编译前必须独立核验内嵌 Wintun 的 sidecar，再按现有流程提供其 SHA-256。运行 `nextfo-cli --version` 只读取当前 CLI 编译信息。候选会显示 `restricted-sidecar candidate`。其中 `TUN pinned` 表示编译时设置了绑定值，不代表已检查安装目录、运行中的服务或实际网卡。`TUN unpinned` 不能建立真实 TUN。
+
+合成进程测试只能验证令牌和生命周期。切换默认构建前，需要在隔离的 Windows 环境验证 LocalSystem 下的版本探测、Wintun 创建和关闭、意外退出及网络恢复。若创建失败，记录失败阶段，保留守卫阻断，不自动增加特权。
 
 ## 守卫重启
 
