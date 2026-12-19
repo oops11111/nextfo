@@ -338,6 +338,12 @@ pub struct GuardSummary {
 }
 
 impl GuardSummary {
+    /// Sanity check on the v2 service response. The native backend verifies
+    /// both default rules before reducing them to the wire counts below.
+    pub fn blocking_shape(&self) -> bool {
+        self.provider_present && self.sublayer_present && self.block_filters >= 2
+    }
+
     /// True when no Nextfo WFP object is present.
     pub fn is_clean(&self) -> bool {
         !self.provider_present
@@ -347,14 +353,21 @@ impl GuardSummary {
     }
 }
 
-impl From<&GuardStatus> for GuardSummary {
-    fn from(s: &GuardStatus) -> Self {
-        Self {
+impl TryFrom<&GuardStatus> for GuardSummary {
+    type Error = &'static str;
+
+    fn try_from(s: &GuardStatus) -> Result<Self, Self::Error> {
+        // v2 peers may interpret *any* nonzero count as protection. Never
+        // publish an ambiguous count, and never report remnants as clean.
+        if !s.is_clean() && !s.has_default_blocks() {
+            return Err("incomplete Nextfo default blocks");
+        }
+        Ok(Self {
             provider_present: s.provider_present,
             sublayer_present: s.sublayer_present,
             permit_filters: s.filters.iter().filter(|f| f.action == "permit").count(),
             block_filters: s.filters.iter().filter(|f| f.action == "block").count(),
-        }
+        })
     }
 }
 
@@ -1420,7 +1433,7 @@ mod tests {
 
     #[test]
     fn guard_summary_counts_only() {
-        let st = GuardStatus {
+        let mut st = GuardStatus {
             provider_present: true,
             sublayer_present: true,
             filters: vec![
@@ -1428,16 +1441,26 @@ mod tests {
                     name: "Nextfo: permit first-hop 203.0.113.10 (v4)".into(),
                     family: "v4",
                     action: "permit",
+                    default_block: false,
                 },
                 nextfo_guard::status::StatusFilter {
                     name: "Nextfo: block all (v4)".into(),
                     family: "v4",
                     action: "block",
+                    default_block: true,
                 },
             ],
         };
-        let s = GuardSummary::from(&st);
-        assert_eq!((s.permit_filters, s.block_filters), (1, 1));
+        assert!(GuardSummary::try_from(&st).is_err());
+        st.filters.push(st.filters[1].clone());
+        assert!(GuardSummary::try_from(&st).is_err());
+        st.filters[2].family = "v6";
+        st.filters[2].default_block = false;
+        assert!(GuardSummary::try_from(&st).is_err());
+        st.filters[2].default_block = true;
+        let s = GuardSummary::try_from(&st).unwrap();
+        assert_eq!((s.permit_filters, s.block_filters), (1, 2));
+        assert!(s.blocking_shape());
         assert!(!s.is_clean());
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("203.0.113"), "{json}");

@@ -19,8 +19,8 @@ impl GuardBackend for RealGuard {
             let result = nextfo_guard::status();
             crate::service_timing::observe_native(&result);
             result
-                .map(|s| GuardSummary::from(&s))
                 .map_err(|e| e.to_string())
+                .and_then(|s| GuardSummary::try_from(&s).map_err(str::to_owned))
         })
     }
 

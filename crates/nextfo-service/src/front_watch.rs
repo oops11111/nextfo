@@ -24,11 +24,7 @@ fn reply(state: FrontHealth, front_ref: String) -> Response {
 
 impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
     fn watch_blocking(&mut self) -> Result<(), ProtocolError> {
-        if self
-            .guard
-            .status()
-            .is_ok_and(|g| g.provider_present && g.sublayer_present && g.block_filters > 0)
-        {
+        if self.guard.status().is_ok_and(|g| g.blocking_shape()) {
             Ok(())
         } else {
             Err(refused())

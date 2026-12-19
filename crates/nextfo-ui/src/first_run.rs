@@ -445,7 +445,7 @@ impl FirstRun {
         };
         let pristine =
             g.is_clean() && s.session == SessionState::Idle && s.ui == UiState::Unprotected;
-        let blocking = g.provider_present && g.sublayer_present && g.block_filters > 0;
+        let blocking = g.blocking_shape();
         if pristine || blocking {
             self.guard_hint = None;
             self.step = Step::Promise;
@@ -759,7 +759,7 @@ pub(crate) fn blocking_status() -> StatusReport {
             provider_present: true,
             sublayer_present: true,
             permit_filters: 0,
-            block_filters: 1,
+            block_filters: 2,
         }),
         guard_error: None,
         audit_degraded: false,

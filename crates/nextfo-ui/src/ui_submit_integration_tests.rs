@@ -1002,7 +1002,7 @@ fn draw_fake_run(deadline_at_release: bool) {
                     provider_present: true,
                     sublayer_present: true,
                     permit_filters: 1,
-                    block_filters: 1,
+                    block_filters: 2,
                 }
             });
             Ok(nextfo_service::Response::Status { status })
