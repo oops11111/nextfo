@@ -190,6 +190,7 @@ pub struct WindowsTunSteps {
     physical_fixture: Option<PhysicalEgress>,
     dataplane: ClashRsSidecar,
     routes: Option<WindowsTunGuard>,
+    recovery: Option<nextfo_dataplane::tun_windows::RecoveryWriter>,
     running: bool,
     recorded_tun_ready: bool,
     recorded_dns_applied: bool,
@@ -346,7 +347,11 @@ impl WindowsTunSteps {
             .nic
             .take()
             .ok_or_else(|| "TUN session already started".to_string())?;
-        self.routes = Some(WindowsTunGuard::new(nic));
+        let mut routes = WindowsTunGuard::new(nic);
+        if let Some(writer) = self.recovery.take() {
+            routes = routes.with_recovery_writer(writer);
+        }
+        self.routes = Some(routes);
         self.routes
             .as_mut()
             .expect("route owner")
@@ -384,6 +389,7 @@ impl WindowsTunSteps {
                 plan: prepared.plan,
                 dataplane,
                 routes: None,
+                recovery: None,
                 running: false,
                 recorded_tun_ready: false,
                 recorded_dns_applied: false,
@@ -456,6 +462,11 @@ impl WindowsTunSteps {
     /// `%ProgramData%\Nextfo\run`), instead of `%TEMP%`.
     pub fn set_protected_base(&mut self, base: PathBuf) {
         self.dataplane.set_protected_base(base);
+    }
+
+    /// The service supplies persistence before the first route operation.
+    pub fn set_recovery_writer(&mut self, writer: nextfo_dataplane::tun_windows::RecoveryWriter) {
+        self.recovery = Some(writer);
     }
 
     /// Conservative in-memory ownership check, not a health probe.

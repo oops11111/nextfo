@@ -15,6 +15,7 @@ mod pipe_stop;
 mod process_query;
 mod process_watch;
 pub mod real;
+mod recovery;
 pub mod scm;
 pub mod service;
 pub mod session_host;

@@ -465,13 +465,19 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         Self::new_with_instance(guard, session, None)
     }
     pub fn new_with_instance(guard: G, session: S, instance: Option<d::InstanceId>) -> Self {
+        // Only elevated administrators may retry cleanup after owner loss.
+        let session_owner = if session.cleanup_pending() {
+            SessionOwner::Unknown
+        } else {
+            SessionOwner::None
+        };
         let mut core = Self {
             uninstall_until: None,
             guard,
             session,
             state: SessionState::Idle,
             unlock_on_exit: false,
-            session_owner: SessionOwner::None,
+            session_owner,
             watch: Default::default(),
             audit: Box::new(NullSink),
             last_params: None,
@@ -489,6 +495,25 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         core.session
             .set_observation_context(core.observation_context.clone());
         core
+    }
+
+    /// A startup attempt must never reconnect or unlock.
+    #[cfg(any(windows, test))]
+    pub(crate) fn recover_at_startup(&mut self) {
+        if self.last_params.is_some()
+            || self.state != SessionState::Idle
+            || !matches!(self.session_owner, SessionOwner::Unknown)
+            || !self.session.cleanup_pending()
+        {
+            return;
+        }
+        self.advance_diagnostics();
+        if self.session.disconnect().is_ok() && !self.session.cleanup_pending() {
+            self.session_owner = SessionOwner::None;
+        } else {
+            self.note_diagnostic_failure(d::FailureStage::Restore, d::FailureKind::Failed);
+        }
+        self.bump();
     }
 
     fn diagnostic_stamp(&self) -> Option<d::SnapshotStamp> {

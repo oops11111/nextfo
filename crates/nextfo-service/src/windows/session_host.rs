@@ -56,43 +56,14 @@ pub fn config_dir() -> PathBuf {
     program_data_dir().join("config")
 }
 
-/// Presence, even after a crash, means the MSI may not assume clean DNS
-/// or routes. Never store adapter data, user identity or secrets here.
-pub const SESSION_PENDING: &str = "network-restore.pending";
-struct RestoreMarker(PathBuf);
-impl RestoreMarker {
-    fn begin(dir: &std::path::Path) -> std::io::Result<Self> {
-        let path = dir.join(SESSION_PENDING);
-        let file = std::fs::File::create_new(&path)?;
-        file.sync_all()?;
-        Ok(Self(path))
-    }
-    fn clear(&self) -> Result<(), String> {
-        match std::fs::remove_file(&self.0) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err("cleanup confirmation unavailable".into()),
-        }
-    }
-}
-#[test]
-fn restore_marker_survives_owner_loss_until_explicit_cleanup() {
-    let root = std::env::temp_dir().join(format!("nextfo-marker-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let marker = RestoreMarker::begin(&root).unwrap();
-    assert!(RestoreMarker::begin(&root).is_err());
-    drop(marker);
-    assert!(RestoreMarker::begin(&root).is_err());
-    RestoreMarker(root.join(SESSION_PENDING)).clear().unwrap();
-    RestoreMarker::begin(&root).unwrap().clear().unwrap();
-    std::fs::remove_dir(&root).unwrap();
-}
+use super::recovery::RestoreMarker;
+pub use super::recovery::SESSION_PENDING;
 
 /// A running service session.
 pub struct Running {
     // Retire this observer before the owner of the underlying process.
     watch: Option<ProcessWatch>,
-    marker: RestoreMarker,
+    marker: std::sync::Arc<RestoreMarker>,
     session: Option<ActiveSession>,
     steps: WindowsTunSteps,
     detector: AdapterDetector,
@@ -201,6 +172,21 @@ fn outcome_text(o: &Outcome) -> String {
 }
 
 impl SessionHost for WindowsHost {
+    fn interrupted_session(&self) -> bool {
+        self.run_dir.as_deref().is_some_and(RestoreMarker::pending)
+    }
+
+    fn recover_interrupted(&mut self) -> bool {
+        let Some(dir) = self.run_dir.as_deref() else {
+            return false;
+        };
+        let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
+        RestoreMarker::recover(dir, |bytes, writer| {
+            nextfo_dataplane::tun_windows::replay_recovery(bytes, writer).is_ok()
+        })
+        .is_ok()
+    }
+
     fn passive_running(
         &mut self,
         running: &mut Running,
@@ -319,6 +305,8 @@ impl SessionHost for WindowsHost {
             WindowsTunSteps::new(prepared, PathBuf::from(&plan.clash_bin), source_check);
         let marker = RestoreMarker::begin(&run_dir)
             .map_err(|_| StartFailure::without_owner("network cleanup is unconfirmed"))?;
+        let checkpoint = marker.clone();
+        steps.set_recovery_writer(std::sync::Arc::new(move |data| checkpoint.checkpoint(data)));
         steps.set_protected_base(run_dir);
         // Own steps and pins before flow.start can produce any side effect.
         let mut running = Running {

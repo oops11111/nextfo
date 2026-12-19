@@ -298,6 +298,14 @@ impl<R> std::fmt::Debug for StartFailure<R> {
 
 /// Host operations (real: `windows::session_host::WindowsHost`).
 pub trait SessionHost {
+    /// Called once before admitting any connection.
+    fn interrupted_session(&self) -> bool {
+        false
+    }
+    /// Only confirmed recovery may discard the pending state.
+    fn recover_interrupted(&mut self) -> bool {
+        false
+    }
     /// Passive read of this explicitly borrowed owner. Default is unavailable.
     fn passive_running(
         &mut self,
@@ -598,6 +606,7 @@ impl<H: SessionHost> ServiceSession<H> {
 
     /// A backend over `host`, no session.
     pub fn new(host: H) -> Self {
+        let cleanup_pending = host.interrupted_session();
         Self {
             plan_authority: Default::default(),
             observation_context: None,
@@ -606,7 +615,7 @@ impl<H: SessionHost> ServiceSession<H> {
             setup_context: None,
             host,
             running: None,
-            cleanup_pending: false,
+            cleanup_pending,
             probe_target: None,
         }
     }
@@ -791,8 +800,16 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 context: Some(context.clone()),
                 stamp: context.stamp,
                 process: d::ProcessObservation::NotStarted,
-                tun: d::TunEvidence::NotStarted,
-                dns: d::DnsEvidence::NotApplied,
+                tun: if self.cleanup_pending {
+                    d::TunEvidence::Unknown
+                } else {
+                    d::TunEvidence::NotStarted
+                },
+                dns: if self.cleanup_pending {
+                    d::DnsEvidence::Unknown
+                } else {
+                    d::DnsEvidence::NotApplied
+                },
                 invalidated: false,
             };
         };
@@ -890,6 +907,12 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
     }
     fn disconnect(&mut self) -> Result<(), SessionError> {
         let Some((running, secrets)) = self.running.as_mut() else {
+            if self.cleanup_pending {
+                if !self.host.recover_interrupted() {
+                    return Err(failed("network restoration remains unconfirmed"));
+                }
+                self.cleanup_pending = false;
+            }
             return Ok(());
         };
         self.cleanup_pending = true;
@@ -1158,6 +1181,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
+        recovered: std::collections::VecDeque<bool>,
         files: BTreeMap<String, (String, Vec<u8>)>,
         log: Vec<String>,
         refuse_bin: Option<BinKind>,
@@ -1208,6 +1232,13 @@ mod tests {
     }
 
     impl SessionHost for FakeHost {
+        fn interrupted_session(&self) -> bool {
+            !self.recovered.is_empty()
+        }
+        fn recover_interrupted(&mut self) -> bool {
+            self.log.push("recover".into());
+            self.recovered.pop_front().unwrap_or(false)
+        }
         fn passive_running(
             &mut self,
             _: &mut Running,
@@ -1754,6 +1785,78 @@ mod tests {
         assert_eq!(s.first_hop_check(false), FirstHopCheck::Unknown);
         s.connect(&params(), Some(&user)).unwrap();
         assert_eq!(s.first_hop_check(true), FirstHopCheck::Pinned);
+    }
+
+    #[test]
+    fn startup_restores_only_an_interrupted_owner_and_never_unlocks() {
+        use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+        use crate::protocol::{ErrorCode, Request, RequestLine, PROTOCOL_VERSION};
+        for first in [false, true] {
+            let user = standard_user();
+            let mut host = host_for(&user.sid);
+            host.recovered = [first, true].into();
+            let mut core = ServiceCore::new(
+                FakeGuard {
+                    installed: true,
+                    ..Default::default()
+                },
+                ServiceSession::new(host),
+            );
+            assert!(core.session().cleanup_pending());
+            core.recover_at_startup();
+            assert_eq!(core.session().cleanup_pending(), !first);
+            if first {
+                core.recover_at_startup();
+            } else {
+                let mut conn = Connection::with_caller(Some(user));
+                core.handle(
+                    &mut conn,
+                    RequestLine::new(
+                        1,
+                        Request::Hello {
+                            version: PROTOCOL_VERSION,
+                            client: "fixture".into(),
+                        },
+                    ),
+                );
+                let reply = core.handle(&mut conn, RequestLine::new(2, Request::Disconnect));
+                assert_eq!(
+                    reply.line.error.unwrap().code,
+                    ErrorCode::ForbiddenNotElevatedAdmin
+                );
+                assert!(core.session().cleanup_pending());
+            }
+            assert_eq!(core.session().host().log, ["recover"]);
+            if !first {
+                let mut admin = Connection::with_caller(Some(elevated_admin()));
+                core.handle(
+                    &mut admin,
+                    RequestLine::new(
+                        1,
+                        Request::Hello {
+                            version: PROTOCOL_VERSION,
+                            client: "fixture".into(),
+                        },
+                    ),
+                );
+                let result = core.handle(&mut admin, RequestLine::new(2, Request::Disconnect));
+                assert!(result.line.error.is_none());
+                assert_eq!(core.session().host().log, ["recover", "recover"]);
+                assert!(!core.session().cleanup_pending());
+            }
+            core.on_stop();
+            assert!(!core.session().cleanup_pending());
+            assert_eq!(core.guard().unlock_calls, 0);
+            assert!(core.session().host().started.is_empty());
+        }
+    }
+
+    #[test]
+    fn pending_without_a_live_owner_cannot_acknowledge_a_missing_receipt() {
+        let mut session = ServiceSession::new(FakeHost::default());
+        session.cleanup_pending = true;
+        assert!(session.disconnect().is_err());
+        assert!(session.cleanup_pending());
     }
 
     #[test]

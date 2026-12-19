@@ -452,13 +452,15 @@ fn run_service() -> windows_service::Result<()> {
         .with_registration(Arc::clone(&registration_done))
         .with_store(dirs.config);
     mark(Stage::WorkdirCleanup, true);
+    let session = ServiceSession::new(host);
+    let interrupted = crate::core::SessionBackend::cleanup_pending(&session);
     let core = Arc::new(Mutex::new(
         ServiceCore::new_with_instance(
             RealGuard,
             // M5 PR-d2: real sessions (shared nextfo-session flow) with the
             // work directory under %ProgramData%\Nextfo\run; PR-e1: the
             // per-caller config under %ProgramData%\Nextfo\config.
-            ServiceSession::new(host),
+            session,
             super::instance::generate(),
         )
         .with_audit_box(audit)
@@ -499,6 +501,16 @@ fn run_service() -> windows_service::Result<()> {
         publish_after_listen(pipe_worker.thread.is_some(), listen_rx, &stop, || {
             updates.running()
         });
+
+    // No network work on clean startup. Only sealed records are eligible,
+    // after SCM Running. Serialize recovery with pipe requests.
+    if interrupted && running_status.is_ok() && !stop.is_requested() {
+        if let Ok(mut owner) = core.lock() {
+            if !stop.is_requested() {
+                owner.recover_at_startup();
+            }
+        }
+    }
 
     // Registration may take time. Status and authorized recovery stay available
     // but pin_binary refuses new sessions until this attempt has settled.
