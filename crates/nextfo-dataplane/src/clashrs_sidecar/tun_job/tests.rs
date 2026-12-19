@@ -206,9 +206,35 @@ fn native_job_pinned_spawn() {
 }
 
 #[test]
+#[ignore = "explicit cancelled synthetic process on local disk, no network"]
+fn native_job_rejects_expired_setup_before_creation() {
+    use nextfo_core::operation::OperationContext;
+    let dir = scratch();
+    let expired = OperationContext::with_budget(Duration::ZERO, std::sync::Arc::new(|| false));
+    let error = crate::windows_helper::with_context(expired, || {
+        TunJob::launch(
+            &std::env::current_exe().unwrap(),
+            &["--exact", ROOT, "--ignored"],
+            &dir,
+            Vec::new(),
+            None,
+        )
+        .err()
+        .expect("expired launch")
+    });
+    assert_eq!(error.to_string(), "TUN launch cancelled or expired");
+    assert!(!dir.join("root").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 #[ignore = "explicit local synthetic tree, no network"]
 fn native_job_tree_stop_and_retry() {
+    #[cfg(feature = "restricted-sidecar")]
+    use crate::windows_helper::sidecar_launch::tests::{assert_restricted, parent_privileges};
     use nextfo_core::operation::OperationContext;
+    #[cfg(feature = "restricted-sidecar")]
+    let before = parent_privileges();
     for exit_root in [false, true] {
         let dir = scratch();
         let mut owner = ClashRsSidecar::new("unused");
@@ -249,6 +275,8 @@ fn native_job_tree_stop_and_retry() {
         // SAFETY: GetProcessId requires query rights not granted to the waiter.
         assert_eq!(unsafe { GetProcessId(root.as_raw_handle()) }, 0);
         for child in [&owned.process, &leaf] {
+            #[cfg(feature = "restricted-sidecar")]
+            assert_restricted(child.as_raw_handle());
             let mut member = 0;
             // SAFETY: both handles live through the query, member is writable.
             assert_ne!(
@@ -282,6 +310,8 @@ fn native_job_tree_stop_and_retry() {
         assert_exit(&leaf, 0, WAIT_OBJECT_0);
         assert!(!owner.has_cleanup_resources() && !dir.exists());
         owner.stop().unwrap();
+        #[cfg(feature = "restricted-sidecar")]
+        assert!(before == parent_privileges());
     }
 }
 

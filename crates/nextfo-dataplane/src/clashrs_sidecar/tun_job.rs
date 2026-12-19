@@ -22,7 +22,7 @@ use windows_sys::Win32::{
 };
 
 use super::{ChildControl, ChildObservation, CONFIG_FILE};
-use crate::windows_helper::{quote, Attributes};
+use crate::windows_helper::{quote, sidecar_launch::ChildToken, Attributes};
 
 pub(super) struct TunJob {
     process: OwnedHandle,
@@ -153,7 +153,7 @@ impl TunJob {
         )?;
         let device = wide("NUL")?;
         // SAFETY: all buffers, attribute values and handles stay live through
-        // CreateProcessW. Only NUL is inheritable. The job handle is private.
+        // process creation. Only NUL is inheritable. The job handle is private.
         unsafe {
             let raw = CreateJobObjectW(null(), null());
             if raw.is_null() {
@@ -198,23 +198,22 @@ impl TunJob {
             startup.StartupInfo.hStdError = nul.as_raw_handle();
             startup.lpAttributeList = attributes.list;
             let mut info = PROCESS_INFORMATION::default();
-            // The child can bind DNS before CreateProcessW returns.
-            drop(dns_reservation);
-            if CreateProcessW(
-                app.as_ptr(),
-                command.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
-                null(),
-                cwd.as_ptr(),
-                &startup.StartupInfo,
-                &mut info,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
+            let identity = ChildToken::sidecar()?;
+            if let Some(context) = crate::windows_helper::scoped_context() {
+                context
+                    .remaining()
+                    .map_err(|_| io::Error::other("TUN launch cancelled or expired"))?;
             }
+            // The child may bind DNS before the process creation call returns.
+            drop(dns_reservation);
+            identity.create(
+                &app,
+                &mut command,
+                Some(&cwd),
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                &startup,
+                &mut info,
+            )?;
             // No fallible handoff after creation. Both handles are ours.
             let process = OwnedHandle::from_raw_handle(info.hProcess);
             drop(OwnedHandle::from_raw_handle(info.hThread));

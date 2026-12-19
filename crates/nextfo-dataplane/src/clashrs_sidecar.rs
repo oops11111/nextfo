@@ -21,6 +21,9 @@ use crate::{ChainConfig, Dataplane, DataplaneError, DataplaneStatus, Inbound};
 #[cfg(windows)]
 mod tun_job;
 
+/// Fixed launch error. Never expose token metadata or operating system text.
+pub const RESTRICTED_SIDECAR_FAILURE: &str = "restricted sidecar token launch failed";
+
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const TUN_READY_TIMEOUT: Duration = Duration::from_secs(45);
 // Usable TUN readiness is distinct from SOCKS readiness and adapter LUID lookup.
@@ -86,6 +89,11 @@ impl ClashRsSidecar {
             return job.root_handle().ok();
         }
         self.child.as_ref()?.as_handle().try_clone_to_owned().ok()
+    }
+
+    /// Reports the actual linked Windows TUN policy after feature unification.
+    pub const fn restricted_tun_build() -> bool {
+        cfg!(all(windows, feature = "restricted-sidecar"))
     }
 
     pub fn passive_child(&mut self) -> ChildObservation {
@@ -336,10 +344,13 @@ impl Dataplane for ClashRsSidecar {
                 yaml.as_bytes(),
                 dns_reservation,
             );
-            let job = launched.map_err(|_| {
-                self.rollback_start(DataplaneError::StartFailed(
-                    "isolated TUN process creation failed".into(),
-                ))
+            let job = launched.map_err(|error| {
+                let message = if crate::windows_helper::sidecar_launch::refused(&error) {
+                    RESTRICTED_SIDECAR_FAILURE
+                } else {
+                    "isolated TUN process creation failed"
+                };
+                self.rollback_start(DataplaneError::StartFailed(message.into()))
             })?;
             self.tun_job = Some(job);
             let job = self.tun_job.as_ref().expect("owned TUN job");
@@ -784,6 +795,9 @@ fn banner_matches_pinned_release(text: &str) -> bool {
 fn run_version_probe(bin: &Path, args: &[&str], deadline: Instant) -> VersionProbe {
     match crate::windows_helper::run_version_probe(bin, args, deadline) {
         Ok(output) => classify_windows_version_output(output),
+        Err(error) if crate::windows_helper::sidecar_launch::refused(&error) => {
+            VersionProbe::Failed(RESTRICTED_SIDECAR_FAILURE.into())
+        }
         Err(error) => {
             VersionProbe::Failed(format!("failed to run the clash-rs version probe: {error}"))
         }

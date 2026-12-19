@@ -19,6 +19,7 @@ use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
+pub(crate) mod sidecar_launch;
 
 thread_local! { static CONTEXT: RefCell<Option<OperationContext>> = const { RefCell::new(None) }; }
 
@@ -360,7 +361,24 @@ pub(crate) fn run_version_probe(
     args: &[&str],
     deadline: Instant,
 ) -> io::Result<Output> {
-    run_version_probe_with(path, args, deadline, run_path)
+    probe_observed(path, args, deadline, &mut |_, _| {})
+}
+
+fn probe_observed(
+    path: &std::path::Path,
+    args: &[&str],
+    deadline: Instant,
+    before_resume: &mut dyn FnMut(HANDLE, HANDLE),
+) -> io::Result<Output> {
+    run_version_probe_with(path, args, deadline, |path, args, ctx| {
+        run_observed(
+            path,
+            args,
+            ctx,
+            Helper::Version(before_resume),
+            &mut |_, _, _| {},
+        )
+    })
 }
 
 fn run_version_probe_with(
@@ -384,13 +402,19 @@ fn run_path(
     args: &[&str],
     context: &OperationContext,
 ) -> io::Result<Output> {
-    run_observed(path, args, context, &mut |_, _, _| {})
+    run_observed(path, args, context, Helper::System, &mut |_, _, _| {})
+}
+
+enum Helper<'a> {
+    System,
+    Version(&'a mut dyn FnMut(HANDLE, HANDLE)),
 }
 
 fn run_observed(
     path: &std::path::Path,
     args: &[&str],
     context: &OperationContext,
+    helper: Helper<'_>,
     observed: &mut dyn FnMut(HANDLE, HANDLE, u32),
 ) -> io::Result<Output> {
     context.remaining().map_err(context_error)?;
@@ -441,7 +465,17 @@ fn run_observed(
         {
             return Err(failure("helper job initialization failed"));
         }
-        let attributes = Attributes::new(&[input.0, stdout_write.0, stderr_write.0])?;
+        let handles = [input.0, stdout_write.0, stderr_write.0];
+        let (identity, attributes) = match helper {
+            Helper::System => (
+                sidecar_launch::ChildToken::Caller,
+                Attributes::new(&handles)?,
+            ),
+            Helper::Version(_) => (
+                sidecar_launch::ChildToken::sidecar()?,
+                Attributes::build(&handles, Some(Box::new(job.0)))?,
+            ),
+        };
         let mut startup: STARTUPINFOEXW = zeroed();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -450,26 +484,23 @@ fn run_observed(
         startup.StartupInfo.hStdError = stderr_write.0;
         startup.lpAttributeList = attributes.list;
         let mut process_info: PROCESS_INFORMATION = zeroed();
-        if CreateProcessW(
-            app.as_ptr(),
-            command.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-            null(),
-            null(),
-            &startup.StartupInfo,
-            &mut process_info,
-        ) == 0
-        {
-            return Err(failure("helper creation failed"));
+        context.remaining().map_err(context_error)?;
+        if Instant::now() >= deadline {
+            return Err(helper_deadline_error());
         }
+        identity.create(
+            &app,
+            &mut command,
+            None,
+            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+            &startup,
+            &mut process_info,
+        )?;
         let mut owner = ProcessOwner {
             process: Handle(process_info.hProcess),
             thread: Handle(process_info.hThread),
             job,
-            assigned: false,
+            assigned: matches!(helper, Helper::Version(_)),
             confirmed: false,
         };
         // Attribute storage and its HANDLE list stay valid through deletion.
@@ -477,9 +508,14 @@ fn run_observed(
         drop(stdout_write);
         drop(stderr_write);
         drop(input);
-        owner.assigned = AssignProcessToJobObject(owner.job.0, owner.process.0) != 0;
-        if !owner.assigned {
-            return Err(failure("helper job assignment failed"));
+        match helper {
+            Helper::System => {
+                owner.assigned = AssignProcessToJobObject(owner.job.0, owner.process.0) != 0;
+                if !owner.assigned {
+                    return Err(failure("helper job assignment failed"));
+                }
+            }
+            Helper::Version(before_resume) => before_resume(owner.process.0, owner.job.0),
         }
         let mut error = context.remaining().err().map(context_error);
         if error.is_none() && ResumeThread(owner.thread.0) == u32::MAX {
@@ -871,40 +907,46 @@ mod tests {
         let mut duplicate_root = None;
         let mut duplicate_job = None;
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_observed(&exe, &args, &op, &mut |root, job, active| {
-                if active >= 2 && !tree_seen.load(Ordering::SeqCst) {
-                    unsafe {
-                        let mut copy = null_mut();
-                        assert_ne!(
-                            DuplicateHandle(
-                                GetCurrentProcess(),
-                                root,
-                                GetCurrentProcess(),
-                                &mut copy,
-                                0,
-                                0,
-                                DUPLICATE_SAME_ACCESS
-                            ),
-                            0
-                        );
-                        duplicate_root = Some(Handle(copy));
-                        assert_ne!(
-                            DuplicateHandle(
-                                GetCurrentProcess(),
-                                job,
-                                GetCurrentProcess(),
-                                &mut copy,
-                                0,
-                                0,
-                                DUPLICATE_SAME_ACCESS
-                            ),
-                            0
-                        );
-                        duplicate_job = Some(Handle(copy));
+            run_observed(
+                &exe,
+                &args,
+                &op,
+                Helper::System,
+                &mut |root, job, active| {
+                    if active >= 2 && !tree_seen.load(Ordering::SeqCst) {
+                        unsafe {
+                            let mut copy = null_mut();
+                            assert_ne!(
+                                DuplicateHandle(
+                                    GetCurrentProcess(),
+                                    root,
+                                    GetCurrentProcess(),
+                                    &mut copy,
+                                    0,
+                                    0,
+                                    DUPLICATE_SAME_ACCESS
+                                ),
+                                0
+                            );
+                            duplicate_root = Some(Handle(copy));
+                            assert_ne!(
+                                DuplicateHandle(
+                                    GetCurrentProcess(),
+                                    job,
+                                    GetCurrentProcess(),
+                                    &mut copy,
+                                    0,
+                                    0,
+                                    DUPLICATE_SAME_ACCESS
+                                ),
+                                0
+                            );
+                            duplicate_job = Some(Handle(copy));
+                        }
+                        tree_seen.store(true, Ordering::SeqCst);
                     }
-                    tree_seen.store(true, Ordering::SeqCst);
-                }
-            })
+                },
+            )
         }));
         assert!(
             tree_seen.load(Ordering::SeqCst),
