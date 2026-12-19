@@ -1054,7 +1054,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 .enumerate()
                 .map(|(i, n)| FrontEntry {
                     id: front_ref(&revision, i),
-                    name: short_name(&n.name),
+                    name: if crate::front_label::needs_alias(n) {
+                        format!("{} #{}", n.kind.protocol_key(), i + 1)
+                    } else {
+                        short_name(&n.name)
+                    },
                     protocol: nextfo_session::front::kind_type_name(&n.kind).into(),
                 })
                 .collect(),
@@ -2871,6 +2875,29 @@ mod tests {
             assert!(s.connect_replacement(&p, Some(&user)).is_err());
             assert_eq!(s.host().started.len(), 1);
         }
+    }
+
+    #[test]
+    fn audit_review_front_label_hides_link() {
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        let raw_label = "https://example.invalid/mock";
+        let data = SUB.replace("ss-plain", raw_label);
+        h.http.insert(SUB_URL.into(), Ok(data.as_bytes().to_vec()));
+        let mut s = ServiceSession::new(h);
+        s.update_subscription(Some(&sub_url()), Some(&user))
+            .unwrap();
+        let list = s.list_fronts(Some(&user)).unwrap();
+        let (index, item) = list
+            .fronts
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| {
+                resolve_front_ref(data.as_bytes(), &entry.id).unwrap().name == raw_label
+            })
+            .unwrap();
+        assert_eq!(item.name, format!("ss #{}", index + 1));
+        assert!(list.fronts.iter().all(|f| !f.name.contains("://")));
     }
 
     #[test]
