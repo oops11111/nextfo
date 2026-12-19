@@ -931,26 +931,9 @@ fn no_unknown_fields(sent: &Value, known: &Value) -> bool {
 /// smuggles a second type string inside an earlier field can mislabel the
 /// op, but the rejection itself is always recorded with the caller SID.
 pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
-    use crate::audit::AuditOp;
     let line = strip_eol(line);
     if let Ok(value) = serde_json::from_slice::<Value>(line) {
-        if let Some(op) = match value.get("request")?.get("type")?.as_str()? {
-            "connect" => Some(AuditOp::Connect),
-            "disconnect" => Some(AuditOp::Disconnect),
-            "prepare_uninstall" => Some(AuditOp::PrepareUninstall),
-            "unlock" => Some(AuditOp::Unlock),
-            "retry" => Some(AuditOp::Retry),
-            "import_landing" => Some(AuditOp::ImportLanding),
-            "check" => Some(AuditOp::Check),
-            "open_log_dir" => Some(AuditOp::OpenLogDir),
-            "update_subscription" => Some(AuditOp::UpdateSubscription),
-            "list_fronts" => Some(AuditOp::ListFronts),
-            "watch_front" => Some(AuditOp::WatchFront),
-            _ => None,
-        } {
-            return Some(op);
-        }
-        return None;
+        return audit_op_name(value.get("request")?.get("type")?.as_str()?);
     }
     audit_op_from_prefix(line)
 }
@@ -959,7 +942,6 @@ pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
 /// could not be parsed as JSON (over-long or truncated). Only the first
 /// 512 bytes are read; nothing past the type string is inspected.
 fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
-    use crate::audit::AuditOp;
     let head = &line[..line.len().min(512)];
     let request_at = find_subslice(head, b"\"request\"")?;
     let after = &head[request_at + b"\"request\"".len()..];
@@ -975,7 +957,11 @@ fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
         return None;
     }
     let end = rest[1..].iter().position(|b| *b == b'"')?;
-    let name = std::str::from_utf8(&rest[1..1 + end]).ok()?;
+    audit_op_name(std::str::from_utf8(&rest[1..1 + end]).ok()?)
+}
+
+fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
+    use crate::audit::AuditOp;
     match name {
         "connect" => Some(AuditOp::Connect),
         "disconnect" => Some(AuditOp::Disconnect),
@@ -983,6 +969,7 @@ fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
         "unlock" => Some(AuditOp::Unlock),
         "retry" => Some(AuditOp::Retry),
         "import_landing" => Some(AuditOp::ImportLanding),
+        "import_subscription" => Some(AuditOp::ImportSubscription),
         "check" => Some(AuditOp::Check),
         "open_log_dir" => Some(AuditOp::OpenLogDir),
         "update_subscription" => Some(AuditOp::UpdateSubscription),
@@ -1238,6 +1225,28 @@ mod tests {
             Decoded::Request(r) => assert!(matches!(r.request, Request::Connect { .. })),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn audit_review_rejected_import_is_attributed() {
+        use crate::audit::AuditOp;
+        let valid =
+            br#"{"v":2,"id":1,"request":{"type":"import_subscription","path":"fake.yaml"}}"#;
+        let missing = br#"{"v":2,"id":1,"request":{"type":"import_subscription"}}"#;
+        let truncated =
+            br#"{"v":2,"id":1,"request":{"type":"import_subscription","path":"incomplete"#;
+        assert!(matches!(decode_request(valid), Decoded::Request(_)));
+        assert!(!matches!(decode_request(missing), Decoded::Request(_)));
+        let mut oversized = truncated.to_vec();
+        oversized.resize(MAX_LINE_BYTES + 1, b'x');
+        for input in [valid.as_slice(), missing, truncated, &oversized] {
+            assert_eq!(audit_op_of(input), Some(AuditOp::ImportSubscription));
+        }
+        assert_eq!(
+            audit_op_of(br#"{"request":{"type":"import_subscription_typo"}}"#),
+            None
+        );
+        assert_eq!(audit_op_of(br#"{"request":{"type":"import_subscr"#), None);
     }
 
     #[test]
