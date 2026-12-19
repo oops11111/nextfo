@@ -85,6 +85,7 @@ pub fn mutates(request: &Request) -> bool {
             | Request::Check { .. }
             | Request::OpenLogDir
             | Request::ListFronts
+            | Request::FrontObservations
     )
 }
 
@@ -107,6 +108,17 @@ pub fn request_budget(request: &Request) -> Duration {
 }
 
 fn reply_matches(request: &Request, response: &Response) -> bool {
+    if let (Request::FrontObservations, Response::FrontObservations { entries }) =
+        (request, response)
+    {
+        use crate::protocol::{front_quality::QualityFrontRef, MAX_FRONTS_LISTED};
+        return entries.len() <= MAX_FRONTS_LISTED
+            && entries.iter().enumerate().all(|(i, e)| {
+                (1..=crate::protocol::MAX_FRONT_OBSERVATION_SECS).contains(&e.expires_in_secs)
+                    && QualityFrontRef::try_from(e.id.clone()).is_ok()
+                    && entries[..i].iter().all(|other| other.id != e.id)
+            });
+    }
     matches!(
         (request, response),
         (Request::Hello { .. }, Response::Hello { .. })
@@ -236,7 +248,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
         // I-11: a downgraded (previous-version) peer is read-only. Refuse
         // mutating requests locally, before any byte is written; the
         // connection stays usable for read-only requests.
-        if mutates(&request)
+        if (mutates(&request) || matches!(request, Request::FrontObservations))
             && self
                 .negotiated_version
                 .is_some_and(|version| version < PROTOCOL_VERSION)

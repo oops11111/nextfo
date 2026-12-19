@@ -885,8 +885,16 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         self.start_bound(params, caller, true)
     }
 
-    fn watch_sources_current(&mut self, caller: Option<&CallerIdentity>) -> bool {
-        let (Ok(sid), Some(revision)) = (caller_store(caller), self.watch_sources.as_ref()) else {
+    fn watch_revision(&self) -> Option<nextfo_session::plan::SourceRevision> {
+        self.watch_sources.clone()
+    }
+
+    fn sources_match(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        revision: &nextfo_session::plan::SourceRevision,
+    ) -> bool {
+        let Ok(sid) = caller_store(caller) else {
             return false;
         };
         let Some(subscription) = revision.subscription else {

@@ -127,7 +127,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         self.watch.last = Some(now);
         if !exited && !retrying {
             self.watch_blocking()?;
-            let (result, _) = self.session.egress_probe();
+            let (result, _, elapsed) = self.timed_egress_probe(caller);
             let (after, current) = self.observe_owner();
             if !current
                 || after.stamp.as_ref() != Some(&stamp)
@@ -138,6 +138,10 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 return Err(refused());
             }
             self.watch_blocking()?;
+            if !self.session.watch_sources_current(caller) {
+                return Err(refused());
+            }
+            self.remember_front(caller, result, elapsed);
             match result {
                 EgressCheck::MatchesLanding => {
                     self.watch.failures = 0;
@@ -166,13 +170,19 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             .iter()
             .position(|f| f.id == front_ref)
             .ok_or_else(refused)?;
-        let next = list
-            .iter()
-            .cycle()
-            .skip(pos + 1)
-            .take(list.len() - 1)
-            .find(|f| f.id != front_ref && !self.watch.tried.contains(&f.id))
-            .map(|f| f.id.clone());
+        let next = {
+            let ranking =
+                self.fronts
+                    .ranking(caller, self.session.watch_revision(), Instant::now());
+            list.iter()
+                .cycle()
+                .skip(pos + 1)
+                .take(list.len() - 1)
+                .filter(|f| f.id != front_ref && !self.watch.tried.contains(&f.id))
+                .filter_map(|f| ranking(&f.id).map(|rank| (rank, &f.id)))
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, id)| id.clone())
+        };
         if !self.session.watch_sources_current(caller) {
             return Err(refused());
         }

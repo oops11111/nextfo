@@ -77,6 +77,7 @@ pub fn request_mutates(request: &Request) -> bool {
             | Request::Check { .. }
             | Request::OpenLogDir
             | Request::ListFronts
+            | Request::FrontObservations
     )
 }
 /// Longest accepted line, excluding the newline.
@@ -225,11 +226,34 @@ pub enum Request {
     /// display name, an opaque id and the protocol; never an address, port,
     /// key or the subscription URL. Open to the interactive user.
     ListFronts,
+    /// Read recent protected checks against the caller's local copy. No probes.
+    FrontObservations,
+}
+
+/// Whole egress check duration class. A failure describes only the last check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontBand {
+    Fast,
+    Normal,
+    Slow,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrontObservation {
+    pub id: String,
+    pub band: FrontBand,
+    /// Whole seconds remaining, rounded down. Expired entries are omitted.
+    pub expires_in_secs: u16,
 }
 
 /// At most this many fronts are listed, so the reply stays well below
 /// [`MAX_LINE_BYTES`].
 pub const MAX_FRONTS_LISTED: usize = 150;
+/// Upper bound on the remaining lifetime of a protected observation.
+pub const MAX_FRONT_OBSERVATION_SECS: u16 = 30 * 60;
 /// Front names longer than this many characters are cut (with `…`).
 pub const MAX_FRONT_NAME_CHARS: usize = 48;
 
@@ -658,6 +682,8 @@ pub enum Response {
         /// Entries skipped (unsupported or incomplete).
         skipped: usize,
     },
+    /// Recent observations for the current local copy, in subscription order.
+    FrontObservations { entries: Vec<FrontObservation> },
     /// Reply to `list_fronts` (M6 PR-c).
     Fronts {
         /// Usable fronts, in subscription order (at most [`MAX_FRONTS_LISTED`]).
@@ -981,7 +1007,7 @@ fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
         "check" => Some(AuditOp::Check),
         "open_log_dir" => Some(AuditOp::OpenLogDir),
         "update_subscription" => Some(AuditOp::UpdateSubscription),
-        "list_fronts" => Some(AuditOp::ListFronts),
+        "list_fronts" | "front_observations" => Some(AuditOp::ListFronts),
         "watch_front" => Some(AuditOp::WatchFront),
         _ => None,
     }

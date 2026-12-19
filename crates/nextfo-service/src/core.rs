@@ -37,6 +37,9 @@ use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, sanitize_sid, CallerIdentity, Op};
 use crate::diagnostics as d;
 use crate::protocol::FrontHealth;
+use nextfo_session::plan::SourceRevision;
+#[path = "front_observations.rs"]
+mod front_observations;
 #[path = "front_watch.rs"]
 mod front_watch;
 #[cfg(any(windows, test))]
@@ -109,9 +112,21 @@ pub trait SessionBackend {
     fn passive_observation(&mut self) -> d::BackendObservation {
         d::BackendObservation::default()
     }
-    /// Verify both stored source digests against the active session's frozen inputs.
-    fn watch_sources_current(&mut self, _caller: Option<&CallerIdentity>) -> bool {
+    /// Frozen inputs of the last successful start, kept through a replacement.
+    fn watch_revision(&self) -> Option<SourceRevision> {
+        None
+    }
+    /// Compare both local source files for the caller without fetching.
+    fn sources_match(
+        &mut self,
+        _caller: Option<&CallerIdentity>,
+        _revision: &SourceRevision,
+    ) -> bool {
         false
+    }
+    fn watch_sources_current(&mut self, caller: Option<&CallerIdentity>) -> bool {
+        self.watch_revision()
+            .is_some_and(|r| self.sources_match(caller, &r))
     }
     /// Full guarded start, additionally tied to the previous source digests.
     fn connect_replacement(
@@ -379,6 +394,7 @@ pub struct ServiceCore<G, S> {
     /// Owner of the current session; see [`SessionOwner`].
     session_owner: SessionOwner,
     watch: front_watch::Window,
+    fronts: front_observations::History,
     audit: Box<dyn AuditSink>,
     /// Parameters of the last authorized connect / retry attempt.
     last_params: Option<ConnectParams>,
@@ -418,7 +434,7 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::OpenLogDir => Some(AuditOp::OpenLogDir),
         Request::ImportSubscription { .. } => Some(AuditOp::ImportSubscription),
         Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
-        Request::ListFronts => Some(AuditOp::ListFronts),
+        Request::ListFronts | Request::FrontObservations => Some(AuditOp::ListFronts),
         Request::WatchFront { .. } => Some(AuditOp::WatchFront),
         Request::Hello { .. } | Request::Status | Request::Diagnose | Request::ReadSnapshot => None,
     }
@@ -449,6 +465,9 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
             }
         }
         (Some(Response::LogDir { .. }), _) => AuditOutcome::LogDirReturned,
+        (Some(Response::FrontObservations { entries }), _) => AuditOutcome::FrontsListed {
+            count: entries.len(),
+        },
         (Some(Response::Fronts { fronts, .. }), _) => AuditOutcome::FrontsListed {
             count: fronts.len(),
         },
@@ -479,6 +498,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             unlock_on_exit: false,
             session_owner,
             watch: Default::default(),
+            fronts: Default::default(),
             audit: Box::new(NullSink),
             last_params: None,
             connecting: false,
@@ -915,7 +935,11 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             close: false,
         };
 
-        if !version_accepted(req.v) || (req.v < PROTOCOL_VERSION && request_mutates(&req.request)) {
+        if !version_accepted(req.v)
+            || (req.v < PROTOCOL_VERSION
+                && (request_mutates(&req.request)
+                    || matches!(req.request, Request::FrontObservations)))
+        {
             return Reply {
                 line: ResponseLine::err(
                     id,
@@ -1132,7 +1156,10 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     return err(e.code, e.message);
                 }
                 match self.session.import_landing(&path, conn.caller()) {
-                    Ok(landing) => ok(Response::Imported { landing }),
+                    Ok(landing) => {
+                        self.fronts.invalidate(conn.caller());
+                        ok(Response::Imported { landing })
+                    }
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
@@ -1147,35 +1174,41 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(Op::Check, conn.caller()) {
                     return err(e.code, e.message);
                 }
-                if egress {
-                    self.observe_owner();
-                }
+                let stamp = if egress {
+                    let (obs, belongs) = self.observe_owner();
+                    self.check_front_stamp(conn.caller(), &obs, belongs)
+                } else {
+                    None
+                };
                 let mut g = self.guard.status();
                 let connected = self.effective_session() == SessionState::Connected;
                 let blocking = matches!(&g, Ok(s) if s.blocking_shape());
                 // The probe runs only while the session runs behind the
                 // block: then any public traffic outside the tunnel is
                 // dropped by WFP, so the probe can only leave through it.
-                let (mut egress_result, mut egress_country) = if !connected {
+                let (egress_result, egress_country) = if !connected {
                     (EgressCheck::NoSession, None)
                 } else if !egress {
                     (EgressCheck::NotRequested, None)
                 } else if !blocking {
                     (EgressCheck::NotProtected, None)
                 } else {
-                    self.session.egress_probe()
-                };
-                if egress && connected && blocking {
-                    self.observe_owner();
+                    let (result, country, elapsed) = self.timed_egress_probe(conn.caller());
+                    let (obs, belongs) = self.observe_owner();
                     g = self.guard.status();
                     if self.effective_session() != SessionState::Connected {
-                        egress_result = EgressCheck::NoSession;
-                        egress_country = None;
+                        (EgressCheck::NoSession, None)
                     } else if !matches!(&g, Ok(s) if s.blocking_shape()) {
-                        egress_result = EgressCheck::NotProtected;
-                        egress_country = None;
+                        (EgressCheck::NotProtected, None)
+                    } else {
+                        if stamp.is_some()
+                            && stamp == self.check_front_stamp(conn.caller(), &obs, belongs)
+                        {
+                            self.remember_front(conn.caller(), result, elapsed);
+                        }
+                        (result, country)
                     }
-                }
+                };
                 let connected_now = self.effective_session() == SessionState::Connected;
                 ok(Response::Check {
                     report: CheckReport {
@@ -1197,10 +1230,13 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     return err(e.code, e.message);
                 }
                 match self.session.import_subscription(&path, conn.caller()) {
-                    Ok(s) => ok(Response::SubscriptionUpdated {
-                        usable_fronts: s.usable_fronts,
-                        skipped: s.skipped,
-                    }),
+                    Ok(s) => {
+                        self.fronts.invalidate(conn.caller());
+                        ok(Response::SubscriptionUpdated {
+                            usable_fronts: s.usable_fronts,
+                            skipped: s.skipped,
+                        })
+                    }
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
@@ -1236,13 +1272,24 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     .session
                     .update_subscription(url.as_ref(), conn.caller())
                 {
-                    Ok(s) => ok(Response::SubscriptionUpdated {
-                        usable_fronts: s.usable_fronts,
-                        skipped: s.skipped,
-                    }),
+                    Ok(s) => {
+                        self.fronts.invalidate(conn.caller());
+                        ok(Response::SubscriptionUpdated {
+                            usable_fronts: s.usable_fronts,
+                            skipped: s.skipped,
+                        })
+                    }
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
+            }
+            Request::FrontObservations => {
+                if let Err(e) = authorize(Op::ListFronts, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                ok(Response::FrontObservations {
+                    entries: self.front_observations(conn.caller()),
+                })
             }
             Request::ListFronts => {
                 if let Err(e) = authorize(Op::ListFronts, conn.caller()) {
@@ -1366,6 +1413,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
     /// Debounced network change or resume: re-detect and re-apply through the
     /// session. Never unlocks, never changes the session state.
     pub fn on_network_change(&mut self) -> NetChangeReport {
+        self.fronts = Default::default();
         if self.effective_session() != SessionState::Connected {
             return NetChangeReport::NoSession;
         }
@@ -1485,6 +1533,7 @@ pub(crate) mod fakes {
         pub probes: usize,
         pub probe_result: Option<EgressCheck>,
         pub sources_changed: bool,
+        pub change_sources_on_probe: bool,
     }
 
     impl SessionBackend for FakeSession {
@@ -1604,8 +1653,26 @@ pub(crate) mod fakes {
             })
         }
 
-        fn watch_sources_current(&mut self, _: Option<&CallerIdentity>) -> bool {
-            !self.sources_changed
+        fn import_subscription(
+            &mut self,
+            _: &str,
+            _: Option<&CallerIdentity>,
+        ) -> Result<SubscriptionSummary, SessionError> {
+            Ok(SubscriptionSummary {
+                usable_fronts: 2,
+                skipped: 0,
+            })
+        }
+        fn watch_revision(&self) -> Option<SourceRevision> {
+            let mut subscription = [0; 32];
+            subscription[..6].copy_from_slice(&[0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f]);
+            Some(SourceRevision {
+                landing: [0; 32],
+                subscription: Some(subscription),
+            })
+        }
+        fn sources_match(&mut self, _: Option<&CallerIdentity>, revision: &SourceRevision) -> bool {
+            !self.sources_changed && Some(revision) == self.watch_revision().as_ref()
         }
         fn connect_replacement(
             &mut self,
@@ -1616,6 +1683,7 @@ pub(crate) mod fakes {
         }
         fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
             self.probes += 1;
+            self.sources_changed |= self.change_sources_on_probe;
             (
                 self.probe_result.unwrap_or(EgressCheck::MatchesLanding),
                 CountryCode::parse("NL"),
