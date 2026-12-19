@@ -29,8 +29,11 @@ enum Scene {
     Unlock,
     Cleanup,
     Diagnostics,
+    FirstGuard,
+    FirstPromise,
+    FirstChooseExit,
 }
-const SCENES: [Scene; 13] = [
+const SCENES: [Scene; 16] = [
     Scene::AccelEmpty,
     Scene::AccelFirst150,
     Scene::AccelResident150,
@@ -44,6 +47,9 @@ const SCENES: [Scene; 13] = [
     Scene::Unlock,
     Scene::Cleanup,
     Scene::Diagnostics,
+    Scene::FirstGuard,
+    Scene::FirstPromise,
+    Scene::FirstChooseExit,
 ];
 
 fn fronts() -> FrontsView {
@@ -121,6 +127,16 @@ fn fixture(scene: Scene, lang: Lang) -> (NextfoApp, Receiver<Ticketed<Job>>) {
         pending_since: None,
     };
     match scene {
+        Scene::FirstGuard | Scene::FirstPromise | Scene::FirstChooseExit => {
+            let mut fr = FirstRun::new();
+            if !matches!(scene, Scene::FirstGuard) {
+                fr.on_service(Some(&crate::first_run::blocking_status()));
+            }
+            if matches!(scene, Scene::FirstChooseExit) {
+                fr.understood();
+            }
+            app.first_run = Some(fr);
+        }
         Scene::AccelEmpty | Scene::AccelFirst150 => {
             let mut fr = first_exit();
             fr.exit_continue();

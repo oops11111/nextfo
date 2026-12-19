@@ -1,5 +1,5 @@
-//! 跨步 / Nextfo desktop UI (M6): an eframe / egui window of
-//! about 380×520 logical pixels plus a tray icon, Chinese by default with
+//! 跨步 / Nextfo desktop UI (M6): a fixed 480×560 logical point
+//! eframe / egui window plus a tray icon, Chinese by default with
 //! an EN toggle.
 //!
 //! - [`copy`]: every string, zh / en, with the banned-word and fixed-text

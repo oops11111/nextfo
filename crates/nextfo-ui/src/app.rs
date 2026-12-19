@@ -31,9 +31,9 @@ use crate::model::{
     SecondaryAction, Shape, TrayEffect, TrayEntry, TrayId, View, ViewModel,
 };
 
-/// Logical points. eframe applies the current monitor's scale.
-pub const WINDOW_SIZE: [f32; 2] = [840.0, 670.0];
-const MIN_SIZE: [f32; 2] = [480.0, 560.0];
+/// Fixed client area in logical points. eframe applies the monitor's DPI.
+pub const WINDOW_SIZE: [f32; 2] = [480.0, 560.0];
+const DIALOG_WIDTH: f32 = 324.;
 #[path = "dashboard.rs"]
 mod dashboard;
 use dashboard::{
@@ -98,9 +98,10 @@ fn window_viewport() -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
         .with_title("跨步 Nextfo Guard")
         .with_inner_size(WINDOW_SIZE)
-        .with_min_inner_size(MIN_SIZE)
-        .with_resizable(true)
-        .with_maximize_button(true)
+        .with_min_inner_size(WINDOW_SIZE)
+        .with_max_inner_size(WINDOW_SIZE)
+        .with_resizable(false)
+        .with_maximize_button(false)
         .with_icon(Arc::new(icon))
 }
 
@@ -1409,16 +1410,9 @@ impl NextfoApp {
                 if self.vm.fronts().is_some_and(|list| !list.fronts.is_empty()) {
                     self.observation_controls(ui, idle);
                 }
-                let height = (ui.available_height() - 56.).max(118.);
-                if let Some(pick) = front_radios(
-                    ui,
-                    lang,
-                    self.vm.fronts(),
-                    chosen,
-                    idle,
-                    height,
-                    &self.filter,
-                ) {
+                if let Some(pick) =
+                    front_radios(ui, lang, self.vm.fronts(), chosen, idle, &self.filter)
+                {
                     if self.vm.select_front(pick) {
                         self.stop_watch();
                         self.set_front(self.vm.meta.front_ref.clone());
@@ -1464,7 +1458,7 @@ impl NextfoApp {
             .backdrop_color(Color32::from_black_alpha(184))
             .frame(overlay_frame())
             .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 80.).clamp(200., 324.));
+                ui.set_width(DIALOG_WIDTH);
                 ui.spacing_mut().item_spacing.y = 10.;
                 let Some(overlay) = self.vm.overlay_mut() else {
                     return;
@@ -1564,7 +1558,7 @@ impl NextfoApp {
             .backdrop_color(Color32::from_black_alpha(184))
             .frame(overlay_frame())
             .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 80.).clamp(200., 324.));
+                ui.set_width(DIALOG_WIDTH);
                 ui.spacing_mut().item_spacing.y = 10.;
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(34.), egui::Sense::hover());
@@ -1696,7 +1690,6 @@ fn front_radios(
     fronts: Option<&FrontsView>,
     chosen: Option<&str>,
     enabled: bool,
-    max_height: f32,
     filter: &observation_filter::Filter,
 ) -> Option<Option<String>> {
     let t = |k: Key| k.text(lang);
@@ -1714,8 +1707,12 @@ fn front_radios(
             .size(11.0)
             .color(c(palette::MUTED)),
     );
+    // Both panels scroll above a pinned footer. Reserve several rows even
+    // when the fields above the list consume most of the outer viewport.
+    const LIST_HEIGHT: f32 = 180.;
     egui::ScrollArea::vertical()
-        .max_height(max_height)
+        .min_scrolled_height(LIST_HEIGHT)
+        .max_height(LIST_HEIGHT)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
@@ -1765,7 +1762,7 @@ fn front_radios(
 
 fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
     let width = ui.available_width();
-    let key_width = (width * 0.35).min(100.0);
+    let key_width = 100.0;
     let value_width = (width - key_width - ui.spacing().item_spacing.x).max(0.0);
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
@@ -1933,20 +1930,15 @@ impl NextfoApp {
                                 border().color
                             },
                         );
-                        ui.label(
-                            RichText::new(t(step.label()))
-                                .size(if ui.available_width() < 90. { 11. } else { 13. })
-                                .color(color),
-                        );
+                        ui.label(RichText::new(t(step.label())).size(11.).color(color));
                     });
                 }
             });
             ui.add_space(14.);
         }
         if fr.step() == Step::Exit && fr.exit().is_none() {
-            let space = ui.available_height();
-            let size = if space < 370. { 48. } else { 72. };
-            ui.add_space(((space - size - 194.) / 2.).max(0.));
+            let size = 72.;
+            ui.add_space(72.);
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
                 draw_glyph(
@@ -1968,11 +1960,7 @@ impl NextfoApp {
                 if ui
                     .add_enabled(
                         idle,
-                        action_button(
-                            t(Key::FrChooseFile),
-                            Vec2::new(ui.available_width().min(348.), 46.),
-                            true,
-                        ),
+                        action_button(t(Key::FrChooseFile), Vec2::new(348., 46.), true),
                     )
                     .clicked()
                 {
@@ -1991,8 +1979,8 @@ impl NextfoApp {
             }
             return;
         }
-        if matches!(fr.step(), Step::Guard | Step::Ready) && ui.available_height() > 395. {
-            ui.add_space(((ui.available_height() - 386.) * 0.35).clamp(4., 70.));
+        if matches!(fr.step(), Step::Guard | Step::Ready) {
+            ui.add_space(12.);
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(58.), egui::Sense::hover());
                 draw_glyph(
@@ -2147,14 +2135,12 @@ impl NextfoApp {
                             ui.add_space(4.0);
                             if front_choices_visible {
                                 self.observation_controls(ui, idle);
-                                let height = body_height;
                                 if let Some(pick) = front_radios(
                                     ui,
                                     lang,
                                     fr.fronts(),
                                     fr.chosen(),
                                     idle,
-                                    height,
                                     &self.filter,
                                 ) {
                                     if let Some(f) = self.first_run.as_mut() {
@@ -2327,10 +2313,7 @@ impl NextfoApp {
         let ctx = ui.ctx().clone();
         egui::Frame::new()
             .fill(c(palette::PAPER))
-            .inner_margin(Margin::symmetric(
-                if ui.available_width() >= 720. { 28 } else { 18 },
-                12,
-            ))
+            .inner_margin(Margin::symmetric(18, 12))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 ui.spacing_mut().item_spacing = Vec2::new(8., 5.);
@@ -2340,30 +2323,17 @@ impl NextfoApp {
                     self.diagnostic_panel(ui);
                     return;
                 }
-                if self.first_run.is_some() {
+                if let Some(fr) = &self.first_run {
                     ui.add_space(10.0);
-                    let full = ui.available_rect_before_wrap();
-                    let region = egui::Rect::from_center_size(
-                        full.center(),
-                        Vec2::new(full.width().min(580.), full.height()),
-                    );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(region), |ui| {
-                        if self
-                            .first_run
-                            .as_ref()
-                            .is_some_and(|fr| fr.step() == Step::Accel)
-                        {
-                            self.first_run_ui(ui);
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt((
-                                    "wizard",
-                                    self.first_run.as_ref().map(|fr| fr.step() as u8),
-                                ))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| self.first_run_ui(ui));
-                        }
-                    });
+                    // The acceleration step scrolls its own list above a fixed footer.
+                    if fr.step() == Step::Accel {
+                        self.first_run_ui(ui);
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("wizard", fr.step() as u8))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.first_run_ui(ui));
+                    }
                     return;
                 }
                 match self.vm.view() {
