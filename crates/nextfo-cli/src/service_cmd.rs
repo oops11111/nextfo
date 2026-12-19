@@ -310,10 +310,16 @@ mod imp {
                     // did not, so it must not report success.
                     eprintln!("service NextfoGuard marked for deletion.");
                     eprintln!(
-                        "nextfo-cli: uninstall did NOT clear the WFP guard rules: the service deletion has not completed and public traffic may still be blocked. Close any open handles to the service and re-run `nextfo-cli service uninstall --i-understand`, or run `nextfo-cli guard unlock --i-understand` as Administrator to clear the guard rules."
+                        "nextfo-cli: uninstall did NOT clear the WFP guard rules: the service deletion has not completed and public traffic may still be blocked. Close open service handles and check `nextfo-cli service status`. Once NextfoGuard is absent, run `nextfo-cli guard unlock --i-understand` as Administrator to clear the guard rules."
                     );
                     ExitCode::from(1)
                 }
+            }
+            Err(e) if scm::is_not_installed(&e) => {
+                eprintln!(
+                    "nextfo-cli: NextfoGuard is already absent. The WFP guard was NOT cleared. Check with `nextfo-cli guard status`. To explicitly restore traffic run `nextfo-cli guard unlock --i-understand` as Administrator."
+                );
+                ExitCode::from(1)
             }
             Err(e) => {
                 eprintln!(
