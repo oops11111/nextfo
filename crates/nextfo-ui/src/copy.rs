@@ -84,7 +84,7 @@ copy_table! {
     // Main button (fixed texts, see sketch §2.3) and the small line under it.
     BtnEnableConnect => "先启用保护，再连接", "Enable protection, then connect";
     BtnDisconnect => "断开", "Disconnect";
-    LoginConnect => "启动后自动连接", "Auto-connect at Windows sign-in";
+    LoginConnect => "Windows 启动后自动连接", "Auto-connect at Windows sign-in";
     LoginSaveFailed => "设置保存失败", "Could not save this setting";
     BtnRetry => "重试连接", "Retry connection";
     BtnReconnect => "重新连接", "Reconnect";
@@ -351,6 +351,18 @@ copy_table! {
     FrSubSaved => "订阅已保存；不选节点则直连 VPS", "Subscription saved; without a chosen node you connect straight to your VPS";
     FrSkipAccel => "跳过，直接连 VPS", "Skip, connect straight to the VPS";
     FrPickFront => "选择节点", "Choose a node";
+    FilterAll => "所有节点", "All nodes";
+    FilterWorking => "上次可用", "Last check passed";
+    FilterFast => "响应时间 A", "Fast (A)";
+    FilterNormal => "响应时间 B", "Medium (B)";
+    FilterSlow => "响应时间 C", "Slow (C)";
+    FilterRefresh => "刷新结果", "Refresh results";
+    FilterWaiting => "正在读取", "Reading results";
+    FilterFailed => "上次检查失败", "Last check failed";
+    FilterUnknown => "未检查", "Not checked";
+    FilterEmpty => "没有可用记录。连接后检查出口。", "No matching results. Connect and check the exit.";
+    FilterError => "无法读取检查结果", "Could not read check results";
+    FilterHint => "上次出口检查 · 响应时间 A < B < C", "Last exit check · fastest A to slowest C";
 
     // Step 5: summary, then the fixed main button.
     FrReadyTitle => "准备就绪", "Ready";

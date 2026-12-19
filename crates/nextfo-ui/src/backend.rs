@@ -543,6 +543,10 @@ fn poll_with_budget(backend: &mut dyn Backend, budget: Duration) -> Result<Statu
 /// Messages from the worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
+    Observations(
+        Instant,
+        Result<Vec<nextfo_service::protocol::FrontObservation>, Failure>,
+    ),
     Watched(Result<(FrontHealth, String), Failure>),
     Diagnostic(DiagnosticRead),
     /// A poll result.
@@ -558,6 +562,7 @@ pub enum Update {
 /// Messages from the UI to the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
+    ReadObservations(Instant),
     /// One explicit elevation for a serialized disconnect and release.
     ReleaseProtection,
     Watch {
@@ -736,6 +741,20 @@ pub fn run_worker(
                 first_poll = false;
             }
             match job {
+                Job::ReadObservations(start) => {
+                    let response = match backend.call(Request::FrontObservations) {
+                        Ok(Response::FrontObservations { entries })
+                            if entries.len() <= nextfo_service::protocol::MAX_FRONTS_LISTED =>
+                        {
+                            Ok(entries)
+                        }
+                        Ok(_) => Err(Failure::Protocol),
+                        Err(e) => Err(e),
+                    };
+                    if !publish(ticket, Update::Observations(start, response)) {
+                        return;
+                    }
+                }
                 Job::Watch { front_ref, stamp } => {
                     // Manual work already queued wins. Never retry a mutation
                     // with an uncertain result or issue a direct connection.

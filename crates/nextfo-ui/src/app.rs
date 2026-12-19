@@ -352,10 +352,13 @@ fn queue_initial_fronts(backend_started: bool, jobs: &Sender<Ticketed<Job>>, vm:
 
 #[path = "front_watch.rs"]
 mod front_watch;
+#[path = "observation_filter.rs"]
+mod observation_filter;
 #[path = "sign_in.rs"]
 mod sign_in;
 
 struct NextfoApp {
+    filter: observation_filter::Filter,
     login: sign_in::Login,
     watch: front_watch::Watch,
     backend_started: bool,
@@ -485,6 +488,7 @@ impl NextfoApp {
 
         Self {
             login,
+            filter: Default::default(),
             watch: Default::default(),
             backend_started,
             vm,
@@ -790,6 +794,8 @@ impl NextfoApp {
     }
 
     fn handle_data_reply(&mut self, ctx: &egui::Context, reply: DataReply) {
+        // Do not let an old observation snapshot follow a replaced store.
+        self.filter = Default::default();
         let t = now();
         if let Some(fr) = &mut self.first_run {
             let mut action = None;
@@ -1400,8 +1406,19 @@ impl NextfoApp {
                 self.watch_controls(ui, idle);
                 ui.add_space(5.);
                 let chosen = m.front_ref.as_deref();
+                if self.vm.fronts().is_some_and(|list| !list.fronts.is_empty()) {
+                    self.observation_controls(ui, idle);
+                }
                 let height = (ui.available_height() - 56.).max(118.);
-                if let Some(pick) = front_radios(ui, lang, self.vm.fronts(), chosen, idle, height) {
+                if let Some(pick) = front_radios(
+                    ui,
+                    lang,
+                    self.vm.fronts(),
+                    chosen,
+                    idle,
+                    height,
+                    &self.filter,
+                ) {
                     if self.vm.select_front(pick) {
                         self.stop_watch();
                         self.set_front(self.vm.meta.front_ref.clone());
@@ -1680,6 +1697,7 @@ fn front_radios(
     chosen: Option<&str>,
     enabled: bool,
     max_height: f32,
+    filter: &observation_filter::Filter,
 ) -> Option<Option<String>> {
     let t = |k: Key| k.text(lang);
     let mut pick = None;
@@ -1706,8 +1724,16 @@ fn front_radios(
                 }
                 match fronts {
                     Some(list) => {
-                        for f in &list.fronts {
-                            let text = format!("{} · {}", f.name, f.protocol);
+                        let rows = filter.rows(list, chosen, std::time::Instant::now());
+                        if filter.empty(&rows) {
+                            ui.label(t(Key::FilterEmpty));
+                        }
+                        for (f, band) in rows {
+                            let mut text = format!("{} · {}", f.name, f.protocol);
+                            if let Some(label) = filter.label(band) {
+                                text.push_str(" · ");
+                                text.push_str(t(label));
+                            }
                             if ui.radio(chosen == Some(f.id.as_str()), text).clicked() {
                                 pick = Some(Some(f.id.clone()));
                             }
@@ -2120,10 +2146,17 @@ impl NextfoApp {
                             });
                             ui.add_space(4.0);
                             if front_choices_visible {
+                                self.observation_controls(ui, idle);
                                 let height = body_height;
-                                if let Some(pick) =
-                                    front_radios(ui, lang, fr.fronts(), fr.chosen(), idle, height)
-                                {
+                                if let Some(pick) = front_radios(
+                                    ui,
+                                    lang,
+                                    fr.fronts(),
+                                    fr.chosen(),
+                                    idle,
+                                    height,
+                                    &self.filter,
+                                ) {
                                     if let Some(f) = self.first_run.as_mut() {
                                         f.choose_front(pick);
                                     }
@@ -2208,6 +2241,7 @@ impl eframe::App for NextfoApp {
             #[cfg(test)]
             ui_reconnect_integration_tests::record_update(ctx, ticket, &update);
             match update {
+                Update::Observations(start, result) => self.filter.accept(start, result),
                 Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
                 Update::Watched(reply) => self.watch_finished(reply),
                 Update::Status(s) => {

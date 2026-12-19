@@ -548,6 +548,7 @@ pub(super) fn own_app(
     let (_, tray_rx) = mpsc::channel();
     NextfoApp {
         login: Default::default(),
+        filter: Default::default(),
         watch: Default::default(),
         backend_started: true,
         vm: ViewModel::new(),
@@ -1061,7 +1062,9 @@ fn draw_fake_run(deadline_at_release: bool) {
                 }
                 Update::Outcome(o) => app.handle_outcome(o),
                 Update::RecoveryFinished => app.vm.recovery_finished(),
-                Update::Watched(_) | Update::Data(_) => panic!("unexpected fake data call"),
+                Update::Observations(..) | Update::Watched(_) | Update::Data(_) => {
+                    panic!("unexpected fake data call")
+                }
             }
         }
         flow.observe(&probe(&ctx), ms);
