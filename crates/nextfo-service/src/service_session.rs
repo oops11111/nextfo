@@ -367,9 +367,9 @@ pub trait SessionHost {
             std::sync::Arc::new(|| false),
         )
     }
-    /// Resolves a landing host name (egress probe comparison). Default:
-    /// unknown.
-    fn resolve_host(&mut self, _host: &str) -> Vec<IpAddr> {
+    /// The comparison target must belong to the same running plan. Never
+    /// resolve through the TUN's synthetic DNS after startup.
+    fn landing_for_probe(&mut self, _running: &Self::Running, _host: &str) -> Vec<IpAddr> {
         Vec::new()
     }
     /// Whether a first-hop cache exists (for `check`); `None` if unknown.
@@ -1110,7 +1110,12 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         let landing: Vec<IpAddr> = match server.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
-            Err(_) => self.host.resolve_host(server),
+            Err(_) => {
+                let Some((running, _)) = self.running.as_ref() else {
+                    return (EgressCheck::NoSession, None);
+                };
+                self.host.landing_for_probe(running, server)
+            }
         };
         if context.remaining().is_err() {
             return (EgressCheck::Failed, None);
@@ -1450,7 +1455,7 @@ mod tests {
                 )
             })
         }
-        fn resolve_host(&mut self, host: &str) -> Vec<IpAddr> {
+        fn landing_for_probe(&mut self, _: &Running, host: &str) -> Vec<IpAddr> {
             self.resolved += 1;
             #[cfg(windows)]
             self.probe_deadlines

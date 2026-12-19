@@ -219,7 +219,7 @@ where
         self.deny();
         OperationContext::setup(Arc::new(|| true))
     }
-    fn resolve_host(&mut self, _: &str) -> Vec<IpAddr> {
+    fn landing_for_probe(&mut self, _: &(), _: &str) -> Vec<IpAddr> {
         self.deny();
         Vec::new()
     }
@@ -553,7 +553,7 @@ fn subscription_isolation_offline_denied_leaves_and_wrong_order_never_fetch() {
     assert!(host.refresh(&mut ()).is_err());
     assert!(host.stop(&mut ()).is_err());
     assert!(host.probe_context().remaining().is_err());
-    assert!(host.resolve_host("fixture.invalid").is_empty());
+    assert!(host.landing_for_probe(&(), "fixture.invalid").is_empty());
     assert!(host.first_hop_cache_present().is_none());
     assert!(host
         .passive_running(

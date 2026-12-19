@@ -444,8 +444,8 @@ impl SessionHost for WindowsHost {
         super::winhttp::get_with_context(url, max_bytes, &context)
     }
 
-    fn resolve_host(&mut self, host: &str) -> Vec<std::net::IpAddr> {
-        nextfo_dataplane::windows_dns::resolve(host).unwrap_or_default()
+    fn landing_for_probe(&mut self, running: &Running, _: &str) -> Vec<std::net::IpAddr> {
+        running.steps.pinned_landing().into_iter().collect()
     }
 
     fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
