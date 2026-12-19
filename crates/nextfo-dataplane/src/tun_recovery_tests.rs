@@ -195,6 +195,7 @@ fn route(last: u8, interface: u32) -> RouteIdentity {
 fn guard(runner: Arc<FixtureRunner>) -> WindowsTunGuard {
     WindowsTunGuard {
         runner,
+        recovery: None,
         nic: PhysicalNic {
             index: 12,
             identity: "fixture-adapter".into(),
