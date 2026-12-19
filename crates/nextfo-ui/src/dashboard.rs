@@ -379,6 +379,7 @@ impl NextfoApp {
         if !s.enabled {
             return;
         }
+        self.login.cancel();
         match s.action {
             SecondaryAction::Diagnostics => {
                 self.vm.show(View::Diagnostics);
@@ -680,6 +681,7 @@ impl NextfoApp {
                     ui.add_space(gap);
                 }
                 self.secondary_row(ui, k);
+                self.login_controls(ui);
                 ui.add_space(gap);
                 ui.separator();
                 let lang = self.vm.lang;

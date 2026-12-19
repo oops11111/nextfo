@@ -11,15 +11,27 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut backend = nextfo_ui::app::BackendChoice::Pipe;
     let mut force_first_run = false;
+    let mut startup = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
+            "--startup" => startup = true,
             "--no-service" => backend = nextfo_ui::app::BackendChoice::None,
             "--first-run" => force_first_run = true,
             _ => {
-                eprintln!("usage: nextfo-ui [--no-service] [--first-run]");
+                eprintln!("usage: nextfo-ui [--startup | [--no-service] [--first-run]]");
                 return ExitCode::from(2);
             }
         }
+    }
+    if startup {
+        if force_first_run || !matches!(backend, nextfo_ui::app::BackendChoice::Pipe) {
+            return ExitCode::from(2);
+        }
+        let marker = nextfo_ui::first_run::marker_path(std::env::var_os("LOCALAPPDATA").as_deref());
+        if !marker.is_some_and(|p| p.is_file()) {
+            return ExitCode::SUCCESS;
+        }
+        backend = nextfo_ui::app::BackendChoice::SignIn;
     }
     // U-12: one resident instance per session. A second launch would
     // add a second tray icon, double-poll the single-client pipe and
@@ -32,6 +44,9 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     };
+    if startup && _instance.0.is_null() {
+        return ExitCode::FAILURE;
+    }
     match nextfo_ui::app::run(backend, force_first_run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

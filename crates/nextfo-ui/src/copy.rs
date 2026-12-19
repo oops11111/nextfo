@@ -84,6 +84,8 @@ copy_table! {
     // Main button (fixed texts, see sketch §2.3) and the small line under it.
     BtnEnableConnect => "先启用保护，再连接", "Enable protection, then connect";
     BtnDisconnect => "断开", "Disconnect";
+    LoginConnect => "启动后自动连接", "Auto-connect at Windows sign-in";
+    LoginSaveFailed => "设置保存失败", "Could not save this setting";
     BtnRetry => "重试连接", "Retry connection";
     BtnReconnect => "重新连接", "Reconnect";
     BtnRefresh => "重新读取状态", "Read status again";

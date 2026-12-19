@@ -1524,6 +1524,9 @@ impl ViewModel {
                 let maybe_unlisted = list.unlisted > 0;
                 self.fronts = Some(list);
                 if self.meta.front_ref.is_some() && !keep && !maybe_unlisted {
+                    // A changed subscription must not silently become a direct
+                    // connection on the next sign-in, even across UI restarts.
+                    self.meta.auto_connect_off = true;
                     self.meta.front_ref = None;
                     return Some(None);
                 }

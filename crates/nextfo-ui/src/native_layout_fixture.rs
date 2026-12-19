@@ -99,6 +99,7 @@ fn fixture(scene: Scene, lang: Lang) -> (NextfoApp, Receiver<Ticketed<Job>>) {
     vm.lang = lang;
     vm.apply_status(Some(crate::model::tests::status(UiState::Unprotected, 1)));
     let mut app = NextfoApp {
+        login: Default::default(),
         watch: Default::default(),
         backend_started: true,
         vm,

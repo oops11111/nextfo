@@ -42,6 +42,8 @@ use dashboard::{
 
 /// Which backend the UI talks to.
 pub enum BackendChoice {
+    /// Installer-managed shortcut, after interactive sign-in.
+    SignIn,
     /// The real service pipe.
     Pipe,
     /// No service at all (every call fails as unreachable); for a local
@@ -282,8 +284,8 @@ fn load_meta(path: Option<&Path>) -> Meta {
 /// Written to a sibling temporary file and renamed over the target
 /// (U-12), so a crash or a second instance can never leave a torn
 /// meta file behind: readers see the old text or the new text.
-fn save_meta(path: Option<&Path>, meta: &Meta) {
-    let Some(p) = path else { return };
+fn save_meta(path: Option<&Path>, meta: &Meta) -> bool {
+    let Some(p) = path else { return false };
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -294,9 +296,10 @@ fn save_meta(path: Option<&Path>, meta: &Meta) {
         f.sync_all()
     });
     if written.is_ok() && std::fs::rename(&tmp, p).is_ok() {
-        return;
+        return true;
     }
     let _ = std::fs::remove_file(&tmp);
+    false
 }
 
 /// Remembers that first run was completed (best effort: without the file,
@@ -349,8 +352,11 @@ fn queue_initial_fronts(backend_started: bool, jobs: &Sender<Ticketed<Job>>, vm:
 
 #[path = "front_watch.rs"]
 mod front_watch;
+#[path = "sign_in.rs"]
+mod sign_in;
 
 struct NextfoApp {
+    login: sign_in::Login,
     watch: front_watch::Watch,
     backend_started: bool,
     vm: ViewModel,
@@ -389,7 +395,8 @@ impl NextfoApp {
         let (job_tx, job_rx) = mpsc::channel();
         let (up_tx, up_rx) = mpsc::channel();
         let wake_ctx = ctx.clone();
-        let real_backend = matches!(&backend, BackendChoice::Pipe);
+        let sign_in = matches!(&backend, BackendChoice::SignIn);
+        let real_backend = !matches!(&backend, BackendChoice::None);
         let backend_started = start_backend_worker(
             |work| {
                 std::thread::Builder::new()
@@ -401,7 +408,7 @@ impl NextfoApp {
                 let mut pipe = PipeBackend;
                 let mut none = NoService;
                 let backend: &mut dyn Backend = match backend {
-                    BackendChoice::Pipe => &mut pipe,
+                    BackendChoice::Pipe | BackendChoice::SignIn => &mut pipe,
                     BackendChoice::None => &mut none,
                 };
                 run_worker(
@@ -449,7 +456,11 @@ impl NextfoApp {
         // by a Fronts reply is ever sent, via set_front. The list read
         // below is what validates the saved choice.
         // A missing service cannot validate saved choices until repair.
-        if !first_run.as_ref().is_some_and(FirstRun::is_guard_repair) {
+        let login = sign_in::Login::new(
+            sign_in && backend_started && first_run.is_none(),
+            &saved_meta,
+        );
+        if !login.waiting() && !first_run.as_ref().is_some_and(FirstRun::is_guard_repair) {
             queue_initial_fronts(backend_started, &job_tx, &mut vm);
         }
         let entries = vm.tray_entries();
@@ -473,6 +484,7 @@ impl NextfoApp {
         let (side_tx, side_rx) = mpsc::channel();
 
         Self {
+            login,
             watch: Default::default(),
             backend_started,
             vm,
@@ -501,7 +513,7 @@ impl NextfoApp {
             return;
         }
         if self.vm.meta != self.saved_meta {
-            save_meta(self.meta_path.as_deref(), &self.vm.meta);
+            self.login.save_failed = !save_meta(self.meta_path.as_deref(), &self.vm.meta);
             self.saved_meta = self.vm.meta.clone();
         }
     }
@@ -842,6 +854,7 @@ impl NextfoApp {
     /// job actually entered the local channel; a rejected command is
     /// settled here and never reaches the service.
     fn send(&mut self, cmd: Command) -> bool {
+        self.login.cancel();
         if !matches!(cmd, Command::Check | Command::OpenLogDir) || self.watch.pending {
             self.stop_watch();
         }
@@ -2182,6 +2195,7 @@ impl eframe::App for NextfoApp {
             self.handle_side(ctx, msg);
         }
         while let Ok(msg) = self.tray_rx.try_recv() {
+            self.login.cancel();
             let effect = match msg {
                 TrayMsg::DoubleClick => TrayEffect::ShowWindow,
                 TrayMsg::Menu(id) => match TrayId::parse(&id) {
@@ -2207,6 +2221,9 @@ impl eframe::App for NextfoApp {
                 TrayEffect::ShowWindow | TrayEffect::ShowUnlock => Self::show_window(ctx),
                 TrayEffect::ExitUi => self.exit_ui(ctx),
             }
+        }
+        if polled {
+            self.tick_login(std::time::Instant::now());
         }
         self.fire_auto_check();
         if polled {

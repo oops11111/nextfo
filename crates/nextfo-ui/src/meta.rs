@@ -17,6 +17,8 @@ use std::path::PathBuf;
 /// UI-local metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Meta {
+    /// Per-user opt-out. Older completed profiles default to connecting at sign-in.
+    pub auto_connect_off: bool,
     /// Exit file name (no directory).
     pub landing_file: Option<String>,
     /// Protocol family reported by `import_landing`.
@@ -67,6 +69,10 @@ impl Meta {
             }
         };
         put("landing_file", self.landing_file.clone());
+        put(
+            "auto_connect_off",
+            self.auto_connect_off.then(|| "1".to_owned()),
+        );
         put("landing_protocol", self.landing_protocol.clone());
         put(
             "landing_imported_at",
@@ -91,6 +97,13 @@ impl Meta {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
+            if k.trim() == "auto_connect_off" {
+                m.auto_connect_off |= v != "0";
+                continue;
+            }
+            if k.trim() == "front_ref" && (m.front_ref.is_some() || clean(v).is_none()) {
+                m.auto_connect_off = true;
+            }
             let Some(v) = clean(v) else { continue };
             match k.trim() {
                 "landing_file" => m.landing_file = Some(v),
@@ -286,9 +299,19 @@ mod tests {
     }
 
     #[test]
+    fn login_preference_defaults_on_and_fails_closed_for_invalid_values() {
+        let mut m = Meta::from_text("landing_imported_at=17\n");
+        assert!(!m.auto_connect_off);
+        m.auto_connect_off = true;
+        assert_eq!(Meta::from_text(&m.to_text()), m);
+        assert!(Meta::from_text("auto_connect_off=?\n").auto_connect_off);
+    }
+
+    #[test]
     fn round_trips_and_ignores_junk() {
         let m = Meta {
             landing_file: Some("vps-exit.yaml".into()),
+            auto_connect_off: true,
             landing_protocol: Some("vless-reality".into()),
             landing_imported_at: Some(1_790_000_000),
             sub_updated_at: Some(1_790_000_100),
@@ -300,7 +323,13 @@ mod tests {
         assert_eq!(Meta::from_text(&m.to_text()), m);
         assert_eq!(Meta::from_text(""), Meta::default());
         let junk = "x=1\nlanding_imported_at=soon\nsub_failed=yes\nno equals\nfront_ref=\n";
-        assert_eq!(Meta::from_text(junk), Meta::default());
+        assert_eq!(
+            Meta::from_text(junk),
+            Meta {
+                auto_connect_off: true,
+                ..Default::default()
+            }
+        );
         // Control characters or overlong values are not kept.
         let bad = Meta {
             landing_file: Some("a\u{7}b.yaml".into()),
