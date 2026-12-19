@@ -22,6 +22,12 @@ the staging tree or any user configuration.
   the native Program Files root is eligible, with no registered guard or
   existing machine-wide Nextfo product. There is no recursive overwrite.
 
+The all-users package owns two shortcuts on the same UI component. The
+Start menu launches the UI without arguments. The common Startup folder
+launches the UI at sign-in with `--startup`. Full removal uses the standard
+MSI `RemoveShortcuts` action for both links. The offline verifier checks
+their targets, arguments, ownership and action order.
+
 Only full removal schedules the privileged drain, WFP unlock and SCM removal.
 Before removing the service the installer checks whether all managed data
 can be removed. The commit action validates and pins the entire tree again

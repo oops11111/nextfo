@@ -93,7 +93,13 @@ fn main() {
         let mut files = String::new();
         let mut comps = String::new();
         let mut fc = String::new();
-        let mut dir=String::from("TARGETDIR\t\tSourceDir\nProgramFiles64Folder\tTARGETDIR\t.\nAPPDIR\tProgramFiles64Folder\tNextfo\nProgramMenuFolder\tTARGETDIR\t.\n");
+        let mut dir = String::from(concat!(
+            "TARGETDIR\t\tSourceDir\n",
+            "ProgramFiles64Folder\tTARGETDIR\t.\n",
+            "APPDIR\tProgramFiles64Folder\tNextfo\n",
+            "ProgramMenuFolder\tTARGETDIR\t.\n",
+            "StartupFolder\tTARGETDIR\t.\n",
+        ));
         let mut ds = BTreeMap::new();
         ds.insert(String::new(), "APPDIR".to_string());
         let mut hdr = vec![];
@@ -229,7 +235,23 @@ fn main() {
             "i2 i2 L64 S255 S32 S72",
             &format!("1\t{count}\t\t#data.cab\t\t")
         );
-        t!("Shortcut","Shortcut","Shortcut Directory_ Name Component_ Target Arguments Description Hotkey Icon_ IconIndex ShowCmd WkDir","s72 s72 l128 s72 s72 S255 L255 I2 S72 I2 I2 S72",&format!("StartNextfo\tProgramMenuFolder\tNEXTFO|Nextfo\tC{ui}\t[#F{ui}]\t\tNextfo\t\tNextfo.ico\t0\t1\tAPPDIR"));
+        // Both machine-wide shortcuts belong to the installed UI component.
+        // RemoveShortcuts handles their removal with no separate login hook.
+        let shortcuts = [
+            ("StartNextfo", "ProgramMenuFolder", ""),
+            ("StartupNextfo", "StartupFolder", "--startup"),
+        ]
+        .map(|(id, folder, args)| {
+            format!("{id}\t{folder}\tNEXTFO|Nextfo\tC{ui}\t[#F{ui}]\t{args}\tNextfo\t\tNextfo.ico\t0\t1\tAPPDIR")
+        })
+        .join("\n");
+        t!(
+            "Shortcut",
+            "Shortcut",
+            "Shortcut Directory_ Name Component_ Target Arguments Description Hotkey Icon_ IconIndex ShowCmd WkDir",
+            "s72 s72 l128 s72 s72 S255 L255 I2 S72 I2 I2 S72",
+            &shortcuts
+        );
         t!(
             "Signature",
             "Signature",
@@ -237,7 +259,13 @@ fn main() {
             "s72 s255 S20 S20 I4 I4 I4 I4 S255",
             ""
         );
-        t!("RegLocator","Signature_","Signature_ Root Key Name Type","s72 i2 s255 S255 I2","GuardReg\t2\tSYSTEM\\CurrentControlSet\\Services\\NextfoGuard\tImagePath\t18");
+        t!(
+            "RegLocator",
+            "Signature_",
+            "Signature_ Root Key Name Type",
+            "s72 i2 s255 S255 I2",
+            "GuardReg\t2\tSYSTEM\\CurrentControlSet\\Services\\NextfoGuard\tImagePath\t18"
+        );
         t!(
             "AppSearch",
             "Property Signature_",
@@ -249,7 +277,7 @@ fn main() {
         t!("Icon", "Name", "Name Data", "s72 v0", "");
         for sql in [
             "UPDATE `Property` SET `Value`='跨步 Nextfo' WHERE `Property`='ProductName'",
-            "UPDATE `Shortcut` SET `Name`='NEXTFO|跨步 Nextfo', `Description`='跨步 Nextfo' WHERE `Shortcut`='StartNextfo'",
+            "UPDATE `Shortcut` SET `Name`='NEXTFO|跨步 Nextfo', `Description`='跨步 Nextfo' WHERE `Shortcut`='StartNextfo' OR `Shortcut`='StartupNextfo'",
             "INSERT INTO `Icon` (`Name`, `Data`) VALUES ('Nextfo.ico', ?)",
         ] {
             let mut view=0;
