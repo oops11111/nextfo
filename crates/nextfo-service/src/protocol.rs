@@ -77,6 +77,7 @@ pub fn request_mutates(request: &Request) -> bool {
             | Request::Check { .. }
             | Request::OpenLogDir
             | Request::ListFronts
+            | Request::SavedLanding
             | Request::FrontObservations
     )
 }
@@ -149,6 +150,8 @@ pub enum FrontHealth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Read the interactive caller's last saved landing without using the source path.
+    SavedLanding,
     /// Explicit, single selection only. Never accepts a target address.
     CheckFront {
         front_ref: String,
@@ -652,6 +655,10 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    SavedLanding {
+        #[serde(deserialize_with = "Option::<LandingSummary>::deserialize")]
+        landing: Option<LandingSummary>,
+    },
     FrontChecked {
         result: FrontCheckResult,
     },
@@ -940,6 +947,17 @@ pub fn decode_request(line: &[u8]) -> Decoded {
         .get("request")
         .and_then(|r| r.get("type"))
         .and_then(Value::as_str);
+    // No selectors, including null/false fields tolerated on legacy operations.
+    if request_type == Some("saved_landing")
+        && original["request"].as_object().is_none_or(|r| r.len() != 1)
+    {
+        return reject(
+            id,
+            ErrorCode::BadRequest,
+            "bad request: saved_landing takes no fields",
+            false,
+        );
+    }
     match serde_json::from_value::<RequestLine>(value) {
         // serde's deny_unknown_fields does not cover unit variants of an
         // internally tagged enum, so check that every field we were sent
@@ -1039,6 +1057,7 @@ fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
         "unlock" | "release_protection" => Some(AuditOp::Unlock),
         "retry" => Some(AuditOp::Retry),
         "import_landing" => Some(AuditOp::ImportLanding),
+        "saved_landing" => Some(AuditOp::SavedLanding),
         "import_subscription" => Some(AuditOp::ImportSubscription),
         "check" | "check_front" => Some(AuditOp::Check),
         "open_log_dir" => Some(AuditOp::OpenLogDir),

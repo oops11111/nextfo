@@ -85,6 +85,7 @@ pub fn mutates(request: &Request) -> bool {
             | Request::Check { .. }
             | Request::OpenLogDir
             | Request::ListFronts
+            | Request::SavedLanding
             | Request::FrontObservations
     )
 }
@@ -109,6 +110,15 @@ pub fn request_budget(request: &Request) -> Duration {
 }
 
 fn reply_matches(request: &Request, response: &Response) -> bool {
+    if let (Request::SavedLanding, Response::SavedLanding { landing }) = (request, response) {
+        return landing.as_ref().is_none_or(|l| {
+            l.check_url_present.is_some()
+                && matches!(
+                    l.protocol.as_str(),
+                    "vless-reality" | "ss-aead" | "hysteria2"
+                )
+        });
+    }
     if let (Request::CheckFront { path, .. }, Response::FrontChecked { result }) =
         (request, response)
     {
@@ -269,8 +279,8 @@ impl<R: BufRead, W: Write> Client<R, W> {
         // I-11: a downgraded (previous-version) peer is read-only. Refuse
         // mutating requests locally, before any byte is written; the
         // connection stays usable for read-only requests.
-        let check_front = matches!(request, Request::CheckFront { .. });
-        if (check_front && self.negotiated_version != Some(PROTOCOL_VERSION))
+        let requires_v2 = matches!(request, Request::CheckFront { .. } | Request::SavedLanding);
+        if (requires_v2 && self.negotiated_version != Some(PROTOCOL_VERSION))
             || ((mutates(&request) || matches!(request, Request::FrontObservations))
                 && self
                     .negotiated_version
@@ -330,7 +340,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
             LineRead::Line => {}
         }
         let resp = decode_response(&buf).map_err(|_| protocol(FailureStage::Decode))?;
-        if resp.id != id || (check_front && resp.v != PROTOCOL_VERSION) {
+        if resp.id != id || (requires_v2 && resp.v != PROTOCOL_VERSION) {
             return Err(protocol(FailureStage::Decode));
         }
         match (resp.result, resp.error) {
@@ -775,6 +785,43 @@ mod tests {
             );
         }
         assert_eq!(shared.0.borrow().core.guard().unlock_calls, 1);
+    }
+
+    #[test]
+    fn saved_landing_requires_v2_and_an_explicit_safe_summary_or_null() {
+        let valid = ResponseLine::ok(1, Response::SavedLanding { landing: None });
+        let wire = encode_response(&valid);
+        for version in [None, Some(MIN_HELLO_VERSION)] {
+            let mut client = Client::new(io::Cursor::new(wire.as_bytes()), Vec::new());
+            client.negotiated_version = version;
+            assert!(client.call(Request::SavedLanding).is_err());
+            assert!(client.writer.is_empty());
+        }
+        let mut client = Client::new(io::Cursor::new(wire.as_bytes()), Vec::new());
+        client.negotiated_version = Some(PROTOCOL_VERSION);
+        assert_eq!(
+            client.call(Request::SavedLanding).unwrap(),
+            Response::SavedLanding { landing: None }
+        );
+        let mut old = valid;
+        old.v = MIN_HELLO_VERSION;
+        for malformed in [
+            encode_response(&old),
+            wire.replace(r#","landing":null"#, ""),
+            wire.replace(
+                "null",
+                r#"{"protocol":"other","connect_ready":true,"check_url_present":true}"#,
+            ),
+            wire.replace("null", r#"{"protocol":"ss-aead","connect_ready":true}"#),
+        ] {
+            let mut client = Client::new(io::Cursor::new(malformed.as_bytes()), Vec::new());
+            client.negotiated_version = Some(PROTOCOL_VERSION);
+            assert!(client.call(Request::SavedLanding).is_err());
+            let written = client.writer.len();
+            assert!(written > 0);
+            assert!(client.call(Request::SavedLanding).is_err());
+            assert_eq!(written, client.writer.len());
+        }
     }
 
     #[test]

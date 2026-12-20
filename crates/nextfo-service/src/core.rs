@@ -104,6 +104,15 @@ pub enum SessionError {
 /// Connect-session operations. Implementations own TUN / routes / DNS and
 /// apply the guard; they must never remove the WFP block themselves.
 pub trait SessionBackend {
+    /// Reparse only the authenticated user's stored copy. Absence and errors differ.
+    fn saved_landing(
+        &mut self,
+        _caller: &CallerIdentity,
+    ) -> Result<Option<LandingSummary>, SessionError> {
+        Err(SessionError::Unsupported(
+            "saved landing unavailable".into(),
+        ))
+    }
     /// Caller-provided references never supply a host or port. Recheck WFP
     /// via the callback while the service's serialized owner is held.
     fn check_front_port(
@@ -445,6 +454,7 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::Unlock { .. } | Request::ReleaseProtection { .. } => Some(AuditOp::Unlock),
         Request::Retry => Some(AuditOp::Retry),
         Request::ImportLanding { .. } => Some(AuditOp::ImportLanding),
+        Request::SavedLanding => Some(AuditOp::SavedLanding),
         Request::Check { .. } | Request::CheckFront { .. } => Some(AuditOp::Check),
         Request::OpenLogDir => Some(AuditOp::OpenLogDir),
         Request::ImportSubscription { .. } => Some(AuditOp::ImportSubscription),
@@ -472,7 +482,14 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
         (Some(Response::Imported { landing }), _) => AuditOutcome::Imported {
             connect_ready: landing.connect_ready,
         },
-        (Some(Response::Check { .. } | Response::FrontChecked { .. }), _) => AuditOutcome::Checked,
+        (
+            Some(
+                Response::Check { .. }
+                | Response::FrontChecked { .. }
+                | Response::SavedLanding { .. },
+            ),
+            _,
+        ) => AuditOutcome::Checked,
         (Some(Response::FrontWatch { state, .. }), _) => AuditOutcome::FrontWatch { state: *state },
         (Some(Response::SubscriptionUpdated { usable_fronts, .. }), _) => {
             AuditOutcome::SubscriptionUpdated {
@@ -952,10 +969,17 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         };
 
         if !version_accepted(req.v)
-            || (conn.legacy_hello && matches!(req.request, Request::CheckFront { .. }))
+            || (conn.legacy_hello
+                && matches!(
+                    req.request,
+                    Request::CheckFront { .. } | Request::SavedLanding
+                ))
             || (req.v < PROTOCOL_VERSION
                 && (request_mutates(&req.request)
-                    || matches!(req.request, Request::FrontObservations)))
+                    || matches!(
+                        req.request,
+                        Request::FrontObservations | Request::SavedLanding
+                    )))
         {
             return Reply {
                 line: ResponseLine::err(
@@ -1167,6 +1191,17 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 match self.start_session(params, conn.caller(), false) {
                     Ok(()) => ok(Response::Connected),
                     Err(e) => err(e.code, e.message),
+                }
+            }
+            Request::SavedLanding => {
+                let Some(caller) = conn.caller().filter(|c| {
+                    c.is_interactive && crate::service_session::store_dir_name(&c.sid).is_some()
+                }) else {
+                    return err(ErrorCode::BadRequest, "interactive caller required".into());
+                };
+                match self.session.saved_landing(caller) {
+                    Ok(landing) => ok(Response::SavedLanding { landing }),
+                    Err(_) => err(ErrorCode::Failed, "saved landing unavailable".into()),
                 }
             }
             Request::ImportLanding { path } => {

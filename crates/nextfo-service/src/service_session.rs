@@ -36,8 +36,10 @@
 //! `import_landing` (v2) reads the caller's file with the same owner /
 //! reparse checks, validates it as an exit file and stores a copy in the
 //! caller's own protected directory (`%ProgramData%\Nextfo\config\<SID>\`,
-//! [`SessionHost::store_write`]). Replies carry only the protocol family and
-//! whether it is connect-ready, never names, servers or secrets.
+//! [`SessionHost::store_write`]). Parse-only imports cannot replace a saved
+//! landing. `saved_landing` reparses the interactive caller's copy only.
+//! Replies include protocol, readiness and check URL presence, never the URL,
+//! source path, node name, server or secrets.
 //!
 //! `update_subscription` (PR-e2) fetches the caller's front subscription
 //! through [`SessionHost::http_get`] (https only, see [`crate::http`]),
@@ -799,7 +801,30 @@ impl<H: SessionHost> ServiceSession<H> {
     }
 }
 
+fn landing_summary(bytes: &[u8]) -> Result<LandingSummary, SessionError> {
+    let file = landing_from_bytes(bytes)?;
+    Ok(LandingSummary {
+        check_url_present: Some(file.check_url.is_some()),
+        protocol: landing_protocol(&file.landing).into(),
+        connect_ready: file.landing.enabled_for_connect(),
+    })
+}
+
 impl<H: SessionHost> SessionBackend for ServiceSession<H> {
+    fn saved_landing(
+        &mut self,
+        caller: &CallerIdentity,
+    ) -> Result<Option<LandingSummary>, SessionError> {
+        let dir = caller_store(Some(caller).filter(|c| c.is_interactive))?;
+        let unavailable = || failed("saved landing unavailable");
+        self.host
+            .store_read(dir, StoreItem::Landing)
+            .map_err(|_| unavailable())?
+            .map(SecretBytes::from)
+            .map(|bytes| landing_summary(&bytes).map_err(|_| unavailable()))
+            .transpose()
+    }
+
     fn check_front_port(
         &mut self,
         caller: &CallerIdentity,
@@ -1001,15 +1026,26 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             .read_client_file(path, Some(dir))
             .map(SecretBytes::from)
             .map_err(|e| failed(format!("exit file refused: {e}")))?;
-        let file = landing_from_bytes(&bytes)?;
+        let summary = landing_summary(&bytes)?;
+        // Retain first-import compatibility for parse-only protocols. Only a
+        // definite absence allows such an import. A valid replacement may
+        // repair a damaged copy without parsing it first.
+        if !summary.connect_ready
+            && !matches!(
+                self.host
+                    .store_read(dir, StoreItem::Landing)
+                    .map(|v| v.map(SecretBytes::from)),
+                Ok(None)
+            )
+        {
+            return Err(failed(
+                "landing is not connect-ready; saved landing unchanged",
+            ));
+        }
         self.host
             .store_write(dir, StoreItem::Landing, &bytes)
             .map_err(|e| failed(format!("could not store the landing: {e}")))?;
-        Ok(LandingSummary {
-            check_url_present: Some(file.check_url.is_some()),
-            protocol: landing_protocol(&file.landing).into(),
-            connect_ready: file.landing.enabled_for_connect(),
-        })
+        Ok(summary)
     }
 
     fn import_subscription(
@@ -1201,6 +1237,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("saved_landing_tests.rs");
     include!("service_probe_fault_tests.rs");
     include!("front_port_tests.rs");
     include!("service_fixed_fault_tests.rs");
@@ -1236,6 +1273,8 @@ mod tests {
         store: BTreeMap<(String, &'static str), Vec<u8>>,
         url_read_error: Option<String>,
         store_write_error_once: Option<StoreItem>,
+        landing_store: Option<crate::config_store::ConfigStore>,
+        landing_read_error: bool,
         /// Fake HTTP: URL → answer. Unknown URLs fail with `Network`.
         http: BTreeMap<String, Result<Vec<u8>, FetchError>>,
         fetched: Vec<String>,
@@ -1453,6 +1492,9 @@ mod tests {
         }
         fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
             self.log.push(format!("store_write {}", item.file_name()));
+            if let (StoreItem::Landing, Some(store)) = (item, &self.landing_store) {
+                return store.write(sid, item, bytes);
+            }
             if self.store_write_error_once == Some(item) {
                 self.store_write_error_once = None;
                 return Err("fixed one-shot store failure".into());
@@ -1573,6 +1615,14 @@ mod tests {
         }
         fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
             self.log.push(format!("store_read {}", item.file_name()));
+            if item == StoreItem::Landing {
+                if self.landing_read_error {
+                    return Err("must not reach the wire".into());
+                }
+                if let Some(store) = &self.landing_store {
+                    return store.read(sid, item);
+                }
+            }
             if item == StoreItem::SubscriptionUrl {
                 if let Some(error) = self.url_read_error.take() {
                     return Err(error);
