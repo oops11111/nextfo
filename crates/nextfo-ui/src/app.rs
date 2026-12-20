@@ -357,10 +357,13 @@ mod front_check;
 mod front_watch;
 #[path = "observation_filter.rs"]
 mod observation_filter;
+#[path = "saved_exit.rs"]
+mod saved_exit;
 #[path = "sign_in.rs"]
 mod sign_in;
 
 struct NextfoApp {
+    landing: saved_exit::SavedExit,
     filter: observation_filter::Filter,
     login: sign_in::Login,
     watch: front_watch::Watch,
@@ -491,6 +494,7 @@ impl NextfoApp {
 
         Self {
             login,
+            landing: Default::default(),
             filter: Default::default(),
             watch: Default::default(),
             backend_started,
@@ -519,7 +523,7 @@ impl NextfoApp {
         if self.suppress_fixture_effect("metadata") {
             return;
         }
-        if self.vm.meta != self.saved_meta {
+        if self.vm.meta != self.saved_meta || self.login.save_failed {
             self.login.save_failed = !save_meta(self.meta_path.as_deref(), &self.vm.meta);
             self.saved_meta = self.vm.meta.clone();
         }
@@ -800,6 +804,15 @@ impl NextfoApp {
         // Do not let an old observation snapshot follow a replaced store.
         self.filter = Default::default();
         let t = now();
+        if let DataReply::Imported(result) = &reply {
+            if !self.first_run.as_ref().map_or(
+                self.vm.panel_busy() == Some(crate::model::PanelBusy::Import),
+                |fr| fr.busy() == Some(Busy::Import),
+            ) {
+                return;
+            }
+            self.landing.imported(result);
+        }
         if let Some(fr) = &mut self.first_run {
             let mut action = None;
             match reply {
@@ -1095,6 +1108,9 @@ impl NextfoApp {
             self.list_fronts();
         }
         if finished_first_run {
+            // The wizard already verified a landing. Do not add another
+            // startup read between Connect and its protected check.
+            self.landing.finish_wizard();
             if let Some(m) = &self.marker {
                 write_marker(m);
             }
@@ -1227,14 +1243,16 @@ impl NextfoApp {
         let t = |k: Key| k.text(lang);
         self.panel_header(ui, Key::ExitPanelTitle);
         let m = &self.vm.meta;
-        let label = if m.landing_file.is_some() {
+        let present = m.landing_file.is_some() || m.landing_protocol.is_some();
+        let label = if present {
             Key::FrChooseAgain
         } else {
             Key::FrChooseFile
         };
-        let idle = self.vm.panel_busy().is_none() && self.vm.pending().is_none();
+        let idle = self.landing_idle() && !self.landing.waiting();
         let check = self.secondary_action(SecondaryAction::Send(Command::Check));
         let mut choose = false;
+        let mut reload = false;
         let mut test = false;
         panel_footer(
             ui,
@@ -1273,7 +1291,7 @@ impl NextfoApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t(Key::LandingFile)).strong().size(16.));
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.), egui::Sense::hover());
-                    let color = if m.landing_file.is_some() {
+                    let color = if present {
                         c(palette::TEAL)
                     } else {
                         c(palette::STONE)
@@ -1284,7 +1302,11 @@ impl NextfoApp {
                     kv_row(
                         ui,
                         t(Key::FrFileName),
-                        m.landing_file.as_deref().unwrap_or(t(Key::MetaNoFile)),
+                        m.landing_file.as_deref().unwrap_or(t(if present {
+                            Key::LandingStored
+                        } else {
+                            Key::MetaNoFile
+                        })),
                     );
                     kv_row(
                         ui,
@@ -1309,16 +1331,20 @@ impl NextfoApp {
                     .size(12.)
                     .color(c(palette::MUTED)),
                 );
+                self.landing.feedback(ui, lang);
                 self.panel_status(ui);
             },
             |ui| {
                 ui.horizontal(|ui| {
                     let size = Vec2::new(
-                        (ui.available_width() - ui.spacing().item_spacing.x) / 2.,
+                        (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.,
                         42.,
                     );
                     choose = ui
                         .add_enabled(idle, action_button(t(label), size, true))
+                        .clicked();
+                    reload = ui
+                        .add_enabled(idle, action_button(t(Key::LandingReload), size, false))
                         .clicked();
                     test = ui
                         .add_enabled(
@@ -1331,6 +1357,9 @@ impl NextfoApp {
         );
         if choose && self.vm.panel_pick() {
             self.pick_file(ui.ctx());
+        }
+        if reload {
+            self.read_landing();
         }
         if test && check.enabled {
             self.send(Command::Check);
@@ -1912,7 +1941,7 @@ impl NextfoApp {
         };
         let lang = self.vm.lang;
         let t = |k: Key| k.text(lang);
-        let idle = fr.busy().is_none() && !self.front_waiting();
+        let idle = fr.busy().is_none() && !self.front_waiting() && !self.landing.waiting();
         let mut action: Option<Action> = None;
         let mut edit: Option<fn(&mut FirstRun)> = None;
 
@@ -1946,7 +1975,7 @@ impl NextfoApp {
         }
         if fr.step() == Step::Exit && fr.exit().is_none() {
             let size = 72.;
-            ui.add_space(72.);
+            ui.add_space(24.);
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
                 draw_glyph(
@@ -1974,6 +2003,16 @@ impl NextfoApp {
                 {
                     action = self.first_run.as_mut().and_then(FirstRun::pick_exit_file);
                 }
+                if ui
+                    .add_enabled(
+                        idle && self.landing_idle(),
+                        action_button(t(Key::LandingReload), Vec2::new(348., 36.), false),
+                    )
+                    .clicked()
+                {
+                    self.read_landing();
+                }
+                self.landing.feedback(ui, lang);
                 ui.add_space(5.);
                 ui.label(
                     RichText::new(t(Key::FrExitBody))
@@ -2043,7 +2082,7 @@ impl NextfoApp {
                 ui.add_space(8.0);
                 if let Some(e) = fr.exit() {
                     card(ui, |ui| {
-                        kv_row(ui, t(Key::FrFileName), &e.file_name);
+                        kv_row(ui, t(Key::FrFileName), saved_exit::exit_name(e, lang));
                         kv_row(ui, t(Key::FrProtocol), &e.protocol);
                         let result = if e.connect_ready {
                             Key::FrParseOk
@@ -2059,15 +2098,25 @@ impl NextfoApp {
                 } else {
                     Key::FrChooseFile
                 };
-                if outline_button(ui, t(pick), idle) {
-                    action = self.first_run.as_mut().and_then(FirstRun::pick_exit_file);
-                }
+                self.landing.feedback(ui, lang);
+                ui.columns(2, |cols| {
+                    if outline_button(&mut cols[0], t(pick), idle) {
+                        action = self.first_run.as_mut().and_then(FirstRun::pick_exit_file);
+                    }
+                    if outline_button(
+                        &mut cols[1],
+                        t(Key::LandingReload),
+                        idle && self.landing_idle(),
+                    ) {
+                        self.read_landing();
+                    }
+                });
                 ui.add_space(6.0);
                 if wide_button(
                     ui,
                     t(Key::FrContinue),
                     palette::TEAL,
-                    fr.exit_can_continue(),
+                    idle && fr.exit_can_continue() && !self.landing.waiting(),
                 ) {
                     edit = Some(FirstRun::exit_continue);
                 }
@@ -2176,7 +2225,7 @@ impl NextfoApp {
                 card(ui, |ui| {
                     let landing = fr
                         .exit()
-                        .map(|e| format!("{} · {}", e.file_name, e.protocol))
+                        .map(|e| format!("{} · {}", saved_exit::exit_name(e, lang), e.protocol))
                         .unwrap_or_else(|| t(Key::RowEmpty).to_string());
                     kv_row(ui, t(Key::RowLanding), &landing);
                     let accel = match (fr.accel(), fr.chosen_name()) {
@@ -2237,6 +2286,7 @@ impl eframe::App for NextfoApp {
             #[cfg(test)]
             ui_reconnect_integration_tests::record_update(ctx, ticket, &update);
             match update {
+                Update::SavedLanding(start, result) => self.landing_read(start, result),
                 Update::FrontChecked(start, result) => self.front_checked(start, result),
                 Update::Observations(start, result) => self.filter.accept(start, result),
                 Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
@@ -2294,6 +2344,7 @@ impl eframe::App for NextfoApp {
         if polled {
             self.tick_watch(std::time::Instant::now());
         }
+        self.sync_landing();
         // A command that waits past the budget offers "stop waiting".
         // The worker wakes the UI every poll interval, so this is
         // checked at least once a second.

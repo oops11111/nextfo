@@ -303,7 +303,7 @@ fn required_labels(scene: Scene) -> Vec<Key> {
     match scene {
         Scene::FirstGuard => vec![Key::FrInstall],
         Scene::FirstPromise => vec![Key::FrPromiseDo, Key::FrPromiseDont, Key::FrUnderstood],
-        Scene::FirstChooseExit => vec![Key::FrChooseFile, Key::FrExitBody],
+        Scene::FirstChooseExit => vec![Key::FrChooseFile, Key::FrExitBody,Key::LandingReload],
         Scene::AccelEmpty => vec![Key::ImportSubscription, Key::FrUpdateSub, Key::FrSkipAccel],
         Scene::FirstError => vec![
             Key::ImportSubscription,
@@ -324,6 +324,7 @@ fn required_labels(scene: Scene) -> Vec<Key> {
             Key::FilterRefresh,
         ],
         Scene::ExitFirstLong => vec![
+            Key::LandingReload,
             Key::FrFileName,
             Key::FrProtocol,
             Key::FrChooseAgain,
@@ -331,6 +332,7 @@ fn required_labels(scene: Scene) -> Vec<Key> {
         ],
         Scene::ReadyLong => vec![Key::RowLanding, Key::RowAccel, Key::BtnEnableConnect],
         Scene::ExitResidentLong => vec![
+            Key::LandingReload,
             Key::PanelBack,
             Key::FrFileName,
             Key::FrProtocol,

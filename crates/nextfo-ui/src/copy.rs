@@ -119,6 +119,14 @@ copy_table! {
     ExitPanelTitle => "落地（出口）", "Landing (exit)";
     ExitPanelBody => "只从本地文件导入。", "Only from a local file.";
     ImportTime => "导入时间", "Imported at";
+    LandingReload => "读取已保存出口", "Reload saved exit";
+    LandingStored => "已保存的出口", "Saved exit";
+    LandingSaved => "出口已保存，下次可直接使用", "Exit saved for future connections";
+    LandingLoaded => "已读取本机保存的出口", "Saved exit loaded";
+    LandingReading => "正在读取已保存的出口…", "Reading saved exit…";
+    LandingReadFailed => "无法读取已保存的出口，请重试或选择文件", "Could not read the saved exit. Retry or choose a file.";
+    LandingRetained => "新文件不能用于连接，已保留原出口", "Cannot connect with this file. Previous exit kept.";
+    LandingAutoSave => "导入成功后自动保存在本机", "Successful imports are saved on this PC";
     ExitPanelNext => "新文件从下次连接起使用", "A new file is used from the next connection";
     AccelPanelTitle => "加速（可选）", "Acceleration (optional)";
     AccelSaved => "加速节点", "Acceleration";

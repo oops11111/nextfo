@@ -302,6 +302,7 @@ fn import_failure(e: ClientError) -> Failure {
     if let ClientError::Rejected(p) = &e {
         if p.code == ErrorCode::Failed {
             let issue=match p.message.as_str(){
+"landing is not connect-ready; saved landing unchanged"=> ImportIssue::NotReady,
 "exit file refused: file must be owned by the requesting user or by Administrators"=> ImportIssue::Owner,
 "exit file refused: file grants write access to an untrusted account; refused"|"exit file refused: file has no access control list; refused"=> ImportIssue::Acl,
 "exit file refused: file could not be opened or inspected"=> ImportIssue::Read,
@@ -543,6 +544,7 @@ fn poll_with_budget(backend: &mut dyn Backend, budget: Duration) -> Result<Statu
 /// Messages from the worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
+    SavedLanding(Instant, Result<Option<LandingSummary>, Failure>),
     FrontChecked(Instant, Result<FrontCheckResult, Failure>),
     Observations(
         Instant,
@@ -563,6 +565,8 @@ pub enum Update {
 /// Messages from the UI to the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
+    /// Local per-caller copy. No source path, file picker or connection.
+    ReadLanding(Instant),
     CheckFront {
         front_ref: String,
         path: FrontCheckPath,
@@ -747,6 +751,16 @@ pub fn run_worker(
                 first_poll = false;
             }
             match job {
+                Job::ReadLanding(start) => {
+                    let result = match backend.call(Request::SavedLanding) {
+                        Ok(Response::SavedLanding { landing }) => Ok(landing),
+                        Ok(_) => Err(Failure::Protocol),
+                        Err(failure) => Err(failure),
+                    };
+                    if !publish(ticket, Update::SavedLanding(start, result)) {
+                        return;
+                    }
+                }
                 Job::CheckFront {
                     front_ref,
                     path,

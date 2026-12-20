@@ -380,6 +380,7 @@ impl CheckLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportIssue {
+    NotReady,
     Owner,
     Acl,
     Read,
@@ -397,6 +398,7 @@ impl ImportIssue {
     fn key(self) -> Key {
         match self {
             Self::Owner => Key::ImportOwner,
+            Self::NotReady => Key::LandingRetained,
             Self::Acl => Key::ImportAcl,
             Self::Read => Key::ImportRead,
             Self::Size => Key::ImportSize,
@@ -424,6 +426,7 @@ impl ImportIssue {
             Self::Dir => "I10",
             Self::Write => "I11",
             Self::Replace => "I12",
+            Self::NotReady => "I13",
         }
     }
 }
@@ -1418,6 +1421,10 @@ impl ViewModel {
 
     /// Records a successful import (first run or panel).
     pub fn record_import(&mut self, file_name: Option<String>, s: &LandingSummary, now: u64) {
+        // A parse-only first import must not arm the next sign-in connection.
+        if !s.connect_ready {
+            return;
+        }
         self.meta.landing_file = file_name;
         self.meta.landing_protocol = Some(s.protocol.clone());
         self.meta.landing_imported_at = Some(now);
@@ -2974,6 +2981,34 @@ pub(crate) mod tests {
             assert_eq!(vm.pending_file.as_deref(), Some("synthetic-pending.yaml"));
             assert_eq!(vm.meta, meta);
         }
+    }
+
+    #[test]
+    fn unusable_reimport_does_not_replace_the_last_saved_exit_details() {
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.show(View::ExitPanel);
+        vm.record_import(
+            Some("previous.yaml".into()),
+            &LandingSummary {
+                protocol: "ss-aead".into(),
+                check_url_present: Some(true),
+                connect_ready: true,
+            },
+            17,
+        );
+        let last = vm.meta.clone();
+        assert!(vm.panel_pick());
+        assert!(vm.panel_picked(Some(abs("other.json"))).is_some());
+        vm.panel_imported(
+            Ok(LandingSummary {
+                protocol: "hysteria2".into(),
+                check_url_present: Some(false),
+                connect_ready: false,
+            }),
+            23,
+        );
+        assert_eq!(vm.meta, last);
+        assert!(vm.panel_pick());
     }
 
     #[test]

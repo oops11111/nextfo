@@ -428,10 +428,16 @@ impl NextfoApp {
             (
                 Glyph::File,
                 Key::LandingFile,
-                m.landing_file.as_deref().unwrap_or(t(Key::MetaNoFile)),
+                m.landing_file
+                    .as_deref()
+                    .unwrap_or(t(if m.landing_protocol.is_some() {
+                        Key::LandingStored
+                    } else {
+                        Key::MetaNoFile
+                    })),
                 file_extra.as_str(),
                 self.secondary_action(SecondaryAction::ExitFilePanel),
-                m.landing_file.is_some(),
+                m.landing_file.is_some() || m.landing_protocol.is_some(),
             ),
             (
                 Glyph::Clock,

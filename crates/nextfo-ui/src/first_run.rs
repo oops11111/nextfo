@@ -357,6 +357,20 @@ impl FirstRun {
         self.exit.as_ref()
     }
 
+    /// Step 3 only. Reuse the service's validated copy, never a remembered
+    /// path. A restored copy has no authoritative client-side file name.
+    #[cfg(windows)]
+    pub(crate) fn restore_exit(&mut self, summary: Option<&LandingSummary>) {
+        if self.step == Step::Exit && self.busy.is_none() {
+            self.exit = summary.map(|s| ImportedExit {
+                file_name: String::new(),
+                protocol: s.protocol.clone(),
+                connect_ready: s.connect_ready,
+            });
+            self.problem = None;
+        }
+    }
+
     /// Step 4 result.
     pub fn accel(&self) -> Accel {
         self.accel

@@ -1118,6 +1118,7 @@ fn pointer_run(deadline_release: bool, late_result: bool) {
                 Update::Outcome(o) => app.handle_outcome(o),
                 Update::RecoveryFinished => app.vm.recovery_finished(),
                 Update::FrontChecked(..)
+                | Update::SavedLanding(..)
                 | Update::Observations(..)
                 | Update::Watched(_)
                 | Update::Data(_) => {
