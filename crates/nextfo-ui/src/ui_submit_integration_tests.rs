@@ -1062,7 +1062,10 @@ fn draw_fake_run(deadline_at_release: bool) {
                 }
                 Update::Outcome(o) => app.handle_outcome(o),
                 Update::RecoveryFinished => app.vm.recovery_finished(),
-                Update::Observations(..) | Update::Watched(_) | Update::Data(_) => {
+                Update::FrontChecked(..)
+                | Update::Observations(..)
+                | Update::Watched(_)
+                | Update::Data(_) => {
                     panic!("unexpected fake data call")
                 }
             }

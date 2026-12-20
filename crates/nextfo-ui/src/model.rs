@@ -919,6 +919,9 @@ impl ViewModel {
         self.diagnostic_ticket = None;
         self.diagnostic = None;
         self.evidence_stamp = None;
+        self.clear_exit_check();
+    }
+    pub(crate) fn clear_exit_check(&mut self) {
         self.check_stamp = None;
         self.check = None;
         self.check_report = None;

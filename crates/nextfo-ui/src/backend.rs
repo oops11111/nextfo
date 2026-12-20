@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use nextfo_service::client::{ClientError, FailureKind};
 use nextfo_service::protocol::{
-    ConnectParams, FrontHealth, LandingSummary, Request, Response, SecretUrl, StatusReport,
-    UNLOCK_CONFIRM,
+    ConnectParams, FrontCheckPath, FrontCheckResult, FrontHealth, LandingSummary, Request,
+    Response, SecretUrl, StatusReport, UNLOCK_CONFIRM,
 };
 
 use crate::model::{Command, Failure, FrontsView, Outcome};
@@ -543,6 +543,7 @@ fn poll_with_budget(backend: &mut dyn Backend, budget: Duration) -> Result<Statu
 /// Messages from the worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
+    FrontChecked(Instant, Result<FrontCheckResult, Failure>),
     Observations(
         Instant,
         Result<Vec<nextfo_service::protocol::FrontObservation>, Failure>,
@@ -562,6 +563,11 @@ pub enum Update {
 /// Messages from the UI to the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
+    CheckFront {
+        front_ref: String,
+        path: FrontCheckPath,
+        started: Instant,
+    },
     ReadObservations(Instant),
     /// One explicit elevation for a serialized disconnect and release.
     ReleaseProtection,
@@ -741,6 +747,28 @@ pub fn run_worker(
                 first_poll = false;
             }
             match job {
+                Job::CheckFront {
+                    front_ref,
+                    path,
+                    started,
+                } => {
+                    // Step 4 has its own selection, separate from the worker's
+                    // Connect preference. Only the explicit reference is used.
+                    let result = if recovery.is_some() {
+                        Err(Failure::StateUnconfirmed)
+                    } else if started.elapsed() >= nextfo_service::client::LOCAL_BUDGET {
+                        Err(Failure::Timeout)
+                    } else {
+                        match backend.call(Request::CheckFront { front_ref, path }) {
+                            Ok(Response::FrontChecked { result }) => Ok(result),
+                            Ok(_) => Err(Failure::Protocol),
+                            Err(error) => Err(error),
+                        }
+                    };
+                    if !publish(ticket, Update::FrontChecked(started, result)) {
+                        return;
+                    }
+                }
                 Job::ReadObservations(start) => {
                     let response = match backend.call(Request::FrontObservations) {
                         Ok(Response::FrontObservations { entries })

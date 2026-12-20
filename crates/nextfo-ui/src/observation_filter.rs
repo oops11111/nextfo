@@ -38,6 +38,7 @@ impl Mode {
 
 #[derive(Default)]
 pub(super) struct Filter {
+    pub(super) manual: Option<super::front_check::Attempt>,
     mode: Mode,
     pending: Option<(Instant, u64)>,
     loaded: bool,
@@ -82,8 +83,15 @@ impl Filter {
         self.loaded = true;
         self.failed = false;
     }
+    pub(super) fn clear_history(&mut self) {
+        self.pending = None;
+        self.loaded = false;
+        self.failed = false;
+        self.entries.clear();
+    }
     fn reject(&mut self) {
         *self = Self {
+            manual: self.manual.take(),
             failed: true,
             ..Default::default()
         }
@@ -135,6 +143,14 @@ impl Filter {
 }
 
 impl NextfoApp {
+    pub(super) fn read_front_history(&mut self, now: Instant) {
+        self.filter.pending = Some((now, self.vm.ticket()));
+        self.filter.failed = false;
+        if self.queue(Job::ReadObservations(now)).is_err() {
+            self.filter.reject()
+        }
+    }
+
     pub(super) fn observation_controls(&mut self, ui: &mut egui::Ui, idle: bool) {
         let lang = self.vm.lang;
         let t = |k: Key| k.text(lang);
@@ -168,11 +184,7 @@ impl NextfoApp {
             });
         });
         if refresh {
-            self.filter.pending = Some((now, self.vm.ticket()));
-            self.filter.failed = false;
-            if self.queue(Job::ReadObservations(now)).is_err() {
-                self.filter.reject()
-            }
+            self.read_front_history(now);
         }
         if self.filter.failed {
             ui.colored_label(c(palette::OCHRE_RED), t(Key::FilterError));

@@ -142,6 +142,7 @@ impl NextfoApp {
     pub(super) fn tick_watch(&mut self, now: Instant) {
         let Some(due) = self.watch.due else { return };
         if self.watch.pending
+            || self.front_waiting()
             || self.vm.pending().is_some()
             || self.vm.panel_busy().is_some()
             || self.vm.overlay().is_some()

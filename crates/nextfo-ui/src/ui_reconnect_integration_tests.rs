@@ -1117,7 +1117,10 @@ fn pointer_run(deadline_release: bool, late_result: bool) {
                 Update::Diagnostic(r) => app.vm.apply_diagnostic(ticket, r),
                 Update::Outcome(o) => app.handle_outcome(o),
                 Update::RecoveryFinished => app.vm.recovery_finished(),
-                Update::Observations(..) | Update::Watched(_) | Update::Data(_) => {
+                Update::FrontChecked(..)
+                | Update::Observations(..)
+                | Update::Watched(_)
+                | Update::Data(_) => {
                     panic!("unexpected fake data")
                 }
             };

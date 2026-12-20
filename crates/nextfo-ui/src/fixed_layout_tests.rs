@@ -19,6 +19,7 @@ enum FrameView {
     Initial,
     Dashboard(UiState),
     ListBottom,
+    Selected(UiState),
 }
 
 fn render_at(
@@ -73,7 +74,20 @@ fn render_at(
             app.first_run = Some(fr);
         }
     }
-    let scroll = matches!(view, FrameView::ListBottom);
+    let scroll = matches!(view, FrameView::ListBottom | FrameView::Selected(_));
+    let chosen = if let FrameView::Selected(state) = view {
+        let id = fronts().fronts.pop().unwrap().id;
+        app.vm.apply_status(Some(crate::model::tests::status(state, 2)));
+        if state == UiState::Protected {
+            app.vm.apply_diagnostic(0, crate::model::tests::diagnostic(1, 1));
+        }
+        if let Some(fr) = &mut app.first_run {
+            fr.choose_front(Some(id.clone()));
+        } else {
+            assert!(app.vm.select_front(Some(id.clone())));
+        }
+        Some(id)
+    } else { None };
     if let FrameView::Dashboard(state) = view {
         app.vm.show(View::Main);
         app.vm
@@ -117,9 +131,11 @@ fn render_at(
         output.textures_delta.clear();
     }
     assert!(jobs.try_recv().is_err());
-    assert!(app.vm.meta.front_ref.is_none());
     if let Some(fr) = &app.first_run {
-        assert!(fr.chosen().is_none());
+        assert_eq!(fr.chosen(),chosen.as_deref());
+        assert!(app.vm.meta.front_ref.is_none());
+    } else {
+        assert_eq!(app.vm.meta.front_ref,chosen);
     }
     assert!(!painted.is_empty(), "production frame must contain text");
     painted
@@ -258,6 +274,26 @@ fn scrolling_reaches_the_last_node_without_moving_footer_actions_offscreen() {
                         Some((row, rect, clip))
                     })
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_node_actions_fit_above_the_footer_when_scrolled() {
+    let size = Vec2::from(WINDOW_SIZE);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    for lang in [Lang::Zh, Lang::En] {
+        for (scene,state,keys) in [
+            (Scene::AccelFirst150,UiState::Unprotected,vec![Key::FrontPort, Key::FrContinue]),
+            (Scene::AccelResident150,UiState::Unprotected,vec![Key::FrontPort, Key::FrontConnect,Key::FrUpdateSub]),
+            (Scene::AccelResident150,UiState::Protected,vec![Key::FrontCheck,Key::FrUpdateSub]),
+        ] {
+            let painted = render_at(scene,lang,None,size,1.25,FrameView::Selected(state));
+            for key in keys {
+                let label=key.text(lang);
+                assert!(painted.iter().any(|(s,r,c)|s==label && screen.expand(2.).contains_rect(*r) && c.expand(2.).contains_rect(*r)),
+                    "{scene:?} {lang:?} {key:?} {:?}",painted.iter().filter(|(s,_,_)|s==label).collect::<Vec<_>>());
             }
         }
     }

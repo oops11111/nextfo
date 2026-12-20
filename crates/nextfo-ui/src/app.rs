@@ -351,6 +351,8 @@ fn queue_initial_fronts(backend_started: bool, jobs: &Sender<Ticketed<Job>>, vm:
     }
 }
 
+#[path = "front_check.rs"]
+mod front_check;
 #[path = "front_watch.rs"]
 mod front_watch;
 #[path = "observation_filter.rs"]
@@ -1065,7 +1067,9 @@ impl NextfoApp {
                 self.list_fronts();
             }
         }
-        self.vm.apply_poll(status);
+        if self.vm.apply_poll(status) {
+            self.filter.manual = None;
+        }
     }
 
     fn handle_outcome(&mut self, outcome: Outcome) {
@@ -1338,8 +1342,10 @@ impl NextfoApp {
         let t = |k: Key| k.text(lang);
         self.panel_header(ui, Key::AccelPanelTitle);
         let m = self.vm.meta.clone();
-        let idle =
-            self.backend_started && self.vm.panel_busy().is_none() && self.vm.pending().is_none();
+        let idle = self.backend_started
+            && self.vm.panel_busy().is_none()
+            && self.vm.pending().is_none()
+            && !self.front_waiting();
         #[cfg(all(test, feature = "subscription-input-harness"))]
         subscription_input_harness::prefill(ui.ctx(), idle, &mut self.sub_input);
         let mut update = false;
@@ -1409,11 +1415,13 @@ impl NextfoApp {
                 let chosen = m.front_ref.as_deref();
                 if self.vm.fronts().is_some_and(|list| !list.fronts.is_empty()) {
                     self.observation_controls(ui, idle);
+                    self.front_check_controls(ui, idle);
                 }
                 if let Some(pick) =
                     front_radios(ui, lang, self.vm.fronts(), chosen, idle, &self.filter)
                 {
                     if self.vm.select_front(pick) {
+                        self.filter.manual = None;
                         self.stop_watch();
                         self.set_front(self.vm.meta.front_ref.clone());
                         self.persist_meta();
@@ -1904,7 +1912,7 @@ impl NextfoApp {
         };
         let lang = self.vm.lang;
         let t = |k: Key| k.text(lang);
-        let idle = fr.busy().is_none();
+        let idle = fr.busy().is_none() && !self.front_waiting();
         let mut action: Option<Action> = None;
         let mut edit: Option<fn(&mut FirstRun)> = None;
 
@@ -2135,6 +2143,7 @@ impl NextfoApp {
                             ui.add_space(4.0);
                             if front_choices_visible {
                                 self.observation_controls(ui, idle);
+                                self.front_check_controls(ui, idle);
                                 if let Some(pick) = front_radios(
                                     ui,
                                     lang,
@@ -2144,6 +2153,7 @@ impl NextfoApp {
                                     &self.filter,
                                 ) {
                                     if let Some(f) = self.first_run.as_mut() {
+                                        self.filter.manual = None;
                                         f.choose_front(pick);
                                     }
                                 }
@@ -2227,6 +2237,7 @@ impl eframe::App for NextfoApp {
             #[cfg(test)]
             ui_reconnect_integration_tests::record_update(ctx, ticket, &update);
             match update {
+                Update::FrontChecked(start, result) => self.front_checked(start, result),
                 Update::Observations(start, result) => self.filter.accept(start, result),
                 Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
                 Update::Watched(reply) => self.watch_finished(reply),
@@ -2275,6 +2286,7 @@ impl eframe::App for NextfoApp {
                 TrayEffect::ExitUi => self.exit_ui(ctx),
             }
         }
+        self.discard_stale_check();
         if polled {
             self.tick_login(std::time::Instant::now());
         }
