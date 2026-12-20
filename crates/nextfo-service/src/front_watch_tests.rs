@@ -2,6 +2,7 @@
 mod watch_cases {
     use super::*;
     include!("front_observation_tests.rs");
+    include!("front_check_tests.rs");
     use std::time::{Duration, Instant};
     const A: &str = "0a1b2c3d4e5f-0";
     const B: &str = "0a1b2c3d4e5f-1";

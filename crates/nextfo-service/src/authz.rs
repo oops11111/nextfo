@@ -30,6 +30,9 @@ pub struct CallerIdentity {
     pub is_admin_member: bool,
     /// `TokenElevation.TokenIsElevated` is non-zero.
     pub is_elevated: bool,
+    /// Enabled INTERACTIVE group on the pipe client's token. Never supplied on the wire.
+    #[serde(skip)]
+    pub is_interactive: bool,
 }
 
 impl CallerIdentity {
@@ -137,6 +140,7 @@ pub(crate) mod fakes {
             sid: "S-1-5-21-1000000001-1000000002-1000000003-500".into(),
             is_admin_member: true,
             is_elevated: true,
+            is_interactive: true,
         }
     }
 
@@ -146,6 +150,7 @@ pub(crate) mod fakes {
             sid: "S-1-5-21-1000000001-1000000002-1000000003-1001".into(),
             is_admin_member: false,
             is_elevated: false,
+            is_interactive: true,
         }
     }
 
@@ -154,6 +159,7 @@ pub(crate) mod fakes {
             sid: "S-1-5-21-1000000001-1000000002-1000000003-1002".into(),
             is_admin_member: false,
             is_elevated: false,
+            is_interactive: true,
         }
     }
 
@@ -162,6 +168,7 @@ pub(crate) mod fakes {
             sid: "S-1-5-18".into(),
             is_admin_member: true,
             is_elevated: true,
+            is_interactive: false,
         }
     }
 }
@@ -275,6 +282,7 @@ mod tests {
                 sid: "S-1-5-21-1-2-3-1000".into(),
                 is_admin_member: member,
                 is_elevated: elevated,
+                is_interactive: true,
             };
             assert_eq!(authorize(Op::Unlock, Some(&c)).is_ok(), ok);
         }

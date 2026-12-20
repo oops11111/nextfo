@@ -68,6 +68,8 @@
 //! [`crate::core::ServiceCore`] after an authorized disconnect, and never on
 //! service stop or crash.
 
+#[path = "front_port.rs"]
+mod front_port;
 use nextfo_core::secret::SecretBytes;
 use nextfo_core::{LandingConfig, ProxyNode, Secret};
 use std::sync::Arc;
@@ -298,6 +300,24 @@ impl<R> std::fmt::Debug for StartFailure<R> {
 
 /// Host operations (real: `windows::session_host::WindowsHost`).
 pub trait SessionHost {
+    /// All stages of one manual check share this cancellable budget.
+    fn front_port_context(&self) -> Option<nextfo_core::operation::OperationContext> {
+        None
+    }
+    fn front_port_lookup(
+        &mut self,
+        _host: &str,
+        _context: &nextfo_core::operation::OperationContext,
+    ) -> Option<Vec<IpAddr>> {
+        None
+    }
+    fn front_port_dial(
+        &mut self,
+        _target: std::net::SocketAddr,
+        _timeout: std::time::Duration,
+    ) -> Option<bool> {
+        None
+    }
     /// Called once before admitting any connection.
     fn interrupted_session(&self) -> bool {
         false
@@ -780,6 +800,16 @@ impl<H: SessionHost> ServiceSession<H> {
 }
 
 impl<H: SessionHost> SessionBackend for ServiceSession<H> {
+    fn check_front_port(
+        &mut self,
+        caller: &CallerIdentity,
+        id: &crate::protocol::front_quality::QualityFrontRef,
+        clean: &mut dyn FnMut() -> bool,
+    ) -> crate::protocol::FrontCheckResult {
+        self.probe_front_port(caller, id, clean)
+            .unwrap_or(crate::protocol::FrontCheckResult::Unavailable)
+    }
+
     fn set_observation_context(&mut self, context: crate::diagnostics::ObservationContext) {
         if !self
             .observation_context
@@ -1172,6 +1202,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
 mod tests {
     use super::*;
     include!("service_probe_fault_tests.rs");
+    include!("front_port_tests.rs");
     include!("service_fixed_fault_tests.rs");
     include!("service_seed_tests.rs");
     include!("service_session_diagnostics_tests.rs");
@@ -1189,6 +1220,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
+        port: front_port_tests::PortFixture,
         recovered: std::collections::VecDeque<bool>,
         files: BTreeMap<String, (String, Vec<u8>)>,
         log: Vec<String>,
@@ -1240,6 +1272,42 @@ mod tests {
     }
 
     impl SessionHost for FakeHost {
+        fn front_port_context(&self) -> Option<nextfo_core::operation::OperationContext> {
+            let cancelled = self.port.cancel.clone();
+            Some(nextfo_core::operation::OperationContext::with_budget(
+                self.port
+                    .budget
+                    .unwrap_or(std::time::Duration::from_secs(3)),
+                Arc::new(move || cancelled.load(std::sync::atomic::Ordering::SeqCst)),
+            ))
+        }
+        fn front_port_lookup(
+            &mut self,
+            host: &str,
+            _: &nextfo_core::operation::OperationContext,
+        ) -> Option<Vec<IpAddr>> {
+            self.port.lookups += 1;
+            if self.port.change_during_lookup {
+                self.store.clear();
+            }
+            if self.port.stop_during_lookup {
+                self.port
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.dns.get(host).cloned()
+        }
+        fn front_port_dial(
+            &mut self,
+            target: std::net::SocketAddr,
+            timeout: std::time::Duration,
+        ) -> Option<bool> {
+            self.port.calls.push((target, timeout));
+            if self.port.change_during_dial {
+                self.store.clear();
+            }
+            Some(self.port.success)
+        }
         fn interrupted_session(&self) -> bool {
             !self.recovered.is_empty()
         }
@@ -1682,6 +1750,7 @@ mod tests {
                 sid: r"..\..\Windows".into(),
                 is_admin_member: false,
                 is_elevated: false,
+                is_interactive: true,
             }),
         ] {
             let mut s = ServiceSession::new(host_for(&user.sid));

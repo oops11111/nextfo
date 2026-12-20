@@ -149,6 +149,11 @@ pub enum FrontHealth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Explicit, single selection only. Never accepts a target address.
+    CheckFront {
+        front_ref: String,
+        path: FrontCheckPath,
+    },
     /// Explicitly mutating. Only valid for the current owner's protected two-hop selection.
     WatchFront {
         front_ref: String,
@@ -228,6 +233,32 @@ pub enum Request {
     ListFronts,
     /// Read recent protected checks against the caller's local copy. No probes.
     FrontObservations,
+}
+
+/// A port check and a protected egress check have different safety gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FrontCheckPath {
+    Port,
+    Protected {
+        stamp: crate::diagnostics::SnapshotStamp,
+    },
+}
+
+/// No addresses, raw errors or timing. A TCP handshake does not verify a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FrontCheckResult {
+    Reachable,
+    Unreachable,
+    Unsupported,
+    Unavailable,
+    /// A previous explicit port check is still within its cooldown.
+    Busy,
+    NotActive,
+    Protected {
+        egress: EgressCheck,
+    },
 }
 
 /// Whole egress check duration class. A failure describes only the last check.
@@ -621,6 +652,9 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    FrontChecked {
+        result: FrontCheckResult,
+    },
     FrontWatch {
         state: FrontHealth,
         front_ref: String,
@@ -683,7 +717,9 @@ pub enum Response {
         skipped: usize,
     },
     /// Recent observations for the current local copy, in subscription order.
-    FrontObservations { entries: Vec<FrontObservation> },
+    FrontObservations {
+        entries: Vec<FrontObservation>,
+    },
     /// Reply to `list_fronts` (M6 PR-c).
     Fronts {
         /// Usable fronts, in subscription order (at most [`MAX_FRONTS_LISTED`]).
@@ -1004,7 +1040,7 @@ fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
         "retry" => Some(AuditOp::Retry),
         "import_landing" => Some(AuditOp::ImportLanding),
         "import_subscription" => Some(AuditOp::ImportSubscription),
-        "check" => Some(AuditOp::Check),
+        "check" | "check_front" => Some(AuditOp::Check),
         "open_log_dir" => Some(AuditOp::OpenLogDir),
         "update_subscription" => Some(AuditOp::UpdateSubscription),
         "list_fronts" | "front_observations" => Some(AuditOp::ListFronts),

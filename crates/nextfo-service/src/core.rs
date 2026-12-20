@@ -38,6 +38,8 @@ use crate::authz::{authorize, sanitize_sid, CallerIdentity, Op};
 use crate::diagnostics as d;
 use crate::protocol::FrontHealth;
 use nextfo_session::plan::SourceRevision;
+#[path = "front_check.rs"]
+mod front_check;
 #[path = "front_observations.rs"]
 mod front_observations;
 #[path = "front_watch.rs"]
@@ -102,6 +104,16 @@ pub enum SessionError {
 /// Connect-session operations. Implementations own TUN / routes / DNS and
 /// apply the guard; they must never remove the WFP block themselves.
 pub trait SessionBackend {
+    /// Caller-provided references never supply a host or port. Recheck WFP
+    /// via the callback while the service's serialized owner is held.
+    fn check_front_port(
+        &mut self,
+        _caller: &CallerIdentity,
+        _id: &crate::protocol::front_quality::QualityFrontRef,
+        _clean: &mut dyn FnMut() -> bool,
+    ) -> crate::protocol::FrontCheckResult {
+        crate::protocol::FrontCheckResult::Unavailable
+    }
     /// Invalidate old observations; stamp only future captures. Never relabel
     /// previously recorded readiness as a fresh observation. No system I/O.
     fn set_diagnostic_generation(&mut self, _stamp: Option<d::SnapshotStamp>) {}
@@ -308,6 +320,7 @@ impl SessionBackend for DeferredSession {
 #[derive(Debug, Default, Clone)]
 pub struct Connection {
     hello: bool,
+    legacy_hello: bool,
     caller: Option<CallerIdentity>,
 }
 
@@ -321,6 +334,7 @@ impl Connection {
     pub fn with_caller(caller: Option<CallerIdentity>) -> Self {
         Self {
             hello: false,
+            legacy_hello: false,
             caller,
         }
     }
@@ -395,6 +409,7 @@ pub struct ServiceCore<G, S> {
     session_owner: SessionOwner,
     watch: front_watch::Window,
     fronts: front_observations::History,
+    last_port_check: Option<std::time::Instant>,
     audit: Box<dyn AuditSink>,
     /// Parameters of the last authorized connect / retry attempt.
     last_params: Option<ConnectParams>,
@@ -430,7 +445,7 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::Unlock { .. } | Request::ReleaseProtection { .. } => Some(AuditOp::Unlock),
         Request::Retry => Some(AuditOp::Retry),
         Request::ImportLanding { .. } => Some(AuditOp::ImportLanding),
-        Request::Check { .. } => Some(AuditOp::Check),
+        Request::Check { .. } | Request::CheckFront { .. } => Some(AuditOp::Check),
         Request::OpenLogDir => Some(AuditOp::OpenLogDir),
         Request::ImportSubscription { .. } => Some(AuditOp::ImportSubscription),
         Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
@@ -457,7 +472,7 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
         (Some(Response::Imported { landing }), _) => AuditOutcome::Imported {
             connect_ready: landing.connect_ready,
         },
-        (Some(Response::Check { .. }), _) => AuditOutcome::Checked,
+        (Some(Response::Check { .. } | Response::FrontChecked { .. }), _) => AuditOutcome::Checked,
         (Some(Response::FrontWatch { state, .. }), _) => AuditOutcome::FrontWatch { state: *state },
         (Some(Response::SubscriptionUpdated { usable_fronts, .. }), _) => {
             AuditOutcome::SubscriptionUpdated {
@@ -499,6 +514,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             session_owner,
             watch: Default::default(),
             fronts: Default::default(),
+            last_port_check: None,
             audit: Box::new(NullSink),
             last_params: None,
             connecting: false,
@@ -936,6 +952,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         };
 
         if !version_accepted(req.v)
+            || (conn.legacy_hello && matches!(req.request, Request::CheckFront { .. }))
             || (req.v < PROTOCOL_VERSION
                 && (request_mutates(&req.request)
                     || matches!(req.request, Request::FrontObservations)))
@@ -1008,6 +1025,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     };
                 }
                 conn.hello = true;
+                conn.legacy_hello |= req.v < PROTOCOL_VERSION || version < PROTOCOL_VERSION;
                 ok(Response::Hello {
                     version: PROTOCOL_VERSION,
                     server: format!("nextfo-service {}", env!("CARGO_PKG_VERSION")),
@@ -1163,6 +1181,19 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
+            }
+            Request::CheckFront { front_ref, path } => {
+                if let Err(e) = authorize(Op::Check, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                ok(Response::FrontChecked {
+                    result: self.check_front(
+                        conn.caller(),
+                        front_ref,
+                        path,
+                        std::time::Instant::now(),
+                    ),
+                })
             }
             Request::WatchFront { front_ref, stamp } => {
                 match self.watch_front(conn.caller(), front_ref, stamp, std::time::Instant::now()) {
@@ -1534,6 +1565,8 @@ pub(crate) mod fakes {
         pub probe_result: Option<EgressCheck>,
         pub sources_changed: bool,
         pub change_sources_on_probe: bool,
+        pub unpinned: bool,
+        pub unpin_on_probe: bool,
     }
 
     impl SessionBackend for FakeSession {
@@ -1631,7 +1664,7 @@ pub(crate) mod fakes {
         }
 
         fn first_hop_check(&mut self, connected: bool) -> FirstHopCheck {
-            if connected {
+            if connected && !self.unpinned {
                 FirstHopCheck::Pinned
             } else {
                 FirstHopCheck::NoCache
@@ -1684,6 +1717,7 @@ pub(crate) mod fakes {
         fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
             self.probes += 1;
             self.sources_changed |= self.change_sources_on_probe;
+            self.unpinned |= self.unpin_on_probe;
             (
                 self.probe_result.unwrap_or(EgressCheck::MatchesLanding),
                 CountryCode::parse("NL"),
@@ -1973,6 +2007,7 @@ mod tests {
             sid: "not-a-sid".into(),
             is_admin_member: false,
             is_elevated: false,
+            is_interactive: true,
         };
         let mut owner = hello_as(&mut core, Some(malformed));
         let r = send(

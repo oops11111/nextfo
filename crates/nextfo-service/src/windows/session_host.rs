@@ -432,6 +432,36 @@ impl SessionHost for WindowsHost {
         self.store()?.write_subscription(sid, copy, new_url)
     }
 
+    fn front_port_context(&self) -> Option<nextfo_core::operation::OperationContext> {
+        self.ensure_registration_finished().ok()?;
+        Some(nextfo_core::operation::OperationContext::with_budget(
+            std::time::Duration::from_secs(3),
+            self.cancelled.clone(),
+        ))
+    }
+
+    fn front_port_lookup(
+        &mut self,
+        host: &str,
+        context: &nextfo_core::operation::OperationContext,
+    ) -> Option<Vec<std::net::IpAddr>> {
+        nextfo_dataplane::windows_dns::resolve_with_context(host, context).ok()
+    }
+
+    fn front_port_dial(
+        &mut self,
+        target: std::net::SocketAddr,
+        timeout: std::time::Duration,
+    ) -> Option<bool> {
+        match std::net::TcpStream::connect_timeout(&target, timeout) {
+            Ok(stream) => {
+                drop(stream);
+                Some(true)
+            }
+            Err(_) => Some(false),
+        }
+    }
+
     fn subscription_context(
         &self,
         running: &Running,
