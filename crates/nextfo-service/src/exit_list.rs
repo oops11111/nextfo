@@ -76,7 +76,7 @@ impl ExitId {
             return None;
         }
         let seq: u32 = digits.parse().ok()?;
-        (seq.to_string() == digits).then_some(Self(seq))
+        (seq > 0 && seq <= MAX_SEQ && seq.to_string() == digits).then_some(Self(seq))
     }
 
     /// The number part.
@@ -286,6 +286,7 @@ impl ExitList {
         };
         if stored.version != FORMAT_VERSION
             || stored.entries.len() > MAX_EXITS
+            || stored.next_seq == 0
             || stored.next_seq > MAX_SEQ + 1
         {
             return Err(ExitError::Invalid);
@@ -490,11 +491,11 @@ mod tests {
 
     #[test]
     fn exit_ids_parse_only_in_canonical_form() {
-        for good in "e0|e1|e12|e999999999".split('|') {
+        for good in "e1|e12|e999999999".split('|') {
             let id = ExitId::parse(good).unwrap();
             assert_eq!(id.to_string(), good);
         }
-        for bad in "|e|e01|x1|E1|e-1|e+1|e1 |e1234567890".split('|') {
+        for bad in "|e|e0|e01|x1|E1|e-1|e+1|e1 |e1234567890".split('|') {
             assert!(ExitId::parse(bad).is_none(), "{bad:?}");
         }
     }
@@ -529,6 +530,7 @@ mod tests {
         assert_invalid(|v| v["version"] = json!(2));
         assert_invalid(|v| v["selected"] = json!("e9"));
         assert_invalid(|v| v["selected"] = json!("tokyo"));
+        assert_invalid(|v| v["next_seq"] = json!(0));
         assert_invalid(|v| v["next_seq"] = json!(1));
         assert_invalid(|v| v["next_seq"] = json!(1_000_000_001u32));
         assert_invalid(|v| v["entries"][0]["name"] = json!(" padded "));
@@ -540,6 +542,7 @@ mod tests {
             let first = v["entries"][0]["id"].clone();
             v["entries"][1]["id"] = first;
         });
+        assert_invalid(|v| v["entries"][0]["id"] = json!("e0"));
     }
 
     #[test]
@@ -565,7 +568,7 @@ mod tests {
 
     #[test]
     fn errors_never_echo_the_input() {
-        let err = try_name("secret-name\n").unwrap_err();
+        let err = try_name("secret-\nname").unwrap_err();
         assert!(!err.to_string().contains("secret-name"));
     }
 }
