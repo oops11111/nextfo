@@ -6,8 +6,17 @@ use egui::{pos2, vec2, Align2, FontId, Pos2, Rect, Sense};
 const VIOLET: Color32 = Color32::from_rgb(161, 132, 255);
 const EDGE: Color32 = Color32::from_rgb(50, 57, 67);
 const HOVER: Color32 = Color32::from_rgb(37, 43, 52);
+// Outline of interactive controls (outline buttons, checkboxes, text fields).
+// EDGE is only 1.4:1 against CARD, too faint to find a control by; this grey
+// is 3.6:1 on CARD and 4.0:1 on PAPER (WCAG 1.4.11 asks for 3:1).
+const EDGE_CONTROL: Color32 = Color32::from_rgb(107, 118, 135);
+/// Decorative rules and card outlines.
 pub(super) fn border() -> Stroke {
     Stroke::new(1., EDGE)
+}
+/// Outline of anything the user can operate.
+pub(super) fn control_border() -> Stroke {
+    Stroke::new(1., EDGE_CONTROL)
 }
 pub(super) fn setup_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -21,7 +30,7 @@ pub(super) fn setup_style(ctx: &egui::Context) {
     v.selection.bg_fill = Color32::from_rgb(15, 85, 68);
     v.selection.stroke = Stroke::new(1.5, c(palette::TEAL));
     v.widgets.noninteractive.bg_stroke = border();
-    v.widgets.inactive.bg_stroke = border();
+    v.widgets.inactive.bg_stroke = control_border();
     v.widgets.inactive.weak_bg_fill = c(palette::CARD);
     v.widgets.hovered.weak_bg_fill = HOVER;
     v.widgets.hovered.bg_stroke = Stroke::new(1., c(palette::TEAL));
@@ -63,7 +72,11 @@ pub(super) fn action_button(label: &str, size: Vec2, primary: bool) -> egui::But
         } else {
             c(palette::CARD)
         })
-        .stroke(if primary { Stroke::NONE } else { border() })
+        .stroke(if primary {
+            Stroke::NONE
+        } else {
+            control_border()
+        })
         .corner_radius(8)
         .min_size(size)
 }
@@ -566,7 +579,7 @@ impl NextfoApp {
                         egui::Button::new(RichText::new(label.text(lang)).size(13.).color(color))
                             .min_size(vec2(w, 37.))
                             .fill(Color32::TRANSPARENT)
-                            .stroke(border())
+                            .stroke(control_border())
                             .corner_radius(8);
                     let response = ui.add_enabled(s.enabled, btn);
                     draw_glyph(
