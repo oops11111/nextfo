@@ -46,6 +46,7 @@ mod front_label;
 )]
 pub(crate) mod front_quality;
 pub mod fs_trust;
+pub mod geo_table;
 pub mod http;
 pub mod logdir_policy;
 // P0-2 C has no collector or live consumer; all observations are explicit inputs.
