@@ -463,13 +463,27 @@ impl NextfoApp {
         ];
         let mut clicked = None;
         let w = ui.available_width();
+        let last = entries.len() - 1;
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(4.);
-            for (g, title, value, extra, s, good) in entries {
+            // One joined list: rows touch and overlap by their 1px border,
+            // so there is a single divider between them, and only the outer
+            // corners are rounded.
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            for (i, (g, title, value, extra, s, good)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(-1.);
+                }
+                let top: u8 = if i == 0 { 12 } else { 0 };
+                let bottom: u8 = if i == last { 12 } else { 0 };
                 let button = egui::Button::new("")
                     .fill(c(palette::CARD))
                     .stroke(border())
-                    .corner_radius(12)
+                    .corner_radius(CornerRadius {
+                        nw: top,
+                        ne: top,
+                        sw: bottom,
+                        se: bottom,
+                    })
                     .min_size(vec2(w, 38.));
                 let resp = ui.add_enabled(s.enabled, button);
                 let r = resp.rect;
@@ -621,7 +635,9 @@ impl NextfoApp {
             .show(ui, |ui| {
                 self.failure_line(ui);
                 self.sources(ui);
-                ui.add_space(gap);
+                // Set the list apart from the action buttons below it; the
+                // joined list above is ~10px shorter than three cards.
+                ui.add_space(gap + 5.);
                 self.secondary_rows(ui);
                 ui.horizontal_wrapped(|ui| {
                     self.login_controls(ui);
