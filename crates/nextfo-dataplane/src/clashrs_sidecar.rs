@@ -7,6 +7,7 @@
 //! are deleted in [`ClashRsSidecar::stop`].
 
 use nextfo_core::operation::{Clock, OperationContext, Stage, SystemClock, CLEANUP_BUDGET};
+use nextfo_core::Secret;
 use std::fs;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -289,6 +290,9 @@ impl Dataplane for ClashRsSidecar {
             render_clash_rs_config(chain)
         }
         .map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
+        // The profile carries every credential. `Secret` zeroes the text on
+        // all exits, including the early returns below.
+        let yaml = Secret::new(yaml);
 
         // TUN launches a session copy, not the source of the copy.
         let pinned = self.expected_bin_sha256.is_some();
@@ -321,13 +325,13 @@ impl Dataplane for ClashRsSidecar {
                         &binary,
                         workdir,
                         protected,
-                        yaml.as_bytes(),
+                        yaml.expose().as_bytes(),
                         pin,
                         verify_clash_rs_version,
                     )
                 } else {
                     let config_path = workdir.join(CONFIG_FILE);
-                    write_secret_file(&config_path, yaml.as_bytes(), protected)?;
+                    write_secret_file(&config_path, yaml.expose().as_bytes(), protected)?;
                     Ok((binary, config_path, source_pin))
                 }
             },
@@ -341,7 +345,7 @@ impl Dataplane for ClashRsSidecar {
                 workdir,
                 &config_path,
                 image_pin,
-                yaml.as_bytes(),
+                yaml.expose().as_bytes(),
                 dns_reservation,
             );
             let job = launched.map_err(|error| {
@@ -559,10 +563,11 @@ pub fn write_clash_rs_profile(chain: &ChainConfig, dir: &Path) -> Result<PathBuf
             "TUN profiles need render_with_tun_runtime with the preflight-selected interface and DNS port; write_clash_rs_profile only writes the offline SOCKS profile".into(),
         ));
     }
-    let yaml =
-        render_clash_rs_config(chain).map_err(|e| DataplaneError::StartFailed(e.to_string()))?;
+    let yaml = Secret::new(
+        render_clash_rs_config(chain).map_err(|e| DataplaneError::StartFailed(e.to_string()))?,
+    );
     let path = dir.join(CONFIG_FILE);
-    write_secret_file(&path, yaml.as_bytes(), false)?;
+    write_secret_file(&path, yaml.expose().as_bytes(), false)?;
     Ok(path)
 }
 
