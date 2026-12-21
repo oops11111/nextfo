@@ -124,11 +124,11 @@ where
 /// ever elevated. It does not authenticate the binary: no signature
 /// or hash pin exists yet (the signing identity is undecided), so a
 /// replaced `nextfo-cli.exe` that is a valid AMD64 PE still runs —
-/// see the report's U-1 residual. `ShellRunas` additionally holds a
-/// deny-write/delete handle across the elevation to narrow the
+/// see the report's U-1 residual. `ShellRunas` additionally opens the
+/// file with deny-write/delete sharing, re-checks the header on that
+/// handle and holds it across the elevation, to narrow the
 /// check-to-exec window.
 pub fn cli_looks_valid(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
     // A link next to the UI must never redirect elevation elsewhere.
     let Ok(link_meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -148,6 +148,14 @@ pub fn cli_looks_valid(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
+    pe_header_ok(&mut file)
+}
+
+/// The header half of [`cli_looks_valid`], on a file that is already open,
+/// so the same check can run on the handle that is later held across the
+/// elevation.
+fn pe_header_ok(file: &mut std::fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
     let Ok(meta) = file.metadata() else {
         return false;
     };
@@ -297,21 +305,37 @@ impl Elevator for ShellRunas {
         fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
             s.encode_wide().chain(std::iter::once(0)).collect()
         }
-        // U-1: hold the validated file open with deny-write/delete
-        // sharing across the elevation, so it cannot be swapped
-        // between the header check and ShellExecuteExW. The handle
-        // lives until the child exits (end of this function).
+        // U-1: open the file with deny-write/delete sharing, validate
+        // that handle, and hold it across the elevation, so the checked
+        // file cannot be swapped before ShellExecuteExW. The handle lives
+        // until the child exits (end of this function).
         let _pin = {
-            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
             // FILE_SHARE_READ only: no write or delete sharing.
-            match std::fs::OpenOptions::new()
+            // FILE_FLAG_OPEN_REPARSE_POINT: a link swapped in after the
+            // caller's check is opened as a link and rejected below, not
+            // followed.
+            let mut pinned = match std::fs::OpenOptions::new()
                 .read(true)
                 .share_mode(0x1)
+                .custom_flags(0x0020_0000)
                 .open(program)
             {
                 Ok(f) => f,
                 Err(e) => return Err(ElevateError::Os(e.raw_os_error().unwrap_or(0) as u32)),
+            };
+            // The caller's `peek` ran on a different handle, so a swap
+            // between that check and this open was possible. Validate the
+            // exact file now held; nothing can replace it from here on.
+            let linked = match pinned.metadata() {
+                Ok(m) => m.file_attributes() & 0x400 != 0,
+                Err(_) => true,
+            };
+            if linked || !pe_header_ok(&mut pinned) {
+                // ERROR_BAD_EXE_FORMAT
+                return Err(ElevateError::Os(193));
             }
+            pinned
         };
         let verb = wide("runas".as_ref());
         let file = wide(program.as_os_str());
