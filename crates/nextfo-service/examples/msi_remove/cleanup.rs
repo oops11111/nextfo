@@ -174,8 +174,8 @@ fn session(name: &str) -> bool {
     })
 }
 
-// The layout bounds traversal to three levels below Nextfo. Unrecognised
-// names, including aliases, are never passed to a filesystem operation.
+// Only this exact layout is eligible for deletion. Directory traversal
+// is bounded to three levels below Nextfo.
 fn child(parent: Kind, name: &str) -> Option<Kind> {
     use Kind::*;
     match (parent, name) {
@@ -221,42 +221,147 @@ fn absent(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
 }
 
-// Validate the full tree before any deletion. Keep every approved handle
-// open through the commit pass. A busy, unknown or linked sibling vetoes
-// the entire plan, regardless of directory enumeration order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Problem {
+    Busy,
+    Refused,
+}
+
+impl From<io::Error> for Problem {
+    fn from(error: io::Error) -> Self {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => Self::Busy,
+            _ => Self::Refused,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Completion {
+    Removed,
+    Preserved,
+}
+
+type Checked<T> = Result<T, Problem>;
+
+fn retry_busy<T>(mut attempt: impl FnMut() -> Checked<T>) -> Checked<T> {
+    // Each failed inventory drops all pins before the next complete scan.
+    for delay in [50, 100, 200, 400] {
+        match attempt() {
+            Err(Problem::Busy) => std::thread::sleep(std::time::Duration::from_millis(delay)),
+            other => return other,
+        }
+    }
+    attempt()
+}
+
+fn reserved_recovery(name: &str) -> bool {
+    // Also refuse ambiguous suffixes and DOS short-name lookalikes.
+    let folded = name.to_uppercase().to_lowercase();
+    folded.starts_with(nextfo_service::windows::session_host::SESSION_PENDING)
+        || folded.split_once('.').is_some_and(|(stem, ext)| {
+            // 8.3 names may shorten the prefix and include a hash.
+            stem.starts_with("ne")
+                && stem.len() <= 8
+                && stem.contains('~')
+                && matches!(ext, "pen" | "nex")
+        })
+}
+
+fn ordinary_name(parent: Kind, name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains('~')
+        || reserved_recovery(name)
+        || name.contains([':', '/', '\\', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    // Never resolve device names or case variants of a managed path.
+    let upper = name.to_uppercase();
+    let stem = upper.split('.').next().unwrap_or_default().trim_end();
+    !matches!(stem, "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+        && !["COM", "LPT"].into_iter().any(|p| {
+            stem.strip_prefix(p).is_some_and(|n| {
+                matches!(
+                    n,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        })
+        && child(parent, &upper.to_lowercase()).is_none()
+        && child(parent, &upper).is_none()
+}
+
+#[derive(Default)]
+struct Plan {
+    // Postorder. Kept files and their ancestors stay pinned through disposal.
+    remove: Vec<(File, bool, PathBuf)>,
+    keep: Vec<File>,
+    _ancestors: Vec<File>,
+}
+
+// Return true when a descendant must survive. Never descend into an
+// unrecognised directory or request data/delete access for an unknown file.
 fn plan_owned(
     path: &Path,
     kind: Kind,
     trusted: fn(&File) -> bool,
-    plan: &mut Vec<(File, bool)>,
-) -> Result<(), ()> {
+    plan: &mut Plan,
+) -> Checked<bool> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_READONLY};
     let pin = match open(path, DELETE | READ_CONTROL) {
         Ok(file) => file,
-        Err(e) if kind == Kind::Product && absent(&e) => return Ok(()),
-        Err(_) => return Err(()),
+        Err(e) if kind == Kind::Product && absent(&e) => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
     let dir = kind != Kind::File;
-    check(&pin, dir)?;
-    if !trusted(&pin) {
-        return Err(());
+    check(&pin, dir).map_err(|_| Problem::Refused)?;
+    if !trusted(&pin) || (!dir && pin.metadata()?.file_attributes() & FILE_ATTRIBUTE_READONLY != 0)
+    {
+        return Err(Problem::Refused);
     }
+    let mut keep = false;
     if dir {
-        for entry in fs::read_dir(path).map_err(|_| ())? {
-            let entry = entry.map_err(|_| ())?;
-            let next = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| child(kind, name))
-                .ok_or(())?;
-            plan_owned(&entry.path(), next, trusted, plan)?;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or(Problem::Refused)?;
+            if let Some(next) = child(kind, name) {
+                // Never short-circuit inspection of later siblings.
+                keep |= plan_owned(&entry.path(), next, trusted, plan)?;
+                continue;
+            }
+            let meta = entry.metadata()?;
+            if !ordinary_name(kind, name)
+                || !meta.is_file()
+                || meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)
+                    != 0
+            {
+                return Err(Problem::Refused);
+            }
+            let retained = open(&entry.path(), READ_CONTROL)?;
+            check(&retained, false).map_err(|_| Problem::Refused)?;
+            if !trusted(&retained) {
+                return Err(Problem::Refused);
+            }
+            plan.keep.push(retained);
+            keep = true;
         }
     }
-    plan.push((pin, dir));
-    Ok(())
+    if keep {
+        plan.keep.push(pin);
+    } else {
+        plan.remove.push((pin, dir, path.to_owned()));
+    }
+    Ok(keep)
 }
 
-fn dispose(pin: File, dir: bool) -> Result<(), ()> {
-    check(&pin, dir)?;
+fn dispose(pin: File, dir: bool) -> Checked<()> {
+    check(&pin, dir).map_err(|_| Problem::Refused)?;
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: delete the exact checked object while all ancestors are still
     // pinned. The filesystem also enforces emptiness for directories.
@@ -268,19 +373,26 @@ fn dispose(pin: File, dir: bool) -> Result<(), ()> {
             size_of::<FILE_DISPOSITION_INFO>() as u32,
         )
     };
-    (ok != 0).then_some(()).ok_or(())
+    if ok == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 pub(super) fn pin_ancestors(data: &Path) -> Result<Vec<File>, ()> {
-    let text = data.to_str().ok_or(())?;
-    fs_trust::check_path_text(text).map_err(|_| ())?;
+    checked_ancestors(data).map_err(|_| ())
+}
+
+fn checked_ancestors(data: &Path) -> Checked<Vec<File>> {
+    let text = data.to_str().ok_or(Problem::Refused)?;
+    fs_trust::check_path_text(text).map_err(|_| Problem::Refused)?;
     let mut ancestors = Vec::new();
     for prefix in fs_trust::component_prefixes(text) {
         if prefix.ends_with(['.', ' ']) {
-            return Err(());
+            return Err(Problem::Refused);
         }
-        let pin = open(Path::new(&prefix), 0).map_err(|_| ())?;
-        check(&pin, true)?;
+        let pin = open(Path::new(&prefix), 0)?;
+        check(&pin, true).map_err(|_| Problem::Refused)?;
         ancestors.push(pin);
     }
     Ok(ancestors)
@@ -309,6 +421,14 @@ fn fence_at(data: &Path, trusted: fn(&File) -> bool) -> Result<Vec<File>, ()> {
         }
         pins.push(file);
     }
+    // A staging record alone is still an unresolved network transaction.
+    // Check aliases too before creating our own exclusive marker.
+    for entry in fs::read_dir(&run).map_err(|_| ())? {
+        let name = entry.map_err(|_| ())?.file_name();
+        if reserved_recovery(name.to_str().ok_or(())?) {
+            return Err(());
+        }
+    }
     let marker = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -316,44 +436,74 @@ fn fence_at(data: &Path, trusted: fn(&File) -> bool) -> Result<Vec<File>, ()> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE)
         .open(run.join(nextfo_service::windows::session_host::SESSION_PENDING))
         .map_err(|_| ())?;
+    // Recheck staging without following links while the primary is fenced.
+    // A sharing error, denial, directory or reparse point is not absence.
+    let staged = format!(
+        "{}.next",
+        nextfo_service::windows::session_host::SESSION_PENDING
+    );
+    if !matches!(open(&run.join(staged), 0), Err(e) if absent(&e)) {
+        return Err(());
+    }
     pins.push(marker);
     Ok(pins)
 }
-fn clean_at(data: &Path, trusted: fn(&File) -> bool) -> Result<(), ()> {
-    let _pins = pin_ancestors(data)?;
-    let root = data.join("Nextfo");
-    let mut plan = Vec::new();
-    plan_owned(&root, Kind::Product, trusted, &mut plan)?;
-    // Postorder drops each child handle before marking its parent. A late
-    // filesystem failure leaves the remaining entries for the next attempt.
-    for (file, dir) in plan {
+fn inventory(data: &Path, trusted: fn(&File) -> bool) -> Checked<Plan> {
+    retry_busy(|| {
+        let mut plan = Plan {
+            _ancestors: checked_ancestors(data)?,
+            ..Plan::default()
+        };
+        plan_owned(&data.join("Nextfo"), Kind::Product, trusted, &mut plan)?;
+        Ok(plan)
+    })
+}
+
+fn clean_at(data: &Path, trusted: fn(&File) -> bool) -> Checked<Completion> {
+    // Build a fresh plan even if preflight already succeeded. Once disposal
+    // begins, a late error requires a new removal, never replay a partial plan.
+    let plan = inventory(data, trusted)?;
+    for (file, dir, path) in plan.remove {
         dispose(file, dir)?;
+        // Disposition can succeed while another reader still holds a
+        // delete-pending object. Verify each name while its parent is pinned,
+        // including beneath a retained directory that will never be removed.
+        require_absent(&path)?;
     }
-    // A pending deletion or denied lookup is not absence.
-    match open(&root, 0) {
+    if !plan.keep.is_empty() {
+        return Ok(Completion::Preserved);
+    }
+    require_absent(&data.join("Nextfo"))?;
+    Ok(Completion::Removed)
+}
+
+fn require_absent(path: &Path) -> Checked<()> {
+    match open(path, 0) {
         Err(e) if absent(&e) => Ok(()),
-        _ => Err(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(Problem::Refused),
     }
 }
 
-pub(super) fn preflight() -> Result<(), ()> {
-    let data = program_data()?;
-    let _pins = pin_ancestors(&data)?;
-    plan_owned(
-        &data.join("Nextfo"),
-        Kind::Product,
+pub(super) fn preflight() -> Checked<()> {
+    inventory(
+        &program_data().map_err(|_| Problem::Refused)?,
         private_to_service,
-        &mut Vec::new(),
     )
+    .map(drop)
 }
 
-pub(super) fn cleanup() -> Result<(), ()> {
-    clean_at(&program_data()?, private_to_service)
+pub(super) fn cleanup() -> Checked<Completion> {
+    clean_at(
+        &program_data().map_err(|_| Problem::Refused)?,
+        private_to_service,
+    )
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    include!("cleanup_tests.rs");
 
     pub(crate) fn temp(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

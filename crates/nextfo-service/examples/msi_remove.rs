@@ -28,6 +28,8 @@ enum Failure {
     Restore,
     Data,
     DataBusy,
+    PreflightRefused,
+    CleanupBusy,
     Identity,
     Query,
     Stop,
@@ -35,6 +37,20 @@ enum Failure {
     Pending,
 }
 type Result<T> = std::result::Result<T, Failure>;
+
+fn preflight_failure(problem: cleanup::Problem) -> Failure {
+    match problem {
+        cleanup::Problem::Busy => Failure::DataBusy,
+        cleanup::Problem::Refused => Failure::PreflightRefused,
+    }
+}
+
+fn cleanup_failure(problem: cleanup::Problem) -> Failure {
+    match problem {
+        cleanup::Problem::Busy => Failure::CleanupBusy,
+        cleanup::Problem::Refused => Failure::Data,
+    }
+}
 
 trait Removal {
     fn prepare(&mut self) -> Result<()>;
@@ -139,6 +155,8 @@ mod tests {
         fail: Option<&'static str>,
         budget: u8,
         pending: u8,
+        synthetic_data: Option<std::path::PathBuf>,
+        fence: Vec<std::fs::File>,
     }
     fn fake(states: &[ServiceState]) -> Fake {
         Fake {
@@ -148,6 +166,8 @@ mod tests {
             fail: None,
             budget: 3,
             pending: 0,
+            synthetic_data: None,
+            fence: Vec::new(),
         }
     }
     impl Fake {
@@ -165,10 +185,18 @@ mod tests {
             self.step("drain", Failure::Restore)
         }
         fn preflight(&mut self) -> Result<()> {
-            self.step("inventory", Failure::DataBusy)
+            self.step("inventory", Failure::DataBusy)?;
+            if let Some(data) = &self.synthetic_data {
+                cleanup::tests::preflight_synthetic(data)?;
+            }
+            Ok(())
         }
         fn restored(&mut self) -> Result<()> {
-            self.step("restore", Failure::Restore)
+            self.step("restore", Failure::Restore)?;
+            if let Some(data) = &self.synthetic_data {
+                self.fence = cleanup::tests::fence_synthetic(data)?;
+            }
+            Ok(())
         }
         fn unlock(&mut self) -> Result<()> {
             self.step("unlock", Failure::Guard)
@@ -221,6 +249,37 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn orphan_checkpoint_stops_before_unlock_with_or_without_a_service() {
+        for states in [&[][..], &[Running, Running, Stopped]] {
+            let base = cleanup::tests::temp("missing-primary");
+            let run = base.join("Nextfo/run");
+            std::fs::create_dir_all(&run).unwrap();
+            let staging = run.join("network-restore.pending.next");
+            std::fs::write(&staging, b"pending").unwrap();
+            let mut f = fake(states);
+            f.synthetic_data = Some(base.clone());
+            assert_eq!(remove(&mut f), Err(Failure::Restore));
+            assert!(f.calls.ends_with(&["inventory", "restore"]));
+            for forbidden in ["unlock", "stop", "delete"] {
+                assert!(!f.calls.contains(&forbidden));
+            }
+            assert_eq!(std::fs::read(&staging).unwrap(), b"pending");
+            // Simulate a subsequent independent successful recovery.
+            std::fs::remove_file(staging).unwrap();
+            let backup = run.join("archive.yaml");
+            std::fs::write(&backup, b"saved").unwrap();
+            let mut retry = fake(states);
+            retry.synthetic_data = Some(base.clone());
+            assert_eq!(remove(&mut retry), Ok(()));
+            assert!(retry.calls.ends_with(&["final"]));
+            assert_eq!(retry.calls.contains(&"delete"), !states.is_empty());
+            assert_eq!(std::fs::read(backup).unwrap(), b"saved");
+            drop(retry);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
     #[test]
     fn running_waits_for_stop_and_real_absence() {
         let mut f = fake(&[Running, Running, StopPending, Stopped]);
@@ -435,7 +494,13 @@ impl Removal for Local {
     }
     fn preflight(&mut self) -> Result<()> {
         info(self.install, "managed data preflight begin");
-        cleanup::preflight().map_err(|_| Failure::DataBusy)?;
+        cleanup::preflight().map_err(|problem| {
+            info(
+                self.install,
+                &format!("managed data preflight failed {problem:?}"),
+            );
+            preflight_failure(problem)
+        })?;
         info(self.install, "managed data preflight ok");
         Ok(())
     }
@@ -608,15 +673,17 @@ fn report(install: u32, error: Failure) {
     let msg=match error{
         Failure::Guard=>"无法确认网络保护已解除。请重试卸载。会话已清理时可在管理员终端运行 nextfo-cli guard unlock --i-understand 后重试。 (U01)",
         Failure::Restore=>"无法确认会话、路由、DNS 和隧道已恢复。已暂停卸载，请检查守卫服务后重试。 (U07)",
-        Failure::DataBusy=>"守卫规则已解除，未删除服务或数据。请关闭占用程序，检查未知文件或权限后重试卸载。 (U09)",
-        Failure::Data=>"服务已移除，数据清理未完成。请关闭占用的程序并检查未识别文件后重试。 (U08)",
+        Failure::DataBusy=>"守卫规则已解除，数据仍被占用。本次未执行服务或数据删除。请关闭占用程序后重试卸载。 (U09)",
+        Failure::PreflightRefused=>"守卫规则已解除，无法安全清理数据。本次未执行服务或数据删除。请检查目录结构和权限后重试卸载。 (U10)",
+        Failure::CleanupBusy=>"服务已移除，数据仍被占用，清理未完成。请关闭占用程序后重试卸载。 (U11)",
+        Failure::Data=>"服务已移除，数据清理未完成。请检查目录结构、权限和待恢复状态后重试卸载。 (U08)",
         Failure::Identity=>"守卫服务与本安装包不匹配，未删除服务。 (U02)",
         Failure::Query=>"无法核实守卫服务状态，请检查管理员权限。 (U03)",
         Failure::Stop=>"守卫未正常停止。请检查服务状态后重试卸载。 (U04)",
         Failure::Delete=>"无法删除守卫服务。请检查权限后重试卸载。 (U05)",
         Failure::Pending=>"未确认守卫已停止或删除。请关闭服务管理窗口，稍后重试卸载。 (U06)",
     };
-    info(install, &format!("failure {error:?}"));
+    info(install, &format!("failure {error:?} {msg}"));
     message(install, 0x01000000, msg);
 }
 fn message(install: u32, kind: u32, msg: &str) {
@@ -686,8 +753,20 @@ fn execute(install: u32, commit: bool) -> u32 {
                         return Err(Failure::Pending);
                     }
                     local.check_clean()?;
-                    cleanup::cleanup().map_err(|_| Failure::Data)?;
+                    let outcome = cleanup::cleanup().map_err(cleanup_failure)?;
                     info(install, "managed data cleanup ok");
+                    if outcome == cleanup::Completion::Preserved {
+                        info(
+                            install,
+                            "unmanaged files and containing directories retained",
+                        );
+                        // MSI handles warning display according to the active UI level.
+                        message(
+                            install,
+                            0x02000000,
+                            "已清理跨步管理的数据。未托管的文件及其所在目录已保留在原处。",
+                        );
+                    }
                 } else {
                     remove(&mut local)?;
                     info(install, "SCM absence confirmed, guard clean");
