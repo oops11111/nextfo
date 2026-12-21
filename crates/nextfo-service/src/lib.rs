@@ -38,6 +38,7 @@ pub mod diagnostic_client;
 pub mod diagnostics;
 #[cfg(test)]
 mod diagnostics_compat_tests;
+pub mod exit_list;
 mod front_label;
 // L3 is intentionally not wired into the live request path yet.
 #[expect(
