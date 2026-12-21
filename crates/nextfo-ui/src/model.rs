@@ -380,6 +380,7 @@ impl CheckLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportIssue {
+    NotReady,
     Owner,
     Acl,
     Read,
@@ -397,6 +398,7 @@ impl ImportIssue {
     fn key(self) -> Key {
         match self {
             Self::Owner => Key::ImportOwner,
+            Self::NotReady => Key::LandingRetained,
             Self::Acl => Key::ImportAcl,
             Self::Read => Key::ImportRead,
             Self::Size => Key::ImportSize,
@@ -424,6 +426,7 @@ impl ImportIssue {
             Self::Dir => "I10",
             Self::Write => "I11",
             Self::Replace => "I12",
+            Self::NotReady => "I13",
         }
     }
 }
@@ -444,6 +447,8 @@ pub enum ConnectIssue {
     Restore,
     Start,
     WinHash,
+    Supervision,
+    RestrictedLaunch,
 }
 impl ConnectIssue {
     fn key(self) -> Key {
@@ -463,6 +468,8 @@ impl ConnectIssue {
             Self::Restore => Key::ConnRestore,
             Self::Start => Key::ConnStart,
             Self::WinHash => Key::ConnWinHash,
+            Self::Supervision => Key::ConnSupervision,
+            Self::RestrictedLaunch => Key::ConnRestrictedLaunch,
         }
     }
     fn code(self) -> &'static str {
@@ -482,6 +489,8 @@ impl ConnectIssue {
             Self::Restore => "C13",
             Self::Start => "C14",
             Self::WinHash => "C15",
+            Self::Supervision => "C16",
+            Self::RestrictedLaunch => "C17",
         }
     }
 }
@@ -913,6 +922,9 @@ impl ViewModel {
         self.diagnostic_ticket = None;
         self.diagnostic = None;
         self.evidence_stamp = None;
+        self.clear_exit_check();
+    }
+    pub(crate) fn clear_exit_check(&mut self) {
         self.check_stamp = None;
         self.check = None;
         self.check_report = None;
@@ -1409,6 +1421,10 @@ impl ViewModel {
 
     /// Records a successful import (first run or panel).
     pub fn record_import(&mut self, file_name: Option<String>, s: &LandingSummary, now: u64) {
+        // A parse-only first import must not arm the next sign-in connection.
+        if !s.connect_ready {
+            return;
+        }
         self.meta.landing_file = file_name;
         self.meta.landing_protocol = Some(s.protocol.clone());
         self.meta.landing_imported_at = Some(now);
@@ -1518,6 +1534,9 @@ impl ViewModel {
                 let maybe_unlisted = list.unlisted > 0;
                 self.fronts = Some(list);
                 if self.meta.front_ref.is_some() && !keep && !maybe_unlisted {
+                    // A changed subscription must not silently become a direct
+                    // connection on the next sign-in, even across UI restarts.
+                    self.meta.auto_connect_off = true;
                     self.meta.front_ref = None;
                     return Some(None);
                 }
@@ -2962,6 +2981,34 @@ pub(crate) mod tests {
             assert_eq!(vm.pending_file.as_deref(), Some("synthetic-pending.yaml"));
             assert_eq!(vm.meta, meta);
         }
+    }
+
+    #[test]
+    fn unusable_reimport_does_not_replace_the_last_saved_exit_details() {
+        let mut vm = vm_in(UiState::Unprotected);
+        vm.show(View::ExitPanel);
+        vm.record_import(
+            Some("previous.yaml".into()),
+            &LandingSummary {
+                protocol: "ss-aead".into(),
+                check_url_present: Some(true),
+                connect_ready: true,
+            },
+            17,
+        );
+        let last = vm.meta.clone();
+        assert!(vm.panel_pick());
+        assert!(vm.panel_picked(Some(abs("other.json"))).is_some());
+        vm.panel_imported(
+            Ok(LandingSummary {
+                protocol: "hysteria2".into(),
+                check_url_present: Some(false),
+                connect_ready: false,
+            }),
+            23,
+        );
+        assert_eq!(vm.meta, last);
+        assert!(vm.panel_pick());
     }
 
     #[test]

@@ -37,8 +37,16 @@ use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, sanitize_sid, CallerIdentity, Op};
 use crate::diagnostics as d;
 use crate::protocol::FrontHealth;
+use nextfo_session::plan::SourceRevision;
+#[path = "front_check.rs"]
+mod front_check;
+#[path = "front_observations.rs"]
+mod front_observations;
 #[path = "front_watch.rs"]
 mod front_watch;
+#[cfg(any(windows, test))]
+#[path = "process_supervisor.rs"]
+mod process_supervisor;
 use crate::protocol::{
     confirm_ok, request_mutates, version_accepted, BlockReason, CheckReport, ConnectParams,
     CountryCode, EgressCheck, ErrorCode, FirstHopCheck, FrontEntry, GuardCheck, GuardSummary,
@@ -77,7 +85,8 @@ pub struct UnlockSummary {
 
 /// Guard operations the service needs. The real one wraps `nextfo-guard`.
 pub trait GuardBackend {
-    /// Reads the Nextfo WFP objects.
+    /// Returns a verified v2 summary. Native implementations must reject
+    /// incomplete policies before discarding the identity of each rule.
     fn status(&mut self) -> Result<crate::protocol::GuardSummary, String>;
     /// Removes every Nextfo WFP object.
     fn unlock(&mut self) -> Result<UnlockSummary, String>;
@@ -95,6 +104,25 @@ pub enum SessionError {
 /// Connect-session operations. Implementations own TUN / routes / DNS and
 /// apply the guard; they must never remove the WFP block themselves.
 pub trait SessionBackend {
+    /// Reparse only the authenticated user's stored copy. Absence and errors differ.
+    fn saved_landing(
+        &mut self,
+        _caller: &CallerIdentity,
+    ) -> Result<Option<LandingSummary>, SessionError> {
+        Err(SessionError::Unsupported(
+            "saved landing unavailable".into(),
+        ))
+    }
+    /// Caller-provided references never supply a host or port. Recheck WFP
+    /// via the callback while the service's serialized owner is held.
+    fn check_front_port(
+        &mut self,
+        _caller: &CallerIdentity,
+        _id: &crate::protocol::front_quality::QualityFrontRef,
+        _clean: &mut dyn FnMut() -> bool,
+    ) -> crate::protocol::FrontCheckResult {
+        crate::protocol::FrontCheckResult::Unavailable
+    }
     /// Invalidate old observations; stamp only future captures. Never relabel
     /// previously recorded readiness as a fresh observation. No system I/O.
     fn set_diagnostic_generation(&mut self, _stamp: Option<d::SnapshotStamp>) {}
@@ -105,9 +133,21 @@ pub trait SessionBackend {
     fn passive_observation(&mut self) -> d::BackendObservation {
         d::BackendObservation::default()
     }
-    /// Verify both stored source digests against the active session's frozen inputs.
-    fn watch_sources_current(&mut self, _caller: Option<&CallerIdentity>) -> bool {
+    /// Frozen inputs of the last successful start, kept through a replacement.
+    fn watch_revision(&self) -> Option<SourceRevision> {
+        None
+    }
+    /// Compare both local source files for the caller without fetching.
+    fn sources_match(
+        &mut self,
+        _caller: Option<&CallerIdentity>,
+        _revision: &SourceRevision,
+    ) -> bool {
         false
+    }
+    fn watch_sources_current(&mut self, caller: Option<&CallerIdentity>) -> bool {
+        self.watch_revision()
+            .is_some_and(|r| self.sources_match(caller, &r))
     }
     /// Full guarded start, additionally tied to the previous source digests.
     fn connect_replacement(
@@ -216,13 +256,16 @@ pub fn derive_ui_state(
         Err(()) => UiState::Blocked {
             reason: BlockReason::GuardUnreadable,
         },
-        Ok(g) if g.block_filters > 0 => match session {
+        Ok(g) if g.blocking_shape() => match session {
             SessionState::Connected => UiState::Protected,
             SessionState::Idle => UiState::Blocked {
                 reason: recorded.unwrap_or(BlockReason::FoundAtStartup),
             },
         },
-        Ok(_) => UiState::Unprotected,
+        Ok(g) if g.is_clean() => UiState::Unprotected,
+        Ok(_) => UiState::Blocked {
+            reason: BlockReason::GuardUnreadable,
+        },
     }
 }
 
@@ -230,7 +273,7 @@ pub fn derive_ui_state(
 pub fn guard_check(guard: Result<&GuardSummary, ()>) -> GuardCheck {
     match guard {
         Err(()) => GuardCheck::Unreadable,
-        Ok(g) if g.block_filters > 0 => GuardCheck::Blocking,
+        Ok(g) if g.blocking_shape() => GuardCheck::Blocking,
         Ok(g) if g.is_clean() => GuardCheck::Clean,
         Ok(_) => GuardCheck::Partial,
     }
@@ -286,6 +329,7 @@ impl SessionBackend for DeferredSession {
 #[derive(Debug, Default, Clone)]
 pub struct Connection {
     hello: bool,
+    legacy_hello: bool,
     caller: Option<CallerIdentity>,
 }
 
@@ -299,6 +343,7 @@ impl Connection {
     pub fn with_caller(caller: Option<CallerIdentity>) -> Self {
         Self {
             hello: false,
+            legacy_hello: false,
             caller,
         }
     }
@@ -372,6 +417,8 @@ pub struct ServiceCore<G, S> {
     /// Owner of the current session; see [`SessionOwner`].
     session_owner: SessionOwner,
     watch: front_watch::Window,
+    fronts: front_observations::History,
+    last_port_check: Option<std::time::Instant>,
     audit: Box<dyn AuditSink>,
     /// Parameters of the last authorized connect / retry attempt.
     last_params: Option<ConnectParams>,
@@ -404,14 +451,15 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::Connect { .. } => Some(AuditOp::Connect),
         Request::PrepareUninstall { .. } => Some(AuditOp::PrepareUninstall),
         Request::Disconnect => Some(AuditOp::Disconnect),
-        Request::Unlock { .. } => Some(AuditOp::Unlock),
+        Request::Unlock { .. } | Request::ReleaseProtection { .. } => Some(AuditOp::Unlock),
         Request::Retry => Some(AuditOp::Retry),
         Request::ImportLanding { .. } => Some(AuditOp::ImportLanding),
-        Request::Check { .. } => Some(AuditOp::Check),
+        Request::SavedLanding => Some(AuditOp::SavedLanding),
+        Request::Check { .. } | Request::CheckFront { .. } => Some(AuditOp::Check),
         Request::OpenLogDir => Some(AuditOp::OpenLogDir),
         Request::ImportSubscription { .. } => Some(AuditOp::ImportSubscription),
         Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
-        Request::ListFronts => Some(AuditOp::ListFronts),
+        Request::ListFronts | Request::FrontObservations => Some(AuditOp::ListFronts),
         Request::WatchFront { .. } => Some(AuditOp::WatchFront),
         Request::Hello { .. } | Request::Status | Request::Diagnose | Request::ReadSnapshot => None,
     }
@@ -434,7 +482,14 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
         (Some(Response::Imported { landing }), _) => AuditOutcome::Imported {
             connect_ready: landing.connect_ready,
         },
-        (Some(Response::Check { .. }), _) => AuditOutcome::Checked,
+        (
+            Some(
+                Response::Check { .. }
+                | Response::FrontChecked { .. }
+                | Response::SavedLanding { .. },
+            ),
+            _,
+        ) => AuditOutcome::Checked,
         (Some(Response::FrontWatch { state, .. }), _) => AuditOutcome::FrontWatch { state: *state },
         (Some(Response::SubscriptionUpdated { usable_fronts, .. }), _) => {
             AuditOutcome::SubscriptionUpdated {
@@ -442,6 +497,9 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
             }
         }
         (Some(Response::LogDir { .. }), _) => AuditOutcome::LogDirReturned,
+        (Some(Response::FrontObservations { entries }), _) => AuditOutcome::FrontsListed {
+            count: entries.len(),
+        },
         (Some(Response::Fronts { fronts, .. }), _) => AuditOutcome::FrontsListed {
             count: fronts.len(),
         },
@@ -458,14 +516,22 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         Self::new_with_instance(guard, session, None)
     }
     pub fn new_with_instance(guard: G, session: S, instance: Option<d::InstanceId>) -> Self {
+        // Only elevated administrators may retry cleanup after owner loss.
+        let session_owner = if session.cleanup_pending() {
+            SessionOwner::Unknown
+        } else {
+            SessionOwner::None
+        };
         let mut core = Self {
             uninstall_until: None,
             guard,
             session,
             state: SessionState::Idle,
             unlock_on_exit: false,
-            session_owner: SessionOwner::None,
+            session_owner,
             watch: Default::default(),
+            fronts: Default::default(),
+            last_port_check: None,
             audit: Box::new(NullSink),
             last_params: None,
             connecting: false,
@@ -482,6 +548,25 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         core.session
             .set_observation_context(core.observation_context.clone());
         core
+    }
+
+    /// A startup attempt must never reconnect or unlock.
+    #[cfg(any(windows, test))]
+    pub(crate) fn recover_at_startup(&mut self) {
+        if self.last_params.is_some()
+            || self.state != SessionState::Idle
+            || !matches!(self.session_owner, SessionOwner::Unknown)
+            || !self.session.cleanup_pending()
+        {
+            return;
+        }
+        self.advance_diagnostics();
+        if self.session.disconnect().is_ok() && !self.session.cleanup_pending() {
+            self.session_owner = SessionOwner::None;
+        } else {
+            self.note_diagnostic_failure(d::FailureStage::Restore, d::FailureKind::Failed);
+        }
+        self.bump();
     }
 
     fn diagnostic_stamp(&self) -> Option<d::SnapshotStamp> {
@@ -550,7 +635,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         let capture = self.guard.status();
         let guard = match &capture {
             Ok(g) if g.is_clean() => d::GuardObservation::Clean,
-            Ok(g) if g.block_filters > 0 => d::GuardObservation::Blocking,
+            Ok(g) if g.blocking_shape() => d::GuardObservation::Blocking,
             Ok(_) => d::GuardObservation::ObjectsPresent,
             Err(_) => d::GuardObservation::Unreadable,
         };
@@ -715,17 +800,18 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         };
         self.connecting = false;
         self.bump();
+        // A failed first start can retain routes, DNS or a cleanup marker.
+        // Bind those resources just as strictly as a running session.
+        if r.is_ok() || self.session.cleanup_pending() {
+            self.session_owner = match caller.map(|c| sanitize_sid(&c.sid)) {
+                Some(sid) if sid != "unknown" => SessionOwner::Known(sid),
+                _ => SessionOwner::Unknown,
+            };
+        }
         match r {
             Ok(()) => {
                 self.state = SessionState::Connected;
                 self.unlock_on_exit = params.unlock_on_exit;
-                self.session_owner = match caller.map(|c| sanitize_sid(&c.sid)) {
-                    Some(sid) if sid != "unknown" => SessionOwner::Known(sid),
-                    // Unknown caller or malformed SID: record Unknown,
-                    // not None, so Disconnect / Retry stay restricted
-                    // to an elevated administrator (P1-16).
-                    _ => SessionOwner::Unknown,
-                };
                 self.block_reason = None;
                 Ok(())
             }
@@ -810,6 +896,67 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         &self.session
     }
 
+    // This runs under the same serialized owner for the entire request.
+    // Do not dispatch Disconnect (which may auto-unlock) and then Unlock.
+    fn release_protection(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        confirm: &str,
+    ) -> Result<Response, ProtocolError> {
+        if !confirm_ok(confirm) {
+            return Err(ProtocolError::new(
+                ErrorCode::ConfirmRequired,
+                CONFIRM_REQUIRED_MSG,
+            ));
+        }
+        authorize(Op::Unlock, caller)?;
+        self.check_session_owner(caller)?;
+        let failed = |message| ProtocolError::new(ErrorCode::Failed, message);
+        if self.state == SessionState::Connected && !self.session.cleanup_pending() {
+            let _ = self.observe_owner();
+        }
+        if self.session.cleanup_pending() {
+            return Err(failed(
+                "session cleanup is pending; confirm cleanup before release",
+            ));
+        }
+        if !matches!(self.guard.status(), Ok(guard) if guard.blocking_shape()) {
+            return Err(failed("active protection could not be confirmed"));
+        }
+
+        self.watch = Default::default();
+        self.last_params = None;
+        self.advance_diagnostics();
+        self.bump();
+        if self.state == SessionState::Connected {
+            if self.session.disconnect().is_err() || self.session.cleanup_pending() {
+                self.note_diagnostic_failure(d::FailureStage::Restore, d::FailureKind::Failed);
+                if self.session.cleanup_pending() {
+                    self.block_reason = Some(BlockReason::ConnectFailed);
+                }
+                return Err(failed(
+                    "session restoration incomplete; protection was not released",
+                ));
+            }
+            self.state = SessionState::Idle;
+            self.session_owner = SessionOwner::None;
+            self.unlock_on_exit = false;
+            self.block_reason = Some(BlockReason::KeptAfterDisconnect);
+        }
+        let result = self
+            .guard
+            .unlock()
+            .map_err(|_| failed("guard release failed"))?;
+        if !matches!(self.guard.status(), Ok(guard) if guard.is_clean()) {
+            return Err(failed("guard release could not be verified"));
+        }
+        self.block_reason = None;
+        Ok(Response::Unlocked {
+            filters_deleted: result.filters_deleted,
+            was_noop: result.was_noop,
+        })
+    }
+
     fn handle_inner(&mut self, conn: &mut Connection, req: RequestLine) -> Reply {
         let id = req.id;
         let ok = |r| Reply {
@@ -821,7 +968,19 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             close: false,
         };
 
-        if !version_accepted(req.v) || (req.v < PROTOCOL_VERSION && request_mutates(&req.request)) {
+        if !version_accepted(req.v)
+            || (conn.legacy_hello
+                && matches!(
+                    req.request,
+                    Request::CheckFront { .. } | Request::SavedLanding
+                ))
+            || (req.v < PROTOCOL_VERSION
+                && (request_mutates(&req.request)
+                    || matches!(
+                        req.request,
+                        Request::FrontObservations | Request::SavedLanding
+                    )))
+        {
             return Reply {
                 line: ResponseLine::err(
                     id,
@@ -890,6 +1049,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     };
                 }
                 conn.hello = true;
+                conn.legacy_hello |= req.v < PROTOCOL_VERSION || version < PROTOCOL_VERSION;
                 ok(Response::Hello {
                     version: PROTOCOL_VERSION,
                     server: format!("nextfo-service {}", env!("CARGO_PKG_VERSION")),
@@ -1033,15 +1193,42 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Err(e) => err(e.code, e.message),
                 }
             }
+            Request::SavedLanding => {
+                let Some(caller) = conn.caller().filter(|c| {
+                    c.is_interactive && crate::service_session::store_dir_name(&c.sid).is_some()
+                }) else {
+                    return err(ErrorCode::BadRequest, "interactive caller required".into());
+                };
+                match self.session.saved_landing(caller) {
+                    Ok(landing) => ok(Response::SavedLanding { landing }),
+                    Err(_) => err(ErrorCode::Failed, "saved landing unavailable".into()),
+                }
+            }
             Request::ImportLanding { path } => {
                 if let Err(e) = authorize(Op::ImportLanding, conn.caller()) {
                     return err(e.code, e.message);
                 }
                 match self.session.import_landing(&path, conn.caller()) {
-                    Ok(landing) => ok(Response::Imported { landing }),
+                    Ok(landing) => {
+                        self.fronts.invalidate(conn.caller());
+                        ok(Response::Imported { landing })
+                    }
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
+            }
+            Request::CheckFront { front_ref, path } => {
+                if let Err(e) = authorize(Op::Check, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                ok(Response::FrontChecked {
+                    result: self.check_front(
+                        conn.caller(),
+                        front_ref,
+                        path,
+                        std::time::Instant::now(),
+                    ),
+                })
             }
             Request::WatchFront { front_ref, stamp } => {
                 match self.watch_front(conn.caller(), front_ref, stamp, std::time::Instant::now()) {
@@ -1053,31 +1240,41 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(Op::Check, conn.caller()) {
                     return err(e.code, e.message);
                 }
-                if egress {
-                    self.observe_owner();
-                }
-                let g = self.guard.status();
+                let stamp = if egress {
+                    let (obs, belongs) = self.observe_owner();
+                    self.check_front_stamp(conn.caller(), &obs, belongs)
+                } else {
+                    None
+                };
+                let mut g = self.guard.status();
                 let connected = self.effective_session() == SessionState::Connected;
-                let blocking = matches!(&g, Ok(s) if s.block_filters > 0);
+                let blocking = matches!(&g, Ok(s) if s.blocking_shape());
                 // The probe runs only while the session runs behind the
                 // block: then any public traffic outside the tunnel is
                 // dropped by WFP, so the probe can only leave through it.
-                let (mut egress_result, mut egress_country) = if !connected {
+                let (egress_result, egress_country) = if !connected {
                     (EgressCheck::NoSession, None)
                 } else if !egress {
                     (EgressCheck::NotRequested, None)
                 } else if !blocking {
                     (EgressCheck::NotProtected, None)
                 } else {
-                    self.session.egress_probe()
-                };
-                if egress && connected && blocking {
-                    self.observe_owner();
+                    let (result, country, elapsed) = self.timed_egress_probe(conn.caller());
+                    let (obs, belongs) = self.observe_owner();
+                    g = self.guard.status();
                     if self.effective_session() != SessionState::Connected {
-                        egress_result = EgressCheck::NoSession;
-                        egress_country = None;
+                        (EgressCheck::NoSession, None)
+                    } else if !matches!(&g, Ok(s) if s.blocking_shape()) {
+                        (EgressCheck::NotProtected, None)
+                    } else {
+                        if stamp.is_some()
+                            && stamp == self.check_front_stamp(conn.caller(), &obs, belongs)
+                        {
+                            self.remember_front(conn.caller(), result, elapsed);
+                        }
+                        (result, country)
                     }
-                }
+                };
                 let connected_now = self.effective_session() == SessionState::Connected;
                 ok(Response::Check {
                     report: CheckReport {
@@ -1099,10 +1296,13 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     return err(e.code, e.message);
                 }
                 match self.session.import_subscription(&path, conn.caller()) {
-                    Ok(s) => ok(Response::SubscriptionUpdated {
-                        usable_fronts: s.usable_fronts,
-                        skipped: s.skipped,
-                    }),
+                    Ok(s) => {
+                        self.fronts.invalidate(conn.caller());
+                        ok(Response::SubscriptionUpdated {
+                            usable_fronts: s.usable_fronts,
+                            skipped: s.skipped,
+                        })
+                    }
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
@@ -1111,34 +1311,51 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(Op::UpdateSubscription, conn.caller()) {
                     return err(e.code, e.message);
                 }
-                // Fetch path: through the tunnel while a session runs;
-                // direct when no Nextfo block is installed. With the block
-                // and no session there is no way out, and no WFP permit is
-                // ever opened for the fetch (an unreadable guard counts as
-                // blocked).
-                if self.effective_session() != SessionState::Connected {
-                    let blocked = match self.guard.status() {
-                        Ok(g) => g.block_filters > 0,
-                        Err(_) => true,
-                    };
-                    if blocked {
-                        return err(
-                            ErrorCode::BlockedNoSession,
-                            "the Nextfo block is installed and no session runs; connect first (the fetch then goes through the tunnel) or unlock".into(),
-                        );
+                // Direct fetch is only for clean idle. A cached Connected state
+                // must not survive a failed, stale or unavailable observation.
+                let guard = self.guard.status();
+                let allowed = match self.state {
+                    SessionState::Idle => {
+                        !self.session.cleanup_pending() && guard.is_ok_and(|g| g.is_clean())
                     }
+                    SessionState::Connected => {
+                        let (obs, belongs) = self.observe_owner();
+                        belongs
+                            && obs.stamp == self.diagnostic_stamp()
+                            && obs.process == d::ProcessObservation::Running
+                            && !obs.invalidated
+                            && !self.session.cleanup_pending()
+                            && guard.is_ok_and(|g| g.blocking_shape())
+                    }
+                };
+                if !allowed {
+                    return err(
+                        ErrorCode::BlockedNoSession,
+                        "a clean idle guard or a verified running session is required to fetch the subscription".into(),
+                    );
                 }
                 match self
                     .session
                     .update_subscription(url.as_ref(), conn.caller())
                 {
-                    Ok(s) => ok(Response::SubscriptionUpdated {
-                        usable_fronts: s.usable_fronts,
-                        skipped: s.skipped,
-                    }),
+                    Ok(s) => {
+                        self.fronts.invalidate(conn.caller());
+                        ok(Response::SubscriptionUpdated {
+                            usable_fronts: s.usable_fronts,
+                            skipped: s.skipped,
+                        })
+                    }
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
+            }
+            Request::FrontObservations => {
+                if let Err(e) = authorize(Op::ListFronts, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                ok(Response::FrontObservations {
+                    entries: self.front_observations(conn.caller()),
+                })
             }
             Request::ListFronts => {
                 if let Err(e) = authorize(Op::ListFronts, conn.caller()) {
@@ -1224,6 +1441,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     }
                 }
             }
+            Request::ReleaseProtection { confirm } => {
+                match self.release_protection(conn.caller(), &confirm) {
+                    Ok(response) => ok(response),
+                    Err(error) => err(error.code, error.message),
+                }
+            }
             Request::Unlock { confirm } => {
                 if !confirm_ok(&confirm) {
                     return err(ErrorCode::ConfirmRequired, CONFIRM_REQUIRED_MSG.into());
@@ -1256,6 +1479,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
     /// Debounced network change or resume: re-detect and re-apply through the
     /// session. Never unlocks, never changes the session state.
     pub fn on_network_change(&mut self) -> NetChangeReport {
+        self.fronts = Default::default();
         if self.effective_session() != SessionState::Connected {
             return NetChangeReport::NoSession;
         }
@@ -1309,13 +1533,14 @@ pub(crate) mod fakes {
         pub unlock_calls: usize,
         pub status_calls: usize,
         pub fail_status: bool,
+        pub fail_status_at: Option<usize>,
         pub fail_unlock: bool,
     }
 
     impl GuardBackend for FakeGuard {
         fn status(&mut self) -> Result<GuardSummary, String> {
             self.status_calls += 1;
-            if self.fail_status {
+            if self.fail_status || self.fail_status_at == Some(self.status_calls) {
                 return Err("access denied".into());
             }
             Ok(if self.installed {
@@ -1374,6 +1599,9 @@ pub(crate) mod fakes {
         pub probes: usize,
         pub probe_result: Option<EgressCheck>,
         pub sources_changed: bool,
+        pub change_sources_on_probe: bool,
+        pub unpinned: bool,
+        pub unpin_on_probe: bool,
     }
 
     impl SessionBackend for FakeSession {
@@ -1418,6 +1646,7 @@ pub(crate) mod fakes {
             self.connects.push(params.clone());
             self.callers.push(caller.map(|c| c.sid.clone()));
             if self.fail_connect {
+                self.cleanup_pending = self.retain_failed_cleanup;
                 return Err(SessionError::Failed("sidecar did not start".into()));
             }
             self.guard_installed_by_connect = true;
@@ -1470,7 +1699,7 @@ pub(crate) mod fakes {
         }
 
         fn first_hop_check(&mut self, connected: bool) -> FirstHopCheck {
-            if connected {
+            if connected && !self.unpinned {
                 FirstHopCheck::Pinned
             } else {
                 FirstHopCheck::NoCache
@@ -1492,8 +1721,26 @@ pub(crate) mod fakes {
             })
         }
 
-        fn watch_sources_current(&mut self, _: Option<&CallerIdentity>) -> bool {
-            !self.sources_changed
+        fn import_subscription(
+            &mut self,
+            _: &str,
+            _: Option<&CallerIdentity>,
+        ) -> Result<SubscriptionSummary, SessionError> {
+            Ok(SubscriptionSummary {
+                usable_fronts: 2,
+                skipped: 0,
+            })
+        }
+        fn watch_revision(&self) -> Option<SourceRevision> {
+            let mut subscription = [0; 32];
+            subscription[..6].copy_from_slice(&[0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f]);
+            Some(SourceRevision {
+                landing: [0; 32],
+                subscription: Some(subscription),
+            })
+        }
+        fn sources_match(&mut self, _: Option<&CallerIdentity>, revision: &SourceRevision) -> bool {
+            !self.sources_changed && Some(revision) == self.watch_revision().as_ref()
         }
         fn connect_replacement(
             &mut self,
@@ -1504,6 +1751,8 @@ pub(crate) mod fakes {
         }
         fn egress_probe(&mut self) -> (EgressCheck, Option<CountryCode>) {
             self.probes += 1;
+            self.sources_changed |= self.change_sources_on_probe;
+            self.unpinned |= self.unpin_on_probe;
             (
                 self.probe_result.unwrap_or(EgressCheck::MatchesLanding),
                 CountryCode::parse("NL"),
@@ -1549,6 +1798,82 @@ pub(crate) mod fakes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audit_review_failed_start_keeps_cleanup_owner() {
+        let mut core = diagnostic_core(1);
+        core.session.fail_connect = true;
+        core.session.retain_failed_cleanup = true;
+        let mut a = hello_as(&mut core, Some(filtered_admin()));
+        assert_eq!(
+            code(&send(
+                &mut core,
+                &mut a,
+                Request::Connect {
+                    params: params(false)
+                }
+            )),
+            ErrorCode::Failed
+        );
+        assert!(core.session.cleanup_pending());
+        let mut b = hello_as(&mut core, Some(standard_user()));
+        for request in [Request::Disconnect, Request::Retry] {
+            let reply = send(&mut core, &mut b, request);
+            assert_eq!(core.session.disconnects, 0);
+            assert_eq!(code(&reply), ErrorCode::ForbiddenNotElevatedAdmin);
+        }
+        core.session.fail_connect = false;
+        assert!(send(&mut core, &mut a, Request::Retry)
+            .line
+            .result
+            .is_some());
+        assert_eq!(core.session.disconnects, 1);
+        let mut admin = hello(&mut core);
+        assert!(send(&mut core, &mut admin, Request::Disconnect)
+            .line
+            .result
+            .is_some());
+    }
+
+    #[test]
+    fn audit_review_protection_requires_more_than_one_arbitrary_block() {
+        let g = GuardSummary {
+            provider_present: true,
+            sublayer_present: true,
+            permit_filters: 0,
+            block_filters: 1,
+        };
+        assert_ne!(
+            derive_ui_state(false, SessionState::Connected, Ok(&g), None),
+            UiState::Protected
+        );
+    }
+    #[test]
+    fn audit_review_update_rechecks_child_before_fetch() {
+        let mut core = diagnostic_core(1);
+        let mut conn = hello(&mut core);
+        assert!(send(
+            &mut core,
+            &mut conn,
+            Request::Connect {
+                params: params(false)
+            }
+        )
+        .line
+        .result
+        .is_some());
+        core.session.observation = Some(d::BackendObservation {
+            context: Some(core.observation_context.clone()),
+            ..backend_observation(core.diagnostic_stamp(), true)
+        });
+        let reply = send(
+            &mut core,
+            &mut conn,
+            Request::UpdateSubscription { url: None },
+        );
+        assert_eq!(core.session.sub_updates.len(), 0);
+        assert_eq!(code(&reply), ErrorCode::BlockedNoSession);
+    }
+
     use super::fakes::{FakeGuard, FakeSession};
     use super::*;
     use crate::audit::{contains_ip_like, MemorySink};
@@ -1610,6 +1935,10 @@ mod tests {
 
     fn code(r: &Reply) -> ErrorCode {
         r.line.error.as_ref().expect("error reply").code
+    }
+
+    mod release_protection {
+        include!("release_tests.rs");
     }
 
     mod uninstall_tests {
@@ -1713,6 +2042,7 @@ mod tests {
             sid: "not-a-sid".into(),
             is_admin_member: false,
             is_elevated: false,
+            is_interactive: true,
         };
         let mut owner = hello_as(&mut core, Some(malformed));
         let r = send(
@@ -3137,6 +3467,23 @@ mod tests {
         // Session running: the fetch goes through the tunnel.
         core.guard.fail_status = false;
         connect(&mut core, &mut user, false);
+        // Missing or inconclusive process evidence fails closed.
+        assert_eq!(
+            code(&send(&mut core, &mut user, update(None))),
+            ErrorCode::BlockedNoSession
+        );
+        core.session.observation = Some(d::BackendObservation {
+            context: Some(core.observation_context.clone()),
+            stamp: core.diagnostic_stamp(),
+            process: d::ProcessObservation::Unknown,
+            ..Default::default()
+        });
+        assert_eq!(
+            code(&send(&mut core, &mut user, update(None))),
+            ErrorCode::BlockedNoSession
+        );
+        assert!(core.session.sub_updates.is_empty());
+        core.session.observation.as_mut().unwrap().process = d::ProcessObservation::Running;
         let r = send(&mut core, &mut user, update(Some(SUB_URL)));
         assert_eq!(
             r.line.result,
@@ -3309,6 +3656,22 @@ mod tests {
             (EgressCheck::NotProtected, None)
         );
         assert_eq!(core.session().probes, 1);
+    }
+
+    #[test]
+    fn egress_result_is_discarded_when_protection_cannot_be_reverified() {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        assert!(connect(&mut core, &mut conn, false).line.result.is_some());
+        core.guard.fail_status_at = Some(core.guard.status_calls + 2);
+        let reply = send(&mut core, &mut conn, Request::Check { egress: true });
+        let Some(Response::Check { report }) = reply.line.result else {
+            panic!()
+        };
+        assert_eq!(report.guard, GuardCheck::Unreadable);
+        assert_eq!(report.egress, EgressCheck::NotProtected);
+        assert_eq!(report.egress_country, None);
+        assert_eq!(core.session.probes, 1);
     }
 
     #[test]

@@ -31,6 +31,15 @@ pub(crate) enum GuardCommand {
         #[arg(long)]
         via_service: bool,
     },
+    /// Restore the session, release protection and verify removal via the service.
+    Release {
+        /// Confirm that public traffic will no longer be forced through the VPS.
+        #[arg(long, required = true)]
+        i_understand: bool,
+        /// Use the service. This operation has no direct WFP path.
+        #[arg(long, required = true)]
+        via_service: bool,
+    },
     /// Recovery: remove every Nextfo WFP object after a failed apply, a
     /// reboot, or lost state. Idempotent. Requires --i-understand.
     Cleanup {
@@ -118,6 +127,10 @@ pub(crate) fn run(cmd: GuardCommand) -> ExitCode {
             via_service: true,
         } => crate::service_cmd::via_unlock(i_understand),
         GuardCommand::Unlock { i_understand, .. } => run_unlock(i_understand),
+        GuardCommand::Release {
+            i_understand,
+            via_service,
+        } => crate::service_cmd::via_release(i_understand, via_service),
         GuardCommand::Cleanup { i_understand } => run_cleanup(i_understand),
         GuardCommand::Status { via_service: true } => crate::service_cmd::via_status(),
         GuardCommand::Status { .. } => run_status(),

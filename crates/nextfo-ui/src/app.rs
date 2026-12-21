@@ -31,9 +31,9 @@ use crate::model::{
     SecondaryAction, Shape, TrayEffect, TrayEntry, TrayId, View, ViewModel,
 };
 
-/// Logical points. eframe applies the current monitor's scale.
-pub const WINDOW_SIZE: [f32; 2] = [840.0, 670.0];
-const MIN_SIZE: [f32; 2] = [480.0, 560.0];
+/// Fixed client area in logical points. eframe applies the monitor's DPI.
+pub const WINDOW_SIZE: [f32; 2] = [480.0, 560.0];
+const DIALOG_WIDTH: f32 = 324.;
 #[path = "dashboard.rs"]
 mod dashboard;
 use dashboard::{
@@ -42,6 +42,8 @@ use dashboard::{
 
 /// Which backend the UI talks to.
 pub enum BackendChoice {
+    /// Installer-managed shortcut, after interactive sign-in.
+    SignIn,
     /// The real service pipe.
     Pipe,
     /// No service at all (every call fails as unreachable); for a local
@@ -89,16 +91,17 @@ pub fn run(backend: BackendChoice, force_first_run: bool) -> eframe::Result {
 
 fn window_viewport() -> egui::ViewportBuilder {
     let icon = egui::IconData {
-        rgba: include_bytes!("../assets/nextfo.rgba").to_vec(),
-        width: 64,
-        height: 64,
+        rgba: icons::BRAND.to_vec(),
+        width: icons::BRAND_SIZE,
+        height: icons::BRAND_SIZE,
     };
     egui::ViewportBuilder::default()
         .with_title("跨步 Nextfo Guard")
         .with_inner_size(WINDOW_SIZE)
-        .with_min_inner_size(MIN_SIZE)
-        .with_resizable(true)
-        .with_maximize_button(true)
+        .with_min_inner_size(WINDOW_SIZE)
+        .with_max_inner_size(WINDOW_SIZE)
+        .with_resizable(false)
+        .with_maximize_button(false)
         .with_icon(Arc::new(icon))
 }
 
@@ -136,11 +139,98 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(defs);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayImage {
+    Badged(Shape),
+    Brand,
+}
+
+#[derive(Default)]
+struct TrayImageState {
+    attempted: Option<Shape>,
+    applied: Option<TrayImage>,
+}
+
+impl TrayImageState {
+    // Repaint events can be frequent. A failed update retries only on a
+    // fresh status poll or a change to the requested shape.
+    fn sync<T>(
+        &mut self,
+        shape: Shape,
+        polled: bool,
+        mut make: impl FnMut(TrayImage) -> Option<T>,
+        mut install: impl FnMut(T) -> bool,
+    ) {
+        let desired = TrayImage::Badged(shape);
+        if self.attempted.replace(shape) == Some(shape) && !polled {
+            return;
+        }
+        for image in [desired, TrayImage::Brand] {
+            if self.applied == Some(image) {
+                return;
+            }
+            if make(image).is_some_and(&mut install) {
+                self.applied = Some(image);
+                return;
+            }
+        }
+    }
+}
+
 struct Tray {
-    icon: TrayIcon,
+    // A missing native handle is retryable and must never hide the window.
+    icon: Option<TrayIcon>,
+    image: TrayImageState,
     entries: Vec<TrayEntry>,
     lang: Lang,
-    shape: Shape,
+    tooltip: Option<String>,
+}
+
+impl Tray {
+    fn new(vm: &ViewModel) -> Self {
+        let mut tray = Self {
+            icon: None,
+            image: TrayImageState::default(),
+            entries: Vec::new(),
+            lang: vm.lang,
+            tooltip: None,
+        };
+        tray.sync(vm, false);
+        tray
+    }
+
+    fn sync(&mut self, vm: &ViewModel, polled: bool) {
+        let entries = vm.tray_entries();
+        let tip = tooltip(vm);
+        self.image.sync(vm.tray_shape(), polled, tray_icon, |icon| {
+            if let Some(native) = &self.icon {
+                return native.set_icon(Some(icon)).is_ok();
+            }
+            let Ok(native) = TrayIconBuilder::new()
+                .with_menu(Box::new(tray_menu(&entries, vm.lang)))
+                .with_tooltip(&tip)
+                .with_icon(icon)
+                .build()
+            else {
+                return false;
+            };
+            self.icon = Some(native);
+            self.entries = entries.clone();
+            self.lang = vm.lang;
+            self.tooltip = Some(tip.clone());
+            true
+        });
+
+        let Some(native) = &self.icon else { return };
+        if entries != self.entries || self.lang != vm.lang {
+            native.set_menu(Some(Box::new(tray_menu(&entries, vm.lang))));
+            self.entries = entries;
+            self.lang = vm.lang;
+        }
+        if self.tooltip.as_ref() != Some(&tip) && (self.tooltip.is_some() || polled) {
+            self.tooltip = native.set_tooltip(Some(&tip)).ok().map(|()| tip);
+        }
+    }
 }
 
 fn tray_menu(entries: &[TrayEntry], lang: Lang) -> Menu {
@@ -171,8 +261,12 @@ fn tray_menu(entries: &[TrayEntry], lang: Lang) -> Menu {
     menu
 }
 
-fn tray_icon(shape: Shape) -> Option<Icon> {
-    Icon::from_rgba(icons::tray_icon(shape), icons::TRAY_SIZE, icons::TRAY_SIZE).ok()
+fn tray_icon(image: TrayImage) -> Option<Icon> {
+    let (pixels, size) = match image {
+        TrayImage::Badged(shape) => (icons::tray_icon(shape), icons::TRAY_SIZE),
+        TrayImage::Brand => (icons::BRAND.to_vec(), icons::BRAND_SIZE),
+    };
+    Icon::from_rgba(pixels, size, size).ok()
 }
 
 fn tooltip(vm: &ViewModel) -> String {
@@ -282,8 +376,8 @@ fn load_meta(path: Option<&Path>) -> Meta {
 /// Written to a sibling temporary file and renamed over the target
 /// (U-12), so a crash or a second instance can never leave a torn
 /// meta file behind: readers see the old text or the new text.
-fn save_meta(path: Option<&Path>, meta: &Meta) {
-    let Some(p) = path else { return };
+fn save_meta(path: Option<&Path>, meta: &Meta) -> bool {
+    let Some(p) = path else { return false };
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -294,9 +388,10 @@ fn save_meta(path: Option<&Path>, meta: &Meta) {
         f.sync_all()
     });
     if written.is_ok() && std::fs::rename(&tmp, p).is_ok() {
-        return;
+        return true;
     }
     let _ = std::fs::remove_file(&tmp);
+    false
 }
 
 /// Remembers that first run was completed (best effort: without the file,
@@ -347,10 +442,21 @@ fn queue_initial_fronts(backend_started: bool, jobs: &Sender<Ticketed<Job>>, vm:
     }
 }
 
+#[path = "front_check.rs"]
+mod front_check;
 #[path = "front_watch.rs"]
 mod front_watch;
+#[path = "observation_filter.rs"]
+mod observation_filter;
+#[path = "saved_exit.rs"]
+mod saved_exit;
+#[path = "sign_in.rs"]
+mod sign_in;
 
 struct NextfoApp {
+    landing: saved_exit::SavedExit,
+    filter: observation_filter::Filter,
+    login: sign_in::Login,
     watch: front_watch::Watch,
     backend_started: bool,
     vm: ViewModel,
@@ -389,7 +495,8 @@ impl NextfoApp {
         let (job_tx, job_rx) = mpsc::channel();
         let (up_tx, up_rx) = mpsc::channel();
         let wake_ctx = ctx.clone();
-        let real_backend = matches!(&backend, BackendChoice::Pipe);
+        let sign_in = matches!(&backend, BackendChoice::SignIn);
+        let real_backend = !matches!(&backend, BackendChoice::None);
         let backend_started = start_backend_worker(
             |work| {
                 std::thread::Builder::new()
@@ -401,7 +508,7 @@ impl NextfoApp {
                 let mut pipe = PipeBackend;
                 let mut none = NoService;
                 let backend: &mut dyn Backend = match backend {
-                    BackendChoice::Pipe => &mut pipe,
+                    BackendChoice::Pipe | BackendChoice::SignIn => &mut pipe,
                     BackendChoice::None => &mut none,
                 };
                 run_worker(
@@ -449,30 +556,21 @@ impl NextfoApp {
         // by a Fronts reply is ever sent, via set_front. The list read
         // below is what validates the saved choice.
         // A missing service cannot validate saved choices until repair.
-        if !first_run.as_ref().is_some_and(FirstRun::is_guard_repair) {
+        let login = sign_in::Login::new(
+            sign_in && backend_started && first_run.is_none(),
+            &saved_meta,
+        );
+        if !login.waiting() && !first_run.as_ref().is_some_and(FirstRun::is_guard_repair) {
             queue_initial_fronts(backend_started, &job_tx, &mut vm);
         }
-        let entries = vm.tray_entries();
-        let shape = vm.tray_shape();
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(tray_menu(&entries, vm.lang)))
-            .with_tooltip(tooltip(&vm))
-            .with_icon(tray_icon(shape).unwrap_or_else(|| {
-                Icon::from_rgba(vec![0; 16 * 16 * 4], 16, 16).expect("blank icon")
-            }))
-            .build()
-            .ok()
-            .map(|icon| Tray {
-                icon,
-                entries,
-                lang: vm.lang,
-                shape,
-            });
-
+        let tray = Some(Tray::new(&vm));
         apply_backend_start(backend_started, &mut vm, &mut first_run);
         let (side_tx, side_rx) = mpsc::channel();
 
         Self {
+            login,
+            landing: Default::default(),
+            filter: Default::default(),
             watch: Default::default(),
             backend_started,
             vm,
@@ -500,8 +598,8 @@ impl NextfoApp {
         if self.suppress_fixture_effect("metadata") {
             return;
         }
-        if self.vm.meta != self.saved_meta {
-            save_meta(self.meta_path.as_deref(), &self.vm.meta);
+        if self.vm.meta != self.saved_meta || self.login.save_failed {
+            self.login.save_failed = !save_meta(self.meta_path.as_deref(), &self.vm.meta);
             self.saved_meta = self.vm.meta.clone();
         }
     }
@@ -778,7 +876,18 @@ impl NextfoApp {
     }
 
     fn handle_data_reply(&mut self, ctx: &egui::Context, reply: DataReply) {
+        // Do not let an old observation snapshot follow a replaced store.
+        self.filter = Default::default();
         let t = now();
+        if let DataReply::Imported(result) = &reply {
+            if !self.first_run.as_ref().map_or(
+                self.vm.panel_busy() == Some(crate::model::PanelBusy::Import),
+                |fr| fr.busy() == Some(Busy::Import),
+            ) {
+                return;
+            }
+            self.landing.imported(result);
+        }
         if let Some(fr) = &mut self.first_run {
             let mut action = None;
             match reply {
@@ -842,6 +951,7 @@ impl NextfoApp {
     /// job actually entered the local channel; a rejected command is
     /// settled here and never reaches the service.
     fn send(&mut self, cmd: Command) -> bool {
+        self.login.cancel();
         if !matches!(cmd, Command::Check | Command::OpenLogDir) || self.watch.pending {
             self.stop_watch();
         }
@@ -889,6 +999,39 @@ impl NextfoApp {
             && !self.send(Command::Check)
         {
             self.vm.rearm_auto_check();
+        }
+    }
+
+    fn release_action(&self) -> Option<Key> {
+        use crate::model::{BlockKind, Resident};
+        if !self.backend_started
+            || self.exiting
+            || self.first_run.is_some()
+            || self.vm.view() != View::Main
+            || !self.vm.unlock_available()
+            || !self.vm.first_run_connect_enabled()
+            || self.watch.pending
+        {
+            return None;
+        }
+        match self.vm.resident() {
+            Some(Resident::Protected) => Some(Key::ReleaseNow),
+            Some(Resident::Blocked(kind)) if kind != BlockKind::GuardUnreadable => {
+                Some(Key::ReleaseBlocked)
+            }
+            _ => None,
+        }
+    }
+    fn release_now(&mut self) {
+        if self.release_action().is_none() {
+            return;
+        }
+        self.login.cancel();
+        self.stop_watch();
+        if let Some(ticket) = self.vm.start_ticketed(Command::Unlock) {
+            if self.queue(Job::ReleaseProtection).is_err() {
+                self.vm.command_not_queued(ticket, Command::Unlock);
+            }
         }
     }
 
@@ -962,23 +1105,6 @@ impl NextfoApp {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    fn sync_tray(&mut self) {
-        let Some(tray) = &mut self.tray else { return };
-        let entries = self.vm.tray_entries();
-        if entries != tray.entries || tray.lang != self.vm.lang {
-            tray.icon
-                .set_menu(Some(Box::new(tray_menu(&entries, self.vm.lang))));
-            tray.entries = entries;
-            tray.lang = self.vm.lang;
-        }
-        let shape = self.vm.tray_shape();
-        if shape != tray.shape {
-            let _ = tray.icon.set_icon(tray_icon(shape));
-            tray.shape = shape;
-        }
-        let _ = tray.icon.set_tooltip(Some(tooltip(&self.vm)));
-    }
-
     fn texture(&mut self, ctx: &egui::Context, shape: Shape) -> TextureHandle {
         if let Some((_, t)) = self.textures.iter().find(|(s, _)| *s == shape) {
             return t.clone();
@@ -1012,7 +1138,9 @@ impl NextfoApp {
                 self.list_fronts();
             }
         }
-        self.vm.apply_poll(status);
+        if self.vm.apply_poll(status) {
+            self.filter.manual = None;
+        }
     }
 
     fn handle_outcome(&mut self, outcome: Outcome) {
@@ -1038,6 +1166,9 @@ impl NextfoApp {
             self.list_fronts();
         }
         if finished_first_run {
+            // The wizard already verified a landing. Do not add another
+            // startup read between Connect and its protected check.
+            self.landing.finish_wizard();
             if let Some(m) = &self.marker {
                 write_marker(m);
             }
@@ -1170,14 +1301,16 @@ impl NextfoApp {
         let t = |k: Key| k.text(lang);
         self.panel_header(ui, Key::ExitPanelTitle);
         let m = &self.vm.meta;
-        let label = if m.landing_file.is_some() {
+        let present = m.landing_file.is_some() || m.landing_protocol.is_some();
+        let label = if present {
             Key::FrChooseAgain
         } else {
             Key::FrChooseFile
         };
-        let idle = self.vm.panel_busy().is_none() && self.vm.pending().is_none();
+        let idle = self.landing_idle() && !self.landing.waiting();
         let check = self.secondary_action(SecondaryAction::Send(Command::Check));
         let mut choose = false;
+        let mut reload = false;
         let mut test = false;
         panel_footer(
             ui,
@@ -1216,7 +1349,7 @@ impl NextfoApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t(Key::LandingFile)).strong().size(16.));
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.), egui::Sense::hover());
-                    let color = if m.landing_file.is_some() {
+                    let color = if present {
                         c(palette::TEAL)
                     } else {
                         c(palette::STONE)
@@ -1227,7 +1360,11 @@ impl NextfoApp {
                     kv_row(
                         ui,
                         t(Key::FrFileName),
-                        m.landing_file.as_deref().unwrap_or(t(Key::MetaNoFile)),
+                        m.landing_file.as_deref().unwrap_or(t(if present {
+                            Key::LandingStored
+                        } else {
+                            Key::MetaNoFile
+                        })),
                     );
                     kv_row(
                         ui,
@@ -1252,16 +1389,20 @@ impl NextfoApp {
                     .size(12.)
                     .color(c(palette::MUTED)),
                 );
+                self.landing.feedback(ui, lang);
                 self.panel_status(ui);
             },
             |ui| {
                 ui.horizontal(|ui| {
                     let size = Vec2::new(
-                        (ui.available_width() - ui.spacing().item_spacing.x) / 2.,
+                        (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.,
                         42.,
                     );
                     choose = ui
                         .add_enabled(idle, action_button(t(label), size, true))
+                        .clicked();
+                    reload = ui
+                        .add_enabled(idle, action_button(t(Key::LandingReload), size, false))
                         .clicked();
                     test = ui
                         .add_enabled(
@@ -1275,6 +1416,9 @@ impl NextfoApp {
         if choose && self.vm.panel_pick() {
             self.pick_file(ui.ctx());
         }
+        if reload {
+            self.read_landing();
+        }
         if test && check.enabled {
             self.send(Command::Check);
         }
@@ -1285,8 +1429,10 @@ impl NextfoApp {
         let t = |k: Key| k.text(lang);
         self.panel_header(ui, Key::AccelPanelTitle);
         let m = self.vm.meta.clone();
-        let idle =
-            self.backend_started && self.vm.panel_busy().is_none() && self.vm.pending().is_none();
+        let idle = self.backend_started
+            && self.vm.panel_busy().is_none()
+            && self.vm.pending().is_none()
+            && !self.front_waiting();
         #[cfg(all(test, feature = "subscription-input-harness"))]
         subscription_input_harness::prefill(ui.ctx(), idle, &mut self.sub_input);
         let mut update = false;
@@ -1354,9 +1500,15 @@ impl NextfoApp {
                 self.watch_controls(ui, idle);
                 ui.add_space(5.);
                 let chosen = m.front_ref.as_deref();
-                let height = (ui.available_height() - 56.).max(118.);
-                if let Some(pick) = front_radios(ui, lang, self.vm.fronts(), chosen, idle, height) {
+                if self.vm.fronts().is_some_and(|list| !list.fronts.is_empty()) {
+                    self.observation_controls(ui, idle);
+                    self.front_check_controls(ui, idle);
+                }
+                if let Some(pick) =
+                    front_radios(ui, lang, self.vm.fronts(), chosen, idle, &self.filter)
+                {
                     if self.vm.select_front(pick) {
+                        self.filter.manual = None;
                         self.stop_watch();
                         self.set_front(self.vm.meta.front_ref.clone());
                         self.persist_meta();
@@ -1401,7 +1553,7 @@ impl NextfoApp {
             .backdrop_color(Color32::from_black_alpha(184))
             .frame(overlay_frame())
             .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 80.).clamp(200., 324.));
+                ui.set_width(DIALOG_WIDTH);
                 ui.spacing_mut().item_spacing.y = 10.;
                 let Some(overlay) = self.vm.overlay_mut() else {
                     return;
@@ -1501,7 +1653,7 @@ impl NextfoApp {
             .backdrop_color(Color32::from_black_alpha(184))
             .frame(overlay_frame())
             .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 80.).clamp(200., 324.));
+                ui.set_width(DIALOG_WIDTH);
                 ui.spacing_mut().item_spacing.y = 10.;
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(34.), egui::Sense::hover());
@@ -1633,7 +1785,7 @@ fn front_radios(
     fronts: Option<&FrontsView>,
     chosen: Option<&str>,
     enabled: bool,
-    max_height: f32,
+    filter: &observation_filter::Filter,
 ) -> Option<Option<String>> {
     let t = |k: Key| k.text(lang);
     let mut pick = None;
@@ -1650,8 +1802,12 @@ fn front_radios(
             .size(11.0)
             .color(c(palette::MUTED)),
     );
+    // Both panels scroll above a pinned footer. Reserve several rows even
+    // when the fields above the list consume most of the outer viewport.
+    const LIST_HEIGHT: f32 = 180.;
     egui::ScrollArea::vertical()
-        .max_height(max_height)
+        .min_scrolled_height(LIST_HEIGHT)
+        .max_height(LIST_HEIGHT)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
@@ -1660,8 +1816,16 @@ fn front_radios(
                 }
                 match fronts {
                     Some(list) => {
-                        for f in &list.fronts {
-                            let text = format!("{} · {}", f.name, f.protocol);
+                        let rows = filter.rows(list, chosen, std::time::Instant::now());
+                        if filter.empty(&rows) {
+                            ui.label(t(Key::FilterEmpty));
+                        }
+                        for (f, band) in rows {
+                            let mut text = format!("{} · {}", f.name, f.protocol);
+                            if let Some(label) = filter.label(band) {
+                                text.push_str(" · ");
+                                text.push_str(t(label));
+                            }
                             if ui.radio(chosen == Some(f.id.as_str()), text).clicked() {
                                 pick = Some(Some(f.id.clone()));
                             }
@@ -1693,7 +1857,7 @@ fn front_radios(
 
 fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
     let width = ui.available_width();
-    let key_width = (width * 0.35).min(100.0);
+    let key_width = 100.0;
     let value_width = (width - key_width - ui.spacing().item_spacing.x).max(0.0);
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
@@ -1835,7 +1999,7 @@ impl NextfoApp {
         };
         let lang = self.vm.lang;
         let t = |k: Key| k.text(lang);
-        let idle = fr.busy().is_none();
+        let idle = fr.busy().is_none() && !self.front_waiting() && !self.landing.waiting();
         let mut action: Option<Action> = None;
         let mut edit: Option<fn(&mut FirstRun)> = None;
 
@@ -1861,20 +2025,15 @@ impl NextfoApp {
                                 border().color
                             },
                         );
-                        ui.label(
-                            RichText::new(t(step.label()))
-                                .size(if ui.available_width() < 90. { 11. } else { 13. })
-                                .color(color),
-                        );
+                        ui.label(RichText::new(t(step.label())).size(11.).color(color));
                     });
                 }
             });
             ui.add_space(14.);
         }
         if fr.step() == Step::Exit && fr.exit().is_none() {
-            let space = ui.available_height();
-            let size = if space < 370. { 48. } else { 72. };
-            ui.add_space(((space - size - 194.) / 2.).max(0.));
+            let size = 72.;
+            ui.add_space(24.);
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
                 draw_glyph(
@@ -1896,16 +2055,22 @@ impl NextfoApp {
                 if ui
                     .add_enabled(
                         idle,
-                        action_button(
-                            t(Key::FrChooseFile),
-                            Vec2::new(ui.available_width().min(348.), 46.),
-                            true,
-                        ),
+                        action_button(t(Key::FrChooseFile), Vec2::new(348., 46.), true),
                     )
                     .clicked()
                 {
                     action = self.first_run.as_mut().and_then(FirstRun::pick_exit_file);
                 }
+                if ui
+                    .add_enabled(
+                        idle && self.landing_idle(),
+                        action_button(t(Key::LandingReload), Vec2::new(348., 36.), false),
+                    )
+                    .clicked()
+                {
+                    self.read_landing();
+                }
+                self.landing.feedback(ui, lang);
                 ui.add_space(5.);
                 ui.label(
                     RichText::new(t(Key::FrExitBody))
@@ -1919,8 +2084,8 @@ impl NextfoApp {
             }
             return;
         }
-        if matches!(fr.step(), Step::Guard | Step::Ready) && ui.available_height() > 395. {
-            ui.add_space(((ui.available_height() - 386.) * 0.35).clamp(4., 70.));
+        if matches!(fr.step(), Step::Guard | Step::Ready) {
+            ui.add_space(12.);
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(58.), egui::Sense::hover());
                 draw_glyph(
@@ -1975,7 +2140,7 @@ impl NextfoApp {
                 ui.add_space(8.0);
                 if let Some(e) = fr.exit() {
                     card(ui, |ui| {
-                        kv_row(ui, t(Key::FrFileName), &e.file_name);
+                        kv_row(ui, t(Key::FrFileName), saved_exit::exit_name(e, lang));
                         kv_row(ui, t(Key::FrProtocol), &e.protocol);
                         let result = if e.connect_ready {
                             Key::FrParseOk
@@ -1991,15 +2156,25 @@ impl NextfoApp {
                 } else {
                     Key::FrChooseFile
                 };
-                if outline_button(ui, t(pick), idle) {
-                    action = self.first_run.as_mut().and_then(FirstRun::pick_exit_file);
-                }
+                self.landing.feedback(ui, lang);
+                ui.columns(2, |cols| {
+                    if outline_button(&mut cols[0], t(pick), idle) {
+                        action = self.first_run.as_mut().and_then(FirstRun::pick_exit_file);
+                    }
+                    if outline_button(
+                        &mut cols[1],
+                        t(Key::LandingReload),
+                        idle && self.landing_idle(),
+                    ) {
+                        self.read_landing();
+                    }
+                });
                 ui.add_space(6.0);
                 if wide_button(
                     ui,
                     t(Key::FrContinue),
                     palette::TEAL,
-                    fr.exit_can_continue(),
+                    idle && fr.exit_can_continue() && !self.landing.waiting(),
                 ) {
                     edit = Some(FirstRun::exit_continue);
                 }
@@ -2074,11 +2249,18 @@ impl NextfoApp {
                             });
                             ui.add_space(4.0);
                             if front_choices_visible {
-                                let height = body_height;
-                                if let Some(pick) =
-                                    front_radios(ui, lang, fr.fronts(), fr.chosen(), idle, height)
-                                {
+                                self.observation_controls(ui, idle);
+                                self.front_check_controls(ui, idle);
+                                if let Some(pick) = front_radios(
+                                    ui,
+                                    lang,
+                                    fr.fronts(),
+                                    fr.chosen(),
+                                    idle,
+                                    &self.filter,
+                                ) {
                                     if let Some(f) = self.first_run.as_mut() {
+                                        self.filter.manual = None;
                                         f.choose_front(pick);
                                     }
                                 }
@@ -2101,7 +2283,7 @@ impl NextfoApp {
                 card(ui, |ui| {
                     let landing = fr
                         .exit()
-                        .map(|e| format!("{} · {}", e.file_name, e.protocol))
+                        .map(|e| format!("{} · {}", saved_exit::exit_name(e, lang), e.protocol))
                         .unwrap_or_else(|| t(Key::RowEmpty).to_string());
                     kv_row(ui, t(Key::RowLanding), &landing);
                     let accel = match (fr.accel(), fr.chosen_name()) {
@@ -2162,6 +2344,9 @@ impl eframe::App for NextfoApp {
             #[cfg(test)]
             ui_reconnect_integration_tests::record_update(ctx, ticket, &update);
             match update {
+                Update::SavedLanding(start, result) => self.landing_read(start, result),
+                Update::FrontChecked(start, result) => self.front_checked(start, result),
+                Update::Observations(start, result) => self.filter.accept(start, result),
                 Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
                 Update::Watched(reply) => self.watch_finished(reply),
                 Update::Status(s) => {
@@ -2182,6 +2367,7 @@ impl eframe::App for NextfoApp {
             self.handle_side(ctx, msg);
         }
         while let Ok(msg) = self.tray_rx.try_recv() {
+            self.login.cancel();
             let effect = match msg {
                 TrayMsg::DoubleClick => TrayEffect::ShowWindow,
                 TrayMsg::Menu(id) => match TrayId::parse(&id) {
@@ -2208,10 +2394,15 @@ impl eframe::App for NextfoApp {
                 TrayEffect::ExitUi => self.exit_ui(ctx),
             }
         }
+        self.discard_stale_check();
+        if polled {
+            self.tick_login(std::time::Instant::now());
+        }
         self.fire_auto_check();
         if polled {
             self.tick_watch(std::time::Instant::now());
         }
+        self.sync_landing();
         // A command that waits past the budget offers "stop waiting".
         // The worker wakes the UI every poll interval, so this is
         // checked at least once a second.
@@ -2226,11 +2417,16 @@ impl eframe::App for NextfoApp {
             self.pending_since = None;
         }
         // Closing the window only hides it to the tray (when there is one).
-        if ctx.input(|i| i.viewport().close_requested()) && !self.exiting && self.tray.is_some() {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.exiting
+            && self.tray.as_ref().is_some_and(|tray| tray.icon.is_some())
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
-        self.sync_tray();
+        if let Some(tray) = self.tray.as_mut().filter(|_| !self.exiting) {
+            tray.sync(&self.vm, polled);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2243,10 +2439,7 @@ impl NextfoApp {
         let ctx = ui.ctx().clone();
         egui::Frame::new()
             .fill(c(palette::PAPER))
-            .inner_margin(Margin::symmetric(
-                if ui.available_width() >= 720. { 28 } else { 18 },
-                12,
-            ))
+            .inner_margin(Margin::symmetric(18, 12))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 ui.spacing_mut().item_spacing = Vec2::new(8., 5.);
@@ -2256,30 +2449,17 @@ impl NextfoApp {
                     self.diagnostic_panel(ui);
                     return;
                 }
-                if self.first_run.is_some() {
+                if let Some(fr) = &self.first_run {
                     ui.add_space(10.0);
-                    let full = ui.available_rect_before_wrap();
-                    let region = egui::Rect::from_center_size(
-                        full.center(),
-                        Vec2::new(full.width().min(580.), full.height()),
-                    );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(region), |ui| {
-                        if self
-                            .first_run
-                            .as_ref()
-                            .is_some_and(|fr| fr.step() == Step::Accel)
-                        {
-                            self.first_run_ui(ui);
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt((
-                                    "wizard",
-                                    self.first_run.as_ref().map(|fr| fr.step() as u8),
-                                ))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| self.first_run_ui(ui));
-                        }
-                    });
+                    // The acceleration step scrolls its own list above a fixed footer.
+                    if fr.step() == Step::Accel {
+                        self.first_run_ui(ui);
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("wizard", fr.step() as u8))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.first_run_ui(ui));
+                    }
                     return;
                 }
                 match self.vm.view() {
@@ -2454,6 +2634,10 @@ mod diagnostic_layout_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tray_icon_tests.rs"]
+mod tray_icon_tests;
 
 #[cfg(test)]
 #[path = "ui_submit_integration_tests.rs"]

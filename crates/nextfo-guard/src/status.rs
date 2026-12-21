@@ -13,6 +13,9 @@ pub struct StatusFilter {
     pub family: &'static str,
     /// `permit`, `block`, or `other`.
     pub action: &'static str,
+    /// Read back as an enabled, persistent, unconditional owned ALE block.
+    /// A name or key prefix alone cannot establish this property.
+    pub default_block: bool,
 }
 
 /// Nextfo objects currently present in the engine.
@@ -30,6 +33,17 @@ impl GuardStatus {
     /// True when no Nextfo object is present.
     pub fn is_clean(&self) -> bool {
         !self.provider_present && !self.sublayer_present && self.filters.is_empty()
+    }
+
+    /// Both default blocks are required even if other blocking rules remain.
+    pub fn has_default_blocks(&self) -> bool {
+        self.provider_present
+            && self.sublayer_present
+            && ["v4", "v6"].iter().all(|family| {
+                self.filters
+                    .iter()
+                    .any(|f| f.family == *family && f.action == "block" && f.default_block)
+            })
     }
 
     fn count(&self, action: &str) -> usize {
@@ -69,6 +83,8 @@ impl fmt::Display for GuardStatus {
         }
         if self.is_clean() {
             write!(f, "state: no Nextfo WFP objects (guard off)")
+        } else if !self.has_default_blocks() {
+            write!(f, "state: incomplete Nextfo guard, not a \"protected\" status. Remove with `nextfo-cli guard unlock --i-understand`.")
         } else {
             write!(
                 f,
@@ -102,11 +118,13 @@ mod tests {
                     name: "Nextfo: permit loopback 127.0.0.0/8 (v4)".into(),
                     family: "v4",
                     action: "permit",
+                    default_block: false,
                 },
                 StatusFilter {
                     name: "Nextfo: block default all (v4)".into(),
                     family: "v4",
                     action: "block",
+                    default_block: true,
                 },
             ],
         };

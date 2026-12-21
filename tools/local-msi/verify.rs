@@ -33,10 +33,66 @@ unsafe fn cell(db: u32, table: &str, col: &str, key: &str, value: &str) -> Strin
     ok(MsiCloseHandle(v));
     String::from_utf16(&buf[..size as usize]).unwrap()
 }
+unsafe fn verify_shortcuts(db: u32) {
+    // A product can own only these two launch points. Do not rely on a
+    // particular file order in the author's staging manifest.
+    let mut view = 0;
+    let query = w("SELECT `Shortcut` FROM `Shortcut`");
+    ok(MsiDatabaseOpenViewW(db, query.as_ptr(), &mut view));
+    ok(MsiViewExecute(view, 0));
+    let mut row = 0;
+    for _ in 0..2 {
+        ok(MsiViewFetch(view, &mut row));
+        ok(MsiCloseHandle(row));
+    }
+    assert_eq!(MsiViewFetch(view, &mut row), 259);
+    ok(MsiCloseHandle(view));
+
+    let link = |name, col| cell(db, "Shortcut", col, "Shortcut", name);
+    let owner = link("StartNextfo", "Component_");
+    let component = |col| cell(db, "Component", col, "Component", &owner);
+    let key = component("KeyPath");
+    assert_eq!(component("Directory_"), "APPDIR");
+    assert_eq!(
+        cell(db, "FeatureComponents", "Feature_", "Component_", &owner),
+        "Main"
+    );
+    assert_eq!(cell(db, "File", "Component_", "File", &key), owner);
+    assert_eq!(
+        cell(db, "File", "FileName", "File", &key)
+            .rsplit('|')
+            .next(),
+        Some("nextfo-ui.exe")
+    );
+    for (name, directory, args) in [
+        ("StartNextfo", "ProgramMenuFolder", ""),
+        ("StartupNextfo", "StartupFolder", "--startup"),
+    ] {
+        assert_eq!(
+            cell(db, "Directory", "Directory_Parent", "Directory", directory),
+            "TARGETDIR"
+        );
+        assert_eq!(
+            cell(db, "Directory", "DefaultDir", "Directory", directory),
+            "."
+        );
+        assert_eq!(link(name, "Directory_"), directory);
+        assert_eq!(link(name, "Name"), "NEXTFO|跨步 Nextfo");
+        assert_eq!(link(name, "Component_"), owner);
+        assert_eq!(link(name, "Target"), format!("[#{key}]"));
+        assert_eq!(link(name, "Arguments"), args);
+        assert_eq!(link(name, "WkDir"), "APPDIR");
+        assert_eq!(link(name, "Icon_"), "Nextfo.ico");
+    }
+    for action in ["CreateShortcuts", "RemoveShortcuts"] {
+        assert!(cell(db, "InstallExecuteSequence", "Condition", "Action", action).is_empty());
+    }
+}
+
 fn main() {
     let path = std::env::current_dir()
         .unwrap()
-        .join("Nextfo-Fix17-x64.msi");
+        .join("Nextfo-Fix20-x64.msi");
     unsafe {
         let mut h = 0;
         ok(MsiOpenPackageExW(
@@ -73,7 +129,9 @@ fn main() {
             "19"
         );
         let prop = |k| cell(db, "Property", "Value", "Property", k);
-        assert_eq!(prop("ProductVersion"), "0.1.17");
+        assert_eq!(prop("ALLUSERS"), "1");
+        verify_shortcuts(db);
+        assert_eq!(prop("ProductVersion"), "0.1.20");
         assert_eq!(prop("MsiLogging"), "iwearmo");
         assert_eq!(prop("ProductName"), "跨步 Nextfo");
         assert_eq!(prop("MSIRESTARTMANAGERCONTROL"), "DisableShutdown");
@@ -82,14 +140,33 @@ fn main() {
                 .parse::<u16>()
                 .unwrap()
         };
+        let check = "NextfoCheckInstall";
+        let setter = "NextfoSetTarget";
+        for (name, ty, source, target) in [
+            (check, "3073", "GuardAction", check),
+            (setter, "51", check, "[APPDIR]"),
+        ] {
+            for (col, expected) in [("Type", ty), ("Source", source), ("Target", target)] {
+                assert_eq!(cell(db, "CustomAction", col, "Action", name), expected);
+            }
+            assert_eq!(
+                cell(db, "InstallExecuteSequence", "Condition", "Action", name),
+                "NOT Installed"
+            );
+        }
         let order = [
             "InstallValidate",
             "NextfoRejectMaintenance",
             "InstallInitialize",
+            setter,
+            check,
             "NextfoRequireRollback",
             action,
             commit,
+            "RemoveShortcuts",
             "RemoveFiles",
+            "InstallFiles",
+            "CreateShortcuts",
             "InstallFinalize",
         ]
         .map(seq);
@@ -113,6 +190,15 @@ fn main() {
             "Action",
             "NextfoRejectMaintenance",
         );
+        // An unconditional directory-exists launch gate would reject trusted
+        // empty folders before the deferred action could inspect them.
+        let mut view = 0;
+        let old = w("SELECT `Condition` FROM `LaunchCondition` WHERE `Condition`='Installed OR NOT OLDNEXTFO'");
+        ok(MsiDatabaseOpenViewW(db, old.as_ptr(), &mut view));
+        ok(MsiViewExecute(view, 0));
+        let mut row = 0;
+        assert_eq!(MsiViewFetch(view, &mut row), 259); // ERROR_NO_MORE_ITEMS
+        ok(MsiCloseHandle(view));
         let launch = "Installed OR NOT HASGUARD";
         assert!(!cell(db, "LaunchCondition", "Description", "Condition", launch).is_empty());
         for (installed, remove, upgrading, registered, should_run, refuse, allowed) in [
@@ -140,6 +226,7 @@ fn main() {
                 ok(MsiSetPropertyW(h, w(key).as_ptr(), w("").as_ptr()));
             }
             for (expr, expected) in [
+                ("NOT Installed", i32::from(installed.is_empty())),
                 (gate.as_str(), 0),
                 (c.as_str(), should_run),
                 (m.as_str(), refuse),
@@ -155,7 +242,7 @@ fn main() {
         ok(MsiCloseHandle(db));
         ok(MsiCloseHandle(h));
         println!(
-            "PASS MSI metadata, action binding, order {order:?}, 9 restricted condition scenarios"
+            "PASS MSI metadata, manual and --startup shortcut ownership, action binding, order {order:?}, 9 restricted condition scenarios"
         );
     }
 }

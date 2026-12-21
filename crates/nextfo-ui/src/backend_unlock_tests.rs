@@ -1,3 +1,45 @@
+#[test]
+fn release_requires_affirmative_idle_and_clean_readback() {
+    use nextfo_service::protocol::GuardSummary;
+    struct Release(usize, StatusReport);
+    impl Backend for Release {
+        fn call(&mut self, request: Request) -> Result<Response, Failure> {
+            assert!(matches!(request, Request::Status));
+            Ok(Response::Status {
+                status: self.1.clone(),
+            })
+        }
+        fn release_protection(&mut self) -> Result<(), Failure> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+    let mut b = Release(0, status(UiState::Unprotected, 1));
+    assert_eq!(
+        release_once(&mut b),
+        Outcome::Failed(Command::Unlock, Failure::Unknown)
+    );
+    b.1.guard = Some(GuardSummary {
+        provider_present: false,
+        sublayer_present: false,
+        block_filters: 0,
+        permit_filters: 0,
+    });
+    assert_eq!(release_once(&mut b), Outcome::Done(Command::Unlock));
+    b.1.guard_error = Some("invalid".into());
+    assert_eq!(
+        release_once(&mut b),
+        Outcome::Failed(Command::Unlock, Failure::Unknown)
+    );
+    assert_eq!(b.0, 3);
+    assert_eq!(
+        PipeBackend.call(Request::ReleaseProtection {
+            confirm: UNLOCK_CONFIRM.into()
+        }),
+        Err(Failure::Protocol)
+    );
+}
+
 struct ExplicitUnlockBackend {
     elevated: usize,
     ordinary_unlock: usize,

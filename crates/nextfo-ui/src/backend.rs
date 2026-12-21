@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use nextfo_service::client::{ClientError, FailureKind};
 use nextfo_service::protocol::{
-    ConnectParams, FrontHealth, LandingSummary, Request, Response, SecretUrl, StatusReport,
-    UNLOCK_CONFIRM,
+    ConnectParams, FrontCheckPath, FrontCheckResult, FrontHealth, LandingSummary, Request,
+    Response, SecretUrl, StatusReport, UNLOCK_CONFIRM,
 };
 
 use crate::model::{Command, Failure, FrontsView, Outcome};
@@ -94,6 +94,9 @@ pub trait Backend {
     }
     /// Sends `request`, returns the reply.
     fn call(&mut self, request: Request) -> Result<Response, Failure>;
+    fn release_protection(&mut self) -> Result<(), Failure> {
+        Err(Failure::ElevationFailed)
+    }
     /// Explicit confirmed unlock; production supplies an elevated adjacent CLI.
     fn unlock(&mut self) -> Result<(), Failure> {
         match self.call(request_for(Command::Unlock, None))? {
@@ -145,7 +148,10 @@ impl Backend for PipeBackend {
     fn call(&mut self, request: Request) -> Result<Response, Failure> {
         // Confirmed UI Unlock has a separate privileged dispatch, never an
         // ordinary-token attempt (including after elevation fails).
-        if matches!(request, Request::Unlock { .. }) {
+        if matches!(
+            request,
+            Request::Unlock { .. } | Request::ReleaseProtection { .. }
+        ) {
             return Err(Failure::Protocol);
         }
         let classify: fn(ClientError) -> Failure =
@@ -178,6 +184,16 @@ impl Backend for PipeBackend {
         {
             Err(Failure::ElevationFailed)
         }
+    }
+
+    #[cfg(windows)]
+    fn release_protection(&mut self) -> Result<(), Failure> {
+        let exe = std::env::current_exe().map_err(|_| Failure::ElevationFailed)?;
+        crate::elevate::release_guard(
+            &crate::elevate::ShellRunas,
+            &exe,
+            &crate::elevate::cli_looks_valid,
+        )
     }
 
     fn status(&mut self, budget: Duration) -> Result<Response, Failure> {
@@ -241,6 +257,14 @@ fn connect_failure(e: ClientError) -> Failure {
             C::Resolve
         } else if detail.starts_with("guard phase 1 failed; TUN not started") {
             C::GuardOne
+        } else if detail == "TUN start failed: TUN start failed: dataplane start failed: restricted sidecar token launch failed" {
+            C::RestrictedLaunch
+        } else if detail == "data plane supervision unavailable"
+            || detail.starts_with("dataplane liveness failed")
+            || (detail.starts_with("TUN start failed:")
+                && detail.ends_with("dataplane start failed: isolated TUN process creation failed"))
+        {
+            C::Supervision
         } else if detail.starts_with("TUN start failed") {
             C::Tun
         } else if detail.starts_with("guard phase 2 failed") {
@@ -278,6 +302,7 @@ fn import_failure(e: ClientError) -> Failure {
     if let ClientError::Rejected(p) = &e {
         if p.code == ErrorCode::Failed {
             let issue=match p.message.as_str(){
+"landing is not connect-ready; saved landing unchanged"=> ImportIssue::NotReady,
 "exit file refused: file must be owned by the requesting user or by Administrators"=> ImportIssue::Owner,
 "exit file refused: file grants write access to an untrusted account; refused"|"exit file refused: file has no access control list; refused"=> ImportIssue::Acl,
 "exit file refused: file could not be opened or inspected"=> ImportIssue::Read,
@@ -406,6 +431,24 @@ fn run_command_observed(
     }
 }
 
+fn release_once(backend: &mut dyn Backend) -> Outcome {
+    use nextfo_service::protocol::{SessionState, UiState};
+    if let Err(error) = backend.release_protection() {
+        return Outcome::Failed(Command::Unlock, error);
+    }
+    match poll_status(backend) {
+        Ok(s)
+            if s.ui == UiState::Unprotected
+                && s.session == SessionState::Idle
+                && s.guard_error.is_none()
+                && s.guard.as_ref().is_some_and(|g| g.is_clean()) =>
+        {
+            Outcome::Done(Command::Unlock)
+        }
+        _ => Outcome::Failed(Command::Unlock, Failure::Unknown),
+    }
+}
+
 fn reply_matches(cmd: Command, resp: &Response) -> bool {
     match (cmd, resp) {
         // A disconnect that dropped the block is not a success: the
@@ -501,6 +544,12 @@ fn poll_with_budget(backend: &mut dyn Backend, budget: Duration) -> Result<Statu
 /// Messages from the worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
+    SavedLanding(Instant, Result<Option<LandingSummary>, Failure>),
+    FrontChecked(Instant, Result<FrontCheckResult, Failure>),
+    Observations(
+        Instant,
+        Result<Vec<nextfo_service::protocol::FrontObservation>, Failure>,
+    ),
     Watched(Result<(FrontHealth, String), Failure>),
     Diagnostic(DiagnosticRead),
     /// A poll result.
@@ -516,6 +565,16 @@ pub enum Update {
 /// Messages from the UI to the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
+    /// Local per-caller copy. No source path, file picker or connection.
+    ReadLanding(Instant),
+    CheckFront {
+        front_ref: String,
+        path: FrontCheckPath,
+        started: Instant,
+    },
+    ReadObservations(Instant),
+    /// One explicit elevation for a serialized disconnect and release.
+    ReleaseProtection,
     Watch {
         front_ref: String,
         stamp: SnapshotStamp,
@@ -692,6 +751,52 @@ pub fn run_worker(
                 first_poll = false;
             }
             match job {
+                Job::ReadLanding(start) => {
+                    let result = match backend.call(Request::SavedLanding) {
+                        Ok(Response::SavedLanding { landing }) => Ok(landing),
+                        Ok(_) => Err(Failure::Protocol),
+                        Err(failure) => Err(failure),
+                    };
+                    if !publish(ticket, Update::SavedLanding(start, result)) {
+                        return;
+                    }
+                }
+                Job::CheckFront {
+                    front_ref,
+                    path,
+                    started,
+                } => {
+                    // Step 4 has its own selection, separate from the worker's
+                    // Connect preference. Only the explicit reference is used.
+                    let result = if recovery.is_some() {
+                        Err(Failure::StateUnconfirmed)
+                    } else if started.elapsed() >= nextfo_service::client::LOCAL_BUDGET {
+                        Err(Failure::Timeout)
+                    } else {
+                        match backend.call(Request::CheckFront { front_ref, path }) {
+                            Ok(Response::FrontChecked { result }) => Ok(result),
+                            Ok(_) => Err(Failure::Protocol),
+                            Err(error) => Err(error),
+                        }
+                    };
+                    if !publish(ticket, Update::FrontChecked(started, result)) {
+                        return;
+                    }
+                }
+                Job::ReadObservations(start) => {
+                    let response = match backend.call(Request::FrontObservations) {
+                        Ok(Response::FrontObservations { entries })
+                            if entries.len() <= nextfo_service::protocol::MAX_FRONTS_LISTED =>
+                        {
+                            Ok(entries)
+                        }
+                        Ok(_) => Err(Failure::Protocol),
+                        Err(e) => Err(e),
+                    };
+                    if !publish(ticket, Update::Observations(start, response)) {
+                        return;
+                    }
+                }
                 Job::Watch { front_ref, stamp } => {
                     // Manual work already queued wins. Never retry a mutation
                     // with an uncertain result or issue a direct connection.
@@ -734,6 +839,15 @@ pub fn run_worker(
                     };
                     if matches!(outcome, Outcome::Failed(_, Failure::Unknown)) {
                         recovery = Some((std::time::Instant::now(), 0));
+                    }
+                    if !publish(ticket, Update::Outcome(outcome)) {
+                        return;
+                    }
+                }
+                Job::ReleaseProtection => {
+                    let outcome = release_once(backend);
+                    if matches!(outcome, Outcome::Failed(_, Failure::Unknown)) {
+                        recovery = Some((Instant::now(), 0));
                     }
                     if !publish(ticket, Update::Outcome(outcome)) {
                         return;
@@ -1715,6 +1829,12 @@ mod connect_failure_tests {
 ("session start failed: restoring routes / DNS failed: PRIVATE_TEST; any Nextfo block stays", "C13"),
 ("session start failed: PRIVATE_TEST; any Nextfo block stays", "C14"),
 ("--wintun-dll is not the official wintun.dll (SHA-256 mismatch)", "C15"),
+("session start failed: data plane supervision unavailable; any Nextfo block stays", "C16"),
+("session start failed: dataplane liveness failed: PRIVATE_TEST; any Nextfo block stays", "C16"),
+("session start failed: TUN start failed: TUN start failed: dataplane start failed: isolated TUN process creation failed; any Nextfo block stays", "C16"),
+("session start failed: TUN start failed: TUN start failed: dataplane start failed: restricted sidecar token launch failed; any Nextfo block stays", "C17"),
+("session start failed: TUN start failed: PRIVATE_TEST restricted sidecar token launch failed; any Nextfo block stays", "C10"),
+("session start failed: TUN start failed: dataplane start failed: restricted sidecar token launch failed PRIVATE_TEST; any Nextfo block stays", "C10"),
 ] {
 let f=connect_failure(rejected(ErrorCode::Failed,msg));
 assert_eq!(f.code(),Some(code));

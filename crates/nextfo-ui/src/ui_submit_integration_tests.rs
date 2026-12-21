@@ -547,6 +547,9 @@ pub(super) fn own_app(
     let (side_tx, side_rx) = mpsc::channel();
     let (_, tray_rx) = mpsc::channel();
     NextfoApp {
+        landing: Default::default(),
+        login: Default::default(),
+        filter: Default::default(),
         watch: Default::default(),
         backend_started: true,
         vm: ViewModel::new(),
@@ -1002,7 +1005,7 @@ fn draw_fake_run(deadline_at_release: bool) {
                     provider_present: true,
                     sublayer_present: true,
                     permit_filters: 1,
-                    block_filters: 1,
+                    block_filters: 2,
                 }
             });
             Ok(nextfo_service::Response::Status { status })
@@ -1060,7 +1063,13 @@ fn draw_fake_run(deadline_at_release: bool) {
                 }
                 Update::Outcome(o) => app.handle_outcome(o),
                 Update::RecoveryFinished => app.vm.recovery_finished(),
-                Update::Watched(_) | Update::Data(_) => panic!("unexpected fake data call"),
+                Update::FrontChecked(..)
+                | Update::SavedLanding(..)
+                | Update::Observations(..)
+                | Update::Watched(_)
+                | Update::Data(_) => {
+                    panic!("unexpected fake data call")
+                }
             }
         }
         flow.observe(&probe(&ctx), ms);

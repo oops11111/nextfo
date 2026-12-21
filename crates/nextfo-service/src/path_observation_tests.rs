@@ -360,7 +360,7 @@ fn real_existing_guard_gate_has_priority_and_current_path_is_separate() {
     let blocking = GuardSummary {
         provider_present: true,
         sublayer_present: true,
-        block_filters: 1,
+        block_filters: 2,
         permit_filters: 1,
     };
     let (mut o, c, p) = fixture();

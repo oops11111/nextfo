@@ -193,11 +193,7 @@ pub fn admit(
             if session == SessionPhase::Idle && g.is_clean() {
                 return Ok(MeasureScope::All);
             }
-            if session == SessionPhase::Connected
-                && g.provider_present
-                && g.sublayer_present
-                && g.block_filters > 0
-            {
+            if session == SessionPhase::Connected && g.blocking_shape() {
                 return Ok(MeasureScope::Current);
             }
         }

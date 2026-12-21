@@ -57,7 +57,7 @@ impl From<StatusReport> for SafeStatus {
         } else {
             match status.guard {
                 Some(g) if g.is_clean() => GuardObservation::Clean,
-                Some(g) if g.block_filters > 0 => GuardObservation::Blocking,
+                Some(g) if g.blocking_shape() => GuardObservation::Blocking,
                 Some(_) => GuardObservation::ObjectsPresent,
                 None => GuardObservation::Unreadable,
             }

@@ -85,6 +85,8 @@ pub fn mutates(request: &Request) -> bool {
             | Request::Check { .. }
             | Request::OpenLogDir
             | Request::ListFronts
+            | Request::SavedLanding
+            | Request::FrontObservations
     )
 }
 
@@ -95,10 +97,12 @@ pub fn request_budget(request: &Request) -> Duration {
         | Request::Retry
         | Request::ImportSubscription { .. }
         | Request::UpdateSubscription { .. }
+        | Request::CheckFront { .. }
         | Request::WatchFront { .. }
         | Request::Check { egress: true }
         | Request::Disconnect
         | Request::PrepareUninstall { .. }
+        | Request::ReleaseProtection { .. }
         | Request::Unlock { .. }
         | Request::ImportLanding { .. } => BUSINESS_BUDGET,
         _ => LOCAL_BUDGET,
@@ -106,6 +110,46 @@ pub fn request_budget(request: &Request) -> Duration {
 }
 
 fn reply_matches(request: &Request, response: &Response) -> bool {
+    if let (Request::SavedLanding, Response::SavedLanding { landing }) = (request, response) {
+        return landing.as_ref().is_none_or(|l| {
+            l.check_url_present.is_some()
+                && matches!(
+                    l.protocol.as_str(),
+                    "vless-reality" | "ss-aead" | "hysteria2"
+                )
+        });
+    }
+    if let (Request::CheckFront { path, .. }, Response::FrontChecked { result }) =
+        (request, response)
+    {
+        use crate::protocol::{FrontCheckPath as Path, FrontCheckResult as Outcome};
+        return matches!(
+            (path, result),
+            (_, Outcome::Unavailable)
+                | (
+                    Path::Port,
+                    Outcome::Reachable
+                        | Outcome::Unreachable
+                        | Outcome::Unsupported
+                        | Outcome::Busy
+                )
+                | (
+                    Path::Protected { .. },
+                    Outcome::Protected { .. } | Outcome::NotActive
+                )
+        );
+    }
+    if let (Request::FrontObservations, Response::FrontObservations { entries }) =
+        (request, response)
+    {
+        use crate::protocol::{front_quality::QualityFrontRef, MAX_FRONTS_LISTED};
+        return entries.len() <= MAX_FRONTS_LISTED
+            && entries.iter().enumerate().all(|(i, e)| {
+                (1..=crate::protocol::MAX_FRONT_OBSERVATION_SECS).contains(&e.expires_in_secs)
+                    && QualityFrontRef::try_from(e.id.clone()).is_ok()
+                    && entries[..i].iter().all(|other| other.id != e.id)
+            });
+    }
     matches!(
         (request, response),
         (Request::Hello { .. }, Response::Hello { .. })
@@ -122,6 +166,16 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
                 Response::Disconnected { block_kept: true }
             )
             | (Request::Unlock { .. }, Response::Unlocked { .. })
+            | (
+                Request::ReleaseProtection { .. },
+                Response::Unlocked {
+                    was_noop: false,
+                    ..
+                } | Response::Unlocked {
+                    was_noop: true,
+                    filters_deleted: 0
+                }
+            )
             | (Request::ImportLanding { .. }, Response::Imported { .. })
             | (Request::Check { .. }, Response::Check { .. })
             | (Request::OpenLogDir, Response::LogDir { .. })
@@ -225,10 +279,12 @@ impl<R: BufRead, W: Write> Client<R, W> {
         // I-11: a downgraded (previous-version) peer is read-only. Refuse
         // mutating requests locally, before any byte is written; the
         // connection stays usable for read-only requests.
-        if mutates(&request)
-            && self
-                .negotiated_version
-                .is_some_and(|version| version < PROTOCOL_VERSION)
+        let requires_v2 = matches!(request, Request::CheckFront { .. } | Request::SavedLanding);
+        if (requires_v2 && self.negotiated_version != Some(PROTOCOL_VERSION))
+            || ((mutates(&request) || matches!(request, Request::FrontObservations))
+                && self
+                    .negotiated_version
+                    .is_some_and(|version| version < PROTOCOL_VERSION))
         {
             return Err(ClientError::Failed(ClientFailure {
                 stage: FailureStage::Hello,
@@ -284,7 +340,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
             LineRead::Line => {}
         }
         let resp = decode_response(&buf).map_err(|_| protocol(FailureStage::Decode))?;
-        if resp.id != id {
+        if resp.id != id || (requires_v2 && resp.v != PROTOCOL_VERSION) {
             return Err(protocol(FailureStage::Decode));
         }
         match (resp.result, resp.error) {
@@ -729,6 +785,85 @@ mod tests {
             );
         }
         assert_eq!(shared.0.borrow().core.guard().unlock_calls, 1);
+    }
+
+    #[test]
+    fn saved_landing_requires_v2_and_an_explicit_safe_summary_or_null() {
+        let valid = ResponseLine::ok(1, Response::SavedLanding { landing: None });
+        let wire = encode_response(&valid);
+        for version in [None, Some(MIN_HELLO_VERSION)] {
+            let mut client = Client::new(io::Cursor::new(wire.as_bytes()), Vec::new());
+            client.negotiated_version = version;
+            assert!(client.call(Request::SavedLanding).is_err());
+            assert!(client.writer.is_empty());
+        }
+        let mut client = Client::new(io::Cursor::new(wire.as_bytes()), Vec::new());
+        client.negotiated_version = Some(PROTOCOL_VERSION);
+        assert_eq!(
+            client.call(Request::SavedLanding).unwrap(),
+            Response::SavedLanding { landing: None }
+        );
+        let mut old = valid;
+        old.v = MIN_HELLO_VERSION;
+        for malformed in [
+            encode_response(&old),
+            wire.replace(r#","landing":null"#, ""),
+            wire.replace(
+                "null",
+                r#"{"protocol":"other","connect_ready":true,"check_url_present":true}"#,
+            ),
+            wire.replace("null", r#"{"protocol":"ss-aead","connect_ready":true}"#),
+        ] {
+            let mut client = Client::new(io::Cursor::new(malformed.as_bytes()), Vec::new());
+            client.negotiated_version = Some(PROTOCOL_VERSION);
+            assert!(client.call(Request::SavedLanding).is_err());
+            let written = client.writer.len();
+            assert!(written > 0);
+            assert!(client.call(Request::SavedLanding).is_err());
+            assert_eq!(written, client.writer.len());
+        }
+    }
+
+    #[test]
+    fn front_check_forbids_unnegotiated_downgraded_or_mismatched_replies() {
+        use crate::protocol::{EgressCheck, FrontCheckPath, FrontCheckResult};
+        let request = Request::CheckFront {
+            front_ref: "0a1b2c3d4e5f-0".into(),
+            path: FrontCheckPath::Port,
+        };
+        for scenario in 0..4 {
+            let mut reply = ResponseLine::ok(
+                1,
+                Response::FrontChecked {
+                    result: if scenario == 3 {
+                        FrontCheckResult::Protected {
+                            egress: EgressCheck::MatchesLanding,
+                        }
+                    } else {
+                        FrontCheckResult::Reachable
+                    },
+                },
+            );
+            if scenario == 2 {
+                reply.v = MIN_HELLO_VERSION;
+            }
+            let mut c = Client::new(
+                io::Cursor::new(encode_response(&reply).into_bytes()),
+                Vec::new(),
+            );
+            c.negotiated_version = match scenario {
+                0 => None,
+                1 => Some(MIN_HELLO_VERSION),
+                _ => Some(PROTOCOL_VERSION),
+            };
+            assert!(
+                matches!(c.call(request.clone()), Err(ClientError::Failed(f)) if f.outcome_unknown==(scenario>=2))
+            );
+            let written = c.writer.len();
+            assert_eq!(written == 0, scenario < 2);
+            assert!(c.call(request.clone()).is_err());
+            assert_eq!(c.writer.len(), written);
+        }
     }
 
     #[test]

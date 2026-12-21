@@ -657,6 +657,7 @@ mod tests {
             sid: control().caller_sid,
             is_admin_member: false,
             is_elevated: false,
+            is_interactive: true,
         }
     }
     fn capture_fake() -> Capture {

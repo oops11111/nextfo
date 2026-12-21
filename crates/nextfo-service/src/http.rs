@@ -193,11 +193,18 @@ pub fn parse_probe_answer(body: &[u8]) -> (Option<IpAddr>, Option<CountryCode>) 
 /// Compares the probe answer with the landing's addresses. Only enums and
 /// the country code leave this function.
 pub fn classify_egress(body: &[u8], landing: &[IpAddr]) -> (EgressCheck, Option<CountryCode>) {
+    use nextfo_dataplane::clashrs_config::is_fake_ip;
     let (ip, country) = parse_probe_answer(body);
+    let mut real = landing
+        .iter()
+        .copied()
+        .filter(|ip| !is_fake_ip(*ip))
+        .peekable();
     let result = match ip {
         None => EgressCheck::Unrecognized,
-        Some(_) if landing.is_empty() => EgressCheck::Unverified,
-        Some(ip) if landing.iter().any(|l| same_ip(*l, ip)) => EgressCheck::MatchesLanding,
+        Some(ip) if is_fake_ip(ip) => return (EgressCheck::Unverified, None),
+        Some(_) if real.peek().is_none() => EgressCheck::Unverified,
+        Some(ip) if real.any(|l| same_ip(l, ip)) => EgressCheck::MatchesLanding,
         Some(_) => EgressCheck::DiffersFromLanding,
     };
     (result, country)
@@ -292,6 +299,32 @@ mod tests {
             let t = e.to_string();
             assert!(!t.contains("://") && !t.contains("example"), "{t}");
         }
+    }
+
+    #[test]
+    fn synthetic_landing_is_not_proof_of_different_exit() {
+        let fake = "198.19.0.9".parse().unwrap();
+        let mapped = "::ffff:198.19.255.254".parse().unwrap();
+        let v4 = "192.0.2.10".parse().unwrap();
+        let v6 = "2001:db8::10".parse().unwrap();
+        let check = |body, list: &[IpAddr]| classify_egress(body, list).0;
+        assert_eq!(
+            check(b"192.0.2.10", &[fake, mapped]),
+            EgressCheck::Unverified
+        );
+        assert_eq!(check(b"198.19.0.9", &[fake, v4]), EgressCheck::Unverified);
+        assert_eq!(
+            check(b"192.0.2.10", &[mapped, v4]),
+            EgressCheck::MatchesLanding
+        );
+        assert_eq!(
+            check(b"2001:db8::10", &[fake, v6]),
+            EgressCheck::MatchesLanding
+        );
+        assert_eq!(
+            check(b"192.0.2.11", &[fake, v4]),
+            EgressCheck::DiffersFromLanding
+        );
     }
 
     #[test]

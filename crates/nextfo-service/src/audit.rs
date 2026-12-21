@@ -47,6 +47,7 @@ pub enum AuditOp {
     Retry,
     /// `import_landing` (v2).
     ImportLanding,
+    SavedLanding,
     /// `check` (v2).
     Check,
     /// `open_log_dir` (v2).

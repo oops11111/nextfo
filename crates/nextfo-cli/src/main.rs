@@ -36,8 +36,6 @@ use nextfo_session::front::front_skip_reason;
 use nextfo_session::front::{classify_fronts, kind_type_name, select_usable_front};
 use nextfo_sub::SkippedNode;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().collect();
     if raw.len() == 1 {
@@ -1025,14 +1023,30 @@ revision number; UIs poll it.
 "
 }
 
-fn version_text() -> String {
-    format!("nextfo-cli {VERSION} (Nextfo)")
+// Report the policy of the linked data plane, even when Cargo enabled it
+// through feature unification. This does not query a running service.
+const fn version_text() -> &'static str {
+    if !ClashRsSidecar::restricted_tun_build() {
+        concat!("nextfo-cli ", env!("CARGO_PKG_VERSION"), " (Nextfo)")
+    } else if ClashRsSidecar::tun_build_pinned() {
+        concat!(
+            "nextfo-cli ",
+            env!("CARGO_PKG_VERSION"),
+            " (Nextfo) [restricted-sidecar candidate, TUN pinned]"
+        )
+    } else {
+        concat!(
+            "nextfo-cli ",
+            env!("CARGO_PKG_VERSION"),
+            " (Nextfo) [restricted-sidecar candidate, TUN unpinned]"
+        )
+    }
 }
 
 #[derive(Parser, Debug)]
 #[command(
     name = "nextfo-cli",
-    version = concat!("nextfo-cli ", env!("CARGO_PKG_VERSION"), " (Nextfo)"),
+    version = version_text(),
     about = "Nextfo command-line interface",
     disable_help_subcommand = true
 )]
@@ -1150,6 +1164,29 @@ mod tests {
 
     fn fixtures() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+    }
+
+    #[test]
+    fn version_reports_linked_tun_policy_and_pin_without_opening_a_session() {
+        let text = version_text();
+        let restricted = super::ClashRsSidecar::restricted_tun_build();
+        if cfg!(all(windows, feature = "restricted-sidecar")) {
+            assert!(
+                restricted,
+                "CLI must forward its feature to the linked data plane"
+            );
+        }
+        if restricted {
+            assert!(text.contains("restricted-sidecar candidate"));
+            let pinned = super::ClashRsSidecar::tun_build_pinned();
+            assert_eq!(text.contains("TUN pinned"), pinned);
+            assert_eq!(text.contains("TUN unpinned"), !pinned);
+        } else {
+            assert_eq!(
+                text,
+                format!("nextfo-cli {} (Nextfo)", env!("CARGO_PKG_VERSION"))
+            );
+        }
     }
 
     #[test]

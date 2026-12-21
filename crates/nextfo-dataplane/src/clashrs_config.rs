@@ -41,6 +41,20 @@ use crate::{ChainConfig, Inbound};
 
 /// Release tag required by the version probe. TUN also requires a build pin.
 pub const CLASH_RS_TAG: &str = "v0.11.0";
+
+const FAKE_IP_BASE: Ipv4Addr = Ipv4Addr::new(198, 19, 0, 1);
+const FAKE_IP_PREFIX: u32 = 16;
+
+/// Synthetic DNS answers cannot establish either equality or inequality of
+/// a landing and an observed exit. Keep the subnet shared with the renderer.
+pub fn is_fake_ip(ip: std::net::IpAddr) -> bool {
+    let std::net::IpAddr::V4(v4) = ip.to_canonical() else {
+        return false;
+    };
+    let mask = u32::MAX << (32 - FAKE_IP_PREFIX);
+    u32::from(v4) & mask == u32::from(FAKE_IP_BASE) & mask
+}
+
 /// Commit that [`CLASH_RS_TAG`] points to.
 ///
 /// Provenance pin only (P1-23): nothing at runtime can read a commit
@@ -240,7 +254,11 @@ fn tun_dns(port: u16, policy: crate::TunnelDnsPolicy) -> Mapping {
     // Keep synthetic addresses outside the TUN gateway subnet. Filtered
     // names still use the configured resolver and its routing policy.
     insert(&mut dns, "enhanced-mode", s("fake-ip"));
-    insert(&mut dns, "fake-ip-range", s("198.19.0.1/16"));
+    insert(
+        &mut dns,
+        "fake-ip-range",
+        s(&format!("{FAKE_IP_BASE}/{FAKE_IP_PREFIX}")),
+    );
     insert(
         &mut dns,
         "fake-ip-filter",

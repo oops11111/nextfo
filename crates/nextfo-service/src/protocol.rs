@@ -77,6 +77,8 @@ pub fn request_mutates(request: &Request) -> bool {
             | Request::Check { .. }
             | Request::OpenLogDir
             | Request::ListFronts
+            | Request::SavedLanding
+            | Request::FrontObservations
     )
 }
 /// Longest accepted line, excluding the newline.
@@ -148,6 +150,13 @@ pub enum FrontHealth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Read the interactive caller's last saved landing without using the source path.
+    SavedLanding,
+    /// Explicit, single selection only. Never accepts a target address.
+    CheckFront {
+        front_ref: String,
+        path: FrontCheckPath,
+    },
     /// Explicitly mutating. Only valid for the current owner's protected two-hop selection.
     WatchFront {
         front_ref: String,
@@ -174,6 +183,11 @@ pub enum Request {
     /// Stop the session. The WFP block stays unless the session was started
     /// with `unlock_on_exit`.
     Disconnect,
+    /// Restore an active session, then remove and verify protection in one admin request.
+    ReleaseProtection {
+        /// The same explicit acknowledgement as Unlock.
+        confirm: String,
+    },
     /// Quiesce before explicit full MSI removal. No implicit guard unlock.
     PrepareUninstall {
         /// The same acknowledgement required for an administrator unlock.
@@ -220,11 +234,60 @@ pub enum Request {
     /// display name, an opaque id and the protocol; never an address, port,
     /// key or the subscription URL. Open to the interactive user.
     ListFronts,
+    /// Read recent protected checks against the caller's local copy. No probes.
+    FrontObservations,
+}
+
+/// A port check and a protected egress check have different safety gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FrontCheckPath {
+    Port,
+    Protected {
+        stamp: crate::diagnostics::SnapshotStamp,
+    },
+}
+
+/// No addresses, raw errors or timing. A TCP handshake does not verify a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FrontCheckResult {
+    Reachable,
+    Unreachable,
+    Unsupported,
+    Unavailable,
+    /// A previous explicit port check is still within its cooldown.
+    Busy,
+    NotActive,
+    Protected {
+        egress: EgressCheck,
+    },
+}
+
+/// Whole egress check duration class. A failure describes only the last check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontBand {
+    Fast,
+    Normal,
+    Slow,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrontObservation {
+    pub id: String,
+    pub band: FrontBand,
+    /// Whole seconds remaining, rounded down. Expired entries are omitted.
+    pub expires_in_secs: u16,
 }
 
 /// At most this many fronts are listed, so the reply stays well below
 /// [`MAX_LINE_BYTES`].
 pub const MAX_FRONTS_LISTED: usize = 150;
+/// Upper bound on the remaining lifetime of a protected observation.
+pub const MAX_FRONT_OBSERVATION_SECS: u16 = 30 * 60;
 /// Front names longer than this many characters are cut (with `…`).
 pub const MAX_FRONT_NAME_CHARS: usize = 48;
 
@@ -338,6 +401,12 @@ pub struct GuardSummary {
 }
 
 impl GuardSummary {
+    /// Sanity check on the v2 service response. The native backend verifies
+    /// both default rules before reducing them to the wire counts below.
+    pub fn blocking_shape(&self) -> bool {
+        self.provider_present && self.sublayer_present && self.block_filters >= 2
+    }
+
     /// True when no Nextfo WFP object is present.
     pub fn is_clean(&self) -> bool {
         !self.provider_present
@@ -347,14 +416,21 @@ impl GuardSummary {
     }
 }
 
-impl From<&GuardStatus> for GuardSummary {
-    fn from(s: &GuardStatus) -> Self {
-        Self {
+impl TryFrom<&GuardStatus> for GuardSummary {
+    type Error = &'static str;
+
+    fn try_from(s: &GuardStatus) -> Result<Self, Self::Error> {
+        // v2 peers may interpret *any* nonzero count as protection. Never
+        // publish an ambiguous count, and never report remnants as clean.
+        if !s.is_clean() && !s.has_default_blocks() {
+            return Err("incomplete Nextfo default blocks");
+        }
+        Ok(Self {
             provider_present: s.provider_present,
             sublayer_present: s.sublayer_present,
             permit_filters: s.filters.iter().filter(|f| f.action == "permit").count(),
             block_filters: s.filters.iter().filter(|f| f.action == "block").count(),
-        }
+        })
     }
 }
 
@@ -579,6 +655,13 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    SavedLanding {
+        #[serde(deserialize_with = "Option::<LandingSummary>::deserialize")]
+        landing: Option<LandingSummary>,
+    },
+    FrontChecked {
+        result: FrontCheckResult,
+    },
     FrontWatch {
         state: FrontHealth,
         front_ref: String,
@@ -639,6 +722,10 @@ pub enum Response {
         usable_fronts: usize,
         /// Entries skipped (unsupported or incomplete).
         skipped: usize,
+    },
+    /// Recent observations for the current local copy, in subscription order.
+    FrontObservations {
+        entries: Vec<FrontObservation>,
     },
     /// Reply to `list_fronts` (M6 PR-c).
     Fronts {
@@ -844,7 +931,10 @@ pub fn decode_request(line: &[u8]) -> Decoded {
         }
     }
     let request = value.get("request");
-    if request.and_then(|r| r.get("type")).and_then(Value::as_str) == Some("unlock") {
+    if matches!(
+        request.and_then(|r| r.get("type")).and_then(Value::as_str),
+        Some("unlock" | "release_protection")
+    ) {
         let confirm = request
             .and_then(|r| r.get("confirm"))
             .and_then(Value::as_str);
@@ -857,6 +947,17 @@ pub fn decode_request(line: &[u8]) -> Decoded {
         .get("request")
         .and_then(|r| r.get("type"))
         .and_then(Value::as_str);
+    // No selectors, including null/false fields tolerated on legacy operations.
+    if request_type == Some("saved_landing")
+        && original["request"].as_object().is_none_or(|r| r.len() != 1)
+    {
+        return reject(
+            id,
+            ErrorCode::BadRequest,
+            "bad request: saved_landing takes no fields",
+            false,
+        );
+    }
     match serde_json::from_value::<RequestLine>(value) {
         // serde's deny_unknown_fields does not cover unit variants of an
         // internally tagged enum, so check that every field we were sent
@@ -918,26 +1019,9 @@ fn no_unknown_fields(sent: &Value, known: &Value) -> bool {
 /// smuggles a second type string inside an earlier field can mislabel the
 /// op, but the rejection itself is always recorded with the caller SID.
 pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
-    use crate::audit::AuditOp;
     let line = strip_eol(line);
     if let Ok(value) = serde_json::from_slice::<Value>(line) {
-        if let Some(op) = match value.get("request")?.get("type")?.as_str()? {
-            "connect" => Some(AuditOp::Connect),
-            "disconnect" => Some(AuditOp::Disconnect),
-            "prepare_uninstall" => Some(AuditOp::PrepareUninstall),
-            "unlock" => Some(AuditOp::Unlock),
-            "retry" => Some(AuditOp::Retry),
-            "import_landing" => Some(AuditOp::ImportLanding),
-            "check" => Some(AuditOp::Check),
-            "open_log_dir" => Some(AuditOp::OpenLogDir),
-            "update_subscription" => Some(AuditOp::UpdateSubscription),
-            "list_fronts" => Some(AuditOp::ListFronts),
-            "watch_front" => Some(AuditOp::WatchFront),
-            _ => None,
-        } {
-            return Some(op);
-        }
-        return None;
+        return audit_op_name(value.get("request")?.get("type")?.as_str()?);
     }
     audit_op_from_prefix(line)
 }
@@ -946,7 +1030,6 @@ pub fn audit_op_of(line: &[u8]) -> Option<crate::audit::AuditOp> {
 /// could not be parsed as JSON (over-long or truncated). Only the first
 /// 512 bytes are read; nothing past the type string is inspected.
 fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
-    use crate::audit::AuditOp;
     let head = &line[..line.len().min(512)];
     let request_at = find_subslice(head, b"\"request\"")?;
     let after = &head[request_at + b"\"request\"".len()..];
@@ -962,18 +1045,24 @@ fn audit_op_from_prefix(line: &[u8]) -> Option<crate::audit::AuditOp> {
         return None;
     }
     let end = rest[1..].iter().position(|b| *b == b'"')?;
-    let name = std::str::from_utf8(&rest[1..1 + end]).ok()?;
+    audit_op_name(std::str::from_utf8(&rest[1..1 + end]).ok()?)
+}
+
+fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
+    use crate::audit::AuditOp;
     match name {
         "connect" => Some(AuditOp::Connect),
         "disconnect" => Some(AuditOp::Disconnect),
         "prepare_uninstall" => Some(AuditOp::PrepareUninstall),
-        "unlock" => Some(AuditOp::Unlock),
+        "unlock" | "release_protection" => Some(AuditOp::Unlock),
         "retry" => Some(AuditOp::Retry),
         "import_landing" => Some(AuditOp::ImportLanding),
-        "check" => Some(AuditOp::Check),
+        "saved_landing" => Some(AuditOp::SavedLanding),
+        "import_subscription" => Some(AuditOp::ImportSubscription),
+        "check" | "check_front" => Some(AuditOp::Check),
         "open_log_dir" => Some(AuditOp::OpenLogDir),
         "update_subscription" => Some(AuditOp::UpdateSubscription),
-        "list_fronts" => Some(AuditOp::ListFronts),
+        "list_fronts" | "front_observations" => Some(AuditOp::ListFronts),
         "watch_front" => Some(AuditOp::WatchFront),
         _ => None,
     }
@@ -1172,6 +1261,9 @@ mod tests {
                 },
             },
             Request::Disconnect,
+            Request::ReleaseProtection {
+                confirm: UNLOCK_CONFIRM.into(),
+            },
             Request::Unlock {
                 confirm: UNLOCK_CONFIRM.into(),
             },
@@ -1225,6 +1317,28 @@ mod tests {
             Decoded::Request(r) => assert!(matches!(r.request, Request::Connect { .. })),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn audit_review_rejected_import_is_attributed() {
+        use crate::audit::AuditOp;
+        let valid =
+            br#"{"v":2,"id":1,"request":{"type":"import_subscription","path":"fake.yaml"}}"#;
+        let missing = br#"{"v":2,"id":1,"request":{"type":"import_subscription"}}"#;
+        let truncated =
+            br#"{"v":2,"id":1,"request":{"type":"import_subscription","path":"incomplete"#;
+        assert!(matches!(decode_request(valid), Decoded::Request(_)));
+        assert!(!matches!(decode_request(missing), Decoded::Request(_)));
+        let mut oversized = truncated.to_vec();
+        oversized.resize(MAX_LINE_BYTES + 1, b'x');
+        for input in [valid.as_slice(), missing, truncated, &oversized] {
+            assert_eq!(audit_op_of(input), Some(AuditOp::ImportSubscription));
+        }
+        assert_eq!(
+            audit_op_of(br#"{"request":{"type":"import_subscription_typo"}}"#),
+            None
+        );
+        assert_eq!(audit_op_of(br#"{"request":{"type":"import_subscr"#), None);
     }
 
     #[test]
@@ -1420,7 +1534,7 @@ mod tests {
 
     #[test]
     fn guard_summary_counts_only() {
-        let st = GuardStatus {
+        let mut st = GuardStatus {
             provider_present: true,
             sublayer_present: true,
             filters: vec![
@@ -1428,16 +1542,26 @@ mod tests {
                     name: "Nextfo: permit first-hop 203.0.113.10 (v4)".into(),
                     family: "v4",
                     action: "permit",
+                    default_block: false,
                 },
                 nextfo_guard::status::StatusFilter {
                     name: "Nextfo: block all (v4)".into(),
                     family: "v4",
                     action: "block",
+                    default_block: true,
                 },
             ],
         };
-        let s = GuardSummary::from(&st);
-        assert_eq!((s.permit_filters, s.block_filters), (1, 1));
+        assert!(GuardSummary::try_from(&st).is_err());
+        st.filters.push(st.filters[1].clone());
+        assert!(GuardSummary::try_from(&st).is_err());
+        st.filters[2].family = "v6";
+        st.filters[2].default_block = false;
+        assert!(GuardSummary::try_from(&st).is_err());
+        st.filters[2].default_block = true;
+        let s = GuardSummary::try_from(&st).unwrap();
+        assert_eq!((s.permit_filters, s.block_filters), (1, 2));
+        assert!(s.blocking_shape());
         assert!(!s.is_clean());
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("203.0.113"), "{json}");

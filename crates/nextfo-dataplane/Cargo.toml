@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Dataplane adapter trait, mock, clash-rs profile generator, sidecar, and Windows TUN helpers"
 
+[features]
+restricted-sidecar = []
+
 [dependencies]
 nextfo-core = { workspace = true }
 serde_yaml = { workspace = true }

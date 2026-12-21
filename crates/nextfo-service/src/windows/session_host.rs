@@ -23,6 +23,7 @@ use nextfo_session::windows::{
 use nextfo_session::{ActiveSession, AdapterDetector, Outcome};
 
 use super::fs_trust::{pin_verified_binary, read_client_file, trust_roots, PinnedFile};
+use super::process_watch::{while_running, ProcessWatch, Wake};
 use crate::config_store::ConfigStore;
 use crate::core::LanRefresh;
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
@@ -55,41 +56,14 @@ pub fn config_dir() -> PathBuf {
     program_data_dir().join("config")
 }
 
-/// Presence, even after a crash, means the MSI may not assume clean DNS
-/// or routes. Never store adapter data, user identity or secrets here.
-pub const SESSION_PENDING: &str = "network-restore.pending";
-struct RestoreMarker(PathBuf);
-impl RestoreMarker {
-    fn begin(dir: &std::path::Path) -> std::io::Result<Self> {
-        let path = dir.join(SESSION_PENDING);
-        let file = std::fs::File::create_new(&path)?;
-        file.sync_all()?;
-        Ok(Self(path))
-    }
-    fn clear(&self) -> Result<(), String> {
-        match std::fs::remove_file(&self.0) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err("cleanup confirmation unavailable".into()),
-        }
-    }
-}
-#[test]
-fn restore_marker_survives_owner_loss_until_explicit_cleanup() {
-    let root = std::env::temp_dir().join(format!("nextfo-marker-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let marker = RestoreMarker::begin(&root).unwrap();
-    assert!(RestoreMarker::begin(&root).is_err());
-    drop(marker);
-    assert!(RestoreMarker::begin(&root).is_err());
-    RestoreMarker(root.join(SESSION_PENDING)).clear().unwrap();
-    RestoreMarker::begin(&root).unwrap().clear().unwrap();
-    std::fs::remove_dir(&root).unwrap();
-}
+use super::recovery::RestoreMarker;
+pub use super::recovery::SESSION_PENDING;
 
 /// A running service session.
 pub struct Running {
-    marker: RestoreMarker,
+    // Retire this observer before the owner of the underlying process.
+    watch: Option<ProcessWatch>,
+    marker: std::sync::Arc<RestoreMarker>,
     session: Option<ActiveSession>,
     steps: WindowsTunSteps,
     detector: AdapterDetector,
@@ -98,6 +72,7 @@ pub struct Running {
 
 /// The real host.
 pub struct WindowsHost {
+    process_wake: Option<Wake>,
     run_dir: Option<PathBuf>,
     store: Option<ConfigStore>,
     registration_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -123,6 +98,7 @@ impl WindowsHost {
             }
         }
         Self {
+            process_wake: None,
             run_dir,
             store: None,
             registration_done: None,
@@ -161,6 +137,11 @@ impl WindowsHost {
         self
     }
 
+    pub(super) fn with_process_wake(mut self, wake: Wake) -> Self {
+        self.process_wake = Some(wake);
+        self
+    }
+
     fn http_context(&self) -> nextfo_core::operation::OperationContext {
         nextfo_dataplane::windows_helper::scoped_context().unwrap_or_else(|| {
             nextfo_core::operation::OperationContext::setup(self.cancelled.clone())
@@ -191,6 +172,21 @@ fn outcome_text(o: &Outcome) -> String {
 }
 
 impl SessionHost for WindowsHost {
+    fn interrupted_session(&self) -> bool {
+        self.run_dir.as_deref().is_some_and(RestoreMarker::pending)
+    }
+
+    fn recover_interrupted(&mut self) -> bool {
+        let Some(dir) = self.run_dir.as_deref() else {
+            return false;
+        };
+        let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
+        RestoreMarker::recover(dir, |bytes, writer| {
+            nextfo_dataplane::tun_windows::replay_recovery(bytes, writer).is_ok()
+        })
+        .is_ok()
+    }
+
     fn passive_running(
         &mut self,
         running: &mut Running,
@@ -256,6 +252,10 @@ impl SessionHost for WindowsHost {
     }
 
     fn start(&mut self, plan: SessionPlan<PinnedFile>) -> Result<Running, StartFailure<Running>> {
+        let wake = self
+            .process_wake
+            .clone()
+            .ok_or_else(|| StartFailure::without_owner("data plane supervision unavailable"))?;
         let _operation = nextfo_dataplane::windows_helper::enter_context(
             nextfo_core::operation::OperationContext::setup(self.cancelled.clone()),
         );
@@ -305,9 +305,12 @@ impl SessionHost for WindowsHost {
             WindowsTunSteps::new(prepared, PathBuf::from(&plan.clash_bin), source_check);
         let marker = RestoreMarker::begin(&run_dir)
             .map_err(|_| StartFailure::without_owner("network cleanup is unconfirmed"))?;
+        let checkpoint = marker.clone();
+        steps.set_recovery_writer(std::sync::Arc::new(move |data| checkpoint.checkpoint(data)));
         steps.set_protected_base(run_dir);
         // Own steps and pins before flow.start can produce any side effect.
         let mut running = Running {
+            watch: None,
             marker,
             session: None,
             steps,
@@ -327,6 +330,21 @@ impl SessionHost for WindowsHost {
         match result {
             Ok(session) => {
                 running.session = Some(session);
+                let observer = running
+                    .steps
+                    .child_handle()
+                    .and_then(|child| ProcessWatch::arm(child, wake).ok());
+                let Some(observer) = observer else {
+                    // The session already owns a WFP policy and network state.
+                    // Never return a working session without its exit observer.
+                    let failure = "data plane supervision unavailable";
+                    return Err(if self.stop(&mut running).is_ok() {
+                        StartFailure::without_owner(failure)
+                    } else {
+                        StartFailure::with_owner(failure, running)
+                    });
+                };
+                running.watch = Some(observer);
                 Ok(running)
             }
             Err(outcome) => {
@@ -370,6 +388,7 @@ impl SessionHost for WindowsHost {
     }
 
     fn stop(&mut self, running: &mut Running) -> Result<(), String> {
+        drop(running.watch.take());
         let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
         let Some(session) = running.session.take() else {
             // A previous stop consumed only the active policy handle.
@@ -413,6 +432,43 @@ impl SessionHost for WindowsHost {
         self.store()?.write_subscription(sid, copy, new_url)
     }
 
+    fn front_port_context(&self) -> Option<nextfo_core::operation::OperationContext> {
+        self.ensure_registration_finished().ok()?;
+        Some(nextfo_core::operation::OperationContext::with_budget(
+            std::time::Duration::from_secs(3),
+            self.cancelled.clone(),
+        ))
+    }
+
+    fn front_port_lookup(
+        &mut self,
+        host: &str,
+        context: &nextfo_core::operation::OperationContext,
+    ) -> Option<Vec<std::net::IpAddr>> {
+        nextfo_dataplane::windows_dns::resolve_with_context(host, context).ok()
+    }
+
+    fn front_port_dial(
+        &mut self,
+        target: std::net::SocketAddr,
+        timeout: std::time::Duration,
+    ) -> Option<bool> {
+        match std::net::TcpStream::connect_timeout(&target, timeout) {
+            Ok(stream) => {
+                drop(stream);
+                Some(true)
+            }
+            Err(_) => Some(false),
+        }
+    }
+
+    fn subscription_context(
+        &self,
+        running: &Running,
+    ) -> Option<nextfo_core::operation::OperationContext> {
+        while_running(self.http_context(), running.steps.child_handle())
+    }
+
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
         let context = self.http_context();
         if context.is_cleanup() {
@@ -422,15 +478,19 @@ impl SessionHost for WindowsHost {
         super::winhttp::get_with_context(url, max_bytes, &context)
     }
 
-    fn resolve_host(&mut self, host: &str) -> Vec<std::net::IpAddr> {
-        nextfo_dataplane::windows_dns::resolve(host).unwrap_or_default()
+    fn landing_for_probe(&mut self, running: &Running, _: &str) -> Vec<std::net::IpAddr> {
+        running.steps.pinned_landing().into_iter().collect()
     }
 
-    fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
-        nextfo_core::operation::OperationContext::with_budget(
+    fn active_probe_context(
+        &mut self,
+        running: &Running,
+    ) -> Option<nextfo_core::operation::OperationContext> {
+        let parent = nextfo_core::operation::OperationContext::with_budget(
             nextfo_core::operation::PROBE_BUDGET,
             self.cancelled.clone(),
-        )
+        );
+        while_running(parent, running.steps.child_handle())
     }
 
     fn first_hop_cache_present(&mut self) -> Option<bool> {

@@ -190,6 +190,7 @@ pub struct WindowsTunSteps {
     physical_fixture: Option<PhysicalEgress>,
     dataplane: ClashRsSidecar,
     routes: Option<WindowsTunGuard>,
+    recovery: Option<nextfo_dataplane::tun_windows::RecoveryWriter>,
     running: bool,
     recorded_tun_ready: bool,
     recorded_dns_applied: bool,
@@ -346,7 +347,11 @@ impl WindowsTunSteps {
             .nic
             .take()
             .ok_or_else(|| "TUN session already started".to_string())?;
-        self.routes = Some(WindowsTunGuard::new(nic));
+        let mut routes = WindowsTunGuard::new(nic);
+        if let Some(writer) = self.recovery.take() {
+            routes = routes.with_recovery_writer(writer);
+        }
+        self.routes = Some(routes);
         self.routes
             .as_mut()
             .expect("route owner")
@@ -384,6 +389,7 @@ impl WindowsTunSteps {
                 plan: prepared.plan,
                 dataplane,
                 routes: None,
+                recovery: None,
                 running: false,
                 recorded_tun_ready: false,
                 recorded_dns_applied: false,
@@ -420,6 +426,21 @@ impl WindowsTunSteps {
             .map_err(|e| e.to_string())
     }
     /// Recorded completion and dirty ledger only; never live NIC/DNS health.
+    /// Compare with the landing actually pinned into this generation's chain,
+    /// including when the first hop is an experimental front.
+    pub fn pinned_landing(&self) -> Option<IpAddr> {
+        let host = self.plan.chain().landing.server.trim();
+        host.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host)
+            .parse()
+            .ok()
+    }
+
+    pub fn child_handle(&self) -> Option<std::os::windows::io::OwnedHandle> {
+        self.dataplane.child_handle()
+    }
+
     pub fn passive_observation(&mut self) -> PassiveTunObservation {
         use nextfo_dataplane::clashrs_sidecar::ChildObservation as C;
         let (routes, dns) = self
@@ -441,6 +462,11 @@ impl WindowsTunSteps {
     /// `%ProgramData%\Nextfo\run`), instead of `%TEMP%`.
     pub fn set_protected_base(&mut self, base: PathBuf) {
         self.dataplane.set_protected_base(base);
+    }
+
+    /// The service supplies persistence before the first route operation.
+    pub fn set_recovery_writer(&mut self, writer: nextfo_dataplane::tun_windows::RecoveryWriter) {
+        self.recovery = Some(writer);
     }
 
     /// Conservative in-memory ownership check, not a health probe.
@@ -487,6 +513,10 @@ impl TunSteps for WindowsTunSteps {
             .map_err(|e| e.to_string())?;
         self.recorded_tun_ready = true;
         Ok(luid)
+    }
+
+    fn check_setup_process(&mut self) -> Result<(), String> {
+        self.dataplane.check_running()
     }
 
     fn check_dataplane(&mut self) -> Result<(), String> {
@@ -673,6 +703,12 @@ mod tests {
         steps.physical_fixture = Some(physical);
 
         (steps, hop, lan, authority)
+    }
+
+    #[test]
+    fn probe_target_is_the_domain_address_pinned_before_tun() {
+        let (steps, _) = active_fixture();
+        assert_eq!(steps.pinned_landing(), Some(IpAddr::from([192, 0, 2, 9])));
     }
 
     #[test]

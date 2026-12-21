@@ -1,6 +1,8 @@
 // Included in core::tests. No service, network, or wall-clock waits.
 mod watch_cases {
     use super::*;
+    include!("front_observation_tests.rs");
+    include!("front_check_tests.rs");
     use std::time::{Duration, Instant};
     const A: &str = "0a1b2c3d4e5f-0";
     const B: &str = "0a1b2c3d4e5f-1";
@@ -131,6 +133,59 @@ mod watch_cases {
             );
         }
     }
+    #[test]
+    fn supervisor_requires_current_exit_even_after_an_unreadable_observation() {
+        let (mut c, _) = start();
+        observe(&mut c, d::ProcessObservation::Exited, true);
+        let stale = c.session.observation.clone();
+        observe(&mut c, d::ProcessObservation::Unknown, true);
+        c.reap_exited_child();
+        assert!(c.session.cleanup_pending);
+        assert_eq!(c.session.disconnects, 0);
+        c.session.observation = stale;
+        c.reap_exited_child();
+        assert_eq!(c.session.disconnects, 0, "reject prior generation");
+        observe(&mut c, d::ProcessObservation::Exited, false);
+        c.reap_exited_child();
+        c.reap_exited_child();
+        assert_eq!(c.state(), SessionState::Idle);
+        assert_eq!(c.session.disconnects, 1);
+        assert_eq!(c.guard.unlock_calls, 0);
+        assert_eq!(c.session.connects.len(), 1);
+    }
+
+    #[test]
+    fn idle_reaper_restores_once_and_preserves_authorized_watch() {
+        let (mut c, _) = start();
+        c.reap_exited_child();
+        assert_eq!(c.session.disconnects, 0);
+        observe(&mut c, d::ProcessObservation::Exited, true);
+        c.reap_exited_child();
+        c.reap_exited_child();
+        assert_eq!(c.state(), SessionState::Idle);
+        assert_eq!(c.session.disconnects, 1);
+        assert_eq!(c.session.connects.len(), 1);
+        assert_eq!(c.guard.unlock_calls, 0);
+        observe(&mut c, d::ProcessObservation::NotStarted, false);
+        assert_eq!(tick(&mut c, Instant::now(), A).unwrap(), FrontHealth::Switched);
+        assert_eq!(c.session.disconnects, 1);
+    }
+
+    #[test]
+    fn idle_reaper_stops_after_restore_error_and_keeps_owner() {
+        let (mut c, _) = start();
+        c.session.fail_disconnect = true;
+        c.session.retain_failed_cleanup = true;
+        observe(&mut c, d::ProcessObservation::Exited, true);
+        c.reap_exited_child();
+        observe(&mut c, d::ProcessObservation::Exited, false);
+        c.reap_exited_child();
+        assert_eq!(c.session.disconnects, 1);
+        assert!(c.session.cleanup_pending);
+        assert!(c.check_session_owner(Some(&filtered_admin())).is_err());
+        assert_eq!(c.guard.unlock_calls, 0);
+    }
+
     #[test]
     fn passive_exit_recovery_only_with_current_exited_evidence() {
         let (mut c, mut tx) = start();

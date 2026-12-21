@@ -1,5 +1,5 @@
 //! `nextfo-cli service install|uninstall|status|disconnect|retry|import-landing|check|log-dir`
-//! and the `--via-service` client mode (`guard status`, `guard unlock`,
+//! and the `--via-service` client mode (`guard status`, `guard unlock`, `guard release`,
 //! `connect`).
 //!
 //! The service is the `nextfo-service` crate: a LocalSystem Windows service
@@ -310,10 +310,16 @@ mod imp {
                     // did not, so it must not report success.
                     eprintln!("service NextfoGuard marked for deletion.");
                     eprintln!(
-                        "nextfo-cli: uninstall did NOT clear the WFP guard rules: the service deletion has not completed and public traffic may still be blocked. Close any open handles to the service and re-run `nextfo-cli service uninstall --i-understand`, or run `nextfo-cli guard unlock --i-understand` as Administrator to clear the guard rules."
+                        "nextfo-cli: uninstall did NOT clear the WFP guard rules: the service deletion has not completed and public traffic may still be blocked. Close open service handles and check `nextfo-cli service status`. Once NextfoGuard is absent, run `nextfo-cli guard unlock --i-understand` as Administrator to clear the guard rules."
                     );
                     ExitCode::from(1)
                 }
+            }
+            Err(e) if scm::is_not_installed(&e) => {
+                eprintln!(
+                    "nextfo-cli: NextfoGuard is already absent. The WFP guard was NOT cleared. Check with `nextfo-cli guard status`. To explicitly restore traffic run `nextfo-cli guard unlock --i-understand` as Administrator."
+                );
+                ExitCode::from(1)
             }
             Err(e) => {
                 eprintln!(
@@ -820,12 +826,120 @@ pub(crate) fn connect_params(
     })
 }
 
+/// Send exactly one authenticated release request. Never replay a failed call
+/// or fall back to direct WFP access on a missing or incompatible service.
+pub(crate) fn via_release(i_understand: bool, via_service: bool) -> ExitCode {
+    release_with(i_understand, via_service, |req| {
+        nextfo_service::client::call_pipe(req, &client_name())
+    })
+}
+
+fn release_with(
+    i_understand: bool,
+    via_service: bool,
+    send: impl FnOnce(Request) -> Result<Response, ClientError>,
+) -> ExitCode {
+    if !i_understand || !via_service {
+        eprintln!("nextfo-cli: guard release requires --i-understand and --via-service");
+        return ExitCode::from(2);
+    }
+    match send(Request::ReleaseProtection {
+        confirm: UNLOCK_CONFIRM.into(),
+    }) {
+        Ok(Response::Unlocked {
+            filters_deleted,
+            was_noop,
+        }) if !was_noop || filters_deleted == 0 => {
+            println!("NextfoGuard verified protection is off.");
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            eprintln!(
+                "nextfo-cli: invalid service release reply. Check guard status before proceeding."
+            );
+            ExitCode::FAILURE
+        }
+        Err(ClientError::Rejected(err)) => {
+            eprintln!(
+                "nextfo-cli: service refused release ({:?}). Check guard status and cleanup state.",
+                err.code
+            );
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("nextfo-cli: {}", service_error_text(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::connect_guard::Gate;
     use nextfo_service::protocol::{GuardSummary, SessionState};
 
+    #[test]
+    fn release_protection_requires_both_flags_and_exact_service_reply() {
+        use crate::guard_cmd::GuardCommand;
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["nextfo-cli", "guard", "release"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        for missing in [&[][..], &["--i-understand"], &["--via-service"]] {
+            assert!(parse(missing).is_err());
+        }
+        assert!(matches!(
+            parse(&["--i-understand", "--via-service"]).unwrap().command,
+            Some(crate::Command::Guard {
+                action: GuardCommand::Release {
+                    i_understand: true,
+                    via_service: true
+                }
+            })
+        ));
+        for (ack, service) in [(false, false), (false, true), (true, false)] {
+            assert_eq!(
+                release_with(ack, service, |_| panic!("no call")),
+                ExitCode::from(2)
+            );
+        }
+        let code = release_with(true, true, |req| {
+            assert_eq!(
+                req,
+                Request::ReleaseProtection {
+                    confirm: UNLOCK_CONFIRM.into()
+                }
+            );
+            Ok(Response::Unlocked {
+                filters_deleted: 2,
+                was_noop: false,
+            })
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        for response in [
+            Ok(Response::Disconnected { block_kept: false }),
+            Ok(Response::Unlocked {
+                filters_deleted: 2,
+                was_noop: true,
+            }),
+            Err(ClientError::Rejected(nextfo_service::ProtocolError::new(
+                nextfo_service::ErrorCode::Failed,
+                "refused",
+            ))),
+            Err(ClientError::Failed(nextfo_service::client::ClientFailure {
+                stage: nextfo_service::client::FailureStage::Read,
+                kind: nextfo_service::client::FailureKind::Timeout,
+                outcome_unknown: true,
+            })),
+        ] {
+            assert_eq!(release_with(true, true, |_| response), ExitCode::FAILURE);
+        }
+    }
     #[test]
     fn via_service_needs_acknowledged_guard() {
         assert!(via_service_gate(&Gate::Off, false).is_err());

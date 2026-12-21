@@ -36,8 +36,10 @@
 //! `import_landing` (v2) reads the caller's file with the same owner /
 //! reparse checks, validates it as an exit file and stores a copy in the
 //! caller's own protected directory (`%ProgramData%\Nextfo\config\<SID>\`,
-//! [`SessionHost::store_write`]). Replies carry only the protocol family and
-//! whether it is connect-ready, never names, servers or secrets.
+//! [`SessionHost::store_write`]). Parse-only imports cannot replace a saved
+//! landing. `saved_landing` reparses the interactive caller's copy only.
+//! Replies include protocol, readiness and check URL presence, never the URL,
+//! source path, node name, server or secrets.
 //!
 //! `update_subscription` (PR-e2) fetches the caller's front subscription
 //! through [`SessionHost::http_get`] (https only, see [`crate::http`]),
@@ -68,6 +70,8 @@
 //! [`crate::core::ServiceCore`] after an authorized disconnect, and never on
 //! service stop or crash.
 
+#[path = "front_port.rs"]
+mod front_port;
 use nextfo_core::secret::SecretBytes;
 use nextfo_core::{LandingConfig, ProxyNode, Secret};
 use std::sync::Arc;
@@ -298,6 +302,32 @@ impl<R> std::fmt::Debug for StartFailure<R> {
 
 /// Host operations (real: `windows::session_host::WindowsHost`).
 pub trait SessionHost {
+    /// All stages of one manual check share this cancellable budget.
+    fn front_port_context(&self) -> Option<nextfo_core::operation::OperationContext> {
+        None
+    }
+    fn front_port_lookup(
+        &mut self,
+        _host: &str,
+        _context: &nextfo_core::operation::OperationContext,
+    ) -> Option<Vec<IpAddr>> {
+        None
+    }
+    fn front_port_dial(
+        &mut self,
+        _target: std::net::SocketAddr,
+        _timeout: std::time::Duration,
+    ) -> Option<bool> {
+        None
+    }
+    /// Called once before admitting any connection.
+    fn interrupted_session(&self) -> bool {
+        false
+    }
+    /// Only confirmed recovery may discard the pending state.
+    fn recover_interrupted(&mut self) -> bool {
+        false
+    }
     /// Passive read of this explicitly borrowed owner. Default is unavailable.
     fn passive_running(
         &mut self,
@@ -352,16 +382,23 @@ pub trait SessionHost {
     /// HTTP GET of `url` (no proxy, routing table decides; at most
     /// `max_bytes`; status 200 only). Never opens a WFP permit.
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError>;
-    /// Called only for an explicit check after core protection gates.
-    fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
-        nextfo_core::operation::OperationContext::with_budget(
-            nextfo_core::operation::PROBE_BUDGET,
-            std::sync::Arc::new(|| false),
-        )
+
+    /// An active subscription fetch must stay bound to the same child.
+    fn subscription_context(
+        &self,
+        _running: &Self::Running,
+    ) -> Option<nextfo_core::operation::OperationContext> {
+        None
     }
-    /// Resolves a landing host name (egress probe comparison). Default:
-    /// unknown.
-    fn resolve_host(&mut self, _host: &str) -> Vec<IpAddr> {
+    /// A probe must remain bound to the live session after the core gates.
+    /// None refuses I/O when the process cannot be observed.
+    fn active_probe_context(
+        &mut self,
+        running: &Self::Running,
+    ) -> Option<nextfo_core::operation::OperationContext>;
+    /// The comparison target must belong to the same running plan. Never
+    /// resolve through the TUN's synthetic DNS after startup.
+    fn landing_for_probe(&mut self, _running: &Self::Running, _host: &str) -> Vec<IpAddr> {
         Vec::new()
     }
     /// Whether a first-hop cache exists (for `check`); `None` if unknown.
@@ -591,6 +628,7 @@ impl<H: SessionHost> ServiceSession<H> {
 
     /// A backend over `host`, no session.
     pub fn new(host: H) -> Self {
+        let cleanup_pending = host.interrupted_session();
         Self {
             plan_authority: Default::default(),
             observation_context: None,
@@ -599,7 +637,7 @@ impl<H: SessionHost> ServiceSession<H> {
             setup_context: None,
             host,
             running: None,
-            cleanup_pending: false,
+            cleanup_pending,
             probe_target: None,
         }
     }
@@ -763,7 +801,40 @@ impl<H: SessionHost> ServiceSession<H> {
     }
 }
 
+fn landing_summary(bytes: &[u8]) -> Result<LandingSummary, SessionError> {
+    let file = landing_from_bytes(bytes)?;
+    Ok(LandingSummary {
+        check_url_present: Some(file.check_url.is_some()),
+        protocol: landing_protocol(&file.landing).into(),
+        connect_ready: file.landing.enabled_for_connect(),
+    })
+}
+
 impl<H: SessionHost> SessionBackend for ServiceSession<H> {
+    fn saved_landing(
+        &mut self,
+        caller: &CallerIdentity,
+    ) -> Result<Option<LandingSummary>, SessionError> {
+        let dir = caller_store(Some(caller).filter(|c| c.is_interactive))?;
+        let unavailable = || failed("saved landing unavailable");
+        self.host
+            .store_read(dir, StoreItem::Landing)
+            .map_err(|_| unavailable())?
+            .map(SecretBytes::from)
+            .map(|bytes| landing_summary(&bytes).map_err(|_| unavailable()))
+            .transpose()
+    }
+
+    fn check_front_port(
+        &mut self,
+        caller: &CallerIdentity,
+        id: &crate::protocol::front_quality::QualityFrontRef,
+        clean: &mut dyn FnMut() -> bool,
+    ) -> crate::protocol::FrontCheckResult {
+        self.probe_front_port(caller, id, clean)
+            .unwrap_or(crate::protocol::FrontCheckResult::Unavailable)
+    }
+
     fn set_observation_context(&mut self, context: crate::diagnostics::ObservationContext) {
         if !self
             .observation_context
@@ -784,8 +855,16 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 context: Some(context.clone()),
                 stamp: context.stamp,
                 process: d::ProcessObservation::NotStarted,
-                tun: d::TunEvidence::NotStarted,
-                dns: d::DnsEvidence::NotApplied,
+                tun: if self.cleanup_pending {
+                    d::TunEvidence::Unknown
+                } else {
+                    d::TunEvidence::NotStarted
+                },
+                dns: if self.cleanup_pending {
+                    d::DnsEvidence::Unknown
+                } else {
+                    d::DnsEvidence::NotApplied
+                },
                 invalidated: false,
             };
         };
@@ -861,8 +940,16 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         self.start_bound(params, caller, true)
     }
 
-    fn watch_sources_current(&mut self, caller: Option<&CallerIdentity>) -> bool {
-        let (Ok(sid), Some(revision)) = (caller_store(caller), self.watch_sources.as_ref()) else {
+    fn watch_revision(&self) -> Option<nextfo_session::plan::SourceRevision> {
+        self.watch_sources.clone()
+    }
+
+    fn sources_match(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        revision: &nextfo_session::plan::SourceRevision,
+    ) -> bool {
+        let Ok(sid) = caller_store(caller) else {
             return false;
         };
         let Some(subscription) = revision.subscription else {
@@ -883,6 +970,12 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
     }
     fn disconnect(&mut self) -> Result<(), SessionError> {
         let Some((running, secrets)) = self.running.as_mut() else {
+            if self.cleanup_pending {
+                if !self.host.recover_interrupted() {
+                    return Err(failed("network restoration remains unconfirmed"));
+                }
+                self.cleanup_pending = false;
+            }
             return Ok(());
         };
         self.cleanup_pending = true;
@@ -933,15 +1026,26 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             .read_client_file(path, Some(dir))
             .map(SecretBytes::from)
             .map_err(|e| failed(format!("exit file refused: {e}")))?;
-        let file = landing_from_bytes(&bytes)?;
+        let summary = landing_summary(&bytes)?;
+        // Retain first-import compatibility for parse-only protocols. Only a
+        // definite absence allows such an import. A valid replacement may
+        // repair a damaged copy without parsing it first.
+        if !summary.connect_ready
+            && !matches!(
+                self.host
+                    .store_read(dir, StoreItem::Landing)
+                    .map(|v| v.map(SecretBytes::from)),
+                Ok(None)
+            )
+        {
+            return Err(failed(
+                "landing is not connect-ready; saved landing unchanged",
+            ));
+        }
         self.host
             .store_write(dir, StoreItem::Landing, &bytes)
             .map_err(|e| failed(format!("could not store the landing: {e}")))?;
-        Ok(LandingSummary {
-            check_url_present: Some(file.check_url.is_some()),
-            protocol: landing_protocol(&file.landing).into(),
-            connect_ready: file.landing.enabled_for_connect(),
-        })
+        Ok(summary)
     }
 
     fn import_subscription(
@@ -987,6 +1091,26 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         let parts = validate_subscription_url(url)
             .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
         let secrets = [url, parts.host.as_str()];
+        let stopped = || failed("subscription session unavailable; the stored copy was kept");
+        let context = match &self.running {
+            Some((running, _)) => Some(
+                self.host
+                    .subscription_context(running)
+                    .ok_or_else(stopped)?,
+            ),
+            None => None,
+        };
+        let ensure_current = || {
+            if context.as_ref().is_some_and(|ctx| ctx.remaining().is_err()) {
+                return Err(stopped());
+            }
+            Ok(())
+        };
+        ensure_current()?;
+        #[cfg(windows)]
+        let _scope = context
+            .clone()
+            .map(nextfo_dataplane::windows_helper::enter_context);
         let bytes = self
             .host
             .http_get(url, MAX_CLIENT_FILE_BYTES as usize)
@@ -1000,6 +1124,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 ))
             })?;
         let summary = subscription_summary(&bytes)?;
+        ensure_current()?;
         self.host
             .store_subscription(dir, &bytes, is_new.then_some(url.as_bytes()))
             .map_err(|e| failed(redact_borrowed(&e, secrets)))?;
@@ -1025,7 +1150,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 .enumerate()
                 .map(|(i, n)| FrontEntry {
                     id: front_ref(&revision, i),
-                    name: short_name(&n.name),
+                    name: if crate::front_label::needs_alias(n) {
+                        format!("{} #{}", n.kind.protocol_key(), i + 1)
+                    } else {
+                        short_name(&n.name)
+                    },
                     protocol: nextfo_session::front::kind_type_name(&n.kind).into(),
                 })
                 .collect(),
@@ -1057,7 +1186,12 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         if parse_url(url).is_err() {
             return (EgressCheck::Failed, None);
         }
-        let context = self.host.probe_context();
+        let Some((running, _)) = self.running.as_ref() else {
+            return (EgressCheck::NoSession, None);
+        };
+        let Some(context) = self.host.active_probe_context(running) else {
+            return (EgressCheck::Failed, None);
+        };
         #[cfg(windows)]
         let _operation = nextfo_dataplane::windows_helper::enter_context(context.clone());
         if context.remaining().is_err() {
@@ -1077,7 +1211,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         let landing: Vec<IpAddr> = match server.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
-            Err(_) => self.host.resolve_host(server),
+            Err(_) => self.host.landing_for_probe(running, server),
         };
         if context.remaining().is_err() {
             return (EgressCheck::Failed, None);
@@ -1103,7 +1237,9 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("saved_landing_tests.rs");
     include!("service_probe_fault_tests.rs");
+    include!("front_port_tests.rs");
     include!("service_fixed_fault_tests.rs");
     include!("service_seed_tests.rs");
     include!("service_session_diagnostics_tests.rs");
@@ -1121,6 +1257,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
+        port: front_port_tests::PortFixture,
+        recovered: std::collections::VecDeque<bool>,
         files: BTreeMap<String, (String, Vec<u8>)>,
         log: Vec<String>,
         refuse_bin: Option<BinKind>,
@@ -1135,6 +1273,8 @@ mod tests {
         store: BTreeMap<(String, &'static str), Vec<u8>>,
         url_read_error: Option<String>,
         store_write_error_once: Option<StoreItem>,
+        landing_store: Option<crate::config_store::ConfigStore>,
+        landing_read_error: bool,
         /// Fake HTTP: URL → answer. Unknown URLs fail with `Network`.
         http: BTreeMap<String, Result<Vec<u8>, FetchError>>,
         fetched: Vec<String>,
@@ -1171,6 +1311,49 @@ mod tests {
     }
 
     impl SessionHost for FakeHost {
+        fn front_port_context(&self) -> Option<nextfo_core::operation::OperationContext> {
+            let cancelled = self.port.cancel.clone();
+            Some(nextfo_core::operation::OperationContext::with_budget(
+                self.port
+                    .budget
+                    .unwrap_or(std::time::Duration::from_secs(3)),
+                Arc::new(move || cancelled.load(std::sync::atomic::Ordering::SeqCst)),
+            ))
+        }
+        fn front_port_lookup(
+            &mut self,
+            host: &str,
+            _: &nextfo_core::operation::OperationContext,
+        ) -> Option<Vec<IpAddr>> {
+            self.port.lookups += 1;
+            if self.port.change_during_lookup {
+                self.store.clear();
+            }
+            if self.port.stop_during_lookup {
+                self.port
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.dns.get(host).cloned()
+        }
+        fn front_port_dial(
+            &mut self,
+            target: std::net::SocketAddr,
+            timeout: std::time::Duration,
+        ) -> Option<bool> {
+            self.port.calls.push((target, timeout));
+            if self.port.change_during_dial {
+                self.store.clear();
+            }
+            Some(self.port.success)
+        }
+        fn interrupted_session(&self) -> bool {
+            !self.recovered.is_empty()
+        }
+        fn recover_interrupted(&mut self) -> bool {
+            self.log.push("recover".into());
+            self.recovered.pop_front().unwrap_or(false)
+        }
         fn passive_running(
             &mut self,
             _: &mut Running,
@@ -1309,6 +1492,9 @@ mod tests {
         }
         fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
             self.log.push(format!("store_write {}", item.file_name()));
+            if let (StoreItem::Landing, Some(store)) = (item, &self.landing_store) {
+                return store.write(sid, item, bytes);
+            }
             if self.store_write_error_once == Some(item) {
                 self.store_write_error_once = None;
                 return Err("fixed one-shot store failure".into());
@@ -1361,6 +1547,20 @@ mod tests {
             }
             result
         }
+        fn subscription_context(
+            &self,
+            _: &Running,
+        ) -> Option<nextfo_core::operation::OperationContext> {
+            let state = self.process_state.clone();
+            Some(nextfo_core::operation::OperationContext::setup(Arc::new(
+                move || {
+                    state
+                        .as_ref()
+                        .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst) != 0)
+                },
+            )))
+        }
+
         fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
             #[cfg(windows)]
             self.probe_deadlines
@@ -1394,16 +1594,19 @@ mod tests {
             }
             Ok(body)
         }
-        fn probe_context(&mut self) -> nextfo_core::operation::OperationContext {
+        fn active_probe_context(
+            &mut self,
+            _: &Running,
+        ) -> Option<nextfo_core::operation::OperationContext> {
             self.probe_scopes += 1;
-            self.probe_override.clone().unwrap_or_else(|| {
+            Some(self.probe_override.clone().unwrap_or_else(|| {
                 nextfo_core::operation::OperationContext::with_budget(
                     nextfo_core::operation::PROBE_BUDGET,
                     std::sync::Arc::new(|| false),
                 )
-            })
+            }))
         }
-        fn resolve_host(&mut self, host: &str) -> Vec<IpAddr> {
+        fn landing_for_probe(&mut self, _: &Running, host: &str) -> Vec<IpAddr> {
             self.resolved += 1;
             #[cfg(windows)]
             self.probe_deadlines
@@ -1412,6 +1615,14 @@ mod tests {
         }
         fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
             self.log.push(format!("store_read {}", item.file_name()));
+            if item == StoreItem::Landing {
+                if self.landing_read_error {
+                    return Err("must not reach the wire".into());
+                }
+                if let Some(store) = &self.landing_store {
+                    return store.read(sid, item);
+                }
+            }
             if item == StoreItem::SubscriptionUrl {
                 if let Some(error) = self.url_read_error.take() {
                     return Err(error);
@@ -1589,6 +1800,7 @@ mod tests {
                 sid: r"..\..\Windows".into(),
                 is_admin_member: false,
                 is_elevated: false,
+                is_interactive: true,
             }),
         ] {
             let mut s = ServiceSession::new(host_for(&user.sid));
@@ -1700,6 +1912,78 @@ mod tests {
         assert_eq!(s.first_hop_check(false), FirstHopCheck::Unknown);
         s.connect(&params(), Some(&user)).unwrap();
         assert_eq!(s.first_hop_check(true), FirstHopCheck::Pinned);
+    }
+
+    #[test]
+    fn startup_restores_only_an_interrupted_owner_and_never_unlocks() {
+        use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+        use crate::protocol::{ErrorCode, Request, RequestLine, PROTOCOL_VERSION};
+        for first in [false, true] {
+            let user = standard_user();
+            let mut host = host_for(&user.sid);
+            host.recovered = [first, true].into();
+            let mut core = ServiceCore::new(
+                FakeGuard {
+                    installed: true,
+                    ..Default::default()
+                },
+                ServiceSession::new(host),
+            );
+            assert!(core.session().cleanup_pending());
+            core.recover_at_startup();
+            assert_eq!(core.session().cleanup_pending(), !first);
+            if first {
+                core.recover_at_startup();
+            } else {
+                let mut conn = Connection::with_caller(Some(user));
+                core.handle(
+                    &mut conn,
+                    RequestLine::new(
+                        1,
+                        Request::Hello {
+                            version: PROTOCOL_VERSION,
+                            client: "fixture".into(),
+                        },
+                    ),
+                );
+                let reply = core.handle(&mut conn, RequestLine::new(2, Request::Disconnect));
+                assert_eq!(
+                    reply.line.error.unwrap().code,
+                    ErrorCode::ForbiddenNotElevatedAdmin
+                );
+                assert!(core.session().cleanup_pending());
+            }
+            assert_eq!(core.session().host().log, ["recover"]);
+            if !first {
+                let mut admin = Connection::with_caller(Some(elevated_admin()));
+                core.handle(
+                    &mut admin,
+                    RequestLine::new(
+                        1,
+                        Request::Hello {
+                            version: PROTOCOL_VERSION,
+                            client: "fixture".into(),
+                        },
+                    ),
+                );
+                let result = core.handle(&mut admin, RequestLine::new(2, Request::Disconnect));
+                assert!(result.line.error.is_none());
+                assert_eq!(core.session().host().log, ["recover", "recover"]);
+                assert!(!core.session().cleanup_pending());
+            }
+            core.on_stop();
+            assert!(!core.session().cleanup_pending());
+            assert_eq!(core.guard().unlock_calls, 0);
+            assert!(core.session().host().started.is_empty());
+        }
+    }
+
+    #[test]
+    fn pending_without_a_live_owner_cannot_acknowledge_a_missing_receipt() {
+        let mut session = ServiceSession::new(FakeHost::default());
+        session.cleanup_pending = true;
+        assert!(session.disconnect().is_err());
+        assert!(session.cleanup_pending());
     }
 
     #[test]
@@ -2652,6 +2936,24 @@ mod tests {
         );
     }
     #[test]
+    fn subscription_cannot_commit_after_sidecar_exit() {
+        use std::sync::atomic::AtomicU8;
+        for after in [0, 1, 2] {
+            let user = standard_user();
+            let mut h = host_for(&user.sid);
+            h.http.insert(SUB_URL.into(), Ok(SUB.as_bytes().to_vec()));
+            h.process_state = Some(Arc::new(AtomicU8::new(0)));
+            h.state_after_http = Some(after);
+            let mut s = ServiceSession::new(h);
+            s.connect(&params(), Some(&user)).unwrap();
+            let result = s.update_subscription(Some(&sub_url()), Some(&user));
+            assert_eq!(s.host().fetched.len(), 1);
+            assert_eq!(result.is_ok(), after == 0);
+            assert_eq!(s.host().store.is_empty(), after != 0);
+        }
+    }
+
+    #[test]
     fn update_subscription_fetches_validates_and_stores_per_caller() {
         let user = standard_user();
         let mut h = host_for(&user.sid);
@@ -2810,6 +3112,29 @@ mod tests {
             assert!(s.connect_replacement(&p, Some(&user)).is_err());
             assert_eq!(s.host().started.len(), 1);
         }
+    }
+
+    #[test]
+    fn audit_review_front_label_hides_link() {
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        let raw_label = "https://example.invalid/mock";
+        let data = SUB.replace("ss-plain", raw_label);
+        h.http.insert(SUB_URL.into(), Ok(data.as_bytes().to_vec()));
+        let mut s = ServiceSession::new(h);
+        s.update_subscription(Some(&sub_url()), Some(&user))
+            .unwrap();
+        let list = s.list_fronts(Some(&user)).unwrap();
+        let (index, item) = list
+            .fronts
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| {
+                resolve_front_ref(data.as_bytes(), &entry.id).unwrap().name == raw_label
+            })
+            .unwrap();
+        assert_eq!(item.name, format!("ss #{}", index + 1));
+        assert!(list.fronts.iter().all(|f| !f.name.contains("://")));
     }
 
     #[test]

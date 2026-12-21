@@ -84,6 +84,8 @@ copy_table! {
     // Main button (fixed texts, see sketch §2.3) and the small line under it.
     BtnEnableConnect => "先启用保护，再连接", "Enable protection, then connect";
     BtnDisconnect => "断开", "Disconnect";
+    LoginConnect => "Windows 启动后自动连接", "Auto-connect at Windows sign-in";
+    LoginSaveFailed => "设置保存失败", "Could not save this setting";
     BtnRetry => "重试连接", "Retry connection";
     BtnReconnect => "重新连接", "Reconnect";
     BtnRefresh => "重新读取状态", "Read status again";
@@ -117,6 +119,14 @@ copy_table! {
     ExitPanelTitle => "落地（出口）", "Landing (exit)";
     ExitPanelBody => "只从本地文件导入。", "Only from a local file.";
     ImportTime => "导入时间", "Imported at";
+    LandingReload => "读取已保存出口", "Reload saved exit";
+    LandingStored => "已保存的出口", "Saved exit";
+    LandingSaved => "出口已保存，下次可直接使用", "Exit saved for future connections";
+    LandingLoaded => "已读取本机保存的出口", "Saved exit loaded";
+    LandingReading => "正在读取已保存的出口…", "Reading saved exit…";
+    LandingReadFailed => "无法读取已保存的出口，请重试或选择文件", "Could not read the saved exit. Retry or choose a file.";
+    LandingRetained => "新文件不能用于连接，已保留原出口", "Cannot connect with this file. Previous exit kept.";
+    LandingAutoSave => "导入成功后自动保存在本机", "Successful imports are saved on this PC";
     ExitPanelNext => "新文件从下次连接起使用", "A new file is used from the next connection";
     AccelPanelTitle => "加速（可选）", "Acceleration (optional)";
     AccelSaved => "加速节点", "Acceleration";
@@ -190,6 +200,8 @@ copy_table! {
     ActCheck => "检查", "Check";
     ActLogDir => "日志文件夹", "Log folder";
     ActUnlock => "紧急解除", "Emergency unlock";
+    ReleaseNow => "断开并解除保护", "Disconnect and turn off protection";
+    ReleaseBlocked => "解除保护", "Turn off protection";
 
     // Protected window footer.
     FooterProtected => "你的 VPS 运营方可以看到出口流量", "Your VPS operator can see your exit traffic";
@@ -254,6 +266,8 @@ copy_table! {
     ConnRestore => "路由或 DNS 恢复失败", "Route or DNS restore failed";
     ConnStart => "会话启动失败，阶段未知", "Session startup failed at an unknown stage";
     ConnWinHash => "Wintun 文件验证未通过", "Wintun integrity check failed";
+    ConnSupervision => "无法确认隧道进程正在运行，请检查守卫状态", "Cannot verify the tunnel process is running. Check guard status";
+    ConnRestrictedLaunch => "无法以受限权限启动隧道进程", "Cannot start the tunnel process with restricted privileges";
     ErrRejected => "服务拒绝请求或回复无效", "The service rejected the request or the reply was invalid";
 
     // Emergency unlock overlay.
@@ -345,6 +359,31 @@ copy_table! {
     FrSubSaved => "订阅已保存；不选节点则直连 VPS", "Subscription saved; without a chosen node you connect straight to your VPS";
     FrSkipAccel => "跳过，直接连 VPS", "Skip, connect straight to the VPS";
     FrPickFront => "选择节点", "Choose a node";
+    FilterAll => "所有节点", "All nodes";
+    FilterWorking => "上次可用", "Last check passed";
+    FilterFast => "响应时间 A", "Fast (A)";
+    FilterNormal => "响应时间 B", "Medium (B)";
+    FilterSlow => "响应时间 C", "Slow (C)";
+    FilterRefresh => "读取记录", "Load history";
+    FrontPort => "直连检查 TCP 端口", "Direct TCP test";
+    FrontBusy => "请稍后再检查端口", "Wait 3 seconds between port tests";
+    FrontConnect => "启用保护并连接检查", "Protect, connect & check";
+    FrontCheck => "检查当前连接", "Check active connection";
+    FrontPick => "请先选择加速节点", "Select an accelerator first";
+    FrontDirect => "检查端口会在未受保护时直接连接所选节点。", "The port test contacts the selected node directly without protection.";
+    FrontReady => "第 5 步连接后自动检查出口。", "Step 5 checks the exit after connecting.";
+    FrontChecking => "正在检查所选节点…", "Checking selected node…";
+    FrontReachable => "TCP 连接成功，出口未检查", "TCP connected. Exit untested.";
+    FrontUnreachable => "TCP 连接失败或超时", "TCP connection failed or timed out";
+    FrontUnsupported => "此节点不支持 TCP 端口检查", "This node does not support a TCP port test";
+    FrontUnavailable => "无法检查此节点，请确认守卫状态和节点选择", "Check unavailable. Verify protection and the selected node.";
+    FrontNotActive => "当前连接未使用所选节点", "This node is not in use by the active connection";
+    FilterWaiting => "正在读取", "Reading results";
+    FilterFailed => "上次检查失败", "Last check failed";
+    FilterUnknown => "未检查", "Not checked";
+    FilterEmpty => "没有可用记录。连接后检查出口。", "No matching results. Connect and check the exit.";
+    FilterError => "无法读取检查结果", "Could not read check results";
+    FilterHint => "上次出口检查 · 响应时间 A < B < C", "Last exit check · fastest A to slowest C";
 
     // Step 5: summary, then the fixed main button.
     FrReadyTitle => "准备就绪", "Ready";

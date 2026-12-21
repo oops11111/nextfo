@@ -89,14 +89,16 @@ pub trait Runner: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemRunner;
 
+mod journal;
 #[path = "restore_dns.rs"]
 mod restore_dns;
+pub use journal::{replay_recovery, RecoveryWriter};
 impl Runner for SystemRunner {
     fn classify_dns(&self, nic: &mut PhysicalNic) -> Result<(), TunSessionError> {
         restore_dns::classify(nic)
     }
     fn verify_dns(&self, nic: &PhysicalNic) -> Result<(), TunSessionError> {
-        let now = read_physical_nic_with(self, nic.index, &nic.alias)
+        let now = read_physical_nic_with(self, nic.index, nic.alias.as_str())
             .map_err(|_| TunSessionError::DnsSnapshotUnavailable)?;
         restore_dns::verify(nic, &now)
     }
@@ -226,6 +228,7 @@ pub struct DefaultRouteRow {
 /// Guard that restores routes and DNS when dropped.
 pub struct WindowsTunGuard {
     runner: Arc<dyn Runner>,
+    recovery: Option<journal::Journal>,
     nic: PhysicalNic,
     /// Other physical NICs holding an IPv4 default route, snapshotted
     /// when DNS is hijacked so their DNS is hijacked and restored too.
@@ -257,12 +260,22 @@ struct AddedRoute {
 
 /// Route keys are typed so generated PowerShell never interpolates an
 /// unvalidated host/alias. ActiveStore, metric 1 and NetMgmt are fixed.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RouteIdentity {
     destination: IpAddr,
     prefix: u8,
     interface: u32,
     next_hop: IpAddr,
+}
+
+fn ipv6_block() -> RouteIdentity {
+    RouteIdentity {
+        destination: IpAddr::V6(std::net::Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0)),
+        prefix: 3,
+        interface: 1,
+        next_hop: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    }
 }
 
 impl std::fmt::Debug for RouteIdentity {
@@ -288,7 +301,7 @@ impl RoutePurpose {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum RouteOwnership {
     /// A controlled helper receipt confirmed this invocation created it.
     Created,
@@ -779,6 +792,7 @@ impl WindowsTunGuard {
     pub fn new(nic: PhysicalNic) -> Self {
         Self {
             runner: Arc::new(SystemRunner),
+            recovery: None,
             nic,
             extra_dns_nics: Vec::new(),
             added: Vec::new(),
@@ -816,11 +830,22 @@ impl WindowsTunGuard {
         &mut self,
         exceptions: &[RouteException],
     ) -> Result<(), TunSessionError> {
-        // Route setup may mutate before it fails; record that a TUN
-        // session ran so restore() attempts split-default cleanup.
-        self.routes_applied = true;
+        // Keep legacy cleanup timing for non-journaled callers. The service
+        // checks for existing split defaults before admitting a child.
+        if self.recovery.is_none() {
+            self.routes_applied = true;
+        }
         self.add_exceptions(exceptions)?;
-        self.add_ipv6_unreachability()
+        self.add_ipv6_unreachability()?;
+        if !self.routes_applied {
+            journal::check_splits(self.runner.as_ref())?;
+            self.routes_applied = true;
+            if let Err(error) = self.checkpoint() {
+                self.routes_applied = false;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Whether split-default cleanup is still owed: routes were applied
@@ -832,7 +857,10 @@ impl WindowsTunGuard {
 
     /// Whether this owner still has known or uncertain mutations to restore.
     pub fn has_cleanup_resources(&self) -> bool {
-        self.dns_changed || !self.added.is_empty() || self.split_cleanup_pending()
+        self.dns_changed
+            || !self.added.is_empty()
+            || self.split_cleanup_pending()
+            || self.retirement_pending()
     }
 
     /// Ledger facts only, not current system state. The routes flag
@@ -840,7 +868,9 @@ impl WindowsTunGuard {
     /// both are route-restoration work this owner still owes.
     pub fn pending_steps(&self) -> (bool, bool) {
         (
-            !self.added.is_empty() || self.split_cleanup_pending(),
+            !self.added.is_empty()
+                || self.split_cleanup_pending()
+                || (!self.dns_changed && self.retirement_pending()),
             self.dns_changed,
         )
     }
@@ -933,6 +963,9 @@ impl WindowsTunGuard {
         }
         // Keep the original snapshots. Never advance over an ambiguous
         // write, and never replay the already completed NICs on retry.
+        if self.recovery.is_some() {
+            return self.apply_journaled_dns(policy);
+        }
         let nics = std::iter::once(&self.nic).chain(&self.extra_dns_nics);
         for nic in nics.skip(self.dns_applied_prefix) {
             self.dns_changed = true;
@@ -965,16 +998,25 @@ impl WindowsTunGuard {
         })
     }
 
-    /// Restores routes and DNS. Idempotent. Always attempts every step.
+    /// Restore independent steps even after failures. A failed journal
+    /// retirement pauses changes until the smaller record is durable.
     pub fn restore(&mut self) -> Result<(), TunSessionError> {
         let _cleanup = crate::windows_helper::enter_cleanup();
         if self.restored {
             return Ok(());
         }
+        if self.retirement_pending() {
+            self.commit_retirement()?;
+        }
         let mut errors = Vec::new();
 
         if self.dns_changed {
-            match self.restore_dns() {
+            let restored = if self.recovery.is_some() {
+                self.restore_journaled_dns()
+            } else {
+                self.restore_dns()
+            };
+            match restored {
                 Ok(()) => {
                     self.dns_changed = false;
                     self.dns_applied_prefix = 0;
@@ -983,23 +1025,41 @@ impl WindowsTunGuard {
                 }
                 Err(e) => {
                     self.dns_restore_pending = true;
+                    if self.retirement_pending() {
+                        return Err(e);
+                    }
                     errors.push(e.to_string());
                 }
             }
         }
         let runner = Arc::clone(&self.runner);
-        self.added.retain(|added| {
-            match restore_route(runner.as_ref(), &added.identity, added.ownership) {
-                Ok(()) => false,
+        let mut i = 0;
+        while i < self.added.len() {
+            let added = &self.added[i];
+            let result = if self.recovery.is_some() {
+                journal::restore_exact(
+                    runner.as_ref(),
+                    &self.nic.identity,
+                    &added.identity,
+                    added.ownership,
+                )
+            } else {
+                restore_route(runner.as_ref(), &added.identity, added.ownership)
+            };
+            match result {
+                Ok(()) => {
+                    self.added.remove(i);
+                    self.commit_retirement()?;
+                }
                 Err(error) => {
                     errors.push(format!(
                         "failed to restore {} route: {error}",
                         added.purpose.label()
                     ));
-                    true
+                    i += 1;
                 }
             }
-        });
+        }
         // Never delete split defaults by destination alone. They are
         // installed by the sidecar, not owned by this route ledger, so
         // they get their own verified cleanup: only a row matching the
@@ -1009,7 +1069,10 @@ impl WindowsTunGuard {
         // step a normal stop would leave a blackhole behind.
         if self.split_cleanup_pending() {
             match cleanup_split_defaults(runner.as_ref()) {
-                Ok(()) => self.split_defaults_cleaned = true,
+                Ok(()) => {
+                    self.split_defaults_cleaned = true;
+                    self.commit_retirement()?;
+                }
                 Err(error) => errors.push(format!("split-default cleanup failed: {error}")),
             }
         }
@@ -1087,15 +1150,7 @@ impl WindowsTunGuard {
         // route as preexisting and every setup may report a duplicate
         // instead of reusing it. Do NOT loosen this comparison without
         // live `Get-NetRoute` evidence.
-        self.ensure_route(
-            RouteIdentity {
-                destination: IpAddr::V6(std::net::Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0)),
-                prefix: 3,
-                interface: 1,
-                next_hop: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-            },
-            RoutePurpose::Ipv6Block,
-        )
+        self.ensure_route(ipv6_block(), RoutePurpose::Ipv6Block)
     }
 
     fn ensure_route(
@@ -1120,17 +1175,23 @@ impl WindowsTunGuard {
             purpose,
             ownership: RouteOwnership::Uncertain,
         });
-        match route_receipt(
-            self.runner.as_ref(),
-            &route_script(&identity, RouteAction::Ensure),
-        ) {
+        if let Err(error) = self.checkpoint() {
+            self.added.pop();
+            return Err(error);
+        }
+        let script = if self.recovery.is_some() {
+            journal::checked_route(&self.nic.identity, &identity, RouteAction::Ensure)
+        } else {
+            route_script(&identity, RouteAction::Ensure)
+        };
+        match route_receipt(self.runner.as_ref(), &script) {
             Ok(RouteReceipt::Created) => {
                 self.added.last_mut().expect("pending route").ownership = RouteOwnership::Created;
-                Ok(())
+                self.checkpoint()
             }
             Ok(RouteReceipt::Preexisting) => {
                 self.added.pop();
-                Ok(())
+                self.checkpoint()
             }
             _ => Err(TunSessionError::Command(
                 self.unconfirmed_route_detail(purpose),
@@ -1444,15 +1505,19 @@ fn snapshot_other_default_nics(
         {
             continue;
         }
-        nics.push(read_physical_nic_with(runner, row.if_index, &row.alias)?);
+        nics.push(read_physical_nic_with(
+            runner,
+            row.if_index,
+            row.alias.as_str(),
+        )?);
     }
     Ok(nics)
 }
 
-fn read_physical_nic_with(
+fn read_physical_nic_with<'a>(
     runner: &dyn Runner,
     index: u32,
-    alias: &str,
+    alias: impl Into<Option<&'a str>>,
 ) -> Result<PhysicalNic, TunSessionError> {
     let script = format!(
         r#"
@@ -1469,10 +1534,10 @@ $gw = $null
 if ($cfg -and $cfg.IPv4DefaultGateway) {{
   $gw = $cfg.IPv4DefaultGateway.NextHop
 }}
-$dns = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue
+$dns = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction Stop
 $dnsAddrs = @()
 if ($dns) {{ $dnsAddrs = @($dns.ServerAddresses) }}
-$dns6 = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue
+$dns6 = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction Stop
 $dns6Addrs = @()
 if ($dns6) {{ $dns6Addrs = @($dns6.ServerAddresses) }}
 [pscustomobject]@{{
@@ -1493,7 +1558,11 @@ exit 0
     Ok(nic)
 }
 
-fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic, TunSessionError> {
+fn parse_nic_json<'a>(
+    index: u32,
+    alias: impl Into<Option<&'a str>>,
+    trimmed: &str,
+) -> Result<PhysicalNic, TunSessionError> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Nic {
@@ -1501,17 +1570,15 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
         alias: String,
         gateway: Option<String>,
         subnets: Vec<String>,
-        dns: Vec<String>,
+        dns: Vec<std::net::Ipv4Addr>,
         dhcp_dns: Option<bool>,
-        #[serde(default)]
-        dns6: Vec<String>,
+        dns6: Vec<std::net::Ipv6Addr>,
         #[serde(default)]
         dhcp_dns6: Option<bool>,
     }
-    let nic: Nic = serde_json::from_str(trimmed).map_err(|e| {
-        TunSessionError::Command(format!("failed to parse physical NIC snapshot: {e}"))
-    })?;
-    if nic.identity.trim().is_empty() || nic.alias != alias {
+    let nic: Nic = serde_json::from_str(trimmed)
+        .map_err(|_| TunSessionError::Command("failed to parse physical NIC snapshot".into()))?;
+    if nic.identity.trim().is_empty() || alias.into().is_some_and(|alias| nic.alias != alias) {
         return Err(TunSessionError::AdapterChanged);
     }
     let gateway_v4 = match nic.gateway {
@@ -1540,18 +1607,9 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
             subnets.push((addr, prefix_len));
         }
     }
-    let mut dns_v4 = Vec::new();
-    for d in nic.dns {
-        if let Ok(ip) = d.parse::<IpAddr>() {
-            dns_v4.push(ip);
-        }
-    }
-    let mut dns_v6 = Vec::new();
-    for d in nic.dns6 {
-        if let Ok(ip) = d.parse::<IpAddr>() {
-            dns_v6.push(ip);
-        }
-    }
+    // The snapshot is the restore source. Never shorten a list on a parse error.
+    let dns_v4 = nic.dns.into_iter().map(IpAddr::V4).collect();
+    let dns_v6 = nic.dns6.into_iter().map(IpAddr::V6).collect();
     // Fixture modes only. Production replaces these with per-family DNS settings.
     let dns_v4_dhcp = nic.dhcp_dns.unwrap_or(true);
     let dns_v6_dhcp = nic.dhcp_dns6.unwrap_or(true);
@@ -1560,7 +1618,7 @@ fn parse_nic_json(index: u32, alias: &str, trimmed: &str) -> Result<PhysicalNic,
     Ok(PhysicalNic {
         index,
         identity: nic.identity,
-        alias: alias.to_string(),
+        alias: nic.alias,
         gateway_v4,
         subnets,
         dns_v4,
@@ -1609,6 +1667,10 @@ fn route_receipt(runner: &dyn Runner, script: &str) -> Result<RouteReceipt, &'st
 /// matches the full destination/interface/next-hop key. No localized OS
 /// success/error text is interpreted as evidence of ownership or absence.
 fn route_script(route: &RouteIdentity, action: RouteAction) -> String {
+    route_script_checked(route, action, "")
+}
+
+fn route_script_checked(route: &RouteIdentity, action: RouteAction, check: &str) -> String {
     let family = if route.destination.is_ipv4() {
         "IPv4"
     } else {
@@ -1624,6 +1686,7 @@ function Read-ExactRoute {{
     Where-Object {{ $_.DestinationPrefix -eq $destination -and $_.InterfaceIndex -eq $interface -and $_.NextHop -eq $nextHop }})
 }}
 $rows = @(Read-ExactRoute)
+{check}
 "#,
         route.destination, route.prefix, route.interface, route.next_hop
     );
@@ -1898,10 +1961,17 @@ fn restore_route(
         RouteOwnership::Created => RouteAction::RemoveOwned,
         RouteOwnership::Uncertain => RouteAction::Inspect,
     };
-    match (
+    accept_restoration(
         ownership,
         route_receipt(runner, &route_script(route, action))?,
-    ) {
+    )
+}
+
+fn accept_restoration(
+    ownership: RouteOwnership,
+    receipt: RouteReceipt,
+) -> Result<(), &'static str> {
+    match (ownership, receipt) {
         (_, RouteReceipt::Absent) | (RouteOwnership::Created, RouteReceipt::Removed) => Ok(()),
         (RouteOwnership::Uncertain, _) => {
             Err("route ownership is unconfirmed; no route was deleted")
@@ -1926,6 +1996,9 @@ fn powershell(runner: &dyn Runner, script: &str) -> Result<String, TunSessionErr
 }
 
 #[cfg(test)]
+mod journal_tests;
+
+#[cfg(test)]
 #[path = "tun_recovery_tests.rs"]
 mod recovery_tests;
 
@@ -1934,7 +2007,7 @@ mod tests {
     use super::*;
     #[test]
     fn physical_snapshot_requires_adapter_identity_and_matching_alias() {
-        let json = r#"{"identity":"fixture-guid","alias":"fixture","gateway":"192.0.2.1","subnets":[],"dns":[],"dhcpDns":true}"#;
+        let json = r#"{"identity":"fixture-guid","alias":"fixture","gateway":"192.0.2.1","subnets":[],"dns":[],"dns6":[],"dhcpDns":true}"#;
         assert_eq!(
             parse_nic_json(12, "fixture", json).unwrap().identity,
             "fixture-guid"
@@ -1947,6 +2020,35 @@ mod tests {
             &json.replace("\"identity\":\"fixture-guid\",", "")
         )
         .is_err());
+    }
+    #[test]
+    fn dns_snapshot_rejects_partial_and_wrong_family_lists() {
+        let mut sample = serde_json::json!({
+            "identity": "synthetic", "alias": "fake", "subnets": [],
+            "dns": ["192.0.2.8", "192.0.2.4"], "dns6": ["2001:db8::8", "2001:db8::4"]
+        });
+        let parse = |value: &serde_json::Value| parse_nic_json(5, "fake", &value.to_string());
+        let nic = parse(&sample).unwrap();
+        assert_eq!(
+            nic.dns_v4.iter().map(IpAddr::to_string).collect::<Vec<_>>(),
+            ["192.0.2.8", "192.0.2.4"]
+        );
+        assert_eq!(
+            nic.dns_v6.iter().map(IpAddr::to_string).collect::<Vec<_>>(),
+            ["2001:db8::8", "2001:db8::4"]
+        );
+        for (family, bad) in [
+            ("dns6", "fe80::53%5"),
+            ("dns", "bad"),
+            ("dns", "::1"),
+            ("dns6", "192.0.2.4"),
+        ] {
+            let mut broken = sample.clone();
+            broken[family][1] = bad.into();
+            assert!(parse(&broken).is_err());
+        }
+        sample.as_object_mut().unwrap().remove("dns6");
+        assert!(parse(&sample).is_err());
     }
     include!("readiness_fault_tests.rs");
     use std::collections::VecDeque;
@@ -2219,6 +2321,7 @@ mod tests {
     fn guard_with(fake: Arc<FakeRunner>, nic: PhysicalNic) -> WindowsTunGuard {
         WindowsTunGuard {
             runner: fake,
+            recovery: None,
             nic,
             extra_dns_nics: Vec::new(),
             added: Vec::new(),
@@ -2488,7 +2591,7 @@ mod tests {
         );
         fake.push(
             0,
-            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dhcpDns":true}"#,
+            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dns6":[],"dhcpDns":true}"#,
             b"",
         );
         let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
@@ -2644,7 +2747,7 @@ mod tests {
             0,
             serde_json::json!({
                 "identity": identity, "alias": "fixture", "subnets": [],
-                "dns": [], "dhcpDns": dhcp
+                "dns": [], "dns6": [], "dhcpDns": dhcp
             })
             .to_string()
             .as_bytes(),
@@ -2718,7 +2821,7 @@ mod tests {
             fake.push(
                 0,
                 serde_json::json!({
-                    "identity": "same-guid", "alias": alias, "subnets": [], "dns": []
+                    "identity": "same-guid", "alias": alias, "subnets": [], "dns": [], "dns6": []
                 })
                 .to_string()
                 .as_bytes(),
@@ -2736,7 +2839,7 @@ mod tests {
         fake.push(0, br#"[{"physical":true,"metric":21,"destination":"0.0.0.0/0","ifIndex":14,"alias":"B","description":"fixture","mediaType":"802.3"}]"#, b"");
         fake.push(
             0,
-            br#"{"identity":"same-guid","alias":"B","subnets":[],"dns":[]}"#,
+            br#"{"identity":"same-guid","alias":"B","subnets":[],"dns":[],"dns6":[]}"#,
             b"",
         );
         assert!(guard.apply_physical_dns_hijack_target().is_err());
@@ -2835,12 +2938,12 @@ mod tests {
         );
         fake.push(
             0,
-            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dhcpDns":true}"#,
+            br#"{"identity":"other-guid","alias":"Wi-Fi","gateway":"192.168.2.1","subnets":["192.168.2.5/24"],"dns":[],"dns6":[],"dhcpDns":true}"#,
             b"",
         );
         fake.push(
             0,
-            br#"{"identity":"third-guid","alias":"USB LAN","gateway":"192.168.3.1","subnets":["192.168.3.5/24"],"dns":[],"dhcpDns":true}"#,
+            br#"{"identity":"third-guid","alias":"USB LAN","gateway":"192.168.3.1","subnets":["192.168.3.5/24"],"dns":[],"dns6":[],"dhcpDns":true}"#,
             b"",
         );
         // Hijack writes (IPv4 then IPv6 per NIC): 12 ok, 13 ok, 14 fails.

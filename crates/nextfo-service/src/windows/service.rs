@@ -44,12 +44,13 @@ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 /// SCM hint, not a deadline after which it is safe to abandon a worker.
 const STOP_WAIT_HINT: Duration = Duration::from_secs(5);
 /// Idle wake-up of the event loop when nothing is pending.
-const IDLE_TICK: Duration = Duration::from_secs(60);
+const IDLE_TICK: Duration = Duration::from_secs(1);
 
 /// Events for the service main loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Event {
     Stop,
+    ProcessWake,
     NetChange,
     Resume,
 }
@@ -442,18 +443,24 @@ fn run_service() -> windows_service::Result<()> {
     };
     let audit = sink_for(&log_setup);
     let registration_done = Arc::new(AtomicBool::new(false));
+    let process_tx = event_tx.clone();
     let host = WindowsHost::new(dirs.run)
+        .with_process_wake(Arc::new(move || {
+            let _ = process_tx.send(Event::ProcessWake);
+        }))
         .with_stop(stop.clone())
         .with_registration(Arc::clone(&registration_done))
         .with_store(dirs.config);
     mark(Stage::WorkdirCleanup, true);
+    let session = ServiceSession::new(host);
+    let interrupted = crate::core::SessionBackend::cleanup_pending(&session);
     let core = Arc::new(Mutex::new(
         ServiceCore::new_with_instance(
             RealGuard,
             // M5 PR-d2: real sessions (shared nextfo-session flow) with the
             // work directory under %ProgramData%\Nextfo\run; PR-e1: the
             // per-caller config under %ProgramData%\Nextfo\config.
-            ServiceSession::new(host),
+            session,
             super::instance::generate(),
         )
         .with_audit_box(audit)
@@ -495,6 +502,16 @@ fn run_service() -> windows_service::Result<()> {
             updates.running()
         });
 
+    // No network work on clean startup. Only sealed records are eligible,
+    // after SCM Running. Serialize recovery with pipe requests.
+    if interrupted && running_status.is_ok() && !stop.is_requested() {
+        if let Ok(mut owner) = core.lock() {
+            if !stop.is_requested() {
+                owner.recover_at_startup();
+            }
+        }
+    }
+
     // Registration may take time. Status and authorized recovery stay available
     // but pin_binary refuses new sessions until this attempt has settled.
     let mut notifier = if running_status.is_ok() && !stop.is_requested() {
@@ -517,18 +534,36 @@ fn run_service() -> windows_service::Result<()> {
     let start = Instant::now();
     let now_ms = || start.elapsed().as_millis() as u64;
     let mut debouncer = Debouncer::default();
+    let mut process_pending = false;
     while running_status.is_ok() && !stop.is_requested() {
+        // A pipe call can still own the core when the exact process signals.
+        // Keep the wake pending while busy. Never wait on the core from the
+        // process thread or consume a notification as proof of death.
+        let tick = if process_pending {
+            Duration::from_millis(25)
+        } else {
+            IDLE_TICK
+        };
         let wait = debouncer
             .deadline()
             .map(|d| Duration::from_millis(d.saturating_sub(now_ms())))
-            .unwrap_or(IDLE_TICK);
+            .unwrap_or(tick)
+            .min(tick);
         match event_rx.recv_timeout(wait) {
             Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Event::ProcessWake) => process_pending = true,
             Ok(Event::NetChange | Event::Resume) => debouncer.event(now_ms()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if stop.is_requested() {
             break;
+        }
+        // Don't queue behind an active request or delay stop admission.
+        if let Ok(mut owner) = core.try_lock() {
+            if !stop.is_requested() {
+                owner.reap_exited_child();
+                process_pending = false;
+            }
         }
         if debouncer.fire_if_due(now_ms()) {
             // Re-detect + one-transaction re-apply inside the session;

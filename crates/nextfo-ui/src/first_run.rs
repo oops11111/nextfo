@@ -357,6 +357,20 @@ impl FirstRun {
         self.exit.as_ref()
     }
 
+    /// Step 3 only. Reuse the service's validated copy, never a remembered
+    /// path. A restored copy has no authoritative client-side file name.
+    #[cfg(windows)]
+    pub(crate) fn restore_exit(&mut self, summary: Option<&LandingSummary>) {
+        if self.step == Step::Exit && self.busy.is_none() {
+            self.exit = summary.map(|s| ImportedExit {
+                file_name: String::new(),
+                protocol: s.protocol.clone(),
+                connect_ready: s.connect_ready,
+            });
+            self.problem = None;
+        }
+    }
+
     /// Step 4 result.
     pub fn accel(&self) -> Accel {
         self.accel
@@ -445,7 +459,7 @@ impl FirstRun {
         };
         let pristine =
             g.is_clean() && s.session == SessionState::Idle && s.ui == UiState::Unprotected;
-        let blocking = g.provider_present && g.sublayer_present && g.block_filters > 0;
+        let blocking = g.blocking_shape();
         if pristine || blocking {
             self.guard_hint = None;
             self.step = Step::Promise;
@@ -759,7 +773,7 @@ pub(crate) fn blocking_status() -> StatusReport {
             provider_present: true,
             sublayer_present: true,
             permit_filters: 0,
-            block_filters: 1,
+            block_filters: 2,
         }),
         guard_error: None,
         audit_degraded: false,

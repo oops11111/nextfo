@@ -5,7 +5,21 @@ fn painted_texts(
     lang: Lang,
     filename: Option<&str>,
 ) -> Vec<(String, egui::Rect, egui::Rect)> {
-    render_at(scene, lang, filename, Vec2::from(WINDOW_SIZE), 1.25, None)
+    render_at(
+        scene,
+        lang,
+        filename,
+        Vec2::from(WINDOW_SIZE),
+        1.25,
+        FrameView::Initial,
+    )
+}
+
+enum FrameView {
+    Initial,
+    Dashboard(UiState),
+    ListBottom,
+    Selected(UiState),
 }
 
 fn render_at(
@@ -14,7 +28,7 @@ fn render_at(
     filename: Option<&str>,
     size: Vec2,
     scale: f32,
-    state: Option<UiState>,
+    view: FrameView,
 ) -> Vec<(String, egui::Rect, egui::Rect)> {
     fn collect(
         shape: &egui::epaint::Shape,
@@ -60,7 +74,21 @@ fn render_at(
             app.first_run = Some(fr);
         }
     }
-    if let Some(state) = state {
+    let scroll = matches!(view, FrameView::ListBottom | FrameView::Selected(_));
+    let chosen = if let FrameView::Selected(state) = view {
+        let id = fronts().fronts.pop().unwrap().id;
+        app.vm.apply_status(Some(crate::model::tests::status(state, 2)));
+        if state == UiState::Protected {
+            app.vm.apply_diagnostic(0, crate::model::tests::diagnostic(1, 1));
+        }
+        if let Some(fr) = &mut app.first_run {
+            fr.choose_front(Some(id.clone()));
+        } else {
+            assert!(app.vm.select_front(Some(id.clone())));
+        }
+        Some(id)
+    } else { None };
+    if let FrameView::Dashboard(state) = view {
         app.vm.show(View::Main);
         app.vm
             .apply_status(Some(crate::model::tests::status(state, 2)));
@@ -70,17 +98,32 @@ fn render_at(
     setup_style(&ctx);
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
     let mut painted = Vec::new();
-    for frame in 0..3 {
+    let last_frame = if scroll { 24 } else { 2 };
+    for frame in 0..=last_frame {
         let mut input = egui::RawInput {
             screen_rect: Some(screen),
-            time: Some(frame as f64 / 60.0),
+            time: Some(frame as f64 / if scroll { 15.0 } else { 60.0 }),
             ..Default::default()
         };
         let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
         viewport.native_pixels_per_point = Some(scale);
         viewport.inner_rect = Some(screen);
+        if scroll && (2..18).contains(&frame) {
+            // Scroll the outer panel, then the nested node list under the pointer.
+            let y = if frame < 5 { 260. } else { 390. };
+            input
+                .events
+                .push(egui::Event::PointerMoved(egui::pos2(238., y)));
+            input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Page,
+                delta: Vec2::new(0., -2.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
         let mut output = ctx.run_ui(input, |ui| app.draw_ui(ui));
-        if frame == 2 {
+        if frame == last_frame {
             for shape in &output.shapes {
                 collect(&shape.shape, shape.clip_rect, &mut painted);
             }
@@ -88,18 +131,38 @@ fn render_at(
         output.textures_delta.clear();
     }
     assert!(jobs.try_recv().is_err());
-    assert!(app.vm.meta.front_ref.is_none());
     if let Some(fr) = &app.first_run {
-        assert!(fr.chosen().is_none());
+        assert_eq!(fr.chosen(),chosen.as_deref());
+        assert!(app.vm.meta.front_ref.is_none());
+    } else {
+        assert_eq!(app.vm.meta.front_ref,chosen);
     }
     assert!(!painted.is_empty(), "production frame must contain text");
     painted
 }
 
 #[test]
-fn responsive_dashboard_keeps_state_and_action_visible_and_wraps_at_720() {
+fn native_window_is_locked_to_the_previous_minimum() {
+    let viewport = window_viewport();
+    let fixed = Some(Vec2::new(480., 560.));
+    assert_eq!(viewport.inner_size, fixed);
+    assert_eq!(viewport.min_inner_size, fixed);
+    assert_eq!(viewport.max_inner_size, fixed);
+    assert_eq!(viewport.resizable, Some(false));
+    assert_eq!(viewport.maximize_button, Some(false));
+    assert_ne!(viewport.maximized, Some(true));
+    assert_ne!(viewport.minimize_button, Some(false));
+}
+
+#[test]
+fn dashboard_keeps_compact_rows_and_primary_action_at_all_scales() {
+    // Larger synthetic surfaces exercise the old breakpoints. The native
+    // window only uses the first size, regardless of the monitor's DPI.
     for (width, height, dpi) in [
         (480., 560., 1.0),
+        (480., 560., 1.25),
+        (480., 560., 1.5),
+        (480., 560., 2.0),
         (519., 580., 1.5),
         (520., 670., 1.25),
         (719., 670., 1.5),
@@ -122,8 +185,14 @@ fn responsive_dashboard_keeps_state_and_action_visible_and_wraps_at_720() {
                     Key::BtnDisconnect,
                 ),
             ] {
-                let painted =
-                    render_at(Scene::ExitResidentLong, lang, None, size, dpi, Some(state));
+                let painted = render_at(
+                    Scene::ExitResidentLong,
+                    lang,
+                    None,
+                    size,
+                    dpi,
+                    FrameView::Dashboard(state),
+                );
                 let find = |key: Key| {
                     painted
                         .iter()
@@ -142,30 +211,30 @@ fn responsive_dashboard_keeps_state_and_action_visible_and_wraps_at_720() {
                     (primary.center().x - width / 2.).abs() < 4.,
                     "primary alignment {size:?} {primary:?}"
                 );
-                let left = find(Key::CardExit);
-                let right = find(Key::ActAccel);
-                assert_eq!(
-                    (left.center().y - right.center().y).abs() < 3.,
-                    width >= 720.
-                );
+                let exit = find(Key::CardExit);
+                let accel = find(Key::ActAccel);
+                assert!(primary.bottom() < exit.top());
+                assert!(exit.bottom() < accel.top());
                 let first = find(Key::ActDiagnostics);
                 let last = find(Key::ActionAccel);
-                assert_eq!(
-                    (first.center().y - last.center().y).abs() < 3.,
-                    width >= 720.
-                );
+                assert!(first.bottom() < last.top());
+                assert!(first.right() < last.left());
+                find(Key::LoginConnect);
+                if state == UiState::Protected {
+                    find(Key::ReleaseNow);
+                }
             }
         }
     }
 }
 
 #[test]
-fn narrow_panel_actions_and_confirmations_survive_dpi_and_list_overflow() {
+fn fixed_panel_actions_and_confirmations_survive_dpi_and_list_overflow() {
     for lang in [Lang::En, Lang::Zh] {
         for scene in SCENES {
-            let size = Vec2::from(MIN_SIZE);
+            let size = Vec2::from(WINDOW_SIZE);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            let painted = render_at(scene, lang, None, size, 1.5, None);
+            let painted = render_at(scene, lang, None, size, 1.5, FrameView::Initial);
             for key in required_labels(scene) {
                 assert!(
                     painted.iter().any(|(text, b, clip)| text == key.text(lang)
@@ -178,8 +247,63 @@ fn narrow_panel_actions_and_confirmations_survive_dpi_and_list_overflow() {
     }
 }
 
+#[test]
+fn scrolling_reaches_the_last_node_without_moving_footer_actions_offscreen() {
+    let size = Vec2::from(WINDOW_SIZE);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let nodes = fronts();
+    let last = &nodes.fronts.last().unwrap().name;
+    for lang in [Lang::Zh, Lang::En] {
+        for (scene, action) in [
+            (Scene::AccelFirst150, Key::FrContinue),
+            (Scene::AccelResident150, Key::FrUpdateSub),
+        ] {
+            let painted = render_at(scene, lang, None, size, 1.25, FrameView::ListBottom);
+            for label in [last.as_str(), action.text(lang)] {
+                assert!(
+                    painted
+                        .iter()
+                        .any(|(text, rect, clip)| text.starts_with(label)
+                            && screen.expand(2.).contains_rect(*rect)
+                            && clip.expand(2.).contains_rect(*rect)),
+                    "Missing last node or footer at {scene:?} {lang:?}. Matched bounds and clips {:?}, last painted row {:?}",
+                    painted.iter().filter(|(text, _, _)| text.starts_with(label))
+                        .map(|(_, rect, clip)| (rect, clip)).collect::<Vec<_>>(),
+                    painted.iter().rev().find_map(|(text, rect, clip)| {
+                        let row = text.get(..3)?.parse::<usize>().ok()?;
+                        Some((row, rect, clip))
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_node_actions_fit_above_the_footer_when_scrolled() {
+    let size = Vec2::from(WINDOW_SIZE);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    for lang in [Lang::Zh, Lang::En] {
+        for (scene,state,keys) in [
+            (Scene::AccelFirst150,UiState::Unprotected,vec![Key::FrontPort, Key::FrContinue]),
+            (Scene::AccelResident150,UiState::Unprotected,vec![Key::FrontPort, Key::FrontConnect,Key::FrUpdateSub]),
+            (Scene::AccelResident150,UiState::Protected,vec![Key::FrontCheck,Key::FrUpdateSub]),
+        ] {
+            let painted = render_at(scene,lang,None,size,1.25,FrameView::Selected(state));
+            for key in keys {
+                let label=key.text(lang);
+                assert!(painted.iter().any(|(s,r,c)|s==label && screen.expand(2.).contains_rect(*r) && c.expand(2.).contains_rect(*r)),
+                    "{scene:?} {lang:?} {key:?} {:?}",painted.iter().filter(|(s,_,_)|s==label).collect::<Vec<_>>());
+            }
+        }
+    }
+}
+
 fn required_labels(scene: Scene) -> Vec<Key> {
     match scene {
+        Scene::FirstGuard => vec![Key::FrInstall],
+        Scene::FirstPromise => vec![Key::FrPromiseDo, Key::FrPromiseDont, Key::FrUnderstood],
+        Scene::FirstChooseExit => vec![Key::FrChooseFile, Key::FrExitBody,Key::LandingReload],
         Scene::AccelEmpty => vec![Key::ImportSubscription, Key::FrUpdateSub, Key::FrSkipAccel],
         Scene::FirstError => vec![
             Key::ImportSubscription,
@@ -193,8 +317,14 @@ fn required_labels(scene: Scene) -> Vec<Key> {
             Key::FrContinue,
             Key::FrSkipAccel,
         ],
-        Scene::AccelResident150 => vec![Key::PanelBack, Key::ImportSubscription, Key::FrUpdateSub],
+        Scene::AccelResident150 => vec![
+            Key::PanelBack,
+            Key::ImportSubscription,
+            Key::FrUpdateSub,
+            Key::FilterRefresh,
+        ],
         Scene::ExitFirstLong => vec![
+            Key::LandingReload,
             Key::FrFileName,
             Key::FrProtocol,
             Key::FrChooseAgain,
@@ -202,6 +332,7 @@ fn required_labels(scene: Scene) -> Vec<Key> {
         ],
         Scene::ReadyLong => vec![Key::RowLanding, Key::RowAccel, Key::BtnEnableConnect],
         Scene::ExitResidentLong => vec![
+            Key::LandingReload,
             Key::PanelBack,
             Key::FrFileName,
             Key::FrProtocol,

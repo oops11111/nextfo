@@ -1042,7 +1042,7 @@ fn pointer_run(deadline_release: bool, late_result: bool) {
                             provider_present: true,
                             sublayer_present: true,
                             permit_filters: 1,
-                            block_filters: 1,
+                            block_filters: 2,
                         }
                     });
                     return Ok(Response::Status { status: s });
@@ -1117,7 +1117,13 @@ fn pointer_run(deadline_release: bool, late_result: bool) {
                 Update::Diagnostic(r) => app.vm.apply_diagnostic(ticket, r),
                 Update::Outcome(o) => app.handle_outcome(o),
                 Update::RecoveryFinished => app.vm.recovery_finished(),
-                Update::Watched(_) | Update::Data(_) => panic!("unexpected fake data"),
+                Update::FrontChecked(..)
+                | Update::SavedLanding(..)
+                | Update::Observations(..)
+                | Update::Watched(_)
+                | Update::Data(_) => {
+                    panic!("unexpected fake data")
+                }
             };
         }
         flow.check(&probe(&ctx), ms);

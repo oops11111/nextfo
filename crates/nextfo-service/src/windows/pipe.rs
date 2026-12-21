@@ -476,15 +476,29 @@ fn token_identity(token: &OwnedToken) -> io::Result<CallerIdentity> {
         return Err(io::Error::last_os_error());
     }
 
-    // BUILTIN\Administrators membership (deny-only in a filtered token → false).
-    let mut admins = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    Ok(CallerIdentity {
+        sid,
+        is_admin_member: token_member(token, WinBuiltinAdministratorsSid)?,
+        is_elevated: elevation.TokenIsElevated != 0,
+        // Failure only withholds the optional manual checks. Ordinary service
+        // and installer calls keep their existing elevation policy.
+        is_interactive: token_member(token, windows_sys::Win32::Security::WinInteractiveSid)
+            .unwrap_or(false),
+    })
+}
+
+fn token_member(
+    token: &OwnedToken,
+    group: windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE,
+) -> io::Result<bool> {
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut size = SECURITY_MAX_SID_SIZE;
     // SAFETY: buffer of SECURITY_MAX_SID_SIZE bytes.
     let ok = unsafe {
         CreateWellKnownSid(
-            WinBuiltinAdministratorsSid,
+            group,
             std::ptr::null_mut(),
-            admins.as_mut_ptr().cast(),
+            sid.as_mut_ptr().cast(),
             &mut size,
         )
     };
@@ -493,16 +507,12 @@ fn token_identity(token: &OwnedToken) -> io::Result<CallerIdentity> {
     }
     let mut member = 0;
     // SAFETY: impersonation token from OpenThreadToken; valid SID buffer.
-    let ok = unsafe { CheckTokenMembership(token.0, admins.as_mut_ptr().cast(), &mut member) };
+    let ok = unsafe { CheckTokenMembership(token.0, sid.as_mut_ptr().cast(), &mut member) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
 
-    Ok(CallerIdentity {
-        sid,
-        is_admin_member: member != 0,
-        is_elevated: elevation.TokenIsElevated != 0,
-    })
+    Ok(member != 0)
 }
 
 pub(crate) fn sid_string(sid: *mut core::ffi::c_void) -> io::Result<String> {
