@@ -42,6 +42,10 @@ pub fn zero_vec(buffer: &mut Vec<u8>) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Largest buffer `SecretBytes::read_prefix` reserves before reading: the
+/// 4 MiB subscription limit plus the one-byte overflow sentinel.
+const READ_PREFIX_PREALLOC_MAX: usize = 4 * 1024 * 1024 + 1;
+
 /// Owns sensitive input until parsing, hashing or storage completes.
 /// Wipes the retained allocation on drop, including on early returns.
 pub struct SecretBytes(Vec<u8>);
@@ -55,7 +59,13 @@ impl SecretBytes {
             .checked_add(1)
             .and_then(|n| u64::try_from(n).ok())
             .ok_or(ErrorKind::InvalidInput)?;
-        let mut bytes = Self(Vec::new());
+        // Reserve the whole bound up front (capped) so a normal read never
+        // reallocates: growth would leave freed, unzeroed copies of the
+        // secret behind that `Drop` cannot reach.
+        let capacity = usize::try_from(bound)
+            .unwrap_or(usize::MAX)
+            .min(READ_PREFIX_PREALLOC_MAX);
+        let mut bytes = Self(Vec::with_capacity(capacity));
         reader.take(bound).read_to_end(&mut bytes.0)?;
         Ok(bytes)
     }
@@ -169,6 +179,16 @@ mod tests {
         assert_eq!(&*exact, b"ef");
         let err = super::SecretBytes::read_prefix(source.chain(Fails), 3).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn read_prefix_reserves_up_front_and_survives_huge_limits() {
+        let bytes = super::SecretBytes::read_prefix(&b"abc"[..], 1024).unwrap();
+        assert_eq!(&*bytes, b"abc");
+        assert!(bytes.0.capacity() > 1024);
+        // A limit near usize::MAX must not attempt a matching allocation.
+        let huge = super::SecretBytes::read_prefix(&b"ab"[..], usize::MAX - 1).unwrap();
+        assert_eq!(&*huge, b"ab");
     }
 
     #[test]
