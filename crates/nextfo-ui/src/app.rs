@@ -91,9 +91,9 @@ pub fn run(backend: BackendChoice, force_first_run: bool) -> eframe::Result {
 
 fn window_viewport() -> egui::ViewportBuilder {
     let icon = egui::IconData {
-        rgba: include_bytes!("../assets/nextfo.rgba").to_vec(),
-        width: 64,
-        height: 64,
+        rgba: icons::BRAND.to_vec(),
+        width: icons::BRAND_SIZE,
+        height: icons::BRAND_SIZE,
     };
     egui::ViewportBuilder::default()
         .with_title("跨步 Nextfo Guard")
@@ -139,11 +139,98 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(defs);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayImage {
+    Badged(Shape),
+    Brand,
+}
+
+#[derive(Default)]
+struct TrayImageState {
+    attempted: Option<Shape>,
+    applied: Option<TrayImage>,
+}
+
+impl TrayImageState {
+    // Repaint events can be frequent. A failed update retries only on a
+    // fresh status poll or a change to the requested shape.
+    fn sync<T>(
+        &mut self,
+        shape: Shape,
+        polled: bool,
+        mut make: impl FnMut(TrayImage) -> Option<T>,
+        mut install: impl FnMut(T) -> bool,
+    ) {
+        let desired = TrayImage::Badged(shape);
+        if self.attempted.replace(shape) == Some(shape) && !polled {
+            return;
+        }
+        for image in [desired, TrayImage::Brand] {
+            if self.applied == Some(image) {
+                return;
+            }
+            if make(image).is_some_and(&mut install) {
+                self.applied = Some(image);
+                return;
+            }
+        }
+    }
+}
+
 struct Tray {
-    icon: TrayIcon,
+    // A missing native handle is retryable and must never hide the window.
+    icon: Option<TrayIcon>,
+    image: TrayImageState,
     entries: Vec<TrayEntry>,
     lang: Lang,
-    shape: Shape,
+    tooltip: Option<String>,
+}
+
+impl Tray {
+    fn new(vm: &ViewModel) -> Self {
+        let mut tray = Self {
+            icon: None,
+            image: TrayImageState::default(),
+            entries: Vec::new(),
+            lang: vm.lang,
+            tooltip: None,
+        };
+        tray.sync(vm, false);
+        tray
+    }
+
+    fn sync(&mut self, vm: &ViewModel, polled: bool) {
+        let entries = vm.tray_entries();
+        let tip = tooltip(vm);
+        self.image.sync(vm.tray_shape(), polled, tray_icon, |icon| {
+            if let Some(native) = &self.icon {
+                return native.set_icon(Some(icon)).is_ok();
+            }
+            let Ok(native) = TrayIconBuilder::new()
+                .with_menu(Box::new(tray_menu(&entries, vm.lang)))
+                .with_tooltip(&tip)
+                .with_icon(icon)
+                .build()
+            else {
+                return false;
+            };
+            self.icon = Some(native);
+            self.entries = entries.clone();
+            self.lang = vm.lang;
+            self.tooltip = Some(tip.clone());
+            true
+        });
+
+        let Some(native) = &self.icon else { return };
+        if entries != self.entries || self.lang != vm.lang {
+            native.set_menu(Some(Box::new(tray_menu(&entries, vm.lang))));
+            self.entries = entries;
+            self.lang = vm.lang;
+        }
+        if self.tooltip.as_ref() != Some(&tip) && (self.tooltip.is_some() || polled) {
+            self.tooltip = native.set_tooltip(Some(&tip)).ok().map(|()| tip);
+        }
+    }
 }
 
 fn tray_menu(entries: &[TrayEntry], lang: Lang) -> Menu {
@@ -174,8 +261,12 @@ fn tray_menu(entries: &[TrayEntry], lang: Lang) -> Menu {
     menu
 }
 
-fn tray_icon(shape: Shape) -> Option<Icon> {
-    Icon::from_rgba(icons::tray_icon(shape), icons::TRAY_SIZE, icons::TRAY_SIZE).ok()
+fn tray_icon(image: TrayImage) -> Option<Icon> {
+    let (pixels, size) = match image {
+        TrayImage::Badged(shape) => (icons::tray_icon(shape), icons::TRAY_SIZE),
+        TrayImage::Brand => (icons::BRAND.to_vec(), icons::BRAND_SIZE),
+    };
+    Icon::from_rgba(pixels, size, size).ok()
 }
 
 fn tooltip(vm: &ViewModel) -> String {
@@ -472,23 +563,7 @@ impl NextfoApp {
         if !login.waiting() && !first_run.as_ref().is_some_and(FirstRun::is_guard_repair) {
             queue_initial_fronts(backend_started, &job_tx, &mut vm);
         }
-        let entries = vm.tray_entries();
-        let shape = vm.tray_shape();
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(tray_menu(&entries, vm.lang)))
-            .with_tooltip(tooltip(&vm))
-            .with_icon(tray_icon(shape).unwrap_or_else(|| {
-                Icon::from_rgba(vec![0; 16 * 16 * 4], 16, 16).expect("blank icon")
-            }))
-            .build()
-            .ok()
-            .map(|icon| Tray {
-                icon,
-                entries,
-                lang: vm.lang,
-                shape,
-            });
-
+        let tray = Some(Tray::new(&vm));
         apply_backend_start(backend_started, &mut vm, &mut first_run);
         let (side_tx, side_rx) = mpsc::channel();
 
@@ -1028,23 +1103,6 @@ impl NextfoApp {
         self.exiting = true;
         let _ = self.queue(Job::Stop);
         ctx.send_viewport_cmd(ViewportCommand::Close);
-    }
-
-    fn sync_tray(&mut self) {
-        let Some(tray) = &mut self.tray else { return };
-        let entries = self.vm.tray_entries();
-        if entries != tray.entries || tray.lang != self.vm.lang {
-            tray.icon
-                .set_menu(Some(Box::new(tray_menu(&entries, self.vm.lang))));
-            tray.entries = entries;
-            tray.lang = self.vm.lang;
-        }
-        let shape = self.vm.tray_shape();
-        if shape != tray.shape {
-            let _ = tray.icon.set_icon(tray_icon(shape));
-            tray.shape = shape;
-        }
-        let _ = tray.icon.set_tooltip(Some(tooltip(&self.vm)));
     }
 
     fn texture(&mut self, ctx: &egui::Context, shape: Shape) -> TextureHandle {
@@ -2359,11 +2417,16 @@ impl eframe::App for NextfoApp {
             self.pending_since = None;
         }
         // Closing the window only hides it to the tray (when there is one).
-        if ctx.input(|i| i.viewport().close_requested()) && !self.exiting && self.tray.is_some() {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.exiting
+            && self.tray.as_ref().is_some_and(|tray| tray.icon.is_some())
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
-        self.sync_tray();
+        if let Some(tray) = self.tray.as_mut().filter(|_| !self.exiting) {
+            tray.sync(&self.vm, polled);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2571,6 +2634,10 @@ mod diagnostic_layout_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tray_icon_tests.rs"]
+mod tray_icon_tests;
 
 #[cfg(test)]
 #[path = "ui_submit_integration_tests.rs"]

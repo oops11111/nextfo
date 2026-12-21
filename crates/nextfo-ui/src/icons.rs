@@ -1,5 +1,5 @@
-//! The state marks, drawn in code (no image files): one rasterizer used for
-//! the five 16×16 tray icons and the larger mark in the window.
+//! Window state marks and branded 16×16 tray icons. Both use the same
+//! shapes and palette, with distinct pixel-aligned marks for the tray.
 //!
 //! Shapes follow the spec: hollow circle (石灰), notched ring (钢蓝), solid
 //! shield (青绿), octagon with a bar (赭红), and the warning triangle (amber,
@@ -145,9 +145,78 @@ pub fn render(shape: Shape, size: u32) -> Vec<u8> {
     out
 }
 
-/// A 16×16 tray icon.
+pub(crate) const BRAND_SIZE: u32 = 64;
+pub(crate) const BRAND: &[u8; (BRAND_SIZE * BRAND_SIZE * 4) as usize] =
+    include_bytes!("../assets/nextfo.rgba");
+const TILE: u32 = 13;
+
+// Area filter in integer subpixels. A source pixel spans TILE units and
+// a destination pixel spans BRAND_SIZE units on each axis. Accumulate
+// premultiplied colour, returning straight RGBA for the platform icon API.
+fn tile_pixel(src: &[u8], x: u32, y: u32) -> [u8; 4] {
+    let (left, top) = (x * BRAND_SIZE, y * BRAND_SIZE);
+    let (right, bottom) = (left + BRAND_SIZE, top + BRAND_SIZE);
+    let mut rgb = [0u32; 3];
+    let mut alpha = 0;
+    for sy in top / TILE..bottom.div_ceil(TILE) {
+        let h = bottom.min((sy + 1) * TILE) - top.max(sy * TILE);
+        for sx in left / TILE..right.div_ceil(TILE) {
+            let w = right.min((sx + 1) * TILE) - left.max(sx * TILE);
+            let i = ((sy * BRAND_SIZE + sx) * 4) as usize;
+            let weight = w * h * u32::from(src[i + 3]);
+            alpha += weight;
+            for c in 0..3 {
+                rgb[c] += weight * u32::from(src[i + c]);
+            }
+        }
+    }
+    let area = BRAND_SIZE * BRAND_SIZE;
+    let a = ((alpha + area / 2) / area) as u8;
+    if a == 0 {
+        return [0; 4];
+    }
+    let [r, g, b] = rgb.map(|v| ((v + alpha / 2) / alpha) as u8);
+    [r, g, b, a]
+}
+
+// Pixel-aligned 5×5 silhouettes leave a dark one-pixel keyline. At this
+// scale direct reduction of the window raster loses the gap and white bar.
+fn badge(shape: Shape, x: u32, y: u32) -> Option<Rgb> {
+    let rows = match shape {
+        Shape::HollowCircle => [0b01110, 0b10001, 0b10001, 0b10001, 0b01110],
+        Shape::NotchedRing => [0b01100, 0b10000, 0b10001, 0b10001, 0b01110],
+        Shape::SolidShield => [0b11111, 0b11111, 0b11111, 0b01110, 0b00100],
+        Shape::OctagonBar => [0b01110, 0b11111, 0b11111, 0b11111, 0b01110],
+        Shape::WarningTriangle => [0b00100, 0b01110, 0b01110, 0b11111, 0b11111],
+    };
+    if matches!(x, 0 | 6) && matches!(y, 0 | 6) {
+        return None;
+    }
+    Some(match (shape, x, y) {
+        (Shape::OctagonBar, 2..=4, 3) | (Shape::WarningTriangle, 3, 2 | 3 | 5) => palette::WHITE,
+        (_, 1..=5, 1..=5) if rows[(y - 1) as usize] & (1 << (5 - x)) != 0 => shape.color(),
+        _ => palette::PAPER,
+    })
+}
+
+/// The window brand with a status badge at the lower right.
 pub fn tray_icon(shape: Shape) -> Vec<u8> {
-    render(shape, TRAY_SIZE)
+    let mut pixels = vec![0; (TRAY_SIZE * TRAY_SIZE * 4) as usize];
+    for y in 0..TRAY_SIZE {
+        for x in 0..TRAY_SIZE {
+            let mark = (x >= 9 && y >= 9)
+                .then(|| badge(shape, x - 9, y - 9))
+                .flatten();
+            let pixel = match mark {
+                Some(Rgb(r, g, b)) => [r, g, b, 255],
+                None if x < TILE && y < TILE => tile_pixel(BRAND, x, y),
+                None => continue,
+            };
+            let i = ((y * TRAY_SIZE + x) * 4) as usize;
+            pixels[i..i + 4].copy_from_slice(&pixel);
+        }
+    }
+    pixels
 }
 
 #[cfg(test)]
@@ -178,6 +247,28 @@ mod tests {
     }
 
     #[test]
+    fn badge_is_confined_to_the_corner_of_the_same_brand() {
+        let brand = tray_icon(Shape::HollowCircle);
+        for shape in ALL_SHAPES {
+            let icon = tray_icon(shape);
+            for y in 0..16 {
+                for x in 0..16 {
+                    if x < 9 || y < 9 {
+                        assert_eq!(px(&icon, 16, x, y), px(&brand, 16, x, y));
+                    }
+                }
+            }
+            // Bright diagonal stroke, dark tile and transparent outside area.
+            assert!(px(&icon, 16, 5, 5)[0] > 180);
+            assert!(px(&icon, 16, 6, 1)[0] < 80);
+            assert_eq!(px(&icon, 16, 15, 0), [0; 4]);
+            assert_eq!(px(&icon, 16, 0, 15), [0; 4]);
+            let Rgb(r, g, b) = palette::PAPER;
+            assert_eq!(px(&icon, 16, 12, 9), [r, g, b, 255]);
+        }
+    }
+
+    #[test]
     fn shapes_are_told_apart_by_more_than_color() {
         let n = 32;
         let alpha_mask =
@@ -201,6 +292,41 @@ mod tests {
         assert_eq!(&px(&oct, n, 16, 16)[..3], &[0xFF, 0xFF, 0xFF]);
         let Rgb(r, g, b) = palette::OCHRE_RED;
         assert_eq!(px(&oct, n, 16, 8), [r, g, b, 255]);
+    }
+
+    #[test]
+    fn transparent_colours_do_not_bleed_into_area_filtered_pixels() {
+        let mut src = [255, 0, 0, 0].repeat((BRAND_SIZE * BRAND_SIZE) as usize);
+        assert_eq!(tile_pixel(&src, 0, 0), [0; 4]);
+        src[..4].copy_from_slice(&[0, 64, 255, 255]);
+        // One opaque pixel covers 13² / 64² of the first output pixel.
+        assert_eq!(tile_pixel(&src, 0, 0), [0, 64, 255, 11]);
+        src[16..20].copy_from_slice(&[0, 64, 255, 255]);
+        assert_eq!(tile_pixel(&src, 0, 0), [0, 64, 255, 20]);
+    }
+
+    #[test]
+    fn tray_badges_keep_distinct_silhouettes_and_white_details() {
+        let mut masks = std::collections::HashSet::new();
+        let Rgb(r, g, b) = palette::PAPER;
+        for shape in ALL_SHAPES {
+            let icon = tray_icon(shape);
+            let mut mask = Vec::new();
+            for y in 10..15 {
+                for x in 10..15 {
+                    mask.push(px(&icon, 16, x, y) != [r, g, b, 255]);
+                }
+            }
+            assert!(masks.insert(mask));
+        }
+        for x in 11..=13 {
+            assert_eq!(px(&tray_icon(Shape::OctagonBar), 16, x, 12), [255; 4]);
+        }
+        assert_eq!(px(&tray_icon(Shape::WarningTriangle), 16, 12, 14), [255; 4]);
+        assert_eq!(
+            px(&tray_icon(Shape::NotchedRing), 16, 14, 11),
+            [r, g, b, 255]
+        );
     }
 
     #[test]
