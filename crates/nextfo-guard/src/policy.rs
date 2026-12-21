@@ -345,6 +345,11 @@ pub fn build_policy(input: &GuardInput) -> Result<GuardPolicy, PolicyError> {
     };
     let mut addrs = Vec::new();
     for ip in candidates {
+        // Fold IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to plain IPv4 first. Without
+        // this, `::ffff:127.0.0.1` passes the loopback check, and a mapped
+        // landing address gets a V6-layer permit that real IPv4 traffic to it
+        // never matches.
+        let ip = ip.to_canonical();
         if !first_hop_addr_ok(ip) {
             return Err(PolicyError::BadFirstHopAddr);
         }
@@ -450,6 +455,37 @@ mod tests {
             policy.first_hop_addrs,
             vec!["2001:db8::10".parse::<IpAddr>().unwrap()]
         );
+    }
+
+    #[test]
+    fn ipv4_mapped_unusable_first_hops_are_rejected() {
+        for host in [
+            "::ffff:127.0.0.1",
+            "::ffff:0.0.0.0",
+            "::ffff:224.0.0.1",
+            "::ffff:255.255.255.255",
+        ] {
+            assert_eq!(
+                build_policy(&input(hop(host, &[]))).unwrap_err(),
+                PolicyError::BadFirstHopAddr,
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv4_mapped_first_hop_is_stored_and_deduplicated_as_ipv4() {
+        let policy = build_policy(&input(hop("::ffff:203.0.113.10", &[]))).unwrap();
+        assert_eq!(
+            policy.first_hop_addrs,
+            vec!["203.0.113.10".parse::<IpAddr>().unwrap()]
+        );
+        let policy = build_policy(&input(hop(
+            "example.com",
+            &["203.0.113.10", "::ffff:203.0.113.10"],
+        )))
+        .unwrap();
+        assert_eq!(policy.first_hop_addrs.len(), 1);
     }
 
     #[test]
