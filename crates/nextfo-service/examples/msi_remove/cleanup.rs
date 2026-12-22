@@ -1,5 +1,6 @@
 //! Last, retryable phase of full removal. The caller must first confirm
 //! recovery, service/process absence and a clean guard. No import path is read.
+use nextfo_service::config_store::is_exit_blob_name;
 use nextfo_service::{fs_trust, service_session::store_dir_name, StoreItem};
 use std::{
     ffi::{c_void, OsString},
@@ -134,23 +135,25 @@ fn account_item(name: &str) -> bool {
         .strip_prefix('.')
         .and_then(|s| s.strip_suffix(".tmp"))
         .and_then(|s| s.rsplit_once('.'));
-    [
-        StoreItem::Landing,
-        StoreItem::SubscriptionUrl,
-        StoreItem::SubscriptionCopy,
-        StoreItem::ExitList,
-    ]
-    .into_iter()
-    .any(|item| {
-        name == item.file_name()
-            || temp.is_some_and(|(stem, token)| {
-                stem == item.file_name()
-                    && token.len() == 16
-                    && token
-                        .bytes()
-                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            })
-    })
+    let known = |candidate: &str| {
+        [
+            StoreItem::Landing,
+            StoreItem::SubscriptionUrl,
+            StoreItem::SubscriptionCopy,
+            StoreItem::ExitList,
+        ]
+        .into_iter()
+        .any(|item| candidate == item.file_name())
+            || is_exit_blob_name(candidate)
+    };
+    known(name)
+        || temp.is_some_and(|(stem, token)| {
+            known(stem)
+                && token.len() == 16
+                && token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 fn account(name: &str) -> bool {
@@ -553,6 +556,17 @@ pub(super) mod tests {
         ] {
             assert_eq!(child(parent, name), None);
         }
+    }
+
+    #[test]
+    fn exit_credentials_and_only_their_exact_temp_names_are_accounted() {
+        assert!(account_item("exit-e1.yaml"));
+        assert!(account_item("exit-e42.yaml"));
+        assert!(account_item(".exit-e42.yaml.abcdef0123456789.tmp"));
+        assert!(!account_item("exit-e01.yaml"));
+        assert!(!account_item("exit-e42.yml"));
+        assert!(!account_item(".exit-e42.yaml.abcdef012345678g.tmp"));
+        assert!(!account_item(".exit-e42.yaml.abcdef01234567890.tmp"));
     }
 
     #[test]

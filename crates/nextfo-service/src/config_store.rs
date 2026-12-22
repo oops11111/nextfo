@@ -22,10 +22,46 @@ pub(crate) use subscription::Fault as SubscriptionFault;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use nextfo_core::secret::SecretBytes;
+
 use crate::audit::is_link;
-use crate::exit_list::ExitList;
+use crate::exit_list::{ExitError, ExitId, ExitKind, ExitList};
 use crate::fs_trust::MAX_CLIENT_FILE_BYTES;
+use crate::protocol::CountryCode;
 use crate::service_session::{store_dir_name, StoreItem};
+
+/// What is known about an exit before it has an id.
+pub struct NewExit<'a> {
+    pub kind: ExitKind,
+    pub name: &'a str,
+    pub protocol: &'a str,
+    pub country: Option<CountryCode>,
+    pub imported_at: u64,
+}
+
+impl NewExit<'_> {
+    fn add_to(&self, list: &mut ExitList) -> Result<ExitId, ExitError> {
+        list.add(
+            self.kind,
+            self.name,
+            self.protocol,
+            self.country,
+            self.imported_at,
+        )
+    }
+}
+
+fn exit_blob_name(id: ExitId) -> String {
+    format!("exit-{id}.yaml")
+}
+
+/// Whether `name` is the credential file of one exit (`exit-e<N>.yaml`).
+pub fn is_exit_blob_name(name: &str) -> bool {
+    name.strip_prefix("exit-")
+        .and_then(|s| s.strip_suffix(".yaml"))
+        .and_then(ExitId::parse)
+        .is_some()
+}
 
 /// Creates one directory level (Windows: with the protected DACL).
 pub type DirMaker = fn(&Path) -> io::Result<()>;
@@ -161,6 +197,11 @@ impl ConfigStore {
     }
 
     fn item_path(&self, sid: &str, item: StoreItem, create: bool) -> Result<PathBuf, String> {
+        self.named_path(sid, item.file_name(), create)
+    }
+
+    /// `file` must be a name this module builds, never caller input.
+    fn named_path(&self, sid: &str, file: &str, create: bool) -> Result<PathBuf, String> {
         let name = store_dir_name(sid).ok_or("caller identity is not a valid SID")?;
         refuse_link(&self.base)?;
         let dir = self.base.join(name);
@@ -169,7 +210,7 @@ impl ConfigStore {
             (self.make_dir)(&dir).map_err(|_| "could not create the per-user config directory")?;
             refuse_link(&dir)?;
         }
-        let path = dir.join(item.file_name());
+        let path = dir.join(file);
         refuse_link(&path)?;
         Ok(path)
     }
@@ -183,10 +224,14 @@ impl ConfigStore {
     }
 
     fn write_legacy(&self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
+        self.write_named(sid, item.file_name(), bytes)
+    }
+
+    fn write_named(&self, sid: &str, file_name: &str, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() as u64 > MAX_CLIENT_FILE_BYTES {
             return Err("item too large".into());
         }
-        let path = self.item_path(sid, item, true)?;
+        let path = self.named_path(sid, file_name, true)?;
         // C-24: the temporary name is unpredictable and created with
         // create_new, so a pre-planted file or link at a guessed name
         // is never followed or truncated; a failed cleanup of our own
@@ -236,6 +281,74 @@ impl ConfigStore {
         self.write(sid, StoreItem::ExitList, &bytes)
     }
 
+    /// Stores one exit's credential file, then lists it. The file is written
+    /// first: a crash in between leaves an unlisted file that the next add
+    /// overwrites, never a listed exit without its credentials. Callers are
+    /// serialized by the `ServiceCore` lock.
+    pub fn add_exit(&self, sid: &str, exit: NewExit<'_>, blob: &[u8]) -> Result<ExitId, String> {
+        let mut list = self.load_exit_list(sid)?;
+        let added = exit.add_to(&mut list);
+        let id = added.map_err(|e| e.to_string())?;
+        self.write_named(sid, &exit_blob_name(id), blob)?;
+        self.save_exit_list(sid, &list)?;
+        Ok(id)
+    }
+
+    /// One exit's credential file; `Ok(None)` if it does not exist.
+    pub fn read_exit_blob(&self, sid: &str, id: ExitId) -> Result<Option<Vec<u8>>, String> {
+        self.read_named(sid, &exit_blob_name(id))
+    }
+
+    /// Removes an exit from the list, then deletes its credential file. In
+    /// that order a crash cannot leave a listed exit without credentials.
+    pub fn remove_exit(&self, sid: &str, id: ExitId) -> Result<(), String> {
+        let mut list = self.load_exit_list(sid)?;
+        list.remove(id).map_err(|e| e.to_string())?;
+        self.save_exit_list(sid, &list)?;
+        let path = self.named_path(sid, &exit_blob_name(id), false)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("could not remove the exit credentials".into()),
+        }
+    }
+
+    /// Turns the single imported exit file of earlier versions into the first,
+    /// selected entry. Does nothing once an exit list exists, so an exit the
+    /// user removed never comes back. The old file is left in place.
+    ///
+    /// Wire this only together with the change that makes connect read the
+    /// selected exit; until then a later re-import would not reach the list.
+    pub fn migrate_landing(
+        &self,
+        sid: &str,
+        name: &str,
+        protocol: &str,
+        imported_at: u64,
+    ) -> Result<Option<ExitId>, String> {
+        if self.read(sid, StoreItem::ExitList)?.is_some() {
+            return Ok(None);
+        }
+        let Some(blob) = self.read(sid, StoreItem::Landing)? else {
+            return Ok(None);
+        };
+        let blob = SecretBytes::from(blob);
+        let exit = NewExit {
+            kind: ExitKind::LandingFile,
+            name,
+            protocol,
+            country: None,
+            imported_at,
+        };
+        let mut list = ExitList::new();
+        let id = exit.add_to(&mut list).map_err(|e| e.to_string())?;
+        list.select(id).map_err(|e| e.to_string())?;
+        self.write_named(sid, &exit_blob_name(id), &blob)?;
+        // One save lists and selects the entry, so there is no half state.
+        self.save_exit_list(sid, &list)?;
+        Ok(Some(id))
+    }
+
     #[cfg(any(windows, test))]
     pub(crate) fn write_subscription(
         &self,
@@ -263,7 +376,11 @@ impl ConfigStore {
     }
 
     fn read_legacy(&self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
-        let path = self.item_path(sid, item, false)?;
+        self.read_named(sid, item.file_name())
+    }
+
+    fn read_named(&self, sid: &str, file_name: &str) -> Result<Option<Vec<u8>>, String> {
+        let path = self.named_path(sid, file_name, false)?;
         // C-24: bounded take from the opened file; a size check on a
         // separate metadata call cannot bound a swapped-in larger file.
         // C-4: the open itself refuses links / identity swaps.
@@ -297,7 +414,7 @@ mod tests {
         assert!(s.load_exit_list(SID_A).unwrap().is_empty());
 
         let mut list = ExitList::new();
-        let kind = crate::exit_list::ExitKind::LandingFile;
+        let kind = ExitKind::LandingFile;
         let added = list.add(kind, "tokyo", "ss-aead", None, 1);
         list.select(added.unwrap()).unwrap();
         s.save_exit_list(SID_A, &list).unwrap();
@@ -307,6 +424,65 @@ mod tests {
         assert!(base.join(SID_A).join("exits.json").is_file());
         assert_eq!(s.read(SID_A, StoreItem::Landing).unwrap(), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn link_exit(name: &str) -> NewExit<'_> {
+        NewExit {
+            kind: ExitKind::LinkNode,
+            name,
+            protocol: "ss-aead",
+            country: None,
+            imported_at: 1,
+        }
+    }
+
+    #[test]
+    fn exit_blobs_are_stored_per_id_and_removed_with_their_entry() {
+        let base = temp_base("exit-blobs");
+        let s = ConfigStore::new(base.clone(), plain_dir);
+        let a = s.add_exit(SID_A, link_exit("a"), b"secret-a").unwrap();
+        let b = s.add_exit(SID_A, link_exit("b"), b"secret-b").unwrap();
+        let read = s.read_exit_blob(SID_A, a).unwrap();
+        assert_eq!(read.as_deref(), Some(&b"secret-a"[..]));
+        assert_eq!(s.read_exit_blob(SID_B, a).unwrap(), None);
+
+        s.remove_exit(SID_A, a).unwrap();
+        assert_eq!(s.read_exit_blob(SID_A, a).unwrap(), None);
+        assert!(s.read_exit_blob(SID_A, b).unwrap().is_some());
+        assert_eq!(s.load_exit_list(SID_A).unwrap().len(), 1);
+        assert!(s.remove_exit(SID_A, a).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_old_landing_is_migrated_once_and_selected() {
+        let base = temp_base("migrate");
+        let s = ConfigStore::new(base.clone(), plain_dir);
+        assert_eq!(s.migrate_landing(SID_A, "mine", "ss-aead", 1), Ok(None));
+        s.write(SID_A, StoreItem::Landing, b"old-landing").unwrap();
+
+        let migrated = s.migrate_landing(SID_A, "mine", "ss-aead", 1);
+        let id = migrated.unwrap().unwrap();
+        let list = s.load_exit_list(SID_A).unwrap();
+        assert_eq!(list.selected().unwrap().id, id);
+        let blob = s.read_exit_blob(SID_A, id).unwrap();
+        assert_eq!(blob.as_deref(), Some(&b"old-landing"[..]));
+        assert!(s.read(SID_A, StoreItem::Landing).unwrap().is_some());
+
+        // Removing the entry must not bring it back.
+        s.remove_exit(SID_A, id).unwrap();
+        assert_eq!(s.migrate_landing(SID_A, "mine", "ss-aead", 2), Ok(None));
+        assert!(s.load_exit_list(SID_A).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exit_blob_names_are_recognised_exactly() {
+        assert!(is_exit_blob_name("exit-e1.yaml"));
+        assert!(is_exit_blob_name("exit-e42.yaml"));
+        for other in "exit-.yaml|exit-e01.yaml|exit-1.yaml|exit-e1.yml|exits.json".split('|') {
+            assert!(!is_exit_blob_name(other), "{other}");
+        }
     }
 
     #[test]
