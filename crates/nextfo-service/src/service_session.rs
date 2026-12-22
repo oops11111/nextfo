@@ -80,6 +80,7 @@ use crate::authz::CallerIdentity;
 use std::net::IpAddr;
 
 use crate::core::{FrontList, LanRefresh, SessionBackend, SessionError, SubscriptionSummary};
+use crate::exit_list::{clean_name, ExitId, ExitList};
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
 use crate::http::{classify_egress, parse_url, validate_subscription_url, FetchError};
 use crate::protocol::{
@@ -379,6 +380,24 @@ pub trait SessionHost {
     fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String>;
     /// Reads `item` for `sid`; `Ok(None)` when it was never stored.
     fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String>;
+    /// Remembers an imported exit file in the caller's exit list.
+    fn record_exit(
+        &mut self,
+        _sid: &str,
+        _name: &str,
+        _protocol: &str,
+        _bytes: &[u8],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// The caller's exit list and the active entry.
+    fn list_exits(&mut self, _sid: &str) -> Result<(ExitList, Option<ExitId>), String> {
+        Err("exit listing is not available".into())
+    }
+    /// Makes a listed exit the one `connect` reads.
+    fn activate_exit(&mut self, _sid: &str, _id: ExitId) -> Result<(), String> {
+        Err("exit selection is not available".into())
+    }
     /// Saves the subscription pair with a protected last-committed read view.
     /// Errors are fixed text; unconfirmed storage must never expose a partial pair.
     fn store_subscription(
@@ -553,6 +572,13 @@ fn resolve_front_ref(bytes: &[u8], wanted: &str) -> Result<ProxyNode, SessionErr
         .into_iter()
         .nth(index)
         .ok_or_else(|| failed(STALE_FRONT_REF))
+}
+
+/// A list name from the imported file's name, without its extension.
+fn exit_name(path: &str) -> String {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    clean_name(stem)
 }
 
 fn failed(msg: impl Into<String>) -> SessionError {
@@ -1050,10 +1076,39 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 "landing is not connect-ready; saved landing unchanged",
             ));
         }
+        // Keep the exit being replaced, then remember the new one. The list
+        // is bookkeeping: a failure there must not undo a valid import.
+        if let Ok(Some(old)) = self.host.store_read(dir, StoreItem::Landing) {
+            let old = SecretBytes::from(old);
+            if let Ok(previous) = landing_summary(&old) {
+                let _ = self
+                    .host
+                    .record_exit(dir, "previous", &previous.protocol, &old);
+            }
+        }
         self.host
             .store_write(dir, StoreItem::Landing, &bytes)
             .map_err(|e| failed(format!("could not store the landing: {e}")))?;
+        let name = exit_name(path);
+        let _ = self.host.record_exit(dir, &name, &summary.protocol, &bytes);
         Ok(summary)
+    }
+
+    fn list_exits(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<(ExitList, Option<ExitId>), SessionError> {
+        let dir = caller_store(caller)?;
+        self.host.list_exits(dir).map_err(failed)
+    }
+
+    fn select_exit(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        id: ExitId,
+    ) -> Result<(), SessionError> {
+        let dir = caller_store(caller)?;
+        self.host.activate_exit(dir, id).map_err(failed)
     }
 
     fn import_subscription(
@@ -1843,6 +1898,9 @@ mod tests {
             vec![
                 "store_read landing.yaml".to_string(),
                 format!("read {EXIT_PATH}"),
+                "store_read landing.yaml".to_string(),
+                // Import checks whether the prior landing should be retained
+                // in the exit list before replacing it.
                 "store_read landing.yaml".to_string(),
                 "store_read landing.yaml".to_string(),
             ]

@@ -41,6 +41,8 @@ use nextfo_guard::GuardStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::exit_list::ExitKind;
+
 /// L2 wire types only. Deliberately absent from the active Request/Response
 /// enums and decoder until the separately reviewed service-integration stage.
 #[path = "front_quality_protocol.rs"]
@@ -79,6 +81,7 @@ pub fn request_mutates(request: &Request) -> bool {
             | Request::ListFronts
             | Request::SavedLanding
             | Request::FrontObservations
+            | Request::ListExits
     )
 }
 /// Longest accepted line, excluding the newline.
@@ -236,6 +239,25 @@ pub enum Request {
     ListFronts,
     /// Read recent protected checks against the caller's local copy. No probes.
     FrontObservations,
+    /// The caller's imported exits (metadata only) and the active one.
+    ListExits,
+    /// Make a listed exit the one the next `connect` uses. Idle only.
+    SelectExit {
+        /// Id from [`Response::Exits`].
+        exit: String,
+    },
+}
+
+/// One imported exit as shown to the client: never an address or a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitInfo {
+    pub id: String,
+    pub kind: ExitKind,
+    pub name: String,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<CountryCode>,
 }
 
 /// A port check and a protected egress check have different safety gates.
@@ -727,6 +749,13 @@ pub enum Response {
     FrontObservations {
         entries: Vec<FrontObservation>,
     },
+    /// Reply to `list_exits` and `select_exit`.
+    Exits {
+        exits: Vec<ExitInfo>,
+        /// The exit the next `connect` uses, if it is in the list.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<String>,
+    },
     /// Reply to `list_fronts` (M6 PR-c).
     Fronts {
         /// Usable fronts, in subscription order (at most [`MAX_FRONTS_LISTED`]).
@@ -1064,6 +1093,8 @@ fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
         "update_subscription" => Some(AuditOp::UpdateSubscription),
         "list_fronts" | "front_observations" => Some(AuditOp::ListFronts),
         "watch_front" => Some(AuditOp::WatchFront),
+        "list_exits" => Some(AuditOp::ListExits),
+        "select_exit" => Some(AuditOp::SelectExit),
         _ => None,
     }
 }
@@ -1279,6 +1310,8 @@ mod tests {
                 url: Some(SecretUrl("https://sub.example.com/s?token=abc".into())),
             },
             Request::ListFronts,
+            Request::ListExits,
+            Request::SelectExit { exit: "e1".into() },
         ];
         for (i, r) in all.into_iter().enumerate() {
             let line = encode_request(&req(i as u64, r.clone()));
@@ -1429,6 +1462,8 @@ mod tests {
             r#"{"v":1,"id":1,"request":{"type":"disconnect"}}"#,
             r#"{"v":1,"id":1,"request":{"type":"unlock","confirm":"x"}}"#,
             r#"{"v":1,"id":1,"request":{"type":"retry"}}"#,
+            r#"{"v":1,"id":1,"request":{"type":"list_exits"}}"#,
+            r#"{"v":1,"id":1,"request":{"type":"select_exit","exit":"e1"}}"#,
         ] {
             let d = decode_request(body.as_bytes());
             assert_eq!(
@@ -1437,6 +1472,8 @@ mod tests {
                 "{body}"
             );
         }
+        assert!(!request_mutates(&Request::ListExits));
+        assert!(request_mutates(&Request::SelectExit { exit: "e1".into() }));
     }
 
     #[test]

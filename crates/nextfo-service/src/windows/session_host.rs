@@ -24,8 +24,9 @@ use nextfo_session::{ActiveSession, AdapterDetector, Outcome};
 
 use super::fs_trust::{pin_verified_binary, read_client_file, trust_roots, PinnedFile};
 use super::process_watch::{while_running, ProcessWatch, Wake};
-use crate::config_store::ConfigStore;
+use crate::config_store::{ConfigStore, NewExit};
 use crate::core::LanRefresh;
+use crate::exit_list::{ExitId, ExitKind, ExitList};
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
 use crate::http::FetchError;
 use crate::service_session::{BinKind, SessionHost, SessionPlan, StartFailure, StoreItem};
@@ -421,6 +422,32 @@ impl SessionHost for WindowsHost {
 
     fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
         self.store()?.read(sid, item)
+    }
+
+    fn record_exit(
+        &mut self,
+        sid: &str,
+        name: &str,
+        protocol: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let exit = NewExit {
+            kind: ExitKind::LandingFile,
+            name,
+            protocol,
+            country: None,
+            imported_at: now.map_or(0, |d| d.as_secs()),
+        };
+        self.store()?.record_exit(sid, exit, bytes).map(|_| ())
+    }
+
+    fn list_exits(&mut self, sid: &str) -> Result<(ExitList, Option<ExitId>), String> {
+        self.store()?.list_exits(sid)
+    }
+
+    fn activate_exit(&mut self, sid: &str, id: ExitId) -> Result<(), String> {
+        self.store()?.activate_exit(sid, id)
     }
 
     fn store_subscription(

@@ -59,6 +59,8 @@ pub enum AuditOp {
     /// `list_fronts` (M6 PR-c). Only the count is recorded, never names or ids.
     ListFronts,
     WatchFront,
+    ListExits,
+    SelectExit,
     /// An over-long line whose request type could not be recovered from
     /// its first 512 bytes (S-4). Fixed category only: no line content,
     /// length beyond the limit, or guessed type is recorded, so a
@@ -96,6 +98,10 @@ pub enum AuditOutcome {
     SubscriptionUpdated {
         /// Usable fronts.
         usable_fronts: usize,
+    },
+    /// `list_exits` / `select_exit` answered (count only).
+    ExitsListed {
+        count: usize,
     },
     /// `list_fronts` answered (count only; no names or ids).
     FrontsListed {

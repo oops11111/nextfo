@@ -36,6 +36,7 @@
 use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, sanitize_sid, CallerIdentity, Op};
 use crate::diagnostics as d;
+use crate::exit_list::{ExitId, ExitList};
 use crate::protocol::FrontHealth;
 use nextfo_session::plan::SourceRevision;
 #[path = "front_check.rs"]
@@ -49,9 +50,10 @@ mod front_watch;
 mod process_supervisor;
 use crate::protocol::{
     confirm_ok, request_mutates, version_accepted, BlockReason, CheckReport, ConnectParams,
-    CountryCode, EgressCheck, ErrorCode, FirstHopCheck, FrontEntry, GuardCheck, GuardSummary,
-    LandingSummary, ProtocolError, Request, RequestLine, Response, ResponseLine, SecretUrl,
-    ServiceCheck, SessionState, StatusReport, UiState, CONFIRM_REQUIRED_MSG, PROTOCOL_VERSION,
+    CountryCode, EgressCheck, ErrorCode, ExitInfo, FirstHopCheck, FrontEntry, GuardCheck,
+    GuardSummary, LandingSummary, ProtocolError, Request, RequestLine, Response, ResponseLine,
+    SecretUrl, ServiceCheck, SessionState, StatusReport, UiState, CONFIRM_REQUIRED_MSG,
+    PROTOCOL_VERSION,
 };
 
 /// Counts from a subscription update.
@@ -239,6 +241,45 @@ pub trait SessionBackend {
         Err(SessionError::Unsupported(
             "front listing is not available in this build".into(),
         ))
+    }
+    /// The caller's exit list and the active entry. Default: unsupported.
+    fn list_exits(
+        &mut self,
+        _caller: Option<&CallerIdentity>,
+    ) -> Result<(ExitList, Option<ExitId>), SessionError> {
+        Err(SessionError::Unsupported(
+            "exit listing is not available in this build".into(),
+        ))
+    }
+    /// Makes a listed exit active for the next `connect`. Default:
+    /// unsupported.
+    fn select_exit(
+        &mut self,
+        _caller: Option<&CallerIdentity>,
+        _id: ExitId,
+    ) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "exit selection is not available in this build".into(),
+        ))
+    }
+}
+
+/// The list as the client sees it: metadata only.
+fn exits_response(list: &ExitList, active: Option<ExitId>) -> Response {
+    let exits = list
+        .entries()
+        .iter()
+        .map(|e| ExitInfo {
+            id: e.id.to_string(),
+            kind: e.kind,
+            name: e.name.clone(),
+            protocol: e.protocol.clone(),
+            country: e.country,
+        })
+        .collect();
+    Response::Exits {
+        exits,
+        selected: active.map(|id| id.to_string()),
     }
 }
 
@@ -460,6 +501,8 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::ImportSubscription { .. } => Some(AuditOp::ImportSubscription),
         Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
         Request::ListFronts | Request::FrontObservations => Some(AuditOp::ListFronts),
+        Request::ListExits => Some(AuditOp::ListExits),
+        Request::SelectExit { .. } => Some(AuditOp::SelectExit),
         Request::WatchFront { .. } => Some(AuditOp::WatchFront),
         Request::Hello { .. } | Request::Status | Request::Diagnose | Request::ReadSnapshot => None,
     }
@@ -503,6 +546,9 @@ fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
         (Some(Response::Fronts { fronts, .. }), _) => AuditOutcome::FrontsListed {
             count: fronts.len(),
         },
+        (Some(Response::Exits { exits, .. }), _) => {
+            AuditOutcome::ExitsListed { count: exits.len() }
+        }
         (_, Some(e)) => AuditOutcome::Error { code: e.code },
         _ => AuditOutcome::Error {
             code: ErrorCode::Failed,
@@ -978,7 +1024,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 && (request_mutates(&req.request)
                     || matches!(
                         req.request,
-                        Request::FrontObservations | Request::SavedLanding
+                        Request::FrontObservations | Request::SavedLanding | Request::ListExits
                     )))
         {
             return Reply {
@@ -1349,6 +1395,39 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
             }
+            Request::ListExits => {
+                if let Err(e) = authorize(Op::ListExits, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                match self.session.list_exits(conn.caller()) {
+                    Ok((list, active)) => ok(exits_response(&list, active)),
+                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
+                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
+            }
+            Request::SelectExit { exit } => {
+                if let Err(e) = authorize(Op::SelectExit, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                // A running session keeps its exit; change it while idle.
+                if self.effective_session() != SessionState::Idle {
+                    let m = "disconnect before changing the exit";
+                    return err(ErrorCode::Failed, m.into());
+                }
+                let Some(id) = ExitId::parse(&exit) else {
+                    return err(ErrorCode::Failed, "no such exit".into());
+                };
+                let changed = self.session.select_exit(conn.caller(), id);
+                let listed = changed.and_then(|()| self.session.list_exits(conn.caller()));
+                match listed {
+                    Ok((list, active)) => {
+                        self.fronts.invalidate(conn.caller());
+                        ok(exits_response(&list, active))
+                    }
+                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
+                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
+            }
             Request::FrontObservations => {
                 if let Err(e) = authorize(Op::ListFronts, conn.caller()) {
                     return err(e.code, e.message);
@@ -1596,6 +1675,10 @@ pub(crate) mod fakes {
         pub lists: usize,
         pub fail_list: bool,
         pub watch_list: Option<Vec<FrontEntry>>,
+        pub exit_list: ExitList,
+        pub active_exit: Option<ExitId>,
+        pub exit_list_calls: usize,
+        pub selected_exits: Vec<ExitId>,
         pub probes: usize,
         pub probe_result: Option<EgressCheck>,
         pub sources_changed: bool,
@@ -1793,6 +1876,43 @@ pub(crate) mod fakes {
                 unlisted: 0,
             })
         }
+
+        fn list_exits(
+            &mut self,
+            caller: Option<&CallerIdentity>,
+        ) -> Result<(ExitList, Option<ExitId>), SessionError> {
+            if caller
+                .and_then(|c| crate::service_session::store_dir_name(&c.sid))
+                .is_none()
+            {
+                return Err(SessionError::Failed(
+                    "caller identity unknown; no per-user config".into(),
+                ));
+            }
+            self.exit_list_calls += 1;
+            Ok((self.exit_list.clone(), self.active_exit))
+        }
+
+        fn select_exit(
+            &mut self,
+            caller: Option<&CallerIdentity>,
+            id: ExitId,
+        ) -> Result<(), SessionError> {
+            if caller
+                .and_then(|c| crate::service_session::store_dir_name(&c.sid))
+                .is_none()
+            {
+                return Err(SessionError::Failed(
+                    "caller identity unknown; no per-user config".into(),
+                ));
+            }
+            self.exit_list
+                .select(id)
+                .map_err(|e| SessionError::Failed(e.to_string()))?;
+            self.active_exit = Some(id);
+            self.selected_exits.push(id);
+            Ok(())
+        }
     }
 }
 
@@ -1965,6 +2085,69 @@ mod tests {
         }
         assert!(core.session().connects.is_empty());
         assert_eq!(core.guard().unlock_calls, 0);
+    }
+
+    #[test]
+    fn list_and_select_exits_are_caller_scoped_and_selection_is_idle_only() {
+        let mut core = core_with_block();
+        let id = core
+            .session
+            .exit_list
+            .add(
+                crate::exit_list::ExitKind::LandingFile,
+                "local exit",
+                "vless-reality",
+                None,
+                1,
+            )
+            .unwrap();
+        let mut anonymous = hello_as(&mut core, None);
+        assert_eq!(
+            code(&send(&mut core, &mut anonymous, Request::ListExits)),
+            ErrorCode::Failed
+        );
+
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        let listed = send(&mut core, &mut user, Request::ListExits);
+        assert!(matches!(
+            listed.line.result,
+            Some(Response::Exits { exits, selected: None })
+                if exits.len() == 1 && exits[0].id == id.to_string()
+        ));
+        assert_eq!(core.session.exit_list_calls, 1);
+
+        let selected = send(
+            &mut core,
+            &mut user,
+            Request::SelectExit {
+                exit: id.to_string(),
+            },
+        );
+        assert!(matches!(
+            selected.line.result,
+            Some(Response::Exits { selected: Some(ref selected), .. }) if selected == &id.to_string()
+        ));
+        assert_eq!(core.session.selected_exits, vec![id]);
+
+        assert!(send(
+            &mut core,
+            &mut user,
+            Request::Connect {
+                params: params(false)
+            }
+        )
+        .line
+        .result
+        .is_some());
+        let reply = send(
+            &mut core,
+            &mut user,
+            Request::SelectExit {
+                exit: id.to_string(),
+            },
+        );
+        assert_eq!(code(&reply), ErrorCode::Failed);
+        assert_eq!(core.session.selected_exits, vec![id]);
     }
 
     #[test]

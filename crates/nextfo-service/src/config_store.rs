@@ -313,40 +313,49 @@ impl ConfigStore {
         }
     }
 
-    /// Turns the single imported exit file of earlier versions into the first,
-    /// selected entry. Does nothing once an exit list exists, so an exit the
-    /// user removed never comes back. The old file is left in place.
-    ///
-    /// Wire this only together with the change that makes connect read the
-    /// selected exit; until then a later re-import would not reach the list.
-    pub fn migrate_landing(
-        &self,
-        sid: &str,
-        name: &str,
-        protocol: &str,
-        imported_at: u64,
-    ) -> Result<Option<ExitId>, String> {
-        if self.read(sid, StoreItem::ExitList)?.is_some() {
-            return Ok(None);
+    /// Adds an exit file to the list unless an entry already holds the same
+    /// bytes, and returns its id.
+    pub fn record_exit(&self, sid: &str, exit: NewExit<'_>, blob: &[u8]) -> Result<ExitId, String> {
+        let list = self.load_exit_list(sid)?;
+        if let Some(id) = self.find_exit(sid, &list, blob)? {
+            return Ok(id);
         }
-        let Some(blob) = self.read(sid, StoreItem::Landing)? else {
-            return Ok(None);
+        self.add_exit(sid, exit, blob)
+    }
+
+    /// The list and the entry whose file is the one `connect` reads. The
+    /// active exit is derived from the files, so it cannot drift from them.
+    pub fn list_exits(&self, sid: &str) -> Result<(ExitList, Option<ExitId>), String> {
+        let list = self.load_exit_list(sid)?;
+        let landing = self.read(sid, StoreItem::Landing)?.map(SecretBytes::from);
+        let active = match &landing {
+            Some(bytes) => self.find_exit(sid, &list, bytes)?,
+            None => None,
+        };
+        Ok((list, active))
+    }
+
+    /// Makes one listed exit active by copying its file over the exit file
+    /// that `connect` reads.
+    pub fn activate_exit(&self, sid: &str, id: ExitId) -> Result<(), String> {
+        let mut list = self.load_exit_list(sid)?;
+        list.select(id).map_err(|e| e.to_string())?;
+        let Some(blob) = self.read_exit_blob(sid, id)? else {
+            return Err("the exit's credentials are missing".into());
         };
         let blob = SecretBytes::from(blob);
-        let exit = NewExit {
-            kind: ExitKind::LandingFile,
-            name,
-            protocol,
-            country: None,
-            imported_at,
-        };
-        let mut list = ExitList::new();
-        let id = exit.add_to(&mut list).map_err(|e| e.to_string())?;
-        list.select(id).map_err(|e| e.to_string())?;
-        self.write_named(sid, &exit_blob_name(id), &blob)?;
-        // One save lists and selects the entry, so there is no half state.
-        self.save_exit_list(sid, &list)?;
-        Ok(Some(id))
+        self.write(sid, StoreItem::Landing, &blob)?;
+        self.save_exit_list(sid, &list)
+    }
+
+    fn find_exit(&self, sid: &str, list: &ExitList, blob: &[u8]) -> Result<Option<ExitId>, String> {
+        for entry in list.entries() {
+            let stored = self.read_exit_blob(sid, entry.id)?.map(SecretBytes::from);
+            if stored.as_deref() == Some(blob) {
+                return Ok(Some(entry.id));
+            }
+        }
+        Ok(None)
     }
 
     #[cfg(any(windows, test))]
@@ -455,24 +464,27 @@ mod tests {
     }
 
     #[test]
-    fn the_old_landing_is_migrated_once_and_selected() {
-        let base = temp_base("migrate");
+    fn recording_is_deduplicated_and_activation_switches_the_landing() {
+        let base = temp_base("activate");
         let s = ConfigStore::new(base.clone(), plain_dir);
-        assert_eq!(s.migrate_landing(SID_A, "mine", "ss-aead", 1), Ok(None));
-        s.write(SID_A, StoreItem::Landing, b"old-landing").unwrap();
+        let a = s.record_exit(SID_A, link_exit("a"), b"exit-a").unwrap();
+        let b = s.record_exit(SID_A, link_exit("b"), b"exit-b").unwrap();
+        let again = s.record_exit(SID_A, link_exit("c"), b"exit-a").unwrap();
+        assert_eq!(again, a);
+        assert_eq!(s.list_exits(SID_A).unwrap().0.len(), 2);
+        assert_eq!(s.list_exits(SID_A).unwrap().1, None);
 
-        let migrated = s.migrate_landing(SID_A, "mine", "ss-aead", 1);
-        let id = migrated.unwrap().unwrap();
-        let list = s.load_exit_list(SID_A).unwrap();
-        assert_eq!(list.selected().unwrap().id, id);
-        let blob = s.read_exit_blob(SID_A, id).unwrap();
-        assert_eq!(blob.as_deref(), Some(&b"old-landing"[..]));
-        assert!(s.read(SID_A, StoreItem::Landing).unwrap().is_some());
+        s.activate_exit(SID_A, b).unwrap();
+        let landing = s.read(SID_A, StoreItem::Landing).unwrap();
+        assert_eq!(landing.as_deref(), Some(&b"exit-b"[..]));
+        assert_eq!(s.list_exits(SID_A).unwrap().1, Some(b));
 
-        // Removing the entry must not bring it back.
-        s.remove_exit(SID_A, id).unwrap();
-        assert_eq!(s.migrate_landing(SID_A, "mine", "ss-aead", 2), Ok(None));
-        assert!(s.load_exit_list(SID_A).unwrap().is_empty());
+        // A landing written elsewhere is reflected, not overridden.
+        s.write(SID_A, StoreItem::Landing, b"exit-a").unwrap();
+        assert_eq!(s.list_exits(SID_A).unwrap().1, Some(a));
+
+        s.remove_exit(SID_A, b).unwrap();
+        assert!(s.activate_exit(SID_A, b).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 

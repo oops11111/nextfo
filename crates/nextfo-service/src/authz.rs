@@ -79,6 +79,10 @@ pub enum Op {
     UpdateSubscription,
     /// `list_fronts` (M6 PR-c, read-only).
     ListFronts,
+    /// `list_exits` (read-only).
+    ListExits,
+    /// `select_exit`; changes only the caller's own stored exit.
+    SelectExit,
 }
 
 impl Op {
@@ -219,6 +223,8 @@ mod tests {
             Op::OpenLogDir,
             Op::UpdateSubscription,
             Op::ListFronts,
+            Op::ListExits,
+            Op::SelectExit,
         ] {
             assert!(!op.is_privileged(), "{op:?}");
             assert!(authorize(op, Some(&standard_user())).is_ok(), "{op:?}");

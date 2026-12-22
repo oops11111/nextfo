@@ -315,6 +315,19 @@ impl ExitList {
     }
 }
 
+/// Turns any text into an acceptable name: forbidden characters dropped,
+/// trimmed, cut to the limit; `exit` if nothing is left.
+pub fn clean_name(raw: &str) -> String {
+    let kept: String = raw.chars().filter(|c| !forbidden_char(*c)).collect();
+    let cut: String = kept.trim().chars().take(MAX_NAME_CHARS).collect();
+    let name = cut.trim();
+    if name.is_empty() {
+        "exit".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 fn name_ok(name: &str) -> bool {
     let n = name.chars().count();
     (1..=MAX_NAME_CHARS).contains(&n) && name == name.trim() && !name.chars().any(forbidden_char)
@@ -475,6 +488,15 @@ mod tests {
         let mut list = ExitList::new();
         let id = add(&mut list, "  tokyo ");
         assert_eq!(list.get(id).unwrap().name, "tokyo");
+    }
+
+    #[test]
+    fn cleaned_names_are_always_acceptable() {
+        assert_eq!(clean_name("  tokyo "), "tokyo");
+        assert_eq!(clean_name("a\u{202e}b\nc"), "abc");
+        assert_eq!(clean_name(" \u{7} "), "exit");
+        let long = clean_name(&"x ".repeat(80));
+        assert!(try_name(&long).is_ok());
     }
 
     #[test]

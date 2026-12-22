@@ -87,6 +87,7 @@ pub fn mutates(request: &Request) -> bool {
             | Request::ListFronts
             | Request::SavedLanding
             | Request::FrontObservations
+            | Request::ListExits
     )
 }
 
@@ -185,6 +186,10 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
             )
             | (Request::WatchFront { .. }, Response::FrontWatch { .. })
             | (Request::ListFronts, Response::Fronts { .. })
+            | (
+                Request::ListExits | Request::SelectExit { .. },
+                Response::Exits { .. }
+            )
     )
 }
 
@@ -279,7 +284,13 @@ impl<R: BufRead, W: Write> Client<R, W> {
         // I-11: a downgraded (previous-version) peer is read-only. Refuse
         // mutating requests locally, before any byte is written; the
         // connection stays usable for read-only requests.
-        let requires_v2 = matches!(request, Request::CheckFront { .. } | Request::SavedLanding);
+        let requires_v2 = matches!(
+            request,
+            Request::CheckFront { .. }
+                | Request::SavedLanding
+                | Request::ListExits
+                | Request::SelectExit { .. }
+        );
         if (requires_v2 && self.negotiated_version != Some(PROTOCOL_VERSION))
             || ((mutates(&request) || matches!(request, Request::FrontObservations))
                 && self
@@ -788,6 +799,18 @@ mod tests {
     }
 
     #[test]
+    fn lost_list_exits_reply_is_not_reported_as_an_unknown_mutation() {
+        let mut c = Client::new(io::Cursor::new(Vec::<u8>::new()), Vec::new());
+        c.negotiated_version = Some(PROTOCOL_VERSION);
+        c.usable = true;
+        let result = c.call(Request::ListExits);
+        assert!(
+            matches!(&result, Err(ClientError::Failed(f)) if !f.outcome_unknown),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn saved_landing_requires_v2_and_an_explicit_safe_summary_or_null() {
         let valid = ResponseLine::ok(1, Response::SavedLanding { landing: None });
         let wire = encode_response(&valid);
@@ -898,6 +921,20 @@ mod tests {
         // queued second reply is shaped for id 2 either way.
         assert!(c.call(Request::Disconnect).is_err());
         assert_eq!(c.writer.len(), written);
+
+        assert!(!mutates(&Request::ListExits));
+        assert!(mutates(&Request::SelectExit { exit: "e1".into() }));
+        for request in [
+            Request::ListExits,
+            Request::SelectExit { exit: "e1".into() },
+        ] {
+            assert!(matches!(
+                c.call(request),
+                Err(ClientError::Failed(f))
+                    if f.stage == FailureStage::Hello && !f.outcome_unknown
+            ));
+            assert_eq!(c.writer.len(), written, "v2 request must not be written");
+        }
 
         // Out-of-range versions refuse the handshake entirely.
         for version in [0, PROTOCOL_VERSION + 1] {
