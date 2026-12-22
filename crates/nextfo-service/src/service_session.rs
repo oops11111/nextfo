@@ -97,6 +97,8 @@ pub enum StoreItem {
     SubscriptionUrl,
     /// The last fetched subscription (fronts only).
     SubscriptionCopy,
+    /// Metadata of the caller's exits and the selected one (no secrets).
+    ExitList,
 }
 
 impl StoreItem {
@@ -106,7 +108,13 @@ impl StoreItem {
             StoreItem::Landing => "landing.yaml",
             StoreItem::SubscriptionUrl => "subscription.url",
             StoreItem::SubscriptionCopy => "subscription.yaml",
+            StoreItem::ExitList => "exits.json",
         }
+    }
+
+    /// The two items that change together through the subscription journal.
+    pub(crate) fn is_subscription(self) -> bool {
+        matches!(self, Self::SubscriptionUrl | Self::SubscriptionCopy)
     }
 }
 
@@ -1526,7 +1534,7 @@ mod tests {
                         crate::config_store::SubscriptionFault::WriteCopy
                     }
                     StoreItem::SubscriptionUrl => crate::config_store::SubscriptionFault::WriteUrl,
-                    StoreItem::Landing => {
+                    StoreItem::Landing | StoreItem::ExitList => {
                         return Err("fixed invalid subscription test fault".into())
                     }
                 };

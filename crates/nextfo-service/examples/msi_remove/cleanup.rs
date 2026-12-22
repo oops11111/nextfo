@@ -138,6 +138,7 @@ fn account_item(name: &str) -> bool {
         StoreItem::Landing,
         StoreItem::SubscriptionUrl,
         StoreItem::SubscriptionCopy,
+        StoreItem::ExitList,
     ]
     .into_iter()
     .any(|item| {

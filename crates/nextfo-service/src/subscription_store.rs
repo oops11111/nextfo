@@ -524,7 +524,7 @@ pub(super) fn read_view(
         Phase::Prepared => Ok(Some(match item {
             StoreItem::SubscriptionCopy => j.old_copy.as_ref().map(Blob::bytes).transpose()?,
             StoreItem::SubscriptionUrl => j.old_url.as_ref().map(Blob::bytes).transpose()?,
-            StoreItem::Landing => return Err(Error::Unconfirmed),
+            StoreItem::Landing | StoreItem::ExitList => return Err(Error::Unconfirmed),
         })),
         Phase::Committed => {
             let (copy, url) = expected_new(store, sid, &j)?;
@@ -544,7 +544,7 @@ pub(super) fn read_view(
             Ok(Some(match item {
                 StoreItem::SubscriptionCopy => copy,
                 StoreItem::SubscriptionUrl => url,
-                StoreItem::Landing => return Err(Error::Unconfirmed),
+                StoreItem::Landing | StoreItem::ExitList => return Err(Error::Unconfirmed),
             }))
         }
     }
