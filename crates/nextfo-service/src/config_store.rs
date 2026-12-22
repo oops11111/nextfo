@@ -23,6 +23,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::audit::is_link;
+use crate::exit_list::ExitList;
 use crate::fs_trust::MAX_CLIENT_FILE_BYTES;
 use crate::service_session::{store_dir_name, StoreItem};
 
@@ -175,7 +176,7 @@ impl ConfigStore {
 
     /// Replaces `item` for `sid`. Subscription pairs use the private journal.
     pub fn write(&self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
-        if item != StoreItem::Landing {
+        if item.is_subscription() {
             subscription::require_legacy_write(self, sid).map_err(|e| e.message().to_string())?;
         }
         self.write_legacy(sid, item, bytes)
@@ -210,7 +211,7 @@ impl ConfigStore {
 
     /// Reads `item` for `sid`; `Ok(None)` if it was never written.
     pub fn read(&self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String> {
-        if item != StoreItem::Landing {
+        if item.is_subscription() {
             if let Some(view) =
                 subscription::read_view(self, sid, item).map_err(|e| e.message().to_string())?
             {
@@ -218,6 +219,21 @@ impl ConfigStore {
             }
         }
         self.read_legacy(sid, item)
+    }
+
+    /// The caller's exit list; empty if none was ever saved. A damaged file
+    /// is an error, never silently an empty list.
+    pub fn load_exit_list(&self, sid: &str) -> Result<ExitList, String> {
+        let Some(bytes) = self.read(sid, StoreItem::ExitList)? else {
+            return Ok(ExitList::new());
+        };
+        ExitList::from_json(&bytes).map_err(|e| e.to_string())
+    }
+
+    /// Replaces the caller's exit list.
+    pub fn save_exit_list(&self, sid: &str, list: &ExitList) -> Result<(), String> {
+        let bytes = list.to_json().map_err(|e| e.to_string())?;
+        self.write(sid, StoreItem::ExitList, &bytes)
     }
 
     #[cfg(any(windows, test))]
@@ -273,6 +289,34 @@ mod tests {
 
     const SID_A: &str = "S-1-5-21-1000000001-1000000002-1000000003-1001";
     const SID_B: &str = "S-1-5-21-1000000001-1000000002-1000000003-1002";
+
+    #[test]
+    fn exit_list_round_trips_and_is_per_sid() {
+        let base = temp_base("exits");
+        let s = ConfigStore::new(base.clone(), plain_dir);
+        assert!(s.load_exit_list(SID_A).unwrap().is_empty());
+
+        let mut list = ExitList::new();
+        let kind = crate::exit_list::ExitKind::LandingFile;
+        let added = list.add(kind, "tokyo", "ss-aead", None, 1);
+        list.select(added.unwrap()).unwrap();
+        s.save_exit_list(SID_A, &list).unwrap();
+
+        assert_eq!(s.load_exit_list(SID_A).unwrap(), list);
+        assert!(s.load_exit_list(SID_B).unwrap().is_empty());
+        assert!(base.join(SID_A).join("exits.json").is_file());
+        assert_eq!(s.read(SID_A, StoreItem::Landing).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_damaged_exit_list_is_an_error_not_an_empty_list() {
+        let base = temp_base("exits-bad");
+        let s = ConfigStore::new(base.clone(), plain_dir);
+        s.write(SID_A, StoreItem::ExitList, b"junk").unwrap();
+        assert!(s.load_exit_list(SID_A).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn temp_base(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
