@@ -10,12 +10,42 @@
 //! must show it that way: a two-letter code with the estimate note, no flag.
 
 use std::fmt;
+use std::io::Read;
 use std::net::IpAddr;
+use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::protocol::CountryCode;
 
 /// Most ranges one table accepts. Bounds memory and parse time.
 pub const MAX_RANGES: usize = 1_000_000;
+
+/// File name of the data table placed beside the service executable.
+pub const TABLE_FILE: &str = "geo-country.csv";
+const MAX_TABLE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The table beside the running executable, loaded once. `None` if there is
+/// none or it does not parse; exits then carry no country.
+pub fn installed() -> Option<&'static GeoTable> {
+    static TABLE: OnceLock<Option<GeoTable>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            load(&exe.parent()?.join(TABLE_FILE))
+        })
+        .as_ref()
+}
+
+fn load(path: &Path) -> Option<GeoTable> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    let mut bounded = file.take(MAX_TABLE_BYTES + 1);
+    bounded.read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_TABLE_BYTES {
+        return None;
+    }
+    GeoTable::parse(&text).ok()
+}
 
 /// Why a table text was refused. Never carries any part of the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
