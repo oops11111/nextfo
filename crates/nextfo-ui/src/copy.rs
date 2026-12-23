@@ -178,6 +178,12 @@ copy_table! {
     ExitsInUse => "当前使用", "In use";
     ExitsUnverified => "未验证出口", "Unverified exit";
     ExitsEstimate => "只是估计", "estimate only";
+    ExitsImportTitle => "从订阅导入出口节点", "Import exit nodes from a subscription";
+    ExitsLinkHint => "订阅链接（不会保存）", "Subscription link (not saved)";
+    ExitsImportLink => "从链接导入", "Import from link";
+    ExitsImportFile => "从订阅文件导入", "Import from file";
+    ExitsSupported => "仅导入 Shadowsocks AEAD 和 VLESS REALITY 节点", "Only Shadowsocks AEAD and VLESS REALITY nodes are imported";
+    ExitsGeoCredit => "国家估计数据：DB-IP.com（CC BY 4.0）", "Country data: DB-IP.com (CC BY 4.0)";
     ExitsIdleOnly => "断开后才能更换出口", "Disconnect before changing the exit";
     ExitsFailed => "出口操作失败，请重试", "The exit action failed. Retry.";
     ActionAccel => "加速", "Accel";

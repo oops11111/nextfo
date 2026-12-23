@@ -584,6 +584,8 @@ pub enum Job {
     ListExits(Instant),
     SelectExit(Instant, String),
     RemoveExit(Instant, String),
+    /// File path or link, exactly one.
+    ImportExits(Instant, Option<String>, Option<SecretUrl>),
     CheckFront {
         front_ref: String,
         path: FrontCheckPath,
@@ -782,6 +784,13 @@ pub fn run_worker(
                 }
                 Job::RemoveExit(start, exit) => {
                     let result = exits_reply(backend.call(Request::RemoveExit { exit }));
+                    if !publish(ticket, Update::Exits(start, false, result)) {
+                        return;
+                    }
+                }
+                Job::ImportExits(start, path, url) => {
+                    let request = Request::ImportExits { path, url };
+                    let result = exits_reply(backend.call(request));
                     if !publish(ticket, Update::Exits(start, false, result)) {
                         return;
                     }

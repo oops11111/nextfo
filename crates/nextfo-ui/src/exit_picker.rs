@@ -11,6 +11,8 @@ pub(super) struct ExitPicker {
     failed: bool,
     /// The exit whose delete button was pressed once.
     confirm: Option<String>,
+    /// Subscription link being typed; cleared as soon as it is sent.
+    link: String,
 }
 
 impl NextfoApp {
@@ -30,7 +32,8 @@ impl NextfoApp {
 
     pub(super) fn sync_exits(&mut self) {
         if let Some((start, ticket)) = self.exits.pending {
-            if !self.vm.accepts_ticket(ticket) || start.elapsed() >= Duration::from_secs(15) {
+            // A link import downloads the subscription first.
+            if !self.vm.accepts_ticket(ticket) || start.elapsed() >= Duration::from_secs(60) {
                 self.exits.pending = None;
                 self.exits.failed = true;
             }
@@ -126,6 +129,30 @@ impl NextfoApp {
                 }
             }
         }
+        let mut from_link = false;
+        let mut from_file = false;
+        if let Some((exits, _)) = &self.exits.shown {
+            if exits.iter().any(|exit| exit.country.is_some()) {
+                let credit = RichText::new(t(Key::ExitsGeoCredit));
+                ui.label(credit.size(11.).color(c(palette::MUTED)));
+            }
+            ui.separator();
+            ui.label(RichText::new(t(Key::ExitsImportTitle)).strong());
+            let note = RichText::new(t(Key::ExitsSupported));
+            ui.label(note.size(12.).color(c(palette::MUTED)));
+            let field = egui::TextEdit::singleline(&mut self.exits.link)
+                .password(true)
+                .hint_text(t(Key::ExitsLinkHint))
+                .desired_width(f32::INFINITY);
+            ui.add(field);
+            ui.horizontal(|ui| {
+                let typed = !self.exits.link.trim().is_empty();
+                let link = egui::Button::new(t(Key::ExitsImportLink));
+                from_link = ui.add_enabled(can_switch && typed, link).clicked();
+                let file = egui::Button::new(t(Key::ExitsImportFile));
+                from_file = ui.add_enabled(can_switch, file).clicked();
+            });
+        }
         if self.exits.failed {
             let text = RichText::new(t(Key::ExitsFailed));
             ui.label(text.size(12.).color(c(palette::OCHRE_RED)));
@@ -135,6 +162,21 @@ impl NextfoApp {
         }
         if show {
             self.request_exits(Job::ListExits);
+        }
+        if from_link {
+            let link = std::mem::take(&mut self.exits.link);
+            let url = SecretUrl(link.trim().to_string());
+            self.request_exits(move |at| Job::ImportExits(at, None, Some(url)));
+        }
+        if from_file {
+            if let Some(path) = pick_local_file(lang, true) {
+                match path.into_os_string().into_string() {
+                    Ok(path) => {
+                        self.request_exits(move |at| Job::ImportExits(at, Some(path), None));
+                    }
+                    Err(_) => self.exits.failed = true,
+                }
+            }
         }
         if let Some(exit) = chosen {
             self.request_exits(move |at| Job::SelectExit(at, exit));
