@@ -85,6 +85,8 @@ pub enum Op {
     SelectExit,
     /// `remove_exit`; deletes only from the caller's own store.
     RemoveExit,
+    /// `import_exits`; reads only as `import_subscription` does.
+    ImportExits,
 }
 
 impl Op {
@@ -228,6 +230,7 @@ mod tests {
             Op::ListExits,
             Op::SelectExit,
             Op::RemoveExit,
+            Op::ImportExits,
         ] {
             assert!(!op.is_privileged(), "{op:?}");
             assert!(authorize(op, Some(&standard_user())).is_ok(), "{op:?}");

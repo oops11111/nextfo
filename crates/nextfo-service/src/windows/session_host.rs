@@ -28,7 +28,9 @@ use crate::config_store::{ConfigStore, NewExit};
 use crate::core::LanRefresh;
 use crate::exit_list::{ExitId, ExitKind, ExitList};
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
+use crate::geo_table;
 use crate::http::FetchError;
+use crate::service_session::landing_from_bytes;
 use crate::service_session::{BinKind, SessionHost, SessionPlan, StartFailure, StoreItem};
 
 /// clash-rs control SOCKS listener inside a service session.
@@ -427,16 +429,23 @@ impl SessionHost for WindowsHost {
     fn record_exit(
         &mut self,
         sid: &str,
+        kind: ExitKind,
         name: &str,
         protocol: &str,
         bytes: &[u8],
     ) -> Result<(), String> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        // Only an address literal is looked up: a host name is never resolved
+        // for a label.
+        let address = landing_from_bytes(bytes)
+            .ok()
+            .and_then(|file| file.landing.server.parse::<std::net::IpAddr>().ok());
+        let country = address.and_then(|ip| geo_table::installed()?.lookup(ip));
         let exit = NewExit {
-            kind: ExitKind::LandingFile,
+            kind,
             name,
             protocol,
-            country: None,
+            country,
             imported_at: now.map_or(0, |d| d.as_secs()),
         };
         self.store()?.record_exit(sid, exit, bytes).map(|_| ())

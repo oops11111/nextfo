@@ -241,6 +241,14 @@ pub enum Request {
     FrontObservations,
     /// The caller's imported exits (metadata only) and the active one.
     ListExits,
+    /// Add the usable nodes of a subscription to the exit list. Exactly one
+    /// of `path` and `url`; the link is not stored. Idle only.
+    ImportExits {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<SecretUrl>,
+    },
     /// Delete a listed exit that is not in use, with its stored file.
     RemoveExit {
         /// Id from [`Response::Exits`].
@@ -1101,6 +1109,7 @@ fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
         "list_exits" => Some(AuditOp::ListExits),
         "select_exit" => Some(AuditOp::SelectExit),
         "remove_exit" => Some(AuditOp::RemoveExit),
+        "import_exits" => Some(AuditOp::ImportExits),
         _ => None,
     }
 }
@@ -1319,6 +1328,10 @@ mod tests {
             Request::ListExits,
             Request::SelectExit { exit: "e1".into() },
             Request::RemoveExit { exit: "e1".into() },
+            Request::ImportExits {
+                path: None,
+                url: None,
+            },
         ];
         for (i, r) in all.into_iter().enumerate() {
             let line = encode_request(&req(i as u64, r.clone()));

@@ -251,6 +251,17 @@ pub trait SessionBackend {
             "exit listing is not available in this build".into(),
         ))
     }
+    /// Adds a subscription's usable nodes as exits. Default: unsupported.
+    fn import_exits(
+        &mut self,
+        _path: Option<&str>,
+        _url: Option<&SecretUrl>,
+        _caller: Option<&CallerIdentity>,
+    ) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "exit import is not available in this build".into(),
+        ))
+    }
     /// Removes an exit that is not in use. Default: unsupported.
     fn remove_exit(
         &mut self,
@@ -514,6 +525,7 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::ListExits => Some(AuditOp::ListExits),
         Request::SelectExit { .. } => Some(AuditOp::SelectExit),
         Request::RemoveExit { .. } => Some(AuditOp::RemoveExit),
+        Request::ImportExits { .. } => Some(AuditOp::ImportExits),
         Request::WatchFront { .. } => Some(AuditOp::WatchFront),
         Request::Hello { .. } | Request::Status | Request::Diagnose | Request::ReadSnapshot => None,
     }
@@ -1435,6 +1447,24 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         self.fronts.invalidate(conn.caller());
                         ok(exits_response(&list, active))
                     }
+                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
+                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
+            }
+            Request::ImportExits { path, url } => {
+                if let Err(e) = authorize(Op::ImportExits, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                if self.effective_session() != SessionState::Idle {
+                    let m = "disconnect before importing exits";
+                    return err(ErrorCode::Failed, m.into());
+                }
+                let imported =
+                    self.session
+                        .import_exits(path.as_deref(), url.as_ref(), conn.caller());
+                let listed = imported.and_then(|()| self.session.list_exits(conn.caller()));
+                match listed {
+                    Ok((list, active)) => ok(exits_response(&list, active)),
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }

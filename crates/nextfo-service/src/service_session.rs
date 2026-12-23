@@ -80,7 +80,8 @@ use crate::authz::CallerIdentity;
 use std::net::IpAddr;
 
 use crate::core::{FrontList, LanRefresh, SessionBackend, SessionError, SubscriptionSummary};
-use crate::exit_list::{clean_name, ExitId, ExitList};
+use crate::exit_list::{clean_name, ExitId, ExitKind, ExitList, MAX_EXITS};
+use crate::exit_nodes::exit_file_from_node;
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
 use crate::http::{classify_egress, parse_url, validate_subscription_url, FetchError};
 use crate::protocol::{
@@ -384,6 +385,7 @@ pub trait SessionHost {
     fn record_exit(
         &mut self,
         _sid: &str,
+        _kind: ExitKind,
         _name: &str,
         _protocol: &str,
         _bytes: &[u8],
@@ -1085,16 +1087,22 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         if let Ok(Some(old)) = self.host.store_read(dir, StoreItem::Landing) {
             let old = SecretBytes::from(old);
             if let Ok(previous) = landing_summary(&old) {
-                let _ = self
-                    .host
-                    .record_exit(dir, "previous", &previous.protocol, &old);
+                let _ = self.host.record_exit(
+                    dir,
+                    ExitKind::LandingFile,
+                    "previous",
+                    &previous.protocol,
+                    &old,
+                );
             }
         }
         self.host
             .store_write(dir, StoreItem::Landing, &bytes)
             .map_err(|e| failed(format!("could not store the landing: {e}")))?;
         let name = exit_name(path);
-        let _ = self.host.record_exit(dir, &name, &summary.protocol, &bytes);
+        let _ = self
+            .host
+            .record_exit(dir, ExitKind::LandingFile, &name, &summary.protocol, &bytes);
         Ok(summary)
     }
 
@@ -1104,6 +1112,58 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
     ) -> Result<(ExitList, Option<ExitId>), SessionError> {
         let dir = caller_store(caller)?;
         self.host.list_exits(dir).map_err(failed)
+    }
+
+    fn import_exits(
+        &mut self,
+        path: Option<&str>,
+        url: Option<&SecretUrl>,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<(), SessionError> {
+        let dir = caller_store(caller)?;
+        let bytes = match (path, url) {
+            (Some(path), None) => self
+                .host
+                .read_client_file(path, Some(dir))
+                .map(SecretBytes::from)
+                .map_err(|e| failed(format!("subscription file refused: {e}")))?,
+            (None, Some(url)) => {
+                let url = url.expose();
+                let parts = validate_subscription_url(url)
+                    .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
+                let secrets = [url, parts.host.as_str()];
+                self.host
+                    .http_get(url, MAX_CLIENT_FILE_BYTES as usize)
+                    .map(SecretBytes::from)
+                    .map_err(|e| {
+                        let text = format!("subscription fetch failed: {e}");
+                        failed(redact_borrowed(&text, secrets))
+                    })?
+            }
+            _ => return Err(failed("give one file or one link")),
+        };
+        let parsed = fronts_from_bytes(&bytes)?;
+        let mut added = 0;
+        for node in &parsed.nodes {
+            if added == MAX_EXITS {
+                break;
+            }
+            let Some((file, protocol)) = exit_file_from_node(node) else {
+                continue;
+            };
+            let name = clean_name(&node.name);
+            let kind = ExitKind::LinkNode;
+            let recorded = self.host.record_exit(dir, kind, &name, protocol, &file);
+            if recorded.is_err() {
+                // The list is full or the store failed; keep what was added.
+                break;
+            }
+            added += 1;
+        }
+        if added == 0 {
+            return Err(failed("no node here could be added as an exit"));
+        }
+        Ok(())
     }
 
     fn remove_exit(

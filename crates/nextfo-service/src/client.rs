@@ -98,6 +98,7 @@ pub fn request_budget(request: &Request) -> Duration {
         | Request::Retry
         | Request::ImportSubscription { .. }
         | Request::UpdateSubscription { .. }
+        | Request::ImportExits { .. }
         | Request::CheckFront { .. }
         | Request::WatchFront { .. }
         | Request::Check { egress: true }
@@ -186,6 +187,7 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
             )
             | (Request::WatchFront { .. }, Response::FrontWatch { .. })
             | (Request::ListFronts, Response::Fronts { .. })
+            | (Request::ImportExits { .. }, Response::Exits { .. })
             | (
                 Request::ListExits | Request::SelectExit { .. } | Request::RemoveExit { .. },
                 Response::Exits { .. }
