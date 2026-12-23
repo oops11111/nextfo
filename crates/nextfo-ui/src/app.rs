@@ -13,10 +13,11 @@ use eframe::egui::{
 use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use nextfo_service::protocol::{SecretUrl, StatusReport};
+use nextfo_service::protocol::{ExitInfo, SecretUrl, StatusReport};
 
 use crate::backend::{
-    run_worker, Backend, DataCall, DataReply, Job, PipeBackend, Ticketed, Update, POLL_INTERVAL,
+    run_worker, Backend, DataCall, DataReply, ExitsReply, Job, PipeBackend, Ticketed, Update,
+    POLL_INTERVAL,
 };
 use crate::copy::{Key, Lang};
 use crate::elevate::{
@@ -442,6 +443,8 @@ fn queue_initial_fronts(backend_started: bool, jobs: &Sender<Ticketed<Job>>, vm:
     }
 }
 
+#[path = "exit_picker.rs"]
+mod exit_picker;
 #[path = "front_check.rs"]
 mod front_check;
 #[path = "front_watch.rs"]
@@ -455,6 +458,7 @@ mod sign_in;
 
 struct NextfoApp {
     landing: saved_exit::SavedExit,
+    exits: exit_picker::ExitPicker,
     filter: observation_filter::Filter,
     login: sign_in::Login,
     watch: front_watch::Watch,
@@ -570,6 +574,7 @@ impl NextfoApp {
         Self {
             login,
             landing: Default::default(),
+            exits: Default::default(),
             filter: Default::default(),
             watch: Default::default(),
             backend_started,
@@ -1300,7 +1305,7 @@ impl NextfoApp {
         let lang = self.vm.lang;
         let t = |k: Key| k.text(lang);
         self.panel_header(ui, Key::ExitPanelTitle);
-        let m = &self.vm.meta;
+        let m = self.vm.meta.clone();
         let present = m.landing_file.is_some() || m.landing_protocol.is_some();
         let label = if present {
             Key::FrChooseAgain
@@ -1391,6 +1396,7 @@ impl NextfoApp {
                 );
                 self.landing.feedback(ui, lang);
                 self.panel_status(ui);
+                self.exits_ui(ui, lang);
             },
             |ui| {
                 ui.horizontal(|ui| {
@@ -2345,6 +2351,7 @@ impl eframe::App for NextfoApp {
             ui_reconnect_integration_tests::record_update(ctx, ticket, &update);
             match update {
                 Update::SavedLanding(start, result) => self.landing_read(start, result),
+                Update::Exits(start, changed, result) => self.exits_reply(start, changed, result),
                 Update::FrontChecked(start, result) => self.front_checked(start, result),
                 Update::Observations(start, result) => self.filter.accept(start, result),
                 Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
@@ -2403,6 +2410,7 @@ impl eframe::App for NextfoApp {
             self.tick_watch(std::time::Instant::now());
         }
         self.sync_landing();
+        self.sync_exits();
         // A command that waits past the budget offers "stop waiting".
         // The worker wakes the UI every poll interval, so this is
         // checked at least once a second.

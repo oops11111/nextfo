@@ -169,6 +169,15 @@ copy_table! {
     NoLandingYet => "尚未保护", "Not protected yet";
     ImportToStart => "请先导入出口文件", "Import a landing file to begin";
     LandingFile => "出口文件", "Exit file";
+    ExitsShow => "查看已导入的出口", "Show imported exits";
+    ExitsTitle => "已导入的出口", "Imported exits";
+    ExitsEmpty => "还没有已导入的出口", "No imported exits yet";
+    ExitsUse => "使用", "Use";
+    ExitsInUse => "当前使用", "In use";
+    ExitsUnverified => "未验证出口", "Unverified exit";
+    ExitsEstimate => "只是估计", "estimate only";
+    ExitsIdleOnly => "断开后才能更换出口", "Disconnect before changing the exit";
+    ExitsFailed => "无法读取或更换出口，请重试", "Could not read or change the exit. Retry.";
     ActionAccel => "加速", "Accel";
     TestExit => "检测出口", "Test connectivity";
     LabelUnavailable => "等待确认", "Unconfirmed";

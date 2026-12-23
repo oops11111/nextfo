@@ -20,6 +20,11 @@ impl SavedExit {
     pub(super) fn waiting(&self) -> bool {
         self.pending.is_some()
     }
+    /// Asks for one more passive read, e.g. after the exit was changed.
+    pub(super) fn reread(&mut self) {
+        self.attempted = false;
+        self.pending = None;
+    }
 
     pub(super) fn imported(&mut self, result: &Result<LandingSummary, Failure>) {
         self.attempted = true;

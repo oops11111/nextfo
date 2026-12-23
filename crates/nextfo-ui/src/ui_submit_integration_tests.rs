@@ -548,6 +548,7 @@ pub(super) fn own_app(
     let (_, tray_rx) = mpsc::channel();
     NextfoApp {
         landing: Default::default(),
+        exits: Default::default(),
         login: Default::default(),
         filter: Default::default(),
         watch: Default::default(),
@@ -1065,6 +1066,7 @@ fn draw_fake_run(deadline_at_release: bool) {
                 Update::RecoveryFinished => app.vm.recovery_finished(),
                 Update::FrontChecked(..)
                 | Update::SavedLanding(..)
+                | Update::Exits(..)
                 | Update::Observations(..)
                 | Update::Watched(_)
                 | Update::Data(_) => {

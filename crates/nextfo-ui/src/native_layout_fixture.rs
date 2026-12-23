@@ -106,6 +106,7 @@ fn fixture(scene: Scene, lang: Lang) -> (NextfoApp, Receiver<Ticketed<Job>>) {
     vm.apply_status(Some(crate::model::tests::status(UiState::Unprotected, 1)));
     let mut app = NextfoApp {
         landing: Default::default(),
+        exits: Default::default(),
         login: Default::default(),
         filter: Default::default(),
         watch: Default::default(),

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use nextfo_service::client::{ClientError, FailureKind};
 use nextfo_service::protocol::{
-    ConnectParams, FrontCheckPath, FrontCheckResult, FrontHealth, LandingSummary, Request,
-    Response, SecretUrl, StatusReport, UNLOCK_CONFIRM,
+    ConnectParams, ExitInfo, FrontCheckPath, FrontCheckResult, FrontHealth, LandingSummary,
+    Request, Response, SecretUrl, StatusReport, UNLOCK_CONFIRM,
 };
 
 use crate::model::{Command, Failure, FrontsView, Outcome};
@@ -541,10 +541,23 @@ fn poll_with_budget(backend: &mut dyn Backend, budget: Duration) -> Result<Statu
     }
 }
 
+/// The imported exits and the id of the one in use.
+pub type ExitsReply = Result<(Vec<ExitInfo>, Option<String>), Failure>;
+
+fn exits_reply(reply: Result<Response, Failure>) -> ExitsReply {
+    match reply {
+        Ok(Response::Exits { exits, selected }) => Ok((exits, selected)),
+        Ok(_) => Err(Failure::Protocol),
+        Err(failure) => Err(failure),
+    }
+}
+
 /// Messages from the worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
     SavedLanding(Instant, Result<Option<LandingSummary>, Failure>),
+    /// Reply to a list or select request; the flag is true for a select.
+    Exits(Instant, bool, ExitsReply),
     FrontChecked(Instant, Result<FrontCheckResult, Failure>),
     Observations(
         Instant,
@@ -567,6 +580,8 @@ pub enum Update {
 pub enum Job {
     /// Local per-caller copy. No source path, file picker or connection.
     ReadLanding(Instant),
+    ListExits(Instant),
+    SelectExit(Instant, String),
     CheckFront {
         front_ref: String,
         path: FrontCheckPath,
@@ -751,6 +766,18 @@ pub fn run_worker(
                 first_poll = false;
             }
             match job {
+                Job::ListExits(start) => {
+                    let result = exits_reply(backend.call(Request::ListExits));
+                    if !publish(ticket, Update::Exits(start, false, result)) {
+                        return;
+                    }
+                }
+                Job::SelectExit(start, exit) => {
+                    let result = exits_reply(backend.call(Request::SelectExit { exit }));
+                    if !publish(ticket, Update::Exits(start, true, result)) {
+                        return;
+                    }
+                }
                 Job::ReadLanding(start) => {
                     let result = match backend.call(Request::SavedLanding) {
                         Ok(Response::SavedLanding { landing }) => Ok(landing),
