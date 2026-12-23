@@ -162,9 +162,9 @@ this is a repository audit, not an atomic filesystem trust guarantee.
 
 | Repository asset basename | Bytes | SHA-256 (Git LF for text) |
 | --- | --- | --- |
-| noto-sans-cjk-sc-subset.ttf | 70848 | eb06229212c39b89e2fe10051aed7fe54f3f83a5963b3d4abae41aa489ba6834 |
+| noto-sans-cjk-sc-subset.ttf | 70952 | 84607ff0f2690eadf88a60a5ba53ebfb06431d4093540e42f18500bcb7c23396 |
 | OFL-1.1-Noto-Sans-CJK.txt | 4301 | 6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2 |
-| subset-unicodes.txt | 3038 | 3371dbdc8297bc9bbbb844958da6b6089a4ac46464e54d01f80e86af954ba2da |
+| subset-unicodes.txt | 3045 | d2937e1b4598a031b3a67bee2659c0b0b3c7e9f4cc9cbab35628659cde91c511 |
 
 Run `pwsh -NoProfile -File tools/msi-source-audit/check-material-integrity.ps1`
 and `pwsh -NoProfile -File tools/msi-source-audit/test-material-integrity.ps1`
