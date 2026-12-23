@@ -9,20 +9,19 @@ pub(super) struct ExitPicker {
     pending: Option<(Instant, u64)>,
     shown: Option<(Vec<ExitInfo>, Option<String>)>,
     failed: bool,
+    /// The exit whose delete button was pressed once.
+    confirm: Option<String>,
 }
 
 impl NextfoApp {
-    fn request_exits(&mut self, select: Option<String>) {
+    fn request_exits(&mut self, job: impl FnOnce(Instant) -> Job) {
         if self.exits.pending.is_some() || !self.landing_idle() {
             return;
         }
         let start = Instant::now();
-        let job = match select {
-            Some(exit) => Job::SelectExit(start, exit),
-            None => Job::ListExits(start),
-        };
         self.exits.failed = false;
-        if self.queue(job).is_ok() {
+        self.exits.confirm = None;
+        if self.queue(job(start)).is_ok() {
             self.exits.pending = Some((start, self.vm.ticket()));
         } else {
             self.exits.failed = true;
@@ -69,6 +68,9 @@ impl NextfoApp {
             );
         let mut show = false;
         let mut chosen = None;
+        let mut asked = None;
+        let mut removed = None;
+        let confirm = self.exits.confirm.clone();
         match &self.exits.shown {
             None => {
                 let button = egui::Button::new(t(Key::ExitsShow));
@@ -88,8 +90,10 @@ impl NextfoApp {
                     if let Some(cc) = exit.country {
                         note = format!("{note} · {} {}", cc.as_str(), t(Key::ExitsEstimate));
                     }
+                    // The name has its own line so that a long one cannot push
+                    // the buttons out of the panel.
+                    ui.add(egui::Label::new(&exit.name).truncate());
                     ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(&exit.name).truncate());
                         ui.label(RichText::new(note).size(12.).color(c(palette::MUTED)));
                         if in_use {
                             let mark = RichText::new(t(Key::ExitsInUse));
@@ -98,6 +102,20 @@ impl NextfoApp {
                             let button = egui::Button::new(t(Key::ExitsUse));
                             if ui.add_enabled(can_switch, button).clicked() {
                                 chosen = Some(exit.id.clone());
+                            }
+                            let armed = confirm.as_deref() == Some(exit.id.as_str());
+                            let label = if armed {
+                                t(Key::ExitsConfirmRemove)
+                            } else {
+                                t(Key::ExitsRemove)
+                            };
+                            let text = RichText::new(label).color(c(palette::OCHRE_RED));
+                            if ui.add_enabled(idle, egui::Button::new(text)).clicked() {
+                                if armed {
+                                    removed = Some(exit.id.clone());
+                                } else {
+                                    asked = Some(exit.id.clone());
+                                }
                             }
                         }
                     });
@@ -112,11 +130,17 @@ impl NextfoApp {
             let text = RichText::new(t(Key::ExitsFailed));
             ui.label(text.size(12.).color(c(palette::OCHRE_RED)));
         }
+        if asked.is_some() {
+            self.exits.confirm = asked;
+        }
         if show {
-            self.request_exits(None);
+            self.request_exits(Job::ListExits);
         }
         if let Some(exit) = chosen {
-            self.request_exits(Some(exit));
+            self.request_exits(move |at| Job::SelectExit(at, exit));
+        }
+        if let Some(exit) = removed {
+            self.request_exits(move |at| Job::RemoveExit(at, exit));
         }
     }
 }

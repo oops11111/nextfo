@@ -83,6 +83,8 @@ pub enum Op {
     ListExits,
     /// `select_exit`; changes only the caller's own stored exit.
     SelectExit,
+    /// `remove_exit`; deletes only from the caller's own store.
+    RemoveExit,
 }
 
 impl Op {
@@ -225,6 +227,7 @@ mod tests {
             Op::ListFronts,
             Op::ListExits,
             Op::SelectExit,
+            Op::RemoveExit,
         ] {
             assert!(!op.is_privileged(), "{op:?}");
             assert!(authorize(op, Some(&standard_user())).is_ok(), "{op:?}");

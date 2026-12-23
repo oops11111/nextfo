@@ -251,6 +251,16 @@ pub trait SessionBackend {
             "exit listing is not available in this build".into(),
         ))
     }
+    /// Removes an exit that is not in use. Default: unsupported.
+    fn remove_exit(
+        &mut self,
+        _caller: Option<&CallerIdentity>,
+        _id: ExitId,
+    ) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "exit removal is not available in this build".into(),
+        ))
+    }
     /// Makes a listed exit active for the next `connect`. Default:
     /// unsupported.
     fn select_exit(
@@ -503,6 +513,7 @@ fn audit_op(req: &Request) -> Option<AuditOp> {
         Request::ListFronts | Request::FrontObservations => Some(AuditOp::ListFronts),
         Request::ListExits => Some(AuditOp::ListExits),
         Request::SelectExit { .. } => Some(AuditOp::SelectExit),
+        Request::RemoveExit { .. } => Some(AuditOp::RemoveExit),
         Request::WatchFront { .. } => Some(AuditOp::WatchFront),
         Request::Hello { .. } | Request::Status | Request::Diagnose | Request::ReadSnapshot => None,
     }
@@ -1424,6 +1435,21 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         self.fronts.invalidate(conn.caller());
                         ok(exits_response(&list, active))
                     }
+                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
+                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
+            }
+            Request::RemoveExit { exit } => {
+                if let Err(e) = authorize(Op::RemoveExit, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                let Some(id) = ExitId::parse(&exit) else {
+                    return err(ErrorCode::Failed, "no such exit".into());
+                };
+                let removed = self.session.remove_exit(conn.caller(), id);
+                let listed = removed.and_then(|()| self.session.list_exits(conn.caller()));
+                match listed {
+                    Ok((list, active)) => ok(exits_response(&list, active)),
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }

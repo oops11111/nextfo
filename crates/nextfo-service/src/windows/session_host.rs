@@ -446,6 +446,10 @@ impl SessionHost for WindowsHost {
         self.store()?.list_exits(sid)
     }
 
+    fn remove_exit(&mut self, sid: &str, id: ExitId) -> Result<(), String> {
+        self.store()?.remove_exit(sid, id)
+    }
+
     fn activate_exit(&mut self, sid: &str, id: ExitId) -> Result<(), String> {
         self.store()?.activate_exit(sid, id)
     }

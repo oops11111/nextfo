@@ -394,6 +394,10 @@ pub trait SessionHost {
     fn list_exits(&mut self, _sid: &str) -> Result<(ExitList, Option<ExitId>), String> {
         Err("exit listing is not available".into())
     }
+    /// Removes a listed exit that is not in use, with its file.
+    fn remove_exit(&mut self, _sid: &str, _id: ExitId) -> Result<(), String> {
+        Err("exit removal is not available".into())
+    }
     /// Makes a listed exit the one `connect` reads.
     fn activate_exit(&mut self, _sid: &str, _id: ExitId) -> Result<(), String> {
         Err("exit selection is not available".into())
@@ -1100,6 +1104,15 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
     ) -> Result<(ExitList, Option<ExitId>), SessionError> {
         let dir = caller_store(caller)?;
         self.host.list_exits(dir).map_err(failed)
+    }
+
+    fn remove_exit(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        id: ExitId,
+    ) -> Result<(), SessionError> {
+        let dir = caller_store(caller)?;
+        self.host.remove_exit(dir, id).map_err(failed)
     }
 
     fn select_exit(

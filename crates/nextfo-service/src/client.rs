@@ -187,7 +187,7 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
             | (Request::WatchFront { .. }, Response::FrontWatch { .. })
             | (Request::ListFronts, Response::Fronts { .. })
             | (
-                Request::ListExits | Request::SelectExit { .. },
+                Request::ListExits | Request::SelectExit { .. } | Request::RemoveExit { .. },
                 Response::Exits { .. }
             )
     )

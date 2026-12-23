@@ -241,6 +241,11 @@ pub enum Request {
     FrontObservations,
     /// The caller's imported exits (metadata only) and the active one.
     ListExits,
+    /// Delete a listed exit that is not in use, with its stored file.
+    RemoveExit {
+        /// Id from [`Response::Exits`].
+        exit: String,
+    },
     /// Make a listed exit the one the next `connect` uses. Idle only.
     SelectExit {
         /// Id from [`Response::Exits`].
@@ -749,7 +754,7 @@ pub enum Response {
     FrontObservations {
         entries: Vec<FrontObservation>,
     },
-    /// Reply to `list_exits` and `select_exit`.
+    /// Reply to `list_exits`, `select_exit` and `remove_exit`.
     Exits {
         exits: Vec<ExitInfo>,
         /// The exit the next `connect` uses, if it is in the list.
@@ -1095,6 +1100,7 @@ fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
         "watch_front" => Some(AuditOp::WatchFront),
         "list_exits" => Some(AuditOp::ListExits),
         "select_exit" => Some(AuditOp::SelectExit),
+        "remove_exit" => Some(AuditOp::RemoveExit),
         _ => None,
     }
 }
@@ -1312,6 +1318,7 @@ mod tests {
             Request::ListFronts,
             Request::ListExits,
             Request::SelectExit { exit: "e1".into() },
+            Request::RemoveExit { exit: "e1".into() },
         ];
         for (i, r) in all.into_iter().enumerate() {
             let line = encode_request(&req(i as u64, r.clone()));

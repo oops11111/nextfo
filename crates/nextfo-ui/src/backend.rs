@@ -556,7 +556,8 @@ fn exits_reply(reply: Result<Response, Failure>) -> ExitsReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
     SavedLanding(Instant, Result<Option<LandingSummary>, Failure>),
-    /// Reply to a list or select request; the flag is true for a select.
+    /// Reply to a list, select or remove request; the flag is true for a
+    /// select, which changes the exit in use.
     Exits(Instant, bool, ExitsReply),
     FrontChecked(Instant, Result<FrontCheckResult, Failure>),
     Observations(
@@ -582,6 +583,7 @@ pub enum Job {
     ReadLanding(Instant),
     ListExits(Instant),
     SelectExit(Instant, String),
+    RemoveExit(Instant, String),
     CheckFront {
         front_ref: String,
         path: FrontCheckPath,
@@ -775,6 +777,12 @@ pub fn run_worker(
                 Job::SelectExit(start, exit) => {
                     let result = exits_reply(backend.call(Request::SelectExit { exit }));
                     if !publish(ticket, Update::Exits(start, true, result)) {
+                        return;
+                    }
+                }
+                Job::RemoveExit(start, exit) => {
+                    let result = exits_reply(backend.call(Request::RemoveExit { exit }));
+                    if !publish(ticket, Update::Exits(start, false, result)) {
                         return;
                     }
                 }

@@ -301,8 +301,13 @@ impl ConfigStore {
 
     /// Removes an exit from the list, then deletes its credential file. In
     /// that order a crash cannot leave a listed exit without credentials.
+    /// The exit `connect` currently reads is refused: removing it would leave
+    /// its file in use while the list no longer shows it.
     pub fn remove_exit(&self, sid: &str, id: ExitId) -> Result<(), String> {
-        let mut list = self.load_exit_list(sid)?;
+        let (mut list, active) = self.list_exits(sid)?;
+        if active == Some(id) {
+            return Err("switch to another exit before removing this one".into());
+        }
         list.remove(id).map_err(|e| e.to_string())?;
         self.save_exit_list(sid, &list)?;
         let path = self.named_path(sid, &exit_blob_name(id), false)?;
@@ -478,6 +483,9 @@ mod tests {
         let landing = s.read(SID_A, StoreItem::Landing).unwrap();
         assert_eq!(landing.as_deref(), Some(&b"exit-b"[..]));
         assert_eq!(s.list_exits(SID_A).unwrap().1, Some(b));
+
+        assert!(s.remove_exit(SID_A, b).is_err());
+        assert_eq!(s.list_exits(SID_A).unwrap().0.len(), 2);
 
         // A landing written elsewhere is reflected, not overridden.
         s.write(SID_A, StoreItem::Landing, b"exit-a").unwrap();
