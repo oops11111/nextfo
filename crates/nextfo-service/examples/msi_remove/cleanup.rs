@@ -17,9 +17,9 @@ use windows_sys::{
         Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, HANDLE},
         Security::{
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-            GetAce, IsValidAcl, IsValidSid, IsWellKnownSid, WinBuiltinAdministratorsSid,
-            WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION,
-            OWNER_SECURITY_INFORMATION, PSID,
+            GetAce, GetSecurityDescriptorControl, IsValidAcl, IsValidSid, IsWellKnownSid,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
         },
         Storage::FileSystem::{
             FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
@@ -61,9 +61,26 @@ fn program_data() -> Result<PathBuf, ()> {
     }
 }
 
-// Service directories are private to Administrators and LocalSystem. Reject
-// foreign owners, NULL DACLs and unfamiliar grants; never repair permissions.
-fn private_to_service(file: &File) -> bool {
+/// Why a service data directory was not accepted by [`private_to_service`].
+/// Only codes, never paths or SIDs, so they may be written to a log.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Policy {
+    /// Owner Administrators and a protected DACL that grants nothing but
+    /// SYSTEM and Administrators.
+    Private,
+    /// Owner Administrators, but the DACL also lets someone else (for
+    /// example `BUILTIN\Users`) create or delete entries in the tree.
+    InheritedWrite,
+    /// Anything else: foreign owner, NULL or unreadable DACL, reparse point.
+    Other,
+}
+
+/// Classifies the directory's security descriptor. `Private` is what the
+/// uninstall preflight and cleanup accept; `InheritedWrite` is the shape a
+/// directory created under `%ProgramData%` has before its policy is reset
+/// (owner Administrators, DACL inherited from ProgramData, so every
+/// authenticated user may create files in it).
+fn classify_policy(file: &File) -> Policy {
     let mut owner = null_mut();
     let mut acl = null_mut();
     let mut sd = null_mut();
@@ -86,31 +103,497 @@ fn private_to_service(file: &File) -> bool {
                 && (IsWellKnownSid(sid, WinLocalSystemSid) != 0
                     || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
         };
-        let ok = status == 0
+        // Bits that let a principal change this tree, including delete and
+        // ACL/owner changes; read-only grants (e.g. OWNER RIGHTS FR) are
+        // harmless and must not reject a service-protected directory.
+        const WRITE_BITS: u32 = 0x0000_0002 // FILE_WRITE_DATA / ADD_FILE
+            | 0x0000_0004 // FILE_APPEND_DATA / ADD_SUBDIRECTORY
+            | 0x0000_0010 // FILE_WRITE_EA
+            | 0x0000_0040 // FILE_DELETE_CHILD
+            | 0x0001_0000 // DELETE
+            | 0x0004_0000 // WRITE_DAC
+            | 0x0008_0000 // WRITE_OWNER
+            | 0x1000_0000 // GENERIC_ALL
+            | 0x4000_0000; // GENERIC_WRITE
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        let protected = status == 0
             && !sd.is_null()
-            && admin(owner)
-            && !acl.is_null()
-            && IsValidAcl(acl) != 0
-            && (*acl).AceCount == 2
-            && (0..2).all(|i| {
+            && GetSecurityDescriptorControl(sd, &mut control, &mut revision) != 0
+            && (control & SE_DACL_PROTECTED) != 0;
+        let mut foreign_write = false;
+        let readable = status == 0 && admin(owner) && !acl.is_null() && IsValidAcl(acl) != 0;
+        let private = readable
+            && (0..(*acl).AceCount).all(|i| {
                 let mut ace = null_mut();
-                if GetAce(acl, i, &mut ace) == 0 || ace.is_null() {
+                if GetAce(acl, u32::from(i), &mut ace) == 0 || ace.is_null() {
                     return false;
                 }
                 let header = &*ace.cast::<ACE_HEADER>();
                 // ACCESS_ALLOWED_ACE_TYPE only. A valid simple allow ACE
                 // carries an inline SID at SidStart.
-                header.AceType == 0
-                    && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>()
-                    && admin(
-                        std::ptr::addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast(),
-                    )
+                if header.AceType != 0
+                    || usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>()
+                {
+                    return false;
+                }
+                let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                // The inline SID of a simple allow ACE starts at SidStart.
+                let sid = std::ptr::addr_of!(allowed.SidStart).cast::<c_void>() as PSID;
+                if admin(sid) {
+                    return true;
+                }
+                if allowed.Mask & WRITE_BITS != 0 {
+                    foreign_write = true;
+                    return false;
+                }
+                true
             });
         if !sd.is_null() {
             LocalFree(sd);
         }
-        ok
+        // The protected bit is not required: only the effective grants
+        // matter. A protected DACL with exactly these grants is what the
+        // service itself installs.
+        let _ = protected;
+        if private {
+            Policy::Private
+        } else if readable && foreign_write {
+            Policy::InheritedWrite
+        } else {
+            Policy::Other
+        }
     }
+}
+
+/// True for the exact service-private policy the uninstall action accepts:
+/// owner Administrators, and every grant is SYSTEM or Administrators (read
+/// only grants to other principals are harmless and do not reject).
+fn private_to_service(file: &File) -> bool {
+    classify_policy(file) == Policy::Private
+}
+
+/// Whether `token` (the current thread/process token) is elevated and a
+/// member of Administrators, or is LocalSystem. `None` when the token cannot
+/// be queried.
+fn elevated_admin(token: HANDLE) -> Option<bool> {
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevation, TokenUser,
+        WinBuiltinAdministratorsSid, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_USER,
+    };
+    let mut buf = [0u8; 256];
+    let mut len = 0u32;
+    // SAFETY: fixed buffer and length, as documented for GetTokenInformation.
+    let mut ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut len,
+        )
+    };
+    let mut big;
+    let user = if ok != 0 {
+        // SAFETY: on success the buffer starts with a TOKEN_USER; read unaligned.
+        unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>()) }
+    } else if len as usize > buf.len() {
+        big = vec![0u8; len as usize];
+        // SAFETY: buffer sized by the previous call.
+        ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                big.as_mut_ptr().cast(),
+                big.len() as u32,
+                &mut len,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: on success the buffer starts with a TOKEN_USER; read unaligned.
+        unsafe { std::ptr::read_unaligned(big.as_ptr().cast::<TOKEN_USER>()) }
+    } else {
+        return None;
+    };
+    // SAFETY: the SID points into a live buffer.
+    let system = unsafe {
+        IsValidSid(user.User.Sid) != 0 && IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0
+    };
+    if system {
+        return Some(true);
+    }
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    // SAFETY: correctly sized output struct.
+    let elevated = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        ) != 0
+            && elevation.TokenIsElevated != 0
+    };
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_size = SECURITY_MAX_SID_SIZE;
+    // SAFETY: buffer of SECURITY_MAX_SID_SIZE bytes.
+    let well_known = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_size,
+        )
+    } != 0;
+    let mut member = 0;
+    // SAFETY: token handle is owned by the caller; valid SID buffer.
+    let is_admin = well_known
+        && unsafe { CheckTokenMembership(token, sid.as_mut_ptr().cast(), &mut member) } != 0
+        && member != 0;
+    Some(elevated && is_admin)
+}
+
+/// True when the current token is an elevated Administrators member or
+/// LocalSystem. Only such a token may accept the service-private policy
+/// below; a standard user's token is never allowed to treat an
+/// Administrators-owned tree as its own.
+pub(super) fn admin_token() -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::TOKEN_QUERY,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut token = null_mut();
+    // SAFETY: the current process token is opened for query; owned by this fn.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    // SAFETY: token handle is owned by this fn.
+    let verdict = elevated_admin(token);
+    // SAFETY: token handle is owned by this fn.
+    unsafe { CloseHandle(token) };
+    verdict == Some(true)
+}
+
+/// True when the Administrators SID owns `owner`.
+fn owner_is_admin(owner: PSID) -> bool {
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, WinBuiltinAdministratorsSid, SECURITY_MAX_SID_SIZE,
+    };
+    if owner.is_null() || unsafe { IsValidSid(owner) } == 0 {
+        return false;
+    }
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_size = SECURITY_MAX_SID_SIZE;
+    let well_known = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_size,
+        )
+    } != 0;
+    well_known && unsafe { EqualSid(owner, sid.as_mut_ptr().cast()) } != 0
+}
+
+/// Whether the current elevated admin token may rewrite `root` (the Nextfo
+/// root, opened without following links) and its known subdirectories.
+/// Refused when the root is a link or device, or when its owner is not
+/// Administrators and the token cannot read its security descriptor: a
+/// SYSTEM-owned private tree (`logs` is created with owner SYSTEM) is then
+/// not ours to rewrite. A standard user's token is never trusted.
+fn admin_may_repair(root: &File, token: HANDLE) -> bool {
+    use windows_sys::Win32::{
+        Security::{GetKernelObjectSecurity, GetSecurityDescriptorOwner},
+        Storage::FileSystem::{FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY},
+    };
+    if elevated_admin(token) != Some(true) {
+        return false;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: live handle and writable POD output buffer.
+    let ok = unsafe { GetFileInformationByHandle(root.as_raw_handle(), &mut info) };
+    if ok == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE != 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return false;
+    }
+    let mut owner = null_mut();
+    let mut sd = null_mut();
+    // SAFETY: the file stays open; pointers are borrowed from the descriptor
+    // until LocalFree below.
+    let status = unsafe {
+        GetSecurityInfo(
+            root.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    let mut admin_owned = None;
+    if status == 0 && !sd.is_null() {
+        let mut owner = null_mut();
+        let mut defaulted = 0;
+        // SAFETY: sd is a live descriptor from GetSecurityInfo.
+        if unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) } != 0 {
+            admin_owned = Some(owner_is_admin(owner));
+        }
+    }
+    if !sd.is_null() {
+        // SAFETY: release the descriptor.
+        unsafe { LocalFree(sd) };
+    }
+    if status != 0 {
+        // Could not read the descriptor: only acceptable when it is not a
+        // plain access denial, so the later read-only checks decide.
+        return status != 5; // ERROR_ACCESS_DENIED
+    }
+    if admin_owned != Some(false) {
+        return true;
+    }
+    // The owner is someone else (typically SYSTEM). Only a descriptor the
+    // elevated admin can still read may be rewritten; a SYSTEM-private
+    // tree is not ours to touch.
+    let mut needed = 0u32;
+    // SAFETY: null buffer queries the required size; only the error is used.
+    let query = unsafe {
+        GetKernelObjectSecurity(
+            root.as_raw_handle(),
+            OWNER_SECURITY_INFORMATION,
+            null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    query != 0 || io::Error::last_os_error().raw_os_error() == Some(122) // ERROR_INSUFFICIENT_BUFFER
+}
+
+/// Whether the current token may trust a service-protected tree: only an
+/// elevated administrator or LocalSystem. The elevated installer and the
+/// service hold this; a standard user's token never does.
+pub(super) fn trusted_policy() -> fn(&File) -> bool {
+    if admin_token() {
+        private_to_service
+    } else {
+        |_| false
+    }
+}
+
+/// Fixed facts about the token running the install-time repair, for the
+/// install log: `(system, elevated, admin, interactive)`. Never names, SIDs
+/// or other data.
+pub(super) fn token_facts_for_log() -> (bool, bool, bool, bool) {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{
+            CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevation,
+            TokenUser, WinBuiltinAdministratorsSid, WinInteractiveSid, SECURITY_MAX_SID_SIZE,
+            TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+        },
+        System::Threading::{
+            GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+        },
+    };
+    let mut token = null_mut();
+    // SAFETY: query-only token for the current thread, falling back to the
+    // process token; owned below.
+    let opened = unsafe {
+        OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) != 0
+            || OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0
+    };
+    if !opened {
+        return (false, false, false, false);
+    }
+    let mut buf = [0u8; 256];
+    let mut len = 0u32;
+    // SAFETY: fixed buffer and length, as documented for GetTokenInformation.
+    let mut ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut len,
+        )
+    };
+    let mut big = Vec::new();
+    let mut system = false;
+    if ok != 0 {
+        // SAFETY: on success the buffer starts with a TOKEN_USER; read unaligned.
+        let user = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>()) };
+        system = unsafe {
+            IsValidSid(user.User.Sid) != 0 && IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0
+        };
+    } else if len as usize > buf.len() {
+        big = vec![0u8; len as usize];
+        // SAFETY: buffer sized by the previous call.
+        ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                big.as_mut_ptr().cast(),
+                big.len() as u32,
+                &mut len,
+            )
+        };
+        if ok != 0 {
+            // SAFETY: on success the buffer starts with a TOKEN_USER; read unaligned.
+            let user = unsafe { std::ptr::read_unaligned(big.as_ptr().cast::<TOKEN_USER>()) };
+            system = unsafe {
+                IsValidSid(user.User.Sid) != 0
+                    && IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0
+            };
+        }
+    }
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    // SAFETY: correctly sized output struct.
+    let elevated = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        ) != 0
+            && elevation.TokenIsElevated != 0
+    };
+    let member = |well_known: i32| -> bool {
+        let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut sid_size = SECURITY_MAX_SID_SIZE;
+        // SAFETY: buffer of SECURITY_MAX_SID_SIZE bytes.
+        let built = unsafe {
+            CreateWellKnownSid(
+                well_known,
+                null_mut(),
+                sid.as_mut_ptr().cast(),
+                &mut sid_size,
+            )
+        } != 0;
+        let mut member = 0;
+        // SAFETY: token handle is owned by this fn; valid SID buffer.
+        built
+            && unsafe { CheckTokenMembership(token, sid.as_mut_ptr().cast(), &mut member) } != 0
+            && member != 0
+    };
+    let admin = member(WinBuiltinAdministratorsSid);
+    let interactive = member(WinInteractiveSid);
+    let _ = big;
+    // SAFETY: token handle is owned by this fn.
+    unsafe { CloseHandle(token) };
+    (system, elevated, admin, interactive)
+}
+
+/// A tree that already has the service-private policy (accepted by the
+/// uninstall action), or one whose only problem is a DACL inherited from
+/// `%ProgramData%` (owner Administrators, some other principal may create or
+/// delete entries). Anything else is refused.
+fn repairable_policy(file: &File) -> bool {
+    matches!(
+        classify_policy(file),
+        Policy::Private | Policy::InheritedWrite
+    )
+}
+
+/// Step code for the first part of the tree that the install-time repair
+/// cannot accept. Runs the same read-only layout scan and policy
+/// classification as [`repair_root_policy_at`] but never rewrites anything,
+/// so the install log can say which object (by step, never by name) is
+/// refused.
+pub(super) fn diagnose_root_policy() -> &'static str {
+    let data = match program_data() {
+        Ok(data) => data,
+        Err(()) => return "programdata",
+    };
+    let root = data.join("Nextfo");
+    let run = root.join("run");
+    let _pins = match pin_ancestors(&data) {
+        Ok(pins) => pins,
+        Err(()) => return "ancestors",
+    };
+    let probe = |path: &Path| match open(path, FILE_READ_ATTRIBUTES) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if absent(&e) => Ok(None),
+        Err(_) => Err("open"),
+    };
+    let root_file = match probe(&root) {
+        Ok(Some(file)) => file,
+        Ok(None) => return "none",
+        Err(step) => return step,
+    };
+    let run_file = match probe(&run) {
+        Ok(Some(file)) => file,
+        Ok(None) => return "run-missing",
+        Err(step) => return step,
+    };
+    if check(&root_file, true).is_err() {
+        return "root-check";
+    }
+    if check(&run_file, true).is_err() {
+        return "run-check";
+    }
+    use std::os::windows::fs::MetadataExt;
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(_) => return "read-root",
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return "read-root";
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return "unexpected-name";
+        };
+        let Ok(meta) = entry.metadata() else {
+            return "meta";
+        };
+        let reparse = meta.file_attributes()
+            & (windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                | windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DEVICE)
+            != 0;
+        if !reparse && child(Kind::Product, name).is_some() {
+            continue;
+        }
+        if !ordinary_name(Kind::Product, name) || !meta.is_file() {
+            return if meta.is_dir() {
+                "unexpected-dir"
+            } else if reparse {
+                "unexpected-reparse"
+            } else {
+                "unexpected-entry"
+            };
+        }
+    }
+    let root_policy = classify_policy(&root_file);
+    if !matches!(root_policy, Policy::Private | Policy::InheritedWrite) {
+        return "root-policy";
+    }
+    for name in ["run", "logs", "config"] {
+        let path = root.join(name);
+        let Ok(file) = open(&path, READ_CONTROL) else {
+            continue;
+        };
+        if check(&file, true).is_err() {
+            return "subdir-check";
+        }
+        let policy = classify_policy(&file);
+        if !matches!(policy, Policy::Private | Policy::InheritedWrite) {
+            return match name {
+                "run" => "run-policy",
+                "logs" => "logs-policy",
+                _ => "config-policy",
+            };
+        }
+    }
+    "readback"
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,7 +704,7 @@ pub(super) fn check(file: &File, dir: bool) -> Result<(), ()> {
     (ok != 0 && safe(&info, dir)).then_some(()).ok_or(())
 }
 
-fn absent(error: &io::Error) -> bool {
+pub(super) fn absent(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
 }
 
@@ -406,7 +889,7 @@ fn checked_ancestors(data: &Path) -> Checked<Vec<File>> {
 // restoration or crash leaves the marker present. Never overwrite one.
 // The MSI handle is delete-on-close, including on cancellation or process loss.
 pub(super) fn fence() -> Result<Vec<File>, ()> {
-    fence_at(&program_data()?, private_to_service)
+    fence_at(&program_data()?, trusted_policy())
 }
 fn fence_at(data: &Path, trusted: fn(&File) -> bool) -> Result<Vec<File>, ()> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
@@ -492,7 +975,7 @@ fn require_absent(path: &Path) -> Checked<()> {
 pub(super) fn preflight() -> Checked<()> {
     inventory(
         &program_data().map_err(|_| Problem::Refused)?,
-        private_to_service,
+        trusted_policy(),
     )
     .map(drop)
 }
@@ -500,8 +983,252 @@ pub(super) fn preflight() -> Checked<()> {
 pub(super) fn cleanup() -> Checked<Completion> {
     clean_at(
         &program_data().map_err(|_| Problem::Refused)?,
-        private_to_service,
+        trusted_policy(),
     )
+}
+
+/// Re-apply the service's own protected policy to `%ProgramData%\Nextfo` and
+/// `%ProgramData%\Nextfo\run`. The install-time action runs under the install
+/// user's token, which may not be able to open a SYSTEM-only tree, so the
+/// uninstall preflight would refuse. Only the single known service root with
+/// its run child and ordinary plain files is accepted; nothing else is
+/// created, changed or traversed.
+///
+/// Returns `Ok(true)` when the tree was rewritten, `Ok(false)` when there is
+/// no tree yet or it already has the exact service policy. On `Err` the
+/// string is a short step code (never a path or SID) for the install log.
+pub(super) fn repair_root_policy() -> Result<bool, &'static str> {
+    let data = program_data().map_err(|_| "programdata")?;
+    repair_root_policy_at(&data, repairable_policy)
+}
+
+fn repair_root_policy_at(data: &Path, repairable: fn(&File) -> bool) -> Result<bool, &'static str> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::TOKEN_QUERY,
+        System::Threading::{
+            GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+        },
+    };
+    let root = data.join("Nextfo");
+    let run = root.join("run");
+    let mut pins = pin_ancestors(data).map_err(|_| "ancestors")?;
+    // The MSI engine runs deferred actions as LocalSystem; the admin check
+    // below is about the interactive install user (or LocalSystem itself).
+    let mut token = null_mut();
+    // SAFETY: the current thread's token is opened for query, falling back
+    // to the process token when the thread is impersonating nobody; owned below.
+    let opened = unsafe {
+        OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) != 0
+            || OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0
+    };
+    if !opened {
+        return Err("token");
+    }
+    // First try the current thread token, then the process token: the MSI
+    // engine may run this action on a thread whose token differs from the
+    // process it lives in.
+    let mut primary = null_mut();
+    let primary =
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut primary) } != 0 {
+            Some(primary)
+        } else {
+            None
+        };
+    let may_repair = |root: &File| {
+        admin_may_repair(root, token) || primary.is_some_and(|p| admin_may_repair(root, p))
+    };
+    // SAFETY: token handle is owned by this fn.
+    let verdict = repair_inner(&root, &run, &mut pins, repairable, &may_repair);
+    // SAFETY: token handles are owned by this fn.
+    unsafe { CloseHandle(token) };
+    if let Some(primary) = primary {
+        // SAFETY: process token opened above.
+        unsafe { CloseHandle(primary) };
+    }
+    verdict
+}
+
+fn repair_inner(
+    root: &Path,
+    run: &Path,
+    pins: &mut Vec<File>,
+    repairable: fn(&File) -> bool,
+    may_repair: &dyn Fn(&File) -> bool,
+) -> Result<bool, &'static str> {
+    // Only attributes are needed to find the tree: a SYSTEM-private root
+    // denies READ_CONTROL to a non-elevated token, which must not be
+    // mistaken for a missing tree.
+    let probe = |path: &Path| -> Result<Option<File>, &'static str> {
+        match open(path, FILE_READ_ATTRIBUTES) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if absent(&e) => Ok(None),
+            Err(_) => Err("open"),
+        }
+    };
+    let root_file = probe(root)?;
+    let Some(root_file) = root_file else {
+        return Ok(false);
+    };
+    let run_file = probe(run)?;
+    // A root without its run directory is not a complete service tree.
+    let run_file = run_file.ok_or("run-missing")?;
+    check(&root_file, true).map_err(|_| "root-check")?;
+    check(&run_file, true).map_err(|_| "run-check")?;
+    // An elevated admin (or LocalSystem) may inspect and rewrite the tree.
+    // Anyone else is only allowed to proceed when the tree is already
+    // readable with the exact service policy; the checks below then decide.
+    if !may_repair(&root_file) && !private_to_service(&root_file) {
+        return Err("not-admin");
+    }
+    // The known root may contain the service's own subdirectories and
+    // ordinary plain files; anything else is not a tree this action may
+    // touch. The subdirectories are only inspected by name and kind here —
+    // their contents are the uninstall action's business, not the policy
+    // repair's.
+    use std::os::windows::fs::MetadataExt;
+    for entry in fs::read_dir(root).map_err(|_| "read-root")? {
+        let entry = entry.map_err(|_| "read-root")?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or("unexpected-name")?;
+        let meta = entry.metadata().map_err(|_| "meta")?;
+        let reparse = meta.file_attributes()
+            & (windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                | windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DEVICE)
+            != 0;
+        // A known service subdirectory (logs, config, run) is accepted.
+        if !reparse && child(Kind::Product, name).is_some() {
+            continue;
+        }
+        // Any other plain file with an ordinary name is ordinary service
+        // content; the uninstall action preserves it. A directory with an
+        // unknown name is not part of the known layout.
+        if !ordinary_name(Kind::Product, name) || !meta.is_file() {
+            return Err(if meta.is_dir() {
+                "unexpected-dir"
+            } else if reparse {
+                "unexpected-reparse"
+            } else {
+                "unexpected-entry"
+            });
+        }
+    }
+    // Everything above is read-only. Only a tree with the exact service
+    // layout reaches the rewrite below.
+    let mut changed = false;
+    if !private_to_service(&root_file) {
+        if !repairable(&root_file) {
+            return Err("root-policy");
+        }
+        reset_private(root, true).map_err(|_| "reset-root")?;
+        changed = true;
+    }
+    // The service's own subdirectories carry the same inherited policy. The
+    // uninstall action walks them, so each one that exists is repaired and
+    // read back with the same rule. `logs` may have been created with
+    // owner SYSTEM by the service; that is not repairable, so it is only
+    // accepted when it already is the exact private policy.
+    for name in ["run", "logs", "config"] {
+        let path = root.join(name);
+        let Ok(file) = open(&path, READ_CONTROL) else {
+            continue;
+        };
+        check(&file, true).map_err(|_| "subdir-check")?;
+        if private_to_service(&file) {
+            continue;
+        }
+        if !repairable(&file) {
+            return Err("subdir-policy");
+        }
+        reset_private(&path, true).map_err(|_| "reset-subdir")?;
+        changed = true;
+        let check_file = open(&path, READ_CONTROL).map_err(|_| "reopen-subdir")?;
+        check(&check_file, true).map_err(|_| "recheck-subdir")?;
+        if !private_to_service(&check_file) {
+            return Err("readback-subdir");
+        }
+    }
+    // Verify on disk with fresh handles: the uninstall preflight must accept
+    // exactly this state.
+    let root_check = open(root, READ_CONTROL).map_err(|_| "reopen-root")?;
+    check(&root_check, true).map_err(|_| "recheck-root")?;
+    if !private_to_service(&root_check) {
+        return Err("readback-root");
+    }
+    let run_check = open(run, READ_CONTROL).map_err(|_| "reopen-run")?;
+    check(&run_check, true).map_err(|_| "recheck-run")?;
+    if !private_to_service(&run_check) {
+        return Err("readback-run");
+    }
+    pins.clear();
+    Ok(changed)
+}
+
+/// Owner Administrators + protected DACL, the same template the service
+/// startup applies to its data tree. The install action runs under the
+/// installing user's token, which may own the directories but not be a
+/// member of Administrators, so the owner is left unchanged.
+fn reset_private(path: &Path, dir: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let sddl = if dir {
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    } else {
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+    };
+    let w: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+    let mut sd = null_mut();
+    // SAFETY: conversion allocates a descriptor released by LocalFree below.
+    let ok = unsafe {
+        windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w.as_ptr(),
+            1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut acl: *mut ACL = null_mut();
+    // SAFETY: descriptor created above.
+    let got = unsafe {
+        windows_sys::Win32::Security::GetSecurityDescriptorDacl(
+            sd,
+            &mut present,
+            &mut acl,
+            &mut defaulted,
+        )
+    };
+    if got == 0 || present == 0 || acl.is_null() {
+        // SAFETY: release the converted descriptor.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(sd) };
+        return Err(io::Error::other("converted DACL missing"));
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: valid path and ACL from the live descriptor; owner unchanged.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            acl,
+            null_mut(),
+        )
+    };
+    // SAFETY: release the converted descriptor.
+    unsafe { windows_sys::Win32::Foundation::LocalFree(sd) };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

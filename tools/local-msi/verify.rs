@@ -144,7 +144,7 @@ fn main() {
         let setter = "NextfoSetTarget";
         for (name, ty, source, target) in [
             (check, "3073", "GuardAction", check),
-            (setter, "51", check, "[APPDIR]"),
+            (setter, "51", check, "[APPDIR]|[ProductCode]"),
         ] {
             for (col, expected) in [("Type", ty), ("Source", source), ("Target", target)] {
                 assert_eq!(cell(db, "CustomAction", col, "Action", name), expected);

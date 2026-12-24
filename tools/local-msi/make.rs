@@ -295,7 +295,7 @@ fn main() {
         // Only the cached Binary stream can supply code to the deferred action.
         t!("Binary", "Name", "Name Data", "s72 v0", "");
         t!("CustomAction","Action","Action Type Source Target","s72 i2 S72 S255",
-            "NextfoSetTarget\t51\tNextfoCheckInstall\t[APPDIR]\nNextfoCheckInstall\t3073\tGuardAction\tNextfoCheckInstall\nNextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tUse full uninstall to remove NextfoGuard before reinstalling.");
+            "NextfoSetTarget\t51\tNextfoCheckInstall\t[APPDIR]|[ProductCode]\nNextfoCheckInstall\t3073\tGuardAction\tNextfoCheckInstall\nNextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tUse full uninstall to remove NextfoGuard before reinstalling.");
         let mut action_view = 0;
         ok(MsiDatabaseOpenViewA(
             db,

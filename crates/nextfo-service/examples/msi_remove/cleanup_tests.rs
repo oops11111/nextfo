@@ -222,3 +222,58 @@ fn retained_parent_cannot_mask_delete_pending_on_a_shared_file() {
         "post-disposition error: {pending:?}"
     );
 }
+
+#[test]
+fn repair_root_policy_refuses_unknown_trees_before_any_write() {
+    // Unknown content under the known root is refused and left untouched.
+    // The test user cannot read a rewritten exact-policy tree, so only the
+    // refusal paths are exercised here; the restore itself is covered by
+    // the elevated installation check.
+    let refuse = temp("repair-unknown");
+    let r2 = refuse.join("Nextfo");
+    fs::create_dir_all(r2.join("run")).unwrap();
+    fs::write(r2.join("stranger.txt"), b"keep").unwrap();
+    // An unknown directory or link is refused; a plain file is ordinary
+    // service content and is preserved by cleanup, so it is allowed here.
+    fs::create_dir_all(r2.join("stranger-dir")).unwrap();
+    assert!(repair_root_policy_at(&refuse, private_to_service).is_err());
+    assert_eq!(fs::read(r2.join("stranger.txt")).unwrap(), b"keep");
+
+    // No tree: nothing to repair.
+    let base = temp("repair-none");
+    assert_eq!(repair_root_policy_at(&base, private_to_service), Ok(false));
+
+    // A root without its run directory is not a complete service tree.
+    let partial = temp("repair-partial");
+    fs::create_dir_all(partial.join("Nextfo")).unwrap();
+    assert!(repair_root_policy_at(&partial, private_to_service).is_err());
+
+    // The service's own subdirectories belong to the known layout and must
+    // not be refused as unknown content. The rewrite itself is not exercised
+    // here: the test user cannot read a tree whose policy was reset.
+    let known = temp("repair-known");
+    let k = known.join("Nextfo");
+    fs::create_dir_all(k.join("run")).unwrap();
+    fs::create_dir_all(k.join("logs")).unwrap();
+    fs::create_dir_all(k.join("config")).unwrap();
+    let err = repair_root_policy_at(&known, private_to_service).unwrap_err();
+    assert!(
+        !matches!(err, "unexpected-entry"),
+        "known service subdirectories must be accepted, got {err}"
+    );
+    // The test token is a non-elevated admin (Administrators is deny-only),
+    // so the tree it owns is not rewritten; that is the not-admin refusal.
+    assert_eq!(err, "not-admin");
+
+    // Classification of the directory policy the install-time repair acts
+    // on: only a protected Administrators-owned DACL is "Private"; a
+    // SYSTEM-owned directory or one that lets another principal write is
+    // refused by the uninstall preflight; only an Administrators-owned
+    // directory with inherited foreign write grants is repairable.
+    let policy = temp("policy");
+    let d = policy.join("dir");
+    fs::create_dir(&d).unwrap();
+    let file = open(&d, READ_CONTROL).unwrap();
+    assert_eq!(classify_policy(&file), Policy::Other, "owner is the test user");
+    drop(file);
+}

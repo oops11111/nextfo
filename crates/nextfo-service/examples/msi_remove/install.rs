@@ -51,7 +51,13 @@ fn conflicts(name: &str) -> bool {
 
 // Local build variants have different product codes, including pre-upgrade
 // packages with no UpgradeCode. Never log other product names or codes.
-fn existing_product() -> Result<bool, ()> {
+// `current` is this package's own product code: during the transaction the
+// in-flight product is already listed but its ProductName is not readable
+// until commit, so it must be skipped rather than treated as an unverifiable
+// record or as an existing Nextfo installation. Records whose ProductName is
+// empty or unreadable (orphaned registrations) cannot name a Nextfo product
+// and are skipped as well; an enumeration error is still reported.
+fn existing_product(current: &str) -> Result<bool, (u32, u32)> {
     const MACHINE: u32 = 4;
     let key = wide("ProductName");
     for index in 0..u32::MAX {
@@ -73,10 +79,14 @@ fn existing_product() -> Result<bool, ()> {
             return Ok(false);
         }
         if rc != 0 || code[38] != 0 {
-            return Err(());
+            return Err((rc, index));
+        }
+        let code_text = String::from_utf16_lossy(&code[..38]);
+        if code_text.eq_ignore_ascii_case(current) {
+            continue;
         }
         // SAFETY: terminated strings, read_value owns both output buffers.
-        let name = read_value(|buf, len| unsafe {
+        let Ok(name) = read_value(|buf, len| unsafe {
             MsiGetProductInfoExW(
                 code.as_ptr(),
                 std::ptr::null(),
@@ -85,12 +95,14 @@ fn existing_product() -> Result<bool, ()> {
                 buf,
                 len,
             )
-        })?;
+        }) else {
+            continue;
+        };
         if conflicts(&name) {
             return Ok(true);
         }
     }
-    Err(())
+    Err((0, u32::MAX))
 }
 
 fn trusted(path: &Path) -> bool {
@@ -129,28 +141,80 @@ fn validate_target(root: &Path, target: &str, check_acl: impl Fn(&Path) -> bool)
     Ok(())
 }
 
-fn admit(install: u32) -> Result<(), &'static str> {
+fn admit(install: u32) -> Result<(), String> {
     if !super::authorized_action(install, false) {
-        return Err("无法验证安装权限，请重新启动安装程序。 (I01)");
+        return Err("无法验证安装权限，请重新启动安装程序。 (I01)".into());
     }
     if !matches!(scm::query(), Ok(scm::InstalledState::NotInstalled)) {
-        return Err("检测到守卫服务或无法核实服务状态。请先完成旧版卸载。 (I02)");
+        return Err("检测到守卫服务或无法核实服务状态。请先完成旧版卸载。 (I02)".into());
     }
-    match existing_product() {
-        Ok(false) => (),
-        Ok(true) => return Err("检测到已安装的 Nextfo。请先在已安装应用中卸载旧版。 (I03)"),
-        Err(()) => {
-            return Err("无法核实 Windows Installer 的产品记录。请检查安装状态后重试。 (I04)")
+    // The installer token cannot open the SYSTEM-only data tree that a
+    // previous service run left behind, so the uninstall preflight would
+    // refuse. Re-apply the service's own protected policy to the known root
+    // before accepting the installation. A tree that is already exact is
+    // left untouched; a missing tree is created later by the service.
+    let repaired = match super::cleanup::repair_root_policy() {
+        Ok(repaired) => repaired,
+        Err(step) => {
+            message(
+                install,
+                0x04000000,
+                &format!("Nextfo install | service data directory policy refused at {step}"),
+            );
+            if step == "not-admin" {
+                // The engine runs deferred actions as LocalSystem; say which
+                // identity actually arrived so a refusal here is diagnosable
+                // without a second build. Only fixed flags, never names/SIDs.
+                let (system, elevated, admin, interactive) = super::cleanup::token_facts_for_log();
+                message(
+                    install,
+                    0x04000000,
+                    &format!(
+                        "Nextfo install | repair identity system={system} elevated={elevated} admin={admin} interactive={interactive}"
+                    ),
+                );
+                message(
+                    install,
+                    0x04000000,
+                    &format!(
+                        "Nextfo install | data tree policy {}",
+                        super::cleanup::diagnose_root_policy()
+                    ),
+                );
+            }
+            return Err(
+                "无法确认服务数据目录的访问策略，未继续安装。请检查 %ProgramData%\\Nextfo 的目录结构和权限后重试。 (I08)"
+                    .to_string(),
+            );
         }
+    };
+    if repaired {
+        message(
+            install,
+            0x04000000,
+            "Nextfo install | service data directory policy restored",
+        );
     }
     let root = program_files().map_err(|_| "无法定位系统程序目录。 (I05)")?;
-    // SAFETY: the deferred session supplies only this action's target directory.
-    let target = read_value(|buf, len| unsafe {
+    // SAFETY: the deferred session supplies only this action's target
+    // directory and this package's product code, joined by `|`.
+    let data = read_value(|buf, len| unsafe {
         MsiGetPropertyW(install, wide("CustomActionData").as_ptr(), buf, len)
     })
-    .map_err(|_| "无法读取安装目录。 (I06)")?;
-    validate_target(Path::new(&root), &target, trusted)
-        .map_err(|_| "安装目录非空、路径异常或权限不安全。请检查旧版残留。未覆盖任何文件。 (I07)")
+    .map_err(|()| "无法读取安装目录。 (I06)".to_string())?;
+    let (target, product) = data.rsplit_once('|').ok_or("无法读取安装目录。 (I06)")?;
+    match existing_product(product) {
+        Ok(false) => (),
+        Ok(true) => return Err("检测到已安装的 Nextfo。请先在已安装应用中卸载旧版。 (I03)".into()),
+        Err((rc, index)) => {
+            return Err(format!(
+                "无法核实 Windows Installer 的产品记录。请检查安装状态后重试。 (I04 rc={rc} idx={index})"
+            ))
+        }
+    }
+    validate_target(Path::new(&root), target, trusted).map_err(|()| {
+        "安装目录非空、路径异常或权限不安全。请检查旧版残留。未覆盖任何文件。 (I07)".to_string()
+    })
 }
 
 #[no_mangle]
@@ -161,7 +225,7 @@ pub extern "system" fn NextfoCheckInstall(install: u32) -> u32 {
             0
         }
         Err(msg) => {
-            message(install, 0x01000000, msg);
+            message(install, 0x01000000, &msg);
             1603
         }
     })
