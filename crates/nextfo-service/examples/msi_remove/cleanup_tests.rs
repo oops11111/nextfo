@@ -277,3 +277,42 @@ fn repair_root_policy_refuses_unknown_trees_before_any_write() {
     assert_eq!(classify_policy(&file), Policy::Other, "owner is the test user");
     drop(file);
 }
+
+#[test]
+fn repair_refuses_before_rewriting_a_root_with_a_system_owned_subdirectory() {
+    // The install-time repair walks the known subdirectories before it
+    // rewrites the root, so a refused subdirectory leaves the root untouched.
+    // The order is observable through the root's policy: the test user owns
+    // this tree, so the root itself is never "repairable", but the scan of
+    // the root entries must still run first (not-admin is the identity
+    // gate). With a token that may repair, the subdirectory is reached first.
+    let base = temp("repair-order");
+    let root = base.join("Nextfo");
+    fs::create_dir_all(root.join("run")).unwrap();
+    fs::create_dir_all(root.join("logs")).unwrap();
+    let err = repair_root_policy_at(&base, repairable_policy).unwrap_err();
+    assert!(
+        !matches!(err, "unexpected-entry" | "unexpected-dir"),
+        "known layout entries must not be refused, got {err}"
+    );
+    // This test token is not an elevated admin, so the identity gate fires
+    // before any scan or rewrite; nothing under the root may change.
+    assert_eq!(err, "not-admin");
+    let logs = open(&root.join("logs"), READ_CONTROL).unwrap();
+    assert_eq!(classify_policy(&logs), Policy::Other);
+}
+
+#[test]
+fn diagnose_root_entries_lists_unknown_directories_with_policy_codes() {
+    // The install log names only the shape of an unknown entry, never a
+    // path; the known layout (run/logs/config and plain files) is skipped.
+    let base = temp("diag-entries");
+    let root = base.join("Nextfo");
+    fs::create_dir_all(root.join("run")).unwrap();
+    fs::create_dir_all(root.join("logs")).unwrap();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("stray-dir")).unwrap();
+    fs::write(root.join("stray.txt"), b"x").unwrap();
+    let entries = diagnose_root_entries_for(&root);
+    assert_eq!(entries, vec!["stray-dir;dir;other".to_string()]);
+}

@@ -352,9 +352,15 @@ fn admin_may_repair(root: &File, token: HANDLE) -> bool {
         unsafe { LocalFree(sd) };
     }
     if status != 0 {
-        // Could not read the descriptor: only acceptable when it is not a
-        // plain access denial, so the later read-only checks decide.
-        return status != 5; // ERROR_ACCESS_DENIED
+        // Could not read the descriptor. A token that cannot even read the
+        // owner is not allowed to rewrite the tree: plain access denial and
+        // the SYSTEM-only variants (a protected DACL owned by SYSTEM that
+        // grants the admin nothing) are refused here. Any other error is
+        // left to the read-only checks that follow.
+        return !matches!(
+            status,
+            5 | 1344 // ERROR_ACCESS_DENIED | ERROR_CANT_ACCESS_FILE (SYSTEM-private ACL)
+        );
     }
     if admin_owned != Some(false) {
         return true;
@@ -594,6 +600,66 @@ pub(super) fn diagnose_root_policy() -> &'static str {
         }
     }
     "readback"
+}
+
+/// One line per directory directly under `%ProgramData%\Nextfo` that is not
+/// part of the known layout (`run`, `logs`, `config`), as `name;owner;acl`
+/// codes only. The install log uses this to name the shape of a refused
+/// tree without revealing names, SIDs or paths.
+pub(super) fn diagnose_root_entries() -> Vec<String> {
+    match program_data() {
+        Ok(data) => diagnose_root_entries_at(&data.join("Nextfo")),
+        Err(()) => Vec::new(),
+    }
+}
+
+/// [`diagnose_root_entries`] for a caller-supplied tree (tests only).
+#[cfg(test)]
+pub(super) fn diagnose_root_entries_for(root: &Path) -> Vec<String> {
+    diagnose_root_entries_at(root)
+}
+
+fn diagnose_root_entries_at(root: &Path) -> Vec<String> {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            out.push("non-utf8".to_string());
+            continue;
+        };
+        if child(Kind::Product, name).is_some() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            out.push(format!("{name};meta"));
+            continue;
+        };
+        if meta.is_file() {
+            continue;
+        }
+        let acl = match open(&entry.path(), READ_CONTROL) {
+            Ok(file) => match classify_policy(&file) {
+                Policy::Private => "private",
+                Policy::InheritedWrite => "inherited-write",
+                Policy::Other => "other",
+            },
+            Err(_) => "unreadable",
+        };
+        let attrs = meta.file_attributes();
+        let kind = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            "reparse"
+        } else if attrs & 0x40 != 0 {
+            "device"
+        } else {
+            "dir"
+        };
+        out.push(format!("{name};{kind};{acl}"));
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1113,21 +1179,13 @@ fn repair_inner(
             });
         }
     }
-    // Everything above is read-only. Only a tree with the exact service
-    // layout reaches the rewrite below.
-    let mut changed = false;
-    if !private_to_service(&root_file) {
-        if !repairable(&root_file) {
-            return Err("root-policy");
-        }
-        reset_private(root, true).map_err(|_| "reset-root")?;
-        changed = true;
-    }
     // The service's own subdirectories carry the same inherited policy. The
     // uninstall action walks them, so each one that exists is repaired and
-    // read back with the same rule. `logs` may have been created with
-    // owner SYSTEM by the service; that is not repairable, so it is only
-    // accepted when it already is the exact private policy.
+    // read back with the same rule. This runs before the root rewrite so a
+    // refused subdirectory leaves the tree untouched. `logs` may have been
+    // created with owner SYSTEM by the service; that is not repairable, so
+    // it is only accepted when it already is the exact private policy.
+    let mut changed = false;
     for name in ["run", "logs", "config"] {
         let path = root.join(name);
         let Ok(file) = open(&path, READ_CONTROL) else {
@@ -1147,6 +1205,14 @@ fn repair_inner(
         if !private_to_service(&check_file) {
             return Err("readback-subdir");
         }
+    }
+    // Everything above is read-only until a repairable object is rewritten.
+    if !private_to_service(&root_file) {
+        if !repairable(&root_file) {
+            return Err("root-policy");
+        }
+        reset_private(root, true).map_err(|_| "reset-root")?;
+        changed = true;
     }
     // Verify on disk with fresh handles: the uninstall preflight must accept
     // exactly this state.

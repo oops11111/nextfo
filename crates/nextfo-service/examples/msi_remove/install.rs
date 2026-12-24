@@ -181,6 +181,16 @@ fn admit(install: u32) -> Result<(), String> {
                         super::cleanup::diagnose_root_policy()
                     ),
                 );
+                // Name the shape of unknown directories under the root: the
+                // step code alone cannot tell a leftover user directory from
+                // a SYSTEM-owned or unreadable one. Codes only, never paths.
+                for entry in super::cleanup::diagnose_root_entries() {
+                    message(
+                        install,
+                        0x04000000,
+                        &format!("Nextfo install | data tree entry {entry}"),
+                    );
+                }
             }
             return Err(
                 "无法确认服务数据目录的访问策略，未继续安装。请检查 %ProgramData%\\Nextfo 的目录结构和权限后重试。 (I08)"
