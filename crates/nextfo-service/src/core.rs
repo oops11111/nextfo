@@ -37,6 +37,9 @@ use crate::audit::{AuditOp, AuditOutcome, AuditRecord, AuditSink, NullSink};
 use crate::authz::{authorize, sanitize_sid, CallerIdentity, Op};
 use crate::diagnostics as d;
 use crate::exit_list::{ExitId, ExitList};
+use crate::policy::{policy, Gate, Precondition};
+#[cfg(test)]
+use crate::protocol::request_mutates;
 use crate::protocol::FrontHealth;
 use nextfo_session::plan::SourceRevision;
 #[path = "front_check.rs"]
@@ -49,11 +52,10 @@ mod front_watch;
 #[path = "process_supervisor.rs"]
 mod process_supervisor;
 use crate::protocol::{
-    confirm_ok, request_mutates, version_accepted, BlockReason, CheckReport, ConnectParams,
-    CountryCode, EgressCheck, ErrorCode, ExitInfo, FirstHopCheck, FrontEntry, GuardCheck,
-    GuardSummary, LandingSummary, ProtocolError, Request, RequestLine, Response, ResponseLine,
-    SecretUrl, ServiceCheck, SessionState, StatusReport, UiState, CONFIRM_REQUIRED_MSG,
-    PROTOCOL_VERSION,
+    confirm_ok, version_accepted, BlockReason, CheckReport, ConnectParams, CountryCode,
+    EgressCheck, ErrorCode, ExitInfo, FirstHopCheck, FrontEntry, GuardCheck, GuardSummary,
+    LandingSummary, ProtocolError, Request, RequestLine, Response, ResponseLine, SecretUrl,
+    ServiceCheck, SessionState, StatusReport, UiState, CONFIRM_REQUIRED_MSG, PROTOCOL_VERSION,
 };
 
 /// Counts from a subscription update.
@@ -509,26 +511,7 @@ impl<G, S> std::fmt::Debug for ServiceCore<G, S> {
 }
 
 fn audit_op(req: &Request) -> Option<AuditOp> {
-    match req {
-        Request::Connect { .. } => Some(AuditOp::Connect),
-        Request::PrepareUninstall { .. } => Some(AuditOp::PrepareUninstall),
-        Request::Disconnect => Some(AuditOp::Disconnect),
-        Request::Unlock { .. } | Request::ReleaseProtection { .. } => Some(AuditOp::Unlock),
-        Request::Retry => Some(AuditOp::Retry),
-        Request::ImportLanding { .. } => Some(AuditOp::ImportLanding),
-        Request::SavedLanding => Some(AuditOp::SavedLanding),
-        Request::Check { .. } | Request::CheckFront { .. } => Some(AuditOp::Check),
-        Request::OpenLogDir => Some(AuditOp::OpenLogDir),
-        Request::ImportSubscription { .. } => Some(AuditOp::ImportSubscription),
-        Request::UpdateSubscription { .. } => Some(AuditOp::UpdateSubscription),
-        Request::ListFronts | Request::FrontObservations => Some(AuditOp::ListFronts),
-        Request::ListExits => Some(AuditOp::ListExits),
-        Request::SelectExit { .. } => Some(AuditOp::SelectExit),
-        Request::RemoveExit { .. } => Some(AuditOp::RemoveExit),
-        Request::ImportExits { .. } => Some(AuditOp::ImportExits),
-        Request::WatchFront { .. } => Some(AuditOp::WatchFront),
-        Request::Hello { .. } | Request::Status | Request::Diagnose | Request::ReadSnapshot => None,
-    }
+    policy(req).audit
 }
 
 fn audit_outcome(line: &ResponseLine) -> AuditOutcome {
@@ -802,6 +785,39 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// The session and guard state a centrally gated request needs.
+    fn check_precondition(&mut self, need: Precondition) -> Result<(), ProtocolError> {
+        let (busy, needs_clean) = match need {
+            Precondition::None => return Ok(()),
+            Precondition::IdleSession(busy) => (busy, false),
+            Precondition::CleanIdle(disconnect) => {
+                if self.effective_session() != SessionState::Idle {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Failed,
+                        disconnect.to_string(),
+                    ));
+                }
+                (
+                    "a clean idle guard is required to fetch the subscription",
+                    true,
+                )
+            }
+        };
+        if self.effective_session() != SessionState::Idle {
+            return Err(ProtocolError::new(ErrorCode::Failed, busy.to_string()));
+        }
+        if needs_clean {
+            let guard = self.guard.status();
+            if self.session.cleanup_pending() || !guard.is_ok_and(|g| g.is_clean()) {
+                return Err(ProtocolError::new(
+                    ErrorCode::BlockedNoSession,
+                    busy.to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn effective_session(&self) -> SessionState {
         if self.session.cleanup_pending() {
             SessionState::Idle
@@ -1037,18 +1053,10 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             close: false,
         };
 
+        let rules = policy(&req.request);
         if !version_accepted(req.v)
-            || (conn.legacy_hello
-                && matches!(
-                    req.request,
-                    Request::CheckFront { .. } | Request::SavedLanding
-                ))
-            || (req.v < PROTOCOL_VERSION
-                && (request_mutates(&req.request)
-                    || matches!(
-                        req.request,
-                        Request::FrontObservations | Request::SavedLanding | Request::ListExits
-                    )))
+            || (conn.legacy_hello && rules.refused_after_legacy_hello)
+            || (req.v < PROTOCOL_VERSION && rules.refused_below_v2)
         {
             return Reply {
                 line: ResponseLine::err(
@@ -1072,6 +1080,17 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             )
         {
             return err(ErrorCode::Failed, "uninstall in progress".into());
+        }
+        // Before hello the dispatch below answers `HelloRequired`.
+        if conn.hello {
+            if let Gate::Central(op, need) = rules.gate {
+                if let Err(e) = authorize(op, conn.caller()) {
+                    return err(e.code, e.message);
+                }
+                if let Err(e) = self.check_precondition(need) {
+                    return err(e.code, e.message);
+                }
+            }
         }
         match req.request {
             Request::PrepareUninstall { confirm } => {
@@ -1418,25 +1437,13 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
             }
-            Request::ListExits => {
-                if let Err(e) = authorize(Op::ListExits, conn.caller()) {
-                    return err(e.code, e.message);
-                }
-                match self.session.list_exits(conn.caller()) {
-                    Ok((list, active)) => ok(exits_response(&list, active)),
-                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
-                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
-                }
-            }
+            Request::ListExits => match self.session.list_exits(conn.caller()) {
+                Ok((list, active)) => ok(exits_response(&list, active)),
+                Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
+                Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+            },
             Request::SelectExit { exit } => {
-                if let Err(e) = authorize(Op::SelectExit, conn.caller()) {
-                    return err(e.code, e.message);
-                }
-                // A running session keeps its exit; change it while idle.
-                if self.effective_session() != SessionState::Idle {
-                    let m = "disconnect before changing the exit";
-                    return err(ErrorCode::Failed, m.into());
-                }
+                // A running session keeps its exit: the gate requires idle.
                 let Some(id) = ExitId::parse(&exit) else {
                     return err(ErrorCode::Failed, "no such exit".into());
                 };
@@ -1452,24 +1459,6 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 }
             }
             Request::ImportExits { path, url } => {
-                if let Err(e) = authorize(Op::ImportExits, conn.caller()) {
-                    return err(e.code, e.message);
-                }
-                if self.effective_session() != SessionState::Idle {
-                    let m = "disconnect before importing exits";
-                    return err(ErrorCode::Failed, m.into());
-                }
-                // A link is fetched directly, so the same rule as for a
-                // subscription update applies: only from a clean idle guard.
-                if url.is_some() {
-                    let guard = self.guard.status();
-                    let clean =
-                        !self.session.cleanup_pending() && guard.is_ok_and(|g| g.is_clean());
-                    if !clean {
-                        let m = "a clean idle guard is required to fetch the subscription";
-                        return err(ErrorCode::BlockedNoSession, m.into());
-                    }
-                }
                 let imported =
                     self.session
                         .import_exits(path.as_deref(), url.as_ref(), conn.caller());
@@ -1481,9 +1470,6 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 }
             }
             Request::RemoveExit { exit } => {
-                if let Err(e) = authorize(Op::RemoveExit, conn.caller()) {
-                    return err(e.code, e.message);
-                }
                 let Some(id) = ExitId::parse(&exit) else {
                     return err(ErrorCode::Failed, "no such exit".into());
                 };

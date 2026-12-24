@@ -70,19 +70,7 @@ pub fn version_accepted(version: u32) -> bool {
 /// Whether a request changes service, guard, or session state. A
 /// downgraded peer may only send requests for which this is false.
 pub fn request_mutates(request: &Request) -> bool {
-    !matches!(
-        request,
-        Request::Hello { .. }
-            | Request::Status
-            | Request::Diagnose
-            | Request::ReadSnapshot
-            | Request::Check { .. }
-            | Request::OpenLogDir
-            | Request::ListFronts
-            | Request::SavedLanding
-            | Request::FrontObservations
-            | Request::ListExits
-    )
+    crate::policy::policy(request).mutates
 }
 /// Longest accepted line, excluding the newline.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;

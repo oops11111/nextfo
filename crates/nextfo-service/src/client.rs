@@ -76,19 +76,7 @@ pub struct ClientFailure {
 /// Whether a request changes state. An active check is read-only but has
 /// a longer business deadline and must still satisfy the service's gates.
 pub fn mutates(request: &Request) -> bool {
-    !matches!(
-        request,
-        Request::Hello { .. }
-            | Request::Status
-            | Request::Diagnose
-            | Request::ReadSnapshot
-            | Request::Check { .. }
-            | Request::OpenLogDir
-            | Request::ListFronts
-            | Request::SavedLanding
-            | Request::FrontObservations
-            | Request::ListExits
-    )
+    crate::policy::policy(request).mutates
 }
 
 /// Client-side reply budget. Long business work does not inherit 2 seconds.
@@ -286,17 +274,10 @@ impl<R: BufRead, W: Write> Client<R, W> {
         // I-11: a downgraded (previous-version) peer is read-only. Refuse
         // mutating requests locally, before any byte is written; the
         // connection stays usable for read-only requests.
-        let requires_v2 = matches!(
-            request,
-            Request::CheckFront { .. }
-                | Request::SavedLanding
-                | Request::ListExits
-                | Request::SelectExit { .. }
-                | Request::RemoveExit { .. }
-                | Request::ImportExits { .. }
-        );
+        let rules = crate::policy::policy(&request);
+        let requires_v2 = rules.needs_negotiated_v2;
         if (requires_v2 && self.negotiated_version != Some(PROTOCOL_VERSION))
-            || ((mutates(&request) || matches!(request, Request::FrontObservations))
+            || (rules.refused_below_v2
                 && self
                     .negotiated_version
                     .is_some_and(|version| version < PROTOCOL_VERSION))
