@@ -1,0 +1,14 @@
+{
+  "clashRsBinary": "C:\\Users\\admin\\dev\\clash-rs\\target\\detailed-release\\clash-rs.exe",
+  "mihomoBinary": "C:\\Program Files\\Clash Verge\\verge-mihomo.exe",
+  "exitFile": "%USERPROFILE%\\.nextfo\\smoke\\exit-ss.yaml",
+  "subscriptionFile": "%USERPROFILE%\\.nextfo\\smoke\\subscription-anytls2.yaml",
+  "frontNamePattern": "",
+  "portClashRs": 17890,
+  "portMihomo": 17891,
+  "probeUrl": "https://ifconfig.me/ip",
+  "expectedEgress": null,
+  "timeoutSeconds": 25,
+  "connectTimeoutSeconds": 15,
+  "rounds": 5
+}

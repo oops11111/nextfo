@@ -1459,6 +1459,17 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     let m = "disconnect before importing exits";
                     return err(ErrorCode::Failed, m.into());
                 }
+                // A link is fetched directly, so the same rule as for a
+                // subscription update applies: only from a clean idle guard.
+                if url.is_some() {
+                    let guard = self.guard.status();
+                    let clean =
+                        !self.session.cleanup_pending() && guard.is_ok_and(|g| g.is_clean());
+                    if !clean {
+                        let m = "a clean idle guard is required to fetch the subscription";
+                        return err(ErrorCode::BlockedNoSession, m.into());
+                    }
+                }
                 let imported =
                     self.session
                         .import_exits(path.as_deref(), url.as_ref(), conn.caller());
@@ -3687,6 +3698,28 @@ mod tests {
     }
 
     const SUB_URL: &str = "https://sub.example.com/link?token=s3cret-token";
+
+    #[test]
+    fn exit_link_import_never_opens_a_path_through_the_block() {
+        let import = || Request::ImportExits {
+            path: None,
+            url: Some(SecretUrl(SUB_URL.into())),
+        };
+        let mut core = core_with_block();
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        let r = send(&mut core, &mut user, import());
+        assert_eq!(code(&r), ErrorCode::BlockedNoSession);
+        assert!(!r.line.error.unwrap().message.contains("s3cret"));
+        // An unreadable guard counts as blocked.
+        core.guard.fail_status = true;
+        let r = send(&mut core, &mut user, import());
+        assert_eq!(code(&r), ErrorCode::BlockedNoSession);
+        // A clean guard reaches the backend, which this fake does not support.
+        let mut core = ServiceCore::new(FakeGuard::default(), FakeSession::default());
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        let r = send(&mut core, &mut user, import());
+        assert_eq!(code(&r), ErrorCode::Unsupported);
+    }
 
     #[test]
     fn subscription_fetch_never_opens_a_path_through_the_block() {

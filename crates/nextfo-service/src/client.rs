@@ -292,6 +292,8 @@ impl<R: BufRead, W: Write> Client<R, W> {
                 | Request::SavedLanding
                 | Request::ListExits
                 | Request::SelectExit { .. }
+                | Request::RemoveExit { .. }
+                | Request::ImportExits { .. }
         );
         if (requires_v2 && self.negotiated_version != Some(PROTOCOL_VERSION))
             || ((mutates(&request) || matches!(request, Request::FrontObservations))

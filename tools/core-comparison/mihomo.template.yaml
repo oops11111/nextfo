@@ -1,0 +1,30 @@
+# 脱敏配置模板 — Mihomo（Clash.Meta）v1.19.x 正式稳定版
+# 所有 <> 占位符由 New-CoreConfig.ps1 从仓库外的落地文件/订阅副本填充。
+# 本模板不含任何真实节点地址、密码、UUID 或订阅信息。
+# 链式字段：dialer-proxy（Mihomo 字段），写在落地代理上，指向前置代理名。
+socks-port: <LOCAL_PORT>
+bind-address: 127.0.0.1
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+proxies:
+  - name: nextfo-front
+    type: <FRONT_TYPE>            # anytls / ss / vless / hysteria2
+    server: <FRONT_SERVER>
+    port: <FRONT_PORT>
+    # AnyTLS 会话参数（代理级，单位秒；官方默认 30/30/0）：
+    # idle-session-check-interval: 30
+    # idle-session-timeout: 30
+    # min-idle-session: 0
+    # ... 协议特有字段（password / cipher / uuid / sni / alpn 等）...
+  - name: nextfo-exit
+    type: <EXIT_TYPE>             # 本次测试为 ss
+    server: <EXIT_SERVER>
+    port: <EXIT_PORT>
+    cipher: <EXIT_CIPHER>
+    password: <EXIT_PASSWORD>
+    udp: false
+    dialer-proxy: nextfo-front    # 仅落地代理携带此字段
+rules:
+  - MATCH,nextfo-exit             # 唯一出口，无 DIRECT / fallback / 负载均衡
