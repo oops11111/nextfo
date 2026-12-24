@@ -13,6 +13,9 @@ pub(super) struct ExitPicker {
     confirm: Option<String>,
     /// Subscription link being typed; cleared as soon as it is sent.
     link: String,
+    /// Import time of the saved exit when `shown` was taken; a later exit-file
+    /// import makes the list stale.
+    stamp: Option<u64>,
 }
 
 impl NextfoApp {
@@ -55,6 +58,7 @@ impl NextfoApp {
                     self.vm.meta.landing_imported_at = None;
                     self.landing.reread();
                 }
+                self.exits.stamp = self.vm.meta.landing_imported_at;
             }
             _ => self.exits.failed = true,
         }
@@ -62,6 +66,10 @@ impl NextfoApp {
 
     pub(super) fn exits_ui(&mut self, ui: &mut egui::Ui, lang: Lang) {
         let t = |k: Key| k.text(lang);
+        if self.exits.stamp != self.vm.meta.landing_imported_at {
+            self.exits.stamp = self.vm.meta.landing_imported_at;
+            self.exits.shown = None;
+        }
         let idle = self.exits.pending.is_none() && self.landing_idle();
         // The service changes the exit only while no session runs.
         let can_switch = idle
@@ -69,6 +77,9 @@ impl NextfoApp {
                 self.vm.resident(),
                 Some(Resident::Unprotected | Resident::Blocked(_))
             );
+        // A link is downloaded directly, which the service allows only while
+        // nothing is blocked.
+        let can_fetch = idle && matches!(self.vm.resident(), Some(Resident::Unprotected));
         let mut show = false;
         let mut chosen = None;
         let mut asked = None;
@@ -148,7 +159,7 @@ impl NextfoApp {
             ui.horizontal(|ui| {
                 let typed = !self.exits.link.trim().is_empty();
                 let link = egui::Button::new(t(Key::ExitsImportLink));
-                from_link = ui.add_enabled(can_switch && typed, link).clicked();
+                from_link = ui.add_enabled(can_fetch && typed, link).clicked();
                 let file = egui::Button::new(t(Key::ExitsImportFile));
                 from_file = ui.add_enabled(can_switch, file).clicked();
             });
