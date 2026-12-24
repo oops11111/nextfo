@@ -3,9 +3,10 @@
 //! [`policy`] has no wildcard arm: a new [`Request`] variant does not compile
 //! until its rules are stated here.
 //!
-//! Requests with [`Gate::Central`] are authorized and their session and guard
-//! precondition checked before dispatch. [`Gate::Handler`] requests still do
-//! both in their own handler; move them here one at a time.
+//! Requests with [`Gate::Central`] are authorized, and any stated precondition
+//! checked, before dispatch; a handler may still check further state.
+//! [`Gate::Handler`] requests do all of it in their own handler; move them
+//! here one at a time.
 
 use crate::audit::AuditOp;
 use crate::authz::Op;
@@ -63,18 +64,25 @@ const fn change(audit: AuditOp) -> RequestPolicy {
     }
 }
 
+/// `rules` plus a central authorization with no state precondition.
+const fn gated(op: Op, rules: RequestPolicy) -> RequestPolicy {
+    RequestPolicy {
+        gate: Gate::Central(op, Precondition::None),
+        ..rules
+    }
+}
+
 /// The rules for `request`.
 pub fn policy(request: &Request) -> RequestPolicy {
     match request {
-        Request::Hello { .. } | Request::Status | Request::Diagnose | Request::ReadSnapshot => {
-            read(None)
-        }
-        Request::Check { .. } => read(Some(AuditOp::Check)),
-        Request::OpenLogDir => read(Some(AuditOp::OpenLogDir)),
-        Request::ListFronts => read(Some(AuditOp::ListFronts)),
+        Request::Hello { .. } | Request::Status => read(None),
+        Request::Diagnose | Request::ReadSnapshot => gated(Op::Diagnose, read(None)),
+        Request::Check { .. } => gated(Op::Check, read(Some(AuditOp::Check))),
+        Request::OpenLogDir => gated(Op::OpenLogDir, read(Some(AuditOp::OpenLogDir))),
+        Request::ListFronts => gated(Op::ListFronts, read(Some(AuditOp::ListFronts))),
         Request::FrontObservations => RequestPolicy {
             refused_below_v2: true,
-            ..read(Some(AuditOp::ListFronts))
+            ..gated(Op::ListFronts, read(Some(AuditOp::ListFronts)))
         },
         Request::SavedLanding => RequestPolicy {
             refused_below_v2: true,
@@ -91,7 +99,7 @@ pub fn policy(request: &Request) -> RequestPolicy {
         Request::CheckFront { .. } => RequestPolicy {
             needs_negotiated_v2: true,
             refused_after_legacy_hello: true,
-            ..change(AuditOp::Check)
+            ..gated(Op::Check, change(AuditOp::Check))
         },
         Request::SelectExit { .. } => RequestPolicy {
             needs_negotiated_v2: true,
@@ -124,9 +132,14 @@ pub fn policy(request: &Request) -> RequestPolicy {
         Request::Disconnect => change(AuditOp::Disconnect),
         Request::Unlock { .. } | Request::ReleaseProtection { .. } => change(AuditOp::Unlock),
         Request::Retry => change(AuditOp::Retry),
-        Request::ImportLanding { .. } => change(AuditOp::ImportLanding),
-        Request::ImportSubscription { .. } => change(AuditOp::ImportSubscription),
-        Request::UpdateSubscription { .. } => change(AuditOp::UpdateSubscription),
+        Request::ImportLanding { .. } => gated(Op::ImportLanding, change(AuditOp::ImportLanding)),
+        Request::ImportSubscription { .. } => {
+            gated(Op::UpdateSubscription, change(AuditOp::ImportSubscription))
+        }
+        // Its session and guard conditions are still in the handler.
+        Request::UpdateSubscription { .. } => {
+            gated(Op::UpdateSubscription, change(AuditOp::UpdateSubscription))
+        }
         Request::WatchFront { .. } => change(AuditOp::WatchFront),
     }
 }
@@ -177,8 +190,28 @@ mod tests {
 
     #[test]
     fn plain_reads_need_nothing() {
-        for request in [Request::Status, Request::Diagnose, Request::ReadSnapshot] {
-            assert_eq!(policy(&request), read(None), "{request:?}");
+        assert_eq!(policy(&Request::Status), read(None));
+    }
+
+    #[test]
+    fn migrated_requests_keep_their_authorization() {
+        for (request, op) in [
+            (Request::Diagnose, Op::Diagnose),
+            (Request::ReadSnapshot, Op::Diagnose),
+            (Request::OpenLogDir, Op::OpenLogDir),
+            (Request::ListFronts, Op::ListFronts),
+            (Request::FrontObservations, Op::ListFronts),
+            (
+                Request::ImportLanding { path: "x".into() },
+                Op::ImportLanding,
+            ),
+            (
+                Request::ImportSubscription { path: "x".into() },
+                Op::UpdateSubscription,
+            ),
+        ] {
+            let expected = Gate::Central(op, Precondition::None);
+            assert_eq!(gate(request), expected, "{op:?}");
         }
     }
 }

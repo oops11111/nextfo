@@ -1161,23 +1161,15 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 })
             }
             Request::ReadSnapshot => {
-                if let Err(e) = authorize(Op::Diagnose, conn.caller()) {
-                    return err(e.code, e.message);
-                }
                 let (diagnostic, capture) = self.diagnose_capture();
                 ok(Response::Snapshot {
                     diagnostic,
                     status: self.status_report(capture),
                 })
             }
-            Request::Diagnose => {
-                if let Err(e) = authorize(Op::Diagnose, conn.caller()) {
-                    return err(e.code, e.message);
-                }
-                ok(Response::Diagnosed {
-                    report: self.diagnose(),
-                })
-            }
+            Request::Diagnose => ok(Response::Diagnosed {
+                report: self.diagnose(),
+            }),
             Request::Connect { params } => {
                 if params.wintun_dll.is_some() {
                     return err(
@@ -1293,9 +1285,6 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 }
             }
             Request::ImportLanding { path } => {
-                if let Err(e) = authorize(Op::ImportLanding, conn.caller()) {
-                    return err(e.code, e.message);
-                }
                 match self.session.import_landing(&path, conn.caller()) {
                     Ok(landing) => {
                         self.fronts.invalidate(conn.caller());
@@ -1305,19 +1294,9 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
             }
-            Request::CheckFront { front_ref, path } => {
-                if let Err(e) = authorize(Op::Check, conn.caller()) {
-                    return err(e.code, e.message);
-                }
-                ok(Response::FrontChecked {
-                    result: self.check_front(
-                        conn.caller(),
-                        front_ref,
-                        path,
-                        std::time::Instant::now(),
-                    ),
-                })
-            }
+            Request::CheckFront { front_ref, path } => ok(Response::FrontChecked {
+                result: self.check_front(conn.caller(), front_ref, path, std::time::Instant::now()),
+            }),
             Request::WatchFront { front_ref, stamp } => {
                 match self.watch_front(conn.caller(), front_ref, stamp, std::time::Instant::now()) {
                     Ok(response) => ok(response),
@@ -1325,9 +1304,6 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 }
             }
             Request::Check { egress } => {
-                if let Err(e) = authorize(Op::Check, conn.caller()) {
-                    return err(e.code, e.message);
-                }
                 let stamp = if egress {
                     let (obs, belongs) = self.observe_owner();
                     self.check_front_stamp(conn.caller(), &obs, belongs)
@@ -1380,9 +1356,6 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 })
             }
             Request::ImportSubscription { path } => {
-                if let Err(e) = authorize(Op::UpdateSubscription, conn.caller()) {
-                    return err(e.code, e.message);
-                }
                 match self.session.import_subscription(&path, conn.caller()) {
                     Ok(s) => {
                         self.fronts.invalidate(conn.caller());
@@ -1396,9 +1369,6 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 }
             }
             Request::UpdateSubscription { url } => {
-                if let Err(e) = authorize(Op::UpdateSubscription, conn.caller()) {
-                    return err(e.code, e.message);
-                }
                 // Direct fetch is only for clean idle. A cached Connected state
                 // must not survive a failed, stale or unavailable observation.
                 let guard = self.guard.status();
@@ -1481,18 +1451,10 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
             }
-            Request::FrontObservations => {
-                if let Err(e) = authorize(Op::ListFronts, conn.caller()) {
-                    return err(e.code, e.message);
-                }
-                ok(Response::FrontObservations {
-                    entries: self.front_observations(conn.caller()),
-                })
-            }
+            Request::FrontObservations => ok(Response::FrontObservations {
+                entries: self.front_observations(conn.caller()),
+            }),
             Request::ListFronts => {
-                if let Err(e) = authorize(Op::ListFronts, conn.caller()) {
-                    return err(e.code, e.message);
-                }
                 // Local read of the caller's stored copy; allowed in every
                 // state (no network, no WFP change).
                 match self.session.list_fronts(conn.caller()) {
@@ -1505,18 +1467,13 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
             }
-            Request::OpenLogDir => {
-                if let Err(e) = authorize(Op::OpenLogDir, conn.caller()) {
-                    return err(e.code, e.message);
-                }
-                match &self.log_dir {
-                    Some(path) => ok(Response::LogDir { path: path.clone() }),
-                    None => err(
-                        ErrorCode::Unsupported,
-                        "audit logging is disabled; no log directory".into(),
-                    ),
-                }
-            }
+            Request::OpenLogDir => match &self.log_dir {
+                Some(path) => ok(Response::LogDir { path: path.clone() }),
+                None => err(
+                    ErrorCode::Unsupported,
+                    "audit logging is disabled; no log directory".into(),
+                ),
+            },
             Request::Disconnect => {
                 if self.state != SessionState::Connected && !self.session.cleanup_pending() {
                     return err(ErrorCode::NotConnected, "no session is running".into());
