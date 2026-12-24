@@ -263,7 +263,29 @@ impl ConfigStore {
                 return Ok(view);
             }
         }
+        if item == StoreItem::Landing {
+            return self.read_active_exit(sid);
+        }
         self.read_legacy(sid, item)
+    }
+
+    /// The exit `connect` uses. The selected entry of the exit list is the
+    /// source of truth. `landing.yaml`, while it exists, is an exit that has
+    /// been written but not selected yet (a new import, or the file of an
+    /// earlier version) and wins until [`Self::activate_exit`] removes it.
+    fn read_active_exit(&self, sid: &str) -> Result<Option<Vec<u8>>, String> {
+        if let Some(bytes) = self.read_legacy(sid, StoreItem::Landing)? {
+            return Ok(Some(bytes));
+        }
+        let list = self.load_exit_list(sid)?;
+        let Some(id) = list.selected().map(|entry| entry.id) else {
+            return Ok(None);
+        };
+        match self.read_exit_blob(sid, id)? {
+            Some(bytes) => Ok(Some(bytes)),
+            // Never fall back to some other exit.
+            None => Err("the selected exit's credentials are missing".into()),
+        }
     }
 
     /// The caller's exit list; empty if none was ever saved. A damaged file
@@ -319,38 +341,48 @@ impl ConfigStore {
     }
 
     /// Adds an exit file to the list unless an entry already holds the same
-    /// bytes, and returns its id.
+    /// bytes, and returns its id. If it is the file just written to
+    /// `landing.yaml`, it becomes the selected exit.
     pub fn record_exit(&self, sid: &str, exit: NewExit<'_>, blob: &[u8]) -> Result<ExitId, String> {
         let list = self.load_exit_list(sid)?;
-        if let Some(id) = self.find_exit(sid, &list, blob)? {
-            return Ok(id);
+        let id = match self.find_exit(sid, &list, blob)? {
+            Some(id) => id,
+            None => self.add_exit(sid, exit, blob)?,
+        };
+        let pending = self.read_legacy(sid, StoreItem::Landing)?;
+        if pending.map(SecretBytes::from).as_deref() == Some(blob) {
+            self.activate_exit(sid, id)?;
         }
-        self.add_exit(sid, exit, blob)
+        Ok(id)
     }
 
-    /// The list and the entry whose file is the one `connect` reads. The
-    /// active exit is derived from the files, so it cannot drift from them.
+    /// The list and the entry `connect` would use now.
     pub fn list_exits(&self, sid: &str) -> Result<(ExitList, Option<ExitId>), String> {
         let list = self.load_exit_list(sid)?;
-        let landing = self.read(sid, StoreItem::Landing)?.map(SecretBytes::from);
-        let active = match &landing {
-            Some(bytes) => self.find_exit(sid, &list, bytes)?,
-            None => None,
+        let pending = self.read_legacy(sid, StoreItem::Landing)?;
+        let active = match pending.map(SecretBytes::from) {
+            Some(bytes) => self.find_exit(sid, &list, &bytes)?,
+            None => list.selected().map(|entry| entry.id),
         };
         Ok((list, active))
     }
 
-    /// Makes one listed exit active by copying its file over the exit file
-    /// that `connect` reads.
+    /// Selects a listed exit. The list is saved first; removing
+    /// `landing.yaml` afterwards is what makes the selection take effect, so a
+    /// crash in between leaves the previous exit in use.
     pub fn activate_exit(&self, sid: &str, id: ExitId) -> Result<(), String> {
         let mut list = self.load_exit_list(sid)?;
         list.select(id).map_err(|e| e.to_string())?;
-        let Some(blob) = self.read_exit_blob(sid, id)? else {
+        if self.read_exit_blob(sid, id)?.is_none() {
             return Err("the exit's credentials are missing".into());
-        };
-        let blob = SecretBytes::from(blob);
-        self.write(sid, StoreItem::Landing, &blob)?;
-        self.save_exit_list(sid, &list)
+        }
+        self.save_exit_list(sid, &list)?;
+        let path = self.named_path(sid, StoreItem::Landing.file_name(), false)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("could not switch to the selected exit".into()),
+        }
     }
 
     fn find_exit(&self, sid: &str, list: &ExitList, blob: &[u8]) -> Result<Option<ExitId>, String> {
@@ -436,7 +468,8 @@ mod tests {
         assert_eq!(s.load_exit_list(SID_A).unwrap(), list);
         assert!(s.load_exit_list(SID_B).unwrap().is_empty());
         assert!(base.join(SID_A).join("exits.json").is_file());
-        assert_eq!(s.read(SID_A, StoreItem::Landing).unwrap(), None);
+        // Selected but without its file: an error, not some other exit.
+        assert!(s.read(SID_A, StoreItem::Landing).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -493,6 +526,33 @@ mod tests {
 
         s.remove_exit(SID_A, b).unwrap();
         assert!(s.activate_exit(SID_A, b).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_selected_exit_is_the_truth_once_an_import_is_consumed() {
+        let base = temp_base("truth");
+        let s = ConfigStore::new(base.clone(), plain_dir);
+        let pending = base.join(SID_A).join("landing.yaml");
+
+        s.write(SID_A, StoreItem::Landing, b"file-a").unwrap();
+        let a = s.record_exit(SID_A, link_exit("a"), b"file-a").unwrap();
+        assert!(!pending.exists());
+        let used = s.read(SID_A, StoreItem::Landing).unwrap();
+        assert_eq!(used.as_deref(), Some(&b"file-a"[..]));
+
+        // Adding another exit does not switch to it.
+        let b = s.record_exit(SID_A, link_exit("b"), b"node-b").unwrap();
+        assert_eq!(s.list_exits(SID_A).unwrap().1, Some(a));
+        s.activate_exit(SID_A, b).unwrap();
+        let used = s.read(SID_A, StoreItem::Landing).unwrap();
+        assert_eq!(used.as_deref(), Some(&b"node-b"[..]));
+
+        // A newly written file wins until it is recorded.
+        s.write(SID_A, StoreItem::Landing, b"file-c").unwrap();
+        let used = s.read(SID_A, StoreItem::Landing).unwrap();
+        assert_eq!(used.as_deref(), Some(&b"file-c"[..]));
+        assert_eq!(s.list_exits(SID_A).unwrap().1, None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
