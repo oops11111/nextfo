@@ -106,7 +106,12 @@ impl Source {
             Self::Static(ips) => {
                 !ips.is_empty()
                     && ips.len() <= MAX_STATIC_DNS
-                    && ips.iter().all(|ip| ip.is_ipv6() == v6)
+                    && ips.iter().all(|ip| {
+                        ip.is_ipv6() == v6
+                            && !ip.is_unspecified()
+                            && !ip.is_multicast()
+                            && *ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+                    })
             }
         }
     }
@@ -255,10 +260,27 @@ impl Record {
         }
         for (i, (route, _)) in self.routes.iter().enumerate() {
             let valid = match route.destination {
-                IpAddr::V4(_) => {
+                IpAddr::V4(dest) => {
+                    // G-27: a bypass host route points at the public
+                    // first hop via a gateway (G-23). A record naming
+                    // a private/loopback destination or a nonsensical
+                    // next hop was not written by a session and must
+                    // not authorize a route deletion.
                     route.prefix == 32
                         && route.interface == self.primary.index
-                        && route.next_hop.is_ipv4()
+                        && matches!(route.next_hop, IpAddr::V4(hop)
+                            if !hop.is_unspecified()
+                                && !hop.is_loopback()
+                                && !hop.is_multicast()
+                                && !hop.is_broadcast())
+                        && !dest.is_unspecified()
+                        && !dest.is_loopback()
+                        && !dest.is_multicast()
+                        && !dest.is_broadcast()
+                        && !dest.is_private()
+                        && !dest.is_link_local()
+                        && dest.octets()[0] != 0
+                        && !(dest.octets()[0] == 100 && (64..128).contains(&dest.octets()[1]))
                 }
                 IpAddr::V6(_) => *route == ipv6_block(),
             };
@@ -461,8 +483,18 @@ exit 0"#
     }
 }
 
-/// Replay only a record authenticated by the service. No implicit Drop cleanup,
-/// no network unlock and no fallback to scanning for familiar route/DNS values.
+/// Replay a recovery record. **Authentication boundary (G-27):**
+/// `bytes` must already have been authenticated by the caller — the
+/// service unseals its DPAPI-protected, digest-checked marker before
+/// calling this, and the writer re-seals every retirement checkpoint.
+/// This function performs no MAC/signature check of its own; what it
+/// does enforce is record shape (version, counts, device identity,
+/// public bypass destinations, DNS values matching live state before
+/// any restore), so an unauthenticated record still cannot delete
+/// split defaults, unlock the network, or reset DNS that does not
+/// currently hold the hijack target. Never feed it bytes read from a
+/// user-writable location. No implicit Drop cleanup and no fallback
+/// to scanning for familiar route/DNS values.
 pub fn replay_recovery(bytes: &[u8], writer: RecoveryWriter) -> Result<(), TunSessionError> {
     let _cleanup = crate::windows_helper::enter_cleanup();
     replay_with_writer(bytes, &SystemRunner, writer)

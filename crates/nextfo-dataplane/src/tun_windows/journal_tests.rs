@@ -481,3 +481,44 @@ fn replay_stuck_entry_does_not_stall_later_entries() {
     let saved: serde_json::Value = serde_json::from_slice(&log.latest()).unwrap();
     assert_eq!(saved["routes"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn forged_record_shapes_never_reach_the_helper() {
+    // G-27: even before caller authentication is considered, records
+    // naming private bypass destinations, nonsensical next hops, or
+    // multicast DNS originals are rejected with zero helper calls.
+    let guid = identity(12);
+    for record in [
+        // Private destination (LAN route deletion attempt).
+        format!(
+            r#"{{"version":1,"primary":{{"index":12,"guid":"{guid}"}},"routes":[[{{"destination":"192.168.1.1","prefix":32,"interface":12,"next_hop":"192.168.1.254"}},"Created"]],"dns":[],"check_splits":false}}"#
+        ),
+        // Loopback next hop.
+        format!(
+            r#"{{"version":1,"primary":{{"index":12,"guid":"{guid}"}},"routes":[[{{"destination":"203.0.113.9","prefix":32,"interface":12,"next_hop":"127.0.0.1"}},"Created"]],"dns":[],"check_splits":false}}"#
+        ),
+        // Multicast DNS original.
+        format!(
+            r#"{{"version":1,"primary":{{"index":12,"guid":"{guid}"}},"routes":[],"dns":[{{"device":{{"index":12,"guid":"{guid}"}},"original":[{{"Static":["224.0.0.53"]}},"Automatic"],"attempted":[true,false]}}],"check_splits":false}}"#
+        ),
+        // Oversized DNS entry list (G-26 cap).
+        format!(
+            r#"{{"version":1,"primary":{{"index":12,"guid":"{guid}"}},"routes":[],"dns":[{}],"check_splits":false}}"#,
+            (0..9)
+                .map(|i| format!(
+                    r#"{{"device":{{"index":{},"guid":"{}"}},"original":["Automatic","Automatic"],"attempted":[true,false]}}"#,
+                    20 + i,
+                    identity(20 + i)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ] {
+        let fake = Fake::default();
+        assert!(
+            journal::replay_with(record.as_bytes(), &fake).is_err(),
+            "{record}"
+        );
+        assert!(fake.calls().is_empty(), "{record}");
+    }
+}
