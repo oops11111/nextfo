@@ -60,6 +60,30 @@ impl Address {
         }
     }
 
+    /// G-35: a local endpoint of a physical-link flow must be a real
+    /// unicast address. Loopback/multicast/broadcast/unspecified
+    /// cannot be the local side of a flow to a non-local remote;
+    /// private and link-local remain allowed (LAN/TUN addresses).
+    fn is_valid_local_unicast(self) -> bool {
+        match self {
+            Self::V4([a, b, _, _]) => {
+                !self.is_unspecified()
+                    && a != 127
+                    && !(224..=239).contains(&a)
+                    && !(a == 255 && b == 255)
+            }
+            Self::V6(bytes) => {
+                if self.is_ipv4_mapped_v6() {
+                    return Self::V4([bytes[12], bytes[13], bytes[14], bytes[15]])
+                        .is_valid_local_unicast();
+                }
+                let loopback = bytes[..15] == [0; 15] && bytes[15] == 1;
+                let multicast = bytes[0] == 0xff;
+                !self.is_unspecified() && !loopback && !multicast
+            }
+        }
+    }
+
     fn same_family(self, other: Self) -> bool {
         match (self, other) {
             (Self::V4(_), Self::V4(_)) => true,
@@ -535,6 +559,7 @@ enum WitnessRejection {
     DirectionCoverageIncomplete,
     InvalidCounter,
     EvidenceStale,
+    EvidenceOutOfOrder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,7 +659,14 @@ impl PathWitness<'_> {
         if !evidence_fresh(context, post_io.observed_tick) {
             return WitnessResult::Rejected(WitnessRejection::EvidenceStale);
         }
+        // G-35: freshness alone let evidence from before the I/O
+        // witness it. Ticks must also be causally ordered:
+        // ready <= post-I/O <= receipt / boundary.
+        if post_io.observed_tick < ready.observed_tick {
+            return WitnessResult::Rejected(WitnessRejection::EvidenceOutOfOrder);
+        }
         if !post_io.flow.concrete()
+            || !post_io.flow.local.address.is_valid_local_unicast()
             || post_io.flow.transport != reservation.transport
             || post_io.flow.local.port != reservation.reserved_local_port
             || post_io.flow.remote != reservation.intended_remote
@@ -659,6 +691,9 @@ impl PathWitness<'_> {
         }
         if !evidence_fresh(context, receipt.observed_tick) {
             return WitnessResult::Rejected(WitnessRejection::EvidenceStale);
+        }
+        if receipt.observed_tick < post_io.observed_tick {
+            return WitnessResult::Rejected(WitnessRejection::EvidenceOutOfOrder);
         }
         if receipt.status != ReceiptStatus::Accepted {
             return WitnessResult::Rejected(WitnessRejection::ServerReceiptNotAccepted);
@@ -699,6 +734,9 @@ impl PathWitness<'_> {
                 }
                 if !evidence_fresh(context, flow.observed_tick) {
                     return WitnessResult::Rejected(WitnessRejection::EvidenceStale);
+                }
+                if flow.observed_tick < post_io.observed_tick {
+                    return WitnessResult::Rejected(WitnessRejection::EvidenceOutOfOrder);
                 }
                 if flow.boundary != BoundaryKind::PhysicalLink {
                     return WitnessResult::Rejected(WitnessRejection::BoundaryNotPhysical);
@@ -1979,5 +2017,74 @@ pub(crate) mod tests {
             complete_result(&reservation, &ready, &post_io, &receipt, &aggregate),
             WitnessResult::Rejected(WitnessRejection::BoundaryUnknown)
         );
+    }
+
+    #[cfg_attr(test, test)]
+    pub(crate) fn w9_evidence_must_be_causally_ordered_and_local_unicast() {
+        // G-35: fresh-but-earlier evidence cannot witness the I/O.
+        let early_post_io = PostIoSocketObservation {
+            observed_tick: ready().observed_tick - 1,
+            ..post_io()
+        };
+        assert_eq!(
+            evaluate_parts(
+                Some(&reservation()),
+                Some(&ready()),
+                Some(&early_post_io),
+                Some(&receipt()),
+                Some(&boundary()),
+            ),
+            WitnessResult::Rejected(WitnessRejection::EvidenceOutOfOrder),
+        );
+        let early_receipt = IndependentServerReceipt {
+            observed_tick: post_io().observed_tick - 1,
+            ..receipt()
+        };
+        assert_eq!(
+            evaluate_parts(
+                Some(&reservation()),
+                Some(&ready()),
+                Some(&post_io()),
+                Some(&early_receipt),
+                Some(&boundary()),
+            ),
+            WitnessResult::Rejected(WitnessRejection::EvidenceOutOfOrder),
+        );
+        let early_boundary = match boundary() {
+            BoundaryObservation::CorrelatedFlow(mut flow) => {
+                flow.observed_tick = post_io().observed_tick - 1;
+                BoundaryObservation::CorrelatedFlow(flow)
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            evaluate_parts(
+                Some(&reservation()),
+                Some(&ready()),
+                Some(&post_io()),
+                Some(&receipt()),
+                Some(&early_boundary),
+            ),
+            WitnessResult::Rejected(WitnessRejection::EvidenceOutOfOrder),
+        );
+        // A loopback/multicast local side is not a physical-link flow.
+        for address in [
+            Address::V4([127, 0, 0, 1]),
+            Address::V4([224, 0, 0, 1]),
+            mapped_v4([127, 0, 0, 1]),
+        ] {
+            let mut bad = post_io();
+            bad.flow.local.address = address;
+            assert_eq!(
+                evaluate_parts(
+                    Some(&reservation()),
+                    Some(&ready()),
+                    Some(&bad),
+                    Some(&receipt()),
+                    Some(&boundary()),
+                ),
+                WitnessResult::Rejected(WitnessRejection::InvalidPostIoFlow),
+            );
+        }
     }
 }

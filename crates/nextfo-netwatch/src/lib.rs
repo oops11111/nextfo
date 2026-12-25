@@ -25,6 +25,9 @@ mod pktmon_capability;
 mod pktmon_contract;
 // Provider-independent P0-2 witness model; synthetic tests only. This is
 // the sole witness contract; do not add a second verdict elsewhere.
+// G-35: production wiring is a design decision (P0-2 remains HOLD);
+// the contract is completed here, but nothing in production consumes
+// it yet — do not treat a synthetic verdict as path evidence.
 #[cfg(test)]
 mod provider_witness_contract;
 // D2 is deliberately unreachable from production consumers until later review.

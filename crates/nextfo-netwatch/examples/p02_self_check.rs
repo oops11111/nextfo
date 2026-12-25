@@ -42,6 +42,7 @@ fn checks() {
     witness::proxy_upstream_cannot_witness_client_even_when_endpoint_accepts();
     witness::w7_flow_boundary_requires_independent_same_socket_bidirectional_no_loss_samples();
     witness::w8_aggregate_matching_payload_bytes_still_cannot_replace_flow_correlation();
+    witness::w9_evidence_must_be_causally_ordered_and_local_unicast();
     lookup::missing_initialize_rejects_without_legacy_fallback_or_later_calls();
     lookup::present_initialize_is_only_an_export_observation();
     lookup::unavailable_module_and_unknown_resolution_fail_closed();
