@@ -83,7 +83,9 @@ use crate::core::{FrontList, LanRefresh, SessionBackend, SessionError, Subscript
 use crate::exit_list::{clean_name, ExitId, ExitKind, ExitList, MAX_EXITS};
 use crate::exit_nodes::exit_file_from_node;
 use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
-use crate::http::{classify_egress, parse_url, validate_subscription_url, FetchError};
+use crate::http::{
+    classify_egress, ensure_resolved_host_global, parse_url, validate_subscription_url, FetchError,
+};
 use crate::protocol::{
     ConnectParams, CountryCode, EgressCheck, FirstHopCheck, FrontEntry, LandingSummary, SecretUrl,
     MAX_FRONTS_LISTED, MAX_FRONT_NAME_CHARS,
@@ -415,6 +417,14 @@ pub trait SessionHost {
     /// HTTP GET of `url` (no proxy, routing table decides; at most
     /// `max_bytes`; status 200 only). Never opens a WFP permit.
     fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError>;
+
+    /// S-44: refuse a subscription host resolving to a non-global
+    /// address before fetching it as LocalSystem. The default resolves
+    /// for real; fakes override. See `ensure_resolved_host_global` for
+    /// the rebinding TOCTOU residual.
+    fn ensure_subscription_host_global(&mut self, host: &str, port: u16) -> Result<(), FetchError> {
+        ensure_resolved_host_global(host, port)
+    }
 
     /// An active subscription fetch must stay bound to the same child.
     fn subscription_context(
@@ -1174,6 +1184,9 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 let url = url.expose();
                 let parts = validate_subscription_url(url)
                     .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
+                self.host
+                    .ensure_subscription_host_global(&parts.host, parts.port)
+                    .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
                 let secrets = [url, parts.host.as_str()];
                 self.host
                     .http_get(url, MAX_CLIENT_FILE_BYTES as usize)
@@ -1268,6 +1281,9 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             }
         };
         let parts = validate_subscription_url(url)
+            .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
+        self.host
+            .ensure_subscription_host_global(&parts.host, parts.port)
             .map_err(|e| failed(format!("subscription URL refused: {e}")))?;
         let secrets = [url, parts.host.as_str()];
         let stopped = || failed("subscription session unavailable; the stored copy was kept");
@@ -1752,6 +1768,14 @@ mod tests {
                         .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst) != 0)
                 },
             )))
+        }
+
+        fn ensure_subscription_host_global(
+            &mut self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<(), FetchError> {
+            Ok(())
         }
 
         fn http_get(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {

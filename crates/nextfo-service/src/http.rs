@@ -156,13 +156,83 @@ pub fn parse_url(url: &str) -> Result<UrlParts, FetchError> {
     })
 }
 
-/// A subscription URL: [`parse_url`] plus https.
+/// A subscription URL: [`parse_url`] plus https, and no non-global host:
+/// the service fetches this URL as LocalSystem on a standard user's word,
+/// so loopback/private/link-local literals and local names are refused
+/// (S-44). Host names are checked again after resolution by
+/// [`ensure_resolved_host_global`].
 pub fn validate_subscription_url(url: &str) -> Result<UrlParts, FetchError> {
     let parts = parse_url(url)?;
     if !parts.secure {
         return Err(FetchError::NotHttps);
     }
+    if host_is_local_name(&parts.host) {
+        return Err(FetchError::InvalidUrl);
+    }
+    if let Ok(ip) = parts.host.parse::<IpAddr>() {
+        if !is_global_ip(ip) {
+            return Err(FetchError::InvalidUrl);
+        }
+    }
     Ok(parts)
+}
+
+/// `localhost` and mDNS/local suffixes never name a public subscription.
+fn host_is_local_name(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+}
+
+/// True only for a globally routable unicast address. Documentation,
+/// benchmarking, CGNAT, private, loopback, link-local, multicast and
+/// reserved ranges are all refused.
+pub fn is_global_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => {
+            let [x, y, z, _] = a.octets();
+            !(x == 0
+                || x == 10
+                || x == 127
+                || (x == 100 && (64..128).contains(&y))
+                || (x == 169 && y == 254)
+                || (x == 172 && (16..32).contains(&y))
+                || (x == 192 && y == 0 && z == 0)
+                || (x == 192 && y == 0 && z == 2)
+                || (x == 192 && y == 88 && z == 99)
+                || (x == 192 && y == 168)
+                || (x == 198 && (18..20).contains(&y))
+                || (x == 198 && y == 51 && z == 100)
+                || (x == 203 && y == 0 && z == 113)
+                || x >= 240)
+        }
+        IpAddr::V6(a) => {
+            let seg = a.segments();
+            !(a.is_loopback()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8))
+        }
+    }
+}
+
+/// Resolves `host` and refuses unless every answer is global (S-44).
+/// Residual TOCTOU: WinHTTP resolves again when connecting, so a name
+/// whose answers change between the two resolutions (DNS rebinding with
+/// a near-zero TTL) can still reach a private address. Closing that
+/// needs connecting to the checked address with the name kept for TLS,
+/// which WinHTTP does not offer here; the check still stops the plain
+/// private-hostname case and every literal.
+pub fn ensure_resolved_host_global(host: &str, port: u16) -> Result<(), FetchError> {
+    use std::net::ToSocketAddrs;
+    let mut addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| FetchError::Network)?
+        .peekable();
+    if addrs.peek().is_none() || !addrs.all(|a| is_global_ip(a.ip())) {
+        return Err(FetchError::InvalidUrl);
+    }
+    Ok(())
 }
 
 /// Reads an address and a country code from a check URL answer: plain text
@@ -285,6 +355,39 @@ mod tests {
             Err(FetchError::NotHttps)
         );
         assert!(validate_subscription_url("https://sub.example.com/x").is_ok());
+    }
+
+    #[test]
+    fn subscription_hosts_must_be_global() {
+        for bad in [
+            "https://127.0.0.1/x",
+            "https://10.0.0.5/x",
+            "https://192.168.1.1/x",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/x",
+            "https://[fd00::1]/x",
+            "https://[fe80::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://localhost/x",
+            "https://nas.local/x",
+            "https://a.localhost/x",
+        ] {
+            assert_eq!(
+                validate_subscription_url(bad),
+                Err(FetchError::InvalidUrl),
+                "{bad}"
+            );
+        }
+        assert!(validate_subscription_url("https://8.8.8.8/x").is_ok());
+        assert!(validate_subscription_url("https://sub.example.com/x").is_ok());
+        assert!(!is_global_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_global_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_global_ip("203.0.114.1".parse().unwrap()));
+        assert_eq!(
+            ensure_resolved_host_global("127.0.0.1", 443),
+            Err(FetchError::InvalidUrl)
+        );
+        assert!(ensure_resolved_host_global("8.8.8.8", 443).is_ok());
     }
 
     #[test]
