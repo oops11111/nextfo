@@ -45,7 +45,14 @@ start", not "from the first packet". M5 must keep this in mind before
 attaching a service.
 
 Boot-time design constraints, verified against Microsoft's WFP
-documentation (P1-9, 2026-12-13; not yet verified on a live machine):
+documentation (P1-9 / G-8, 2026-12-13, reaffirmed 2026-12-25; not yet
+verified on a live machine). Acceptance for closing G-8, in order:
+(1) a permitted live run answering the open questions below;
+(2) a duplicate boot-time set with its own keys, installed and
+removed atomically with the persistent set (unlock/cleanup delete
+both, status accounts for both); (3) a reboot test proving no
+uncovered window and no bricked apply if a boot-time add is
+rejected. Until (1) exists, no boot-time code lands:
 
 - `FWPM_FILTER_FLAG_BOOTTIME` and `FWPM_FILTER_FLAG_PERSISTENT`
   cannot be set on the same filter. A boot-time set is therefore a
