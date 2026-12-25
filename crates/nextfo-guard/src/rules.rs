@@ -5,7 +5,7 @@
 //! filtering engine orders rules inside a tier.
 //!
 //! 1. permit: loopback, TUN, first hop, DHCP           (tier 15)
-//! 2. block: DNS 53, mDNS 5353, LLMNR 5355, NetBIOS 137-139 (tier 12)
+//! 2. block: DNS 53, DoT 853, mDNS 5353, LLMNR 5355, NetBIOS 137-139 (tier 12)
 //! 3. permit: current LAN subnet, IPv6 link-local      (tier 8)
 //! 4. block: public IPv6 `2000::/3`                    (tier 2)
 //! 5. block: everything else, IPv4 and IPv6            (tier 1)
@@ -14,6 +14,15 @@
 //! "block 53 on every non-TUN interface" falls out of the ordering: DNS on
 //! the TUN adapter is permitted first, DNS anywhere else hits the block tier before
 //! the LAN permit can see it.
+//!
+//! LAN permit scope (G-18, explicit trade-off): the tier-8 LAN/link-local
+//! permits are all-protocol, all-port, with no interface condition, so
+//! LAN services keep working by IP. Name-resolution ports (53/853/5353/
+//! 5355/137-139) are blocked above them, but DoH on 443 or a proxy
+//! running on a LAN address is indistinguishable from a LAN service and
+//! remains reachable off-tunnel. "DNS only through the tunnel" therefore
+//! holds for port-53/853 resolvers, not for an adversary-controlled LAN
+//! endpoint; tightening further would break LAN access by design.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -414,6 +423,14 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
             family,
             Tier::NameResolutionBlock,
             RuleKind::NameResolution,
+            "dot-853",
+            vec![RemotePort(PortMatch::Single(853))],
+        );
+        b.push(
+            Block,
+            family,
+            Tier::NameResolutionBlock,
+            RuleKind::NameResolution,
             "mdns-5353",
             vec![RemotePort(PortMatch::Single(5353))],
         );
@@ -651,10 +668,12 @@ mod tests {
             "permit v4 w=15 dhcp dhcp-68-67 proto=udp lport=68 rport=67 remote=255.255.255.255/32 remote=192.168.50.0/24",
             "permit v6 w=15 dhcp dhcpv6-546-547 proto=udp lport=546 rport=547 remote=ff02::1:2/128 remote=fe80::/10",
             "block v4 w=12 name-resolution dns-53 rport=53",
+            "block v4 w=12 name-resolution dot-853 rport=853",
             "block v4 w=12 name-resolution mdns-5353 rport=5353",
             "block v4 w=12 name-resolution llmnr-5355 rport=5355",
             "block v4 w=12 name-resolution netbios-137-139 rport=137-139",
             "block v6 w=12 name-resolution dns-53 rport=53",
+            "block v6 w=12 name-resolution dot-853 rport=853",
             "block v6 w=12 name-resolution mdns-5353 rport=5353",
             "block v6 w=12 name-resolution llmnr-5355 rport=5355",
             "block v6 w=12 name-resolution netbios-137-139 rport=137-139",
@@ -769,6 +788,8 @@ mod tests {
         for (port, proto) in [
             (53, Proto::Udp),
             (53, Proto::Tcp),
+            (853, Proto::Tcp),
+            (853, Proto::Udp),
             (5353, Proto::Udp),
             (5355, Proto::Udp),
             (137, Proto::Udp),
