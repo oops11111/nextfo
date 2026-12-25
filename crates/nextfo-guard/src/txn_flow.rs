@@ -24,7 +24,10 @@ use crate::unlock::CleanupReport;
 /// Minimal set of engine operations the flow needs.
 pub(crate) trait Backend {
     /// Whether any Nextfo object (provider, sublayer or filter) is
-    /// currently committed. Called outside a transaction.
+    /// currently committed. Called inside the apply transaction,
+    /// before any staged change (G-19), so a concurrent administrator
+    /// cannot install a policy between the probe and the decision
+    /// that depends on it.
     fn nextfo_installed(&mut self) -> Result<bool, GuardError>;
     /// `FwpmTransactionBegin0`.
     fn begin(&mut self) -> Result<(), GuardError>;
@@ -68,9 +71,17 @@ pub(crate) fn apply<B: Backend>(
     rules: &[Rule],
     fault: Option<usize>,
 ) -> Result<ApplyReport, GuardError> {
-    // Read-only probe; if it fails nothing was changed.
-    let had_previous = backend.nextfo_installed()?;
+    // G-19: probe inside the transaction. Probing before begin left
+    // a window where another administrator could install a policy
+    // after a clean probe; the failed-first-install cleanup would
+    // then delete that policy. BFE serializes write transactions,
+    // so the in-transaction probe and the cleanup decision are
+    // atomic against other writers. A begin/probe failure changed
+    // nothing and reports the raw cause (state unknown, not
+    // classified as kept or rolled back).
+    let mut had_previous: Option<bool> = None;
     let attempt = in_txn(backend, |b| {
+        had_previous = Some(b.nextfo_installed()?);
         let replaced = b.cleanup_in_txn()?;
         b.add_provider_and_sublayer()?;
         for (i, rule) in rules.iter().enumerate() {
@@ -89,9 +100,10 @@ pub(crate) fn apply<B: Backend>(
     });
     match attempt {
         Ok(report) => Ok(report),
-        Err(cause) if had_previous => Err(GuardError::KeptPrevious {
+        Err(cause) if had_previous == Some(true) => Err(GuardError::KeptPrevious {
             cause: Box::new(cause),
         }),
+        Err(cause) if had_previous.is_none() => Err(cause),
         Err(cause) => {
             let cleanup = cleanup(backend).map_err(Box::new);
             Err(GuardError::RolledBack {
@@ -171,9 +183,11 @@ mod tests {
 
     impl Backend for Fake {
         fn nextfo_installed(&mut self) -> Result<bool, GuardError> {
-            assert!(self.staged.is_none());
             self.trip(Fail::Probe, "probe")?;
-            Ok(!self.committed.is_clean())
+            // Inside the apply transaction the staged state still
+            // equals committed at probe time (no staged change yet).
+            let state = self.staged.as_ref().unwrap_or(&self.committed);
+            Ok(!state.is_clean())
         }
         fn begin(&mut self) -> Result<(), GuardError> {
             assert!(self.staged.is_none(), "nested transaction");
@@ -295,10 +309,16 @@ mod tests {
             let mut f = installed();
             f.fail = Some(fail);
             let err = apply(&mut f, &new_rules(), None).expect_err("must fail");
-            assert!(
-                matches!(err, GuardError::KeptPrevious { .. }),
-                "{fail:?}: {err:?}"
-            );
+            if fail == Fail::Begin {
+                // G-19: begin failed before the in-transaction probe,
+                // so the state is unclassified; nothing changed.
+                assert!(matches!(err, GuardError::Wfp { .. }), "{err:?}");
+            } else {
+                assert!(
+                    matches!(err, GuardError::KeptPrevious { .. }),
+                    "{fail:?}: {err:?}"
+                );
+            }
             assert_eq!(f.committed, old_state(), "{fail:?}: old policy lost");
             assert_eq!(f.commits, 0, "{fail:?}");
             // Only the apply transaction ran; no follow-up cleanup txn.
@@ -307,7 +327,9 @@ mod tests {
                 assert_eq!(f.aborts, 1, "{fail:?}");
             }
             assert!(f.staged.is_none());
-            assert!(err.to_string().contains("previous Nextfo policy"), "{err}");
+            if fail != Fail::Begin {
+                assert!(err.to_string().contains("previous Nextfo policy"), "{err}");
+            }
         }
     }
 
@@ -379,6 +401,14 @@ mod tests {
                 ..Default::default()
             };
             let err = apply(&mut f, &new_rules(), None).expect_err("must fail");
+            if fail == Fail::Begin {
+                // G-19: nothing was staged, no cleanup transaction.
+                assert!(matches!(err, GuardError::Wfp { .. }), "{err:?}");
+                assert!(f.committed.is_clean());
+                assert_eq!(f.begins, 1);
+                assert!(f.staged.is_none());
+                continue;
+            }
             match &err {
                 GuardError::RolledBack { cause, cleanup } => {
                     assert!(matches!(**cause, GuardError::Wfp { .. }), "{fail:?}");
@@ -445,7 +475,9 @@ mod tests {
         f.fail = Some(Fail::Probe);
         let err = apply(&mut f, &new_rules(), None).expect_err("probe fails");
         assert!(matches!(err, GuardError::Wfp { .. }));
-        assert_eq!(f.begins, 0);
+        // G-19: probe runs inside the transaction; its failure aborts.
+        assert_eq!((f.begins, f.aborts), (1, 1));
+        assert!(f.staged.is_none());
         assert_eq!(f.committed, old_state());
     }
 
