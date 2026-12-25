@@ -410,3 +410,21 @@ fn repair_collection_covers_files_and_refuses_uninstall_blockers() {
     );
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn foreign_write_counts_write_attributes_and_inheritance() {
+    // I-23: FILE_WRITE_ATTRIBUTES alone is a foreign write.
+    assert!(ace_grants_foreign_write(0x0000_0100, 0, false));
+    assert!(ace_grants_foreign_write(0x0000_0100, 0, true));
+    // Read-only grants stay harmless.
+    assert!(!ace_grants_foreign_write(0x0000_0080, 0x03, true));
+    // Inherit-only grants nothing on a file, but hands write to children
+    // of a directory when an inherit flag is present.
+    assert!(!ace_grants_foreign_write(0x0000_0002, 0x08, false));
+    assert!(!ace_grants_foreign_write(0x0000_0002, 0x08, true));
+    assert!(ace_grants_foreign_write(0x0000_0002, 0x08 | 0x01, true));
+    assert!(ace_grants_foreign_write(0x0000_0002, 0x08 | 0x02, true));
+    // A grant applying to the object itself counts with or without
+    // inheritance flags.
+    assert!(ace_grants_foreign_write(0x0000_0002, 0x03, false));
+}

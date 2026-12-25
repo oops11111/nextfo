@@ -80,6 +80,40 @@ pub(super) enum Policy {
 /// directory created under `%ProgramData%` has before its policy is reset
 /// (owner Administrators, DACL inherited from ProgramData, so every
 /// authenticated user may create files in it).
+
+/// Whether one allow ACE grants a non-admin principal write access to this
+/// object or, for a directory, to its children. `FILE_WRITE_ATTRIBUTES`
+/// counts: a foreign principal that can set attributes can mark service
+/// files read-only or hidden and block cleanup (I-23). Inheritance flags
+/// decide where the grant lands: an inherit-only ACE does not apply to the
+/// object itself, so on a file it grants nothing, while on a directory with
+/// object/container inherit it hands write access to every child.
+fn ace_grants_foreign_write(mask: u32, ace_flags: u8, dir: bool) -> bool {
+    // Bits that let a principal change this tree, including delete and
+    // ACL/owner changes; read-only grants (e.g. OWNER RIGHTS FR) are
+    // harmless and must not reject a service-protected directory.
+    const WRITE_BITS: u32 = 0x0000_0002 // FILE_WRITE_DATA / ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / ADD_SUBDIRECTORY
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x4000_0000; // GENERIC_WRITE
+    const OBJECT_INHERIT: u8 = 0x01;
+    const CONTAINER_INHERIT: u8 = 0x02;
+    const INHERIT_ONLY: u8 = 0x08;
+    if mask & WRITE_BITS == 0 {
+        return false;
+    }
+    if ace_flags & INHERIT_ONLY == 0 {
+        return true;
+    }
+    dir && ace_flags & (OBJECT_INHERIT | CONTAINER_INHERIT) != 0
+}
+
 fn classify_policy(file: &File) -> Policy {
     let mut owner = null_mut();
     let mut acl = null_mut();
@@ -103,18 +137,6 @@ fn classify_policy(file: &File) -> Policy {
                 && (IsWellKnownSid(sid, WinLocalSystemSid) != 0
                     || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
         };
-        // Bits that let a principal change this tree, including delete and
-        // ACL/owner changes; read-only grants (e.g. OWNER RIGHTS FR) are
-        // harmless and must not reject a service-protected directory.
-        const WRITE_BITS: u32 = 0x0000_0002 // FILE_WRITE_DATA / ADD_FILE
-            | 0x0000_0004 // FILE_APPEND_DATA / ADD_SUBDIRECTORY
-            | 0x0000_0010 // FILE_WRITE_EA
-            | 0x0000_0040 // FILE_DELETE_CHILD
-            | 0x0001_0000 // DELETE
-            | 0x0004_0000 // WRITE_DAC
-            | 0x0008_0000 // WRITE_OWNER
-            | 0x1000_0000 // GENERIC_ALL
-            | 0x4000_0000; // GENERIC_WRITE
         let mut control = 0u16;
         let mut revision = 0u32;
         let protected = status == 0
@@ -123,6 +145,12 @@ fn classify_policy(file: &File) -> Policy {
             && (control & SE_DACL_PROTECTED) != 0;
         let mut foreign_write = false;
         let readable = status == 0 && admin(owner) && !acl.is_null() && IsValidAcl(acl) != 0;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: live handle and writable POD output buffer. An unreadable
+        // attribute set is treated as a directory so inherit-only grants
+        // stay foreign writes (fail closed).
+        let dir = GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0
+            || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let private = readable
             && (0..(*acl).AceCount).all(|i| {
                 let mut ace = null_mut();
@@ -143,7 +171,7 @@ fn classify_policy(file: &File) -> Policy {
                 if admin(sid) {
                     return true;
                 }
-                if allowed.Mask & WRITE_BITS != 0 {
+                if ace_grants_foreign_write(allowed.Mask, header.AceFlags, dir) {
                     foreign_write = true;
                     return false;
                 }
