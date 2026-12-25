@@ -990,7 +990,21 @@ impl WindowsTunGuard {
     /// machine (P1-6).
     fn hijack_one_dns(&self, nic: &PhysicalNic, hijack_v4: IpAddr) -> Result<(), TunSessionError> {
         self.set_nic_dns(nic, DnsTarget::Static(&[hijack_v4]))?;
-        self.set_nic_dns(nic, DnsTarget::Static(&[IPV6_DNS_HIJACK_TARGET]))
+        self.set_nic_dns(nic, DnsTarget::Static(&[IPV6_DNS_HIJACK_TARGET]))?;
+        // G-12: read back both families before counting this NIC as
+        // hijacked. A write that silently scoped to one family (the
+        // unverified Set-DnsClientServerAddress family behaviour) or
+        // was overridden must fail here, not report success. Scope
+        // limit, stated plainly: coverage is physical NICs holding an
+        // IPv4 default route; IPv6-only NICs, virtual switches,
+        // foreign TUNs and NRPT rules are not covered by this hijack
+        // (the WFP port-53 block is the backstop when the guard is on).
+        let mut expected = nic.clone();
+        expected.dns_v4 = vec![hijack_v4];
+        expected.dns_v4_dhcp = false;
+        expected.dns_v6 = vec![IPV6_DNS_HIJACK_TARGET];
+        expected.dns_v6_dhcp = false;
+        self.runner.verify_dns(&expected)
     }
 
     fn set_nic_dns(&self, nic: &PhysicalNic, target: DnsTarget<'_>) -> Result<(), TunSessionError> {
