@@ -100,9 +100,26 @@ pub(crate) fn apply<B: Backend>(
     });
     match attempt {
         Ok(report) => Ok(report),
-        Err(cause) if had_previous == Some(true) => Err(GuardError::KeptPrevious {
-            cause: Box::new(cause),
-        }),
+        Err(cause) if had_previous == Some(true) => {
+            // G-15: do not claim the previous policy is still enforced
+            // on the strength of the pre-attempt probe alone. Re-probe
+            // after the abort: if the policy is gone (removed
+            // externally), report RolledBack so callers do not assert
+            // a block that no longer exists. A failed re-probe keeps
+            // the conservative KeptPrevious claim.
+            match backend.nextfo_installed() {
+                Ok(false) => {
+                    let cleanup = cleanup(backend).map_err(Box::new);
+                    Err(GuardError::RolledBack {
+                        cause: Box::new(cause),
+                        cleanup,
+                    })
+                }
+                _ => Err(GuardError::KeptPrevious {
+                    cause: Box::new(cause),
+                }),
+            }
+        }
         Err(cause) if had_previous.is_none() => Err(cause),
         Err(cause) => {
             let cleanup = cleanup(backend).map_err(Box::new);
@@ -157,6 +174,7 @@ mod tests {
         commits: usize,
         begins: usize,
         cleanups: usize,
+        remove_on_abort: bool,
     }
 
     fn wfp(op: &'static str) -> GuardError {
@@ -206,6 +224,10 @@ mod tests {
         fn abort(&mut self) {
             self.aborts += 1;
             self.staged = None;
+            if self.remove_on_abort {
+                // Another administrator removed the policy externally.
+                self.committed = State::default();
+            }
         }
         fn cleanup_in_txn(&mut self) -> Result<CleanupReport, GuardError> {
             self.cleanups += 1;
@@ -479,6 +501,22 @@ mod tests {
         assert_eq!((f.begins, f.aborts), (1, 1));
         assert!(f.staged.is_none());
         assert_eq!(f.committed, old_state());
+    }
+
+    #[test]
+    fn failed_reapply_after_external_removal_does_not_claim_kept_previous() {
+        // G-15: previous policy existed at probe time but was removed
+        // externally during the attempt; the error must not claim it
+        // is still enforced.
+        let mut f = installed();
+        f.fail = Some(Fail::Filter(0));
+        f.remove_on_abort = true;
+        let err = apply(&mut f, &new_rules(), None).expect_err("must fail");
+        assert!(
+            matches!(err, GuardError::RolledBack { .. }),
+            "must not claim kept previous: {err:?}"
+        );
+        assert!(f.committed.is_clean());
     }
 
     #[test]
