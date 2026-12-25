@@ -75,12 +75,6 @@ pub(super) enum Policy {
     Other,
 }
 
-/// Classifies the directory's security descriptor. `Private` is what the
-/// uninstall preflight and cleanup accept; `InheritedWrite` is the shape a
-/// directory created under `%ProgramData%` has before its policy is reset
-/// (owner Administrators, DACL inherited from ProgramData, so every
-/// authenticated user may create files in it).
-
 /// Whether one allow ACE grants a non-admin principal write access to this
 /// object or, for a directory, to its children. `FILE_WRITE_ATTRIBUTES`
 /// counts: a foreign principal that can set attributes can mark service
@@ -114,6 +108,11 @@ fn ace_grants_foreign_write(mask: u32, ace_flags: u8, dir: bool) -> bool {
     dir && ace_flags & (OBJECT_INHERIT | CONTAINER_INHERIT) != 0
 }
 
+/// Classifies the directory's security descriptor. `Private` is what the
+/// uninstall preflight and cleanup accept; `InheritedWrite` is the shape a
+/// directory created under `%ProgramData%` has before its policy is reset
+/// (owner Administrators, DACL inherited from ProgramData, so every
+/// authenticated user may create files in it).
 fn classify_policy(file: &File) -> Policy {
     let mut owner = null_mut();
     let mut acl = null_mut();
@@ -411,15 +410,11 @@ fn admin_may_repair(root: &File, token: HANDLE) -> bool {
         unsafe { LocalFree(sd) };
     }
     if status != 0 {
-        // Could not read the descriptor. A token that cannot even read the
-        // owner is not allowed to rewrite the tree: plain access denial and
-        // the SYSTEM-only variants (a protected DACL owned by SYSTEM that
-        // grants the admin nothing) are refused here. Any other error is
-        // left to the read-only checks that follow.
-        return !matches!(
-            status,
-            5 | 1344 // ERROR_ACCESS_DENIED | ERROR_CANT_ACCESS_FILE (SYSTEM-private ACL)
-        );
+        // Could not read the descriptor at all. A token that cannot even
+        // read the owner is not allowed to rewrite the tree, whatever the
+        // error: access denial and the SYSTEM-only variants are the known
+        // shapes, and any other failure leaves the owner unproven (I-24).
+        return false;
     }
     if admin_owned != Some(false) {
         return true;
@@ -1188,8 +1183,22 @@ const MAX_REPAIR_OBJECTS: usize = 4096;
 /// One object whose DACL the repair will reset, collected read-only first so
 /// a refusal anywhere leaves the whole tree untouched (I-22).
 struct RepairTarget {
-    path: PathBuf,
+    /// The exact object that was classified, pinned open so the DACL reset
+    /// acts on it by handle and cannot be redirected by swapping the path
+    /// between collection and reset (I-24).
+    file: File,
     dir: bool,
+}
+
+/// Reopen a repair target with the WRITE_DAC access the handle-based reset
+/// needs, and re-verify it is the same kind of object that was classified.
+/// The owner (Administrators, per `private_after_reset`) holds WRITE_DAC
+/// implicitly; failure to open refuses the whole repair before any write.
+fn open_for_reset(path: &Path, dir: bool) -> Result<File, &'static str> {
+    use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+    let file = open(path, READ_CONTROL | WRITE_DAC).map_err(|_| "tree-open")?;
+    check(&file, dir).map_err(|_| "tree-check")?;
+    Ok(file)
 }
 
 /// Walk exactly the objects the uninstall `plan_owned` trusted-checks:
@@ -1226,7 +1235,7 @@ fn collect_repair_targets(
             return Err("tree-policy");
         }
         targets.push(RepairTarget {
-            path: path.to_owned(),
+            file: open_for_reset(path, dir)?,
             dir,
         });
     }
@@ -1267,7 +1276,7 @@ fn collect_repair_targets(
                     return Err("tree-policy");
                 }
                 targets.push(RepairTarget {
-                    path: entry.path(),
+                    file: open_for_reset(&entry.path(), false)?,
                     dir: false,
                 });
             }
@@ -1370,10 +1379,9 @@ fn repair_inner(
     )?;
     let changed = !targets.is_empty();
     for target in &targets {
-        reset_private(&target.path, target.dir).map_err(|_| "reset-tree")?;
-        let check_file = open(&target.path, READ_CONTROL).map_err(|_| "reopen-tree")?;
-        check(&check_file, target.dir).map_err(|_| "recheck-tree")?;
-        if !private_to_service(&check_file) {
+        reset_private(&target.file, target.dir).map_err(|_| "reset-tree")?;
+        check(&target.file, target.dir).map_err(|_| "recheck-tree")?;
+        if !private_to_service(&target.file) {
             return Err("readback-tree");
         }
     }
@@ -1397,9 +1405,8 @@ fn repair_inner(
 /// startup applies to its data tree. The install action runs under the
 /// installing user's token, which may own the directories but not be a
 /// member of Administrators, so the owner is left unchanged.
-fn reset_private(path: &Path, dir: bool) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+fn reset_private(file: &File, dir: bool) -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     };
@@ -1439,11 +1446,11 @@ fn reset_private(path: &Path, dir: bool) -> io::Result<()> {
         unsafe { windows_sys::Win32::Foundation::LocalFree(sd) };
         return Err(io::Error::other("converted DACL missing"));
     }
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: valid path and ACL from the live descriptor; owner unchanged.
+    // SAFETY: the pinned handle is the classified object and was opened
+    // with WRITE_DAC; ACL from the live descriptor; owner unchanged.
     let rc = unsafe {
-        SetNamedSecurityInfoW(
-            wide.as_ptr(),
+        SetSecurityInfo(
+            file.as_raw_handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             null_mut(),
