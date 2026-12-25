@@ -15,6 +15,15 @@
 //! the TUN adapter is permitted first, DNS anywhere else hits the block tier before
 //! the LAN permit can see it.
 //!
+//! Direction scope (G-9, explicit limit): every rule sits on the ALE
+//! auth-connect (outbound) layers. There are no auth-recv-accept
+//! (inbound) or IP-forward rules: unsolicited inbound relies on the
+//! Windows Firewall default inbound block, and hotspot/ICS forwarding
+//! is not forced through the VPS by this guard. Adding inbound or
+//! forward blocks changes LAN-service, WSL/Hyper-V NAT and hotspot
+//! behaviour and needs a live-machine decision; until then the
+//! fail-closed claim is outbound-only and must be stated that way.
+//!
 //! LAN permit scope (G-18, explicit trade-off): the tier-8 LAN/link-local
 //! permits are all-protocol, all-port, with no interface condition, so
 //! LAN services keep working by IP. Name-resolution ports (53/853/5353/
