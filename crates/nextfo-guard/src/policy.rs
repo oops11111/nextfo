@@ -12,6 +12,16 @@ use std::str::FromStr;
 /// Maximum number of first-hop addresses accepted for one policy.
 pub const MAX_FIRST_HOP_ADDRS: usize = 16;
 
+/// Maximum raw resolved candidates accepted before de-duplication
+/// (G-26: input scale is bounded before any O(n^2) work).
+pub const MAX_FIRST_HOP_CANDIDATES: usize = 256;
+
+/// Maximum number of LAN exception prefixes in one policy (G-26).
+pub const MAX_LAN_PREFIXES: usize = 16;
+
+/// Maximum first-hop host string length (DNS name limit).
+pub const MAX_HOST_LEN: usize = 253;
+
 /// Shortest IPv4 prefix accepted as a LAN exception (current NIC subnet).
 pub const MIN_LAN_PREFIX_V4: u8 = 16;
 
@@ -120,7 +130,8 @@ impl FromStr for Prefix {
     type Err = PolicyError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let bad = || PolicyError::BadPrefix(s.to_string());
+        // G-26: never echo an unbounded input back in the error.
+        let bad = || PolicyError::BadPrefix(s.chars().take(64).collect());
         let (addr, len) = s.trim().split_once('/').ok_or_else(bad)?;
         let addr: IpAddr = addr.parse().map_err(|_| bad())?;
         let len: u8 = len.parse().map_err(|_| bad())?;
@@ -252,6 +263,10 @@ pub enum PolicyError {
     LanNotPrivate(String),
     /// Extra LAN prefixes are out of scope.
     ExtraLanNotSupported,
+    /// Too many LAN prefixes.
+    TooManyLanPrefixes(usize),
+    /// The first-hop host string is implausibly long.
+    HostTooLong,
 }
 
 impl fmt::Display for PolicyError {
@@ -284,6 +299,13 @@ impl fmt::Display for PolicyError {
             ),
             PolicyError::ExtraLanNotSupported => {
                 write!(f, "extra LAN prefixes are not supported in this version")
+            }
+            PolicyError::TooManyLanPrefixes(n) => write!(
+                f,
+                "too many LAN prefixes ({n}; at most {MAX_LAN_PREFIXES})"
+            ),
+            PolicyError::HostTooLong => {
+                write!(f, "first-hop host is longer than {MAX_HOST_LEN} characters")
             }
         }
     }
@@ -358,6 +380,15 @@ pub fn build_policy(input: &GuardInput) -> Result<GuardPolicy, PolicyError> {
     let hop = &input.first_hop;
     if hop.host.trim().is_empty() {
         return Err(PolicyError::EmptyHost);
+    }
+    if hop.host.len() > MAX_HOST_LEN {
+        return Err(PolicyError::HostTooLong);
+    }
+    if hop.resolved.len() > MAX_FIRST_HOP_CANDIDATES {
+        return Err(PolicyError::TooManyFirstHopAddrs(hop.resolved.len()));
+    }
+    if input.lan.len() > MAX_LAN_PREFIXES {
+        return Err(PolicyError::TooManyLanPrefixes(input.lan.len()));
     }
     if hop.port == 0 {
         return Err(PolicyError::ZeroPort);
@@ -447,6 +478,9 @@ pub(crate) fn validate_guard_policy(policy: &GuardPolicy) -> Result<(), PolicyEr
     }
     if let TunPermit::Luid(0) = policy.tun {
         return Err(PolicyError::ZeroLuid);
+    }
+    if policy.lan.len() > MAX_LAN_PREFIXES {
+        return Err(PolicyError::TooManyLanPrefixes(policy.lan.len()));
     }
     for p in &policy.lan {
         if !lan_prefix_allowed(p) {
@@ -715,5 +749,34 @@ mod tests {
         for ok in ["203.0.113.10", "198.51.100.10", "8.8.8.8", "2001:db8::10"] {
             assert!(build_policy(&input(hop(ok, &[]))).is_ok(), "{ok}");
         }
+    }
+
+    #[test]
+    fn oversized_inputs_are_rejected_before_dedup() {
+        // G-26: raw candidate/LAN/host scale is bounded up front.
+        let many: Vec<IpAddr> = (0..=MAX_FIRST_HOP_CANDIDATES)
+            .map(|_| "203.0.113.10".parse().unwrap())
+            .collect();
+        let mut h = hop("example.com", &[]);
+        h.resolved = many;
+        assert!(matches!(
+            build_policy(&input(h)),
+            Err(PolicyError::TooManyFirstHopAddrs(_))
+        ));
+        let mut i = input(hop("203.0.113.10", &[]));
+        i.lan = (0..=MAX_LAN_PREFIXES)
+            .map(|_| "192.168.50.0/24".parse().unwrap())
+            .collect();
+        assert!(matches!(
+            build_policy(&i),
+            Err(PolicyError::TooManyLanPrefixes(_))
+        ));
+        let long_host = "a".repeat(MAX_HOST_LEN + 1);
+        assert_eq!(
+            build_policy(&input(hop(&long_host, &[]))).unwrap_err(),
+            PolicyError::HostTooLong
+        );
+        let err = "x".repeat(500).parse::<Prefix>().unwrap_err();
+        assert!(err.to_string().len() < 128, "{err}");
     }
 }

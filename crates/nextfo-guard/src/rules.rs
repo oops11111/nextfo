@@ -37,7 +37,9 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::ids::{filter_key, Guid, FILTER_NAME_PREFIX};
-use crate::policy::{GuardPolicy, Prefix, Transport, TunPermit};
+use crate::policy::{
+    GuardPolicy, Prefix, Transport, TunPermit, MAX_FIRST_HOP_ADDRS, MAX_LAN_PREFIXES,
+};
 use crate::status::{permit_shape_verified, ConditionShape};
 
 /// Filter action.
@@ -280,6 +282,11 @@ fn prefix(s: &str) -> Prefix {
     s.parse().expect("built-in prefix")
 }
 
+/// Hard cap on generated/validated rule count (G-26). A generated set
+/// is at most ~68 rules; the cap keeps index arithmetic and WFP
+/// enumeration bounded and makes the u16 index conversion total.
+pub const MAX_RULES: usize = 256;
+
 struct Builder {
     rules: Vec<Rule>,
 }
@@ -294,7 +301,13 @@ impl Builder {
         label: &'static str,
         conditions: Vec<Condition>,
     ) {
-        let index = u16::try_from(self.rules.len()).expect("rule count fits u16");
+        if self.rules.len() >= MAX_RULES {
+            // Unreachable for capped inputs (see generate_rules); a
+            // truncated set fails validate_rule_set on the apply path
+            // instead of panicking here (G-26).
+            return;
+        }
+        let index = u16::try_from(self.rules.len()).expect("MAX_RULES fits u16");
         self.rules.push(Rule {
             index,
             action,
@@ -347,7 +360,7 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
         Transport::Udp => &[Proto::Udp],
         Transport::TcpUdp => &[Proto::Tcp, Proto::Udp],
     };
-    for addr in &policy.first_hop_addrs {
+    for addr in policy.first_hop_addrs.iter().take(MAX_FIRST_HOP_ADDRS) {
         for proto in protos {
             b.push(
                 Permit,
@@ -382,6 +395,7 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
         policy
             .lan
             .iter()
+            .take(MAX_LAN_PREFIXES)
             .filter(|p| p.is_ipv4())
             .map(|p| RemotePrefix(*p)),
     );
@@ -406,6 +420,7 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
         policy
             .lan
             .iter()
+            .take(MAX_LAN_PREFIXES)
             .filter(|p| !p.is_ipv4())
             .map(|p| RemotePrefix(*p)),
     );
@@ -463,7 +478,7 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
     }
 
     // Tier: current LAN subnet and IPv6 link-local.
-    for lan in &policy.lan {
+    for lan in policy.lan.iter().take(MAX_LAN_PREFIXES) {
         b.push(
             Permit,
             Family::of(lan.addr()),
@@ -533,6 +548,9 @@ pub(crate) fn condition_shape(c: &Condition) -> ConditionShape {
 pub(crate) fn validate_rule_set(rules: &[Rule]) -> Result<(), &'static str> {
     if rules.is_empty() {
         return Err("empty rule set would replace the guard with no filters");
+    }
+    if rules.len() > MAX_RULES {
+        return Err("rule set exceeds the maximum rule count");
     }
     for (i, rule) in rules.iter().enumerate() {
         if usize::from(rule.index) != i {
@@ -1141,5 +1159,26 @@ mod tests {
             r.index = i as u16;
         }
         assert!(validate_rule_set(&one_family).is_err());
+    }
+
+    #[test]
+    fn generate_rules_never_panics_on_oversized_policy() {
+        // G-26: a hand-built policy far beyond the caps generates a
+        // bounded set instead of panicking on the u16 index.
+        let mut p = policy(
+            HopRole::Landing,
+            "203.0.113.10",
+            Transport::TcpUdp,
+            Some(TUN),
+        );
+        p.first_hop_addrs = (0..5000)
+            .map(|i| IpAddr::from([203, 0, (i / 250) as u8, (i % 250) as u8]))
+            .collect();
+        p.lan = (0..5000)
+            .map(|_| "192.168.50.0/24".parse().unwrap())
+            .collect();
+        let rules = generate_rules(&p);
+        assert!(rules.len() <= MAX_RULES, "{}", rules.len());
+        assert!(validate_rule_set(&rules).is_ok());
     }
 }

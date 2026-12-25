@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 pub type RecoveryWriter = Arc<dyn Fn(&[u8]) -> std::io::Result<()> + Send + Sync>;
 const MAX_BYTES: usize = 64 * 1024;
 const VERSION: u8 = 1;
+// G-26: entry counts are bounded independently of the byte cap, so a
+// record cannot turn replay into unbounded helper invocations.
+const MAX_DNS_ENTRIES: usize = 8;
+const MAX_ROUTE_ENTRIES: usize = 64;
+const MAX_STATIC_DNS: usize = 8;
 
 fn invalid() -> TunSessionError {
     TunSessionError::Command("invalid TUN recovery record".into())
@@ -98,7 +103,11 @@ impl Source {
     fn valid(&self, v6: bool) -> bool {
         match self {
             Self::Automatic => true,
-            Self::Static(ips) => !ips.is_empty() && ips.iter().all(|ip| ip.is_ipv6() == v6),
+            Self::Static(ips) => {
+                !ips.is_empty()
+                    && ips.len() <= MAX_STATIC_DNS
+                    && ips.iter().all(|ip| ip.is_ipv6() == v6)
+            }
         }
     }
     fn target(v6: bool) -> Self {
@@ -223,7 +232,11 @@ impl Record {
     }
 
     fn validate(&self) -> Result<(), TunSessionError> {
-        if self.version != VERSION || !self.primary.valid() {
+        if self.version != VERSION
+            || !self.primary.valid()
+            || self.dns.len() > MAX_DNS_ENTRIES
+            || self.routes.len() > MAX_ROUTE_ENTRIES
+        {
             return Err(invalid());
         }
         for (i, dns) in self.dns.iter().enumerate() {
