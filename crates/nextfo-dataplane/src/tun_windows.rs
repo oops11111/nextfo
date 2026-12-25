@@ -211,6 +211,10 @@ pub struct PhysicalNic {
 pub struct DefaultRouteRow {
     /// Adapter reports HardwareInterface=true; virtual switches are excluded.
     pub physical: bool,
+    /// False when the adapter lookup for this route failed (G-11): the
+    /// row cannot be classified physical/virtual, so DNS coverage must
+    /// refuse instead of silently skipping it.
+    pub adapter_known: bool,
     /// Sum of route and interface metrics.
     pub metric: u64,
     /// Destination prefix (`0.0.0.0/0`, `0.0.0.0/1`, or `128.0.0.0/1`).
@@ -1417,12 +1421,13 @@ fn list_default_routes_with(runner: &dyn Runner) -> Result<Vec<DefaultRouteRow>,
     let script = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
-$rows = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+$rows = Get-NetRoute -AddressFamily IPv4 -ErrorAction Stop |
   Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1') } |
   Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
 $out = foreach ($r in $rows) {
   $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue
   [pscustomobject]@{
+    adapterKnown = [bool]$a
     physical = [bool]($a -and $a.HardwareInterface)
     metric = [long]$r.RouteMetric + [long]$r.InterfaceMetric
     destination = $r.DestinationPrefix
@@ -1452,12 +1457,18 @@ fn parse_default_route_json(text: &str) -> Result<Vec<DefaultRouteRow>, TunSessi
     parse_rows_serde(trimmed)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn parse_rows_serde(trimmed: &str) -> Result<Vec<DefaultRouteRow>, TunSessionError> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row {
         #[serde(default)]
         physical: bool,
+        #[serde(default = "default_true")]
+        adapter_known: bool,
         #[serde(default)]
         metric: u64,
         destination: String,
@@ -1473,6 +1484,7 @@ fn parse_rows_serde(trimmed: &str) -> Result<Vec<DefaultRouteRow>, TunSessionErr
         .into_iter()
         .map(|r| DefaultRouteRow {
             physical: r.physical,
+            adapter_known: r.adapter_known,
             metric: r.metric,
             destination: r.destination,
             if_index: r.if_index,
@@ -1497,6 +1509,11 @@ fn snapshot_other_default_nics(
 ) -> Result<Vec<PhysicalNic>, TunSessionError> {
     let mut nics = Vec::new();
     for row in list_default_routes_with(runner)? {
+        if row.destination == "0.0.0.0/0" && !row.adapter_known && row.if_index != primary_index {
+            // G-11: an unclassifiable default-route interface might be
+            // a second physical NIC whose DNS would stay unhijacked.
+            return Err(TunSessionError::DnsSnapshotUnavailable);
+        }
         if row.destination != "0.0.0.0/0"
             || !row.physical
             || row.if_index == primary_index
@@ -2640,6 +2657,26 @@ mod tests {
     }
 
     #[test]
+    fn dns_apply_refuses_unclassifiable_default_route_interface() {
+        // G-11: a second 0.0.0.0/0 row whose adapter lookup failed
+        // cannot be classified; apply must refuse, not skip it and
+        // report success with that NIC's DNS unhijacked.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(
+            0,
+            br#"[{"adapterKnown":false,"physical":false,"metric":20,"destination":"0.0.0.0/0","ifIndex":13,"alias":"Wi-Fi","description":"","mediaType":""}]"#,
+            b"",
+        );
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        let err = g.apply_physical_dns_hijack_target().unwrap_err();
+        assert!(
+            matches!(err, TunSessionError::DnsSnapshotUnavailable),
+            "{err}"
+        );
+        assert_eq!(fake.calls().len(), 1, "no DNS write after refusal");
+    }
+
+    #[test]
     fn reapply_hijacks_a_nic_that_appeared_mid_session() {
         // P1-6: first apply sees only the primary NIC. A second
         // default-route NIC appears; re-invoking apply snapshots,
@@ -3334,6 +3371,7 @@ mod tests {
     fn foreign_tun_detection_uses_description_not_physical_nic() {
         let physical = DefaultRouteRow {
             physical: true,
+            adapter_known: true,
             metric: 20,
             destination: "0.0.0.0/0".into(),
             if_index: 10,
@@ -3356,6 +3394,7 @@ mod tests {
 
         let clash = DefaultRouteRow {
             physical: false,
+            adapter_known: true,
             metric: 0,
             destination: "0.0.0.0/1".into(),
             if_index: 23,
@@ -3370,6 +3409,7 @@ mod tests {
     fn chinese_ethernet_alias_is_not_a_tun() {
         let row = DefaultRouteRow {
             physical: false,
+            adapter_known: true,
             metric: 0,
             destination: "0.0.0.0/0".into(),
             if_index: 10,
