@@ -2446,6 +2446,19 @@ fn normalize_server(server: &str) -> String {
     unbracketed.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Canonical `skip-cert-verify` identity (C-33): absent and
+/// explicit `false` are the same effective node (clash-rs defaults
+/// to verifying), so only `true` is written. This changes NodeIds
+/// only for nodes that explicitly set `false`; absent/`true` ids
+/// are unchanged, as are ids of nodes without non-Host WS headers
+/// (the other C-33 change). Stored selections for affected nodes
+/// fall back to re-selection, like C-11.
+fn canon_skip_cert_verify(canon: &mut String, flag: Option<bool>) {
+    if flag == Some(true) {
+        canon_field(canon, "skip_cert_verify", "true");
+    }
+}
+
 fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
     match kind {
         ProxyKind::Shadowsocks { .. } | ProxyKind::Vmess { .. } | ProxyKind::Trojan { .. } => {}
@@ -2475,13 +2488,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
                     "false"
                 },
             );
-            if let Some(flag) = skip_cert_verify {
-                canon_field(
-                    canon,
-                    "skip_cert_verify",
-                    if *flag { "true" } else { "false" },
-                );
-            }
+            canon_skip_cert_verify(canon, *skip_cert_verify);
             if let Some(name) = server_name
                 .as_deref()
                 .map(str::trim)
@@ -2506,18 +2513,12 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
                     if k.eq_ignore_ascii_case("host") {
                         canon_field_lower_trimmed(canon, "ws_host", v);
                     } else {
-                        // Written piecewise: a format! temporary would
-                        // hold a header value copy unzeroed (P1-31).
-                        let key = k.trim();
-                        canon.push_str("ws_header=");
-                        canon.push_str(&(key.len() + 1 + v.len()).to_string());
-                        canon.push(':');
-                        for byte in key.bytes() {
-                            canon.push(byte.to_ascii_lowercase() as char);
-                        }
-                        canon.push('=');
-                        canon.push_str(v);
-                        canon.push('\n');
+                        // C-33: key and value are separate
+                        // length-prefixed fields; the old joined
+                        // `key=value` form let {a: "b=c"} collide
+                        // with {"a=b": "c"}.
+                        canon_field_lower_trimmed(canon, "ws_header_key", k);
+                        canon_field(canon, "ws_header_value", v);
                     }
                 }
             }
@@ -2543,13 +2544,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
             if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 canon_field_lower_trimmed(canon, "sni", sni);
             }
-            if let Some(flag) = skip_cert_verify {
-                canon_field(
-                    canon,
-                    "skip_cert_verify",
-                    if *flag { "true" } else { "false" },
-                );
-            }
+            canon_skip_cert_verify(canon, *skip_cert_verify);
             if let Some(obfs) = obfs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 canon_field_lower_trimmed(canon, "obfs", obfs);
             }
@@ -2582,13 +2577,7 @@ fn append_kind_identity(canon: &mut String, kind: &ProxyKind) {
             if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 canon_field_lower_trimmed(canon, "sni", sni);
             }
-            if let Some(flag) = skip_cert_verify {
-                canon_field(
-                    canon,
-                    "skip_cert_verify",
-                    if *flag { "true" } else { "false" },
-                );
-            }
+            canon_skip_cert_verify(canon, *skip_cert_verify);
             if let Some(alpn) = alpn.as_ref().filter(|v| !v.is_empty()) {
                 for item in alpn {
                     canon_field_lower_trimmed(canon, "alpn", item);
@@ -3526,6 +3515,40 @@ mod tests {
             },
         );
         assert_eq!(v6a, v6b);
+    }
+
+    #[test]
+    fn node_id_canon_ws_header_and_skip_cert_verify() {
+        // C-33: {a: "b=c"} must not collide with {"a=b": "c"}, and
+        // skip-cert-verify absent must equal explicit false.
+        fn vless(headers: &[(&str, &str)], skip: Option<bool>) -> ProxyKind {
+            ProxyKind::Vless {
+                uuid: Secret::new("00000000-0000-4000-8000-000000000001"),
+                network: "ws".into(),
+                tls: true,
+                skip_cert_verify: skip,
+                server_name: Some("example.com".into()),
+                flow: None,
+                reality: None,
+                ws: Some(VlessWsOpts {
+                    path: "/ws".into(),
+                    headers: headers
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                }),
+                grpc_service_name: None,
+            }
+        }
+        let a = compute_node_id("vless", "203.0.113.10", 443, &vless(&[("a", "b=c")], None));
+        let b = compute_node_id("vless", "203.0.113.10", 443, &vless(&[("a=b", "c")], None));
+        assert_ne!(a, b);
+        let absent = compute_node_id("vless", "203.0.113.10", 443, &vless(&[], None));
+        let explicit_false =
+            compute_node_id("vless", "203.0.113.10", 443, &vless(&[], Some(false)));
+        let explicit_true = compute_node_id("vless", "203.0.113.10", 443, &vless(&[], Some(true)));
+        assert_eq!(absent, explicit_false);
+        assert_ne!(absent, explicit_true);
     }
 
     #[test]
