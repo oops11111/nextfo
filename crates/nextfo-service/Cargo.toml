@@ -8,6 +8,11 @@ description = "Nextfo Guard service: pipe protocol, service core, Windows servic
 
 [features]
 default = []
+# G-20: the service is the production TUN launcher; it must be able to
+# opt into the restricted sidecar token like the CLI already could.
+# Default stays host-token until isolated Windows verification of
+# Wintun creation under the restricted token (runtime-process-boundary).
+restricted-sidecar = ["nextfo-dataplane/restricted-sidecar"]
 private-native-status-timing = ["nextfo-guard/private-native-status-timing"]
 i2-owner-pipe = []
 
