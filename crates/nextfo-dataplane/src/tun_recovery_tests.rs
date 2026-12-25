@@ -113,8 +113,11 @@ impl Runner for FixtureRunner {
         // DNS setup now snapshots all IPv4 default-route NICs before it
         // mutates any adapter. These recovery tests use a single-NIC
         // fixture, so the read-only route inventory is empty.
-        if script.contains("$rows = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue")
-        {
+        // G-11 switched that inventory from -ErrorAction SilentlyContinue
+        // to -ErrorAction Stop; match the current script (the cleanup
+        // script also queries IPv4 routes with -ErrorAction Stop, but is
+        // handled above and never reaches this branch).
+        if script.contains("$rows = Get-NetRoute -AddressFamily IPv4 -ErrorAction Stop") {
             return Ok(output(0, b"[]"));
         }
         assert!(script.contains("-PolicyStore ActiveStore"));
