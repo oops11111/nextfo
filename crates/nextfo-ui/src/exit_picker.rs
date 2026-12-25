@@ -2,7 +2,8 @@
 //! only shows metadata. Nothing is requested until the user asks.
 use super::*;
 use crate::model::{
-    exit_change_allowed, exit_delete_confirm_live, Resident, EXIT_DELETE_CONFIRM_WINDOW,
+    exit_change_allowed, exit_delete_confirm_live, settle_sent_link, Resident,
+    EXIT_DELETE_CONFIRM_WINDOW,
 };
 use std::time::{Duration, Instant};
 
@@ -14,25 +15,31 @@ pub(super) struct ExitPicker {
     /// The exit whose delete button was pressed once, and when; the
     /// confirmation expires (U-15).
     confirm: Option<(String, Instant)>,
-    /// Subscription link being typed; cleared as soon as it is sent.
+    /// Subscription link being typed.
     link: String,
+    /// Link sent for import, held until the reply so a failure can put
+    /// it back in the field instead of losing it (U-16).
+    sent_link: Option<String>,
     /// Import time of the saved exit when `shown` was taken; a later exit-file
     /// import makes the list stale.
     stamp: Option<u64>,
 }
 
 impl NextfoApp {
-    fn request_exits(&mut self, job: impl FnOnce(Instant) -> Job) {
+    /// Queues an exit request; false when nothing was sent.
+    fn request_exits(&mut self, job: impl FnOnce(Instant) -> Job) -> bool {
         if self.exits.pending.is_some() || !self.landing_idle() {
-            return;
+            return false;
         }
         let start = Instant::now();
         self.exits.failed = false;
         self.exits.confirm = None;
         if self.queue(job(start)).is_ok() {
             self.exits.pending = Some((start, self.vm.ticket()));
+            true
         } else {
             self.exits.failed = true;
+            false
         }
     }
 
@@ -42,6 +49,7 @@ impl NextfoApp {
             if !self.vm.accepts_ticket(ticket) || start.elapsed() >= Duration::from_secs(60) {
                 self.exits.pending = None;
                 self.exits.failed = true;
+                settle_sent_link(&mut self.exits.link, &mut self.exits.sent_link, false);
             }
         }
     }
@@ -62,8 +70,12 @@ impl NextfoApp {
                     self.landing.reread();
                 }
                 self.exits.stamp = self.vm.meta.landing_imported_at;
+                settle_sent_link(&mut self.exits.link, &mut self.exits.sent_link, true);
             }
-            _ => self.exits.failed = true,
+            _ => {
+                self.exits.failed = true;
+                settle_sent_link(&mut self.exits.link, &mut self.exits.sent_link, false);
+            }
         }
     }
 
@@ -189,9 +201,14 @@ impl NextfoApp {
             self.request_exits(Job::ListExits);
         }
         if from_link {
-            let link = std::mem::take(&mut self.exits.link);
-            let url = SecretUrl(link.trim().to_string());
-            self.request_exits(move |at| Job::ImportExits(at, None, Some(url)));
+            // U-16: hold the typed link until the reply; only clear the
+            // field once the request is actually queued.
+            let typed = self.exits.link.clone();
+            let url = SecretUrl(typed.trim().to_string());
+            if self.request_exits(move |at| Job::ImportExits(at, None, Some(url))) {
+                self.exits.link.clear();
+                self.exits.sent_link = Some(typed);
+            }
         }
         if from_file {
             if let Some(path) = pick_local_file(lang, true) {

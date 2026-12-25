@@ -178,6 +178,18 @@ pub fn exit_delete_confirm_live(armed_at: Instant, now: Instant) -> bool {
         .is_some_and(|elapsed| elapsed < EXIT_DELETE_CONFIRM_WINDOW)
 }
 
+/// Settles a sent subscription link once its import finishes (U-16): on
+/// success the held copy is dropped; on failure it goes back into the
+/// input field so the user need not retype a token link — unless they
+/// already typed something else meanwhile, which is kept instead.
+pub fn settle_sent_link(link: &mut String, sent: &mut Option<String>, ok: bool) {
+    if let Some(sent) = sent.take() {
+        if !ok && link.trim().is_empty() {
+            *link = sent;
+        }
+    }
+}
+
 impl Shape {
     /// Colour of the shape.
     pub fn color(self) -> Rgb {
@@ -2133,6 +2145,29 @@ pub(crate) mod tests {
             armed,
             armed + Duration::from_secs(3600)
         ));
+    }
+
+    #[test]
+    fn failed_link_import_restores_the_input() {
+        // U-16: failure puts the sent link back; success drops it; fresh
+        // typing during the wait is not overwritten.
+        let mut link = String::new();
+        let mut sent = Some("https://example.invalid/sub?token=x".to_string());
+        settle_sent_link(&mut link, &mut sent, false);
+        assert_eq!(link, "https://example.invalid/sub?token=x");
+        assert_eq!(sent, None);
+
+        let mut link = String::new();
+        let mut sent = Some("https://example.invalid/sub?token=x".to_string());
+        settle_sent_link(&mut link, &mut sent, true);
+        assert!(link.is_empty());
+        assert_eq!(sent, None);
+
+        let mut link = "https://example.invalid/other".to_string();
+        let mut sent = Some("https://example.invalid/sub?token=x".to_string());
+        settle_sent_link(&mut link, &mut sent, false);
+        assert_eq!(link, "https://example.invalid/other");
+        assert_eq!(sent, None);
     }
 
     pub(crate) fn report(egress: EgressCheck, country: Option<CountryCode>) -> CheckReport {
