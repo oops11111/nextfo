@@ -141,31 +141,16 @@ fn decode_oem(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// stdout + stderr of a failed helper, decoded, whitespace-collapsed and
-/// cut to `max` characters, with each of `redact` replaced by `<redacted>`.
-fn command_detail(output: &Output, redact: &[String], max: usize) -> String {
-    let mut text = format!(
-        "{} {}",
-        decode_console(&output.stdout),
-        decode_console(&output.stderr)
-    );
-    for r in redact {
-        if !r.is_empty() {
-            text = text.replace(r.as_str(), "<redacted>");
-        }
+/// Fixed-category failure text for a helper process (G-36): exit code
+/// only. Raw stdout/stderr never enters errors or logs — PowerShell
+/// error text can carry adapter aliases/GUIDs, DNS servers, paths, and
+/// other machine-identifying detail that redaction lists cannot
+/// reliably enumerate.
+fn helper_failure(output: &Output) -> String {
+    match output.status.code() {
+        Some(code) => format!("exit code {code}"),
+        None => "no exit code".into(),
     }
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = collapsed.chars().take(max).collect();
-    if collapsed.chars().count() > max {
-        out.push('…');
-    }
-    if out.is_empty() {
-        out = match output.status.code() {
-            Some(c) => format!("exit code {c}, no output"),
-            None => "no output".into(),
-        };
-    }
-    out
 }
 
 /// IPv6 DNS hijack target: Cloudflare anycast, the IPv6 counterpart of
@@ -1393,15 +1378,9 @@ fn dns_script(if_index: u32, target: &DnsTarget<'_>) -> String {
     )
 }
 
-/// Sets the DNS servers of interface `if_index`. On failure returns the
-/// decoded command output (static server addresses other than the two
-/// hijack targets, plus `redact_extra`, redacted).
-fn set_dns(
-    runner: &dyn Runner,
-    if_index: u32,
-    target: DnsTarget<'_>,
-    redact_extra: &[IpAddr],
-) -> Result<(), String> {
+/// Sets the DNS servers of interface `if_index`. On failure returns a
+/// fixed-category message with the exit code only (G-36).
+fn set_dns(runner: &dyn Runner, if_index: u32, target: DnsTarget<'_>) -> Result<(), String> {
     let script = dns_script(if_index, &target);
     let output = runner
         .run("powershell", &ps_args(&script))
@@ -1409,16 +1388,10 @@ fn set_dns(
     if output.status.success() {
         return Ok(());
     }
-    let mut redact: Vec<String> = match target {
-        DnsTarget::Static(servers) => servers
-            .iter()
-            .filter(|s| **s != IpAddr::from([1, 1, 1, 1]) && **s != IPV6_DNS_HIJACK_TARGET)
-            .map(|s| s.to_string())
-            .collect(),
-        DnsTarget::Dhcp => Vec::new(),
-    };
-    redact.extend(redact_extra.iter().map(|s| s.to_string()));
-    Err(command_detail(&output, &redact, 300))
+    Err(format!(
+        "physical DNS helper failed ({})",
+        helper_failure(&output)
+    ))
 }
 
 impl Drop for WindowsTunGuard {
@@ -1491,9 +1464,9 @@ fn parse_rows_serde(trimmed: &str) -> Result<Vec<DefaultRouteRow>, TunSessionErr
         description: String,
         media_type: Option<String>,
     }
-    let rows: Vec<Row> = serde_json::from_str(trimmed).map_err(|e| {
-        TunSessionError::Command(format!("failed to parse default-route listing: {e}"))
-    })?;
+    // G-36: serde errors can echo helper output values; fixed category.
+    let rows: Vec<Row> = serde_json::from_str(trimmed)
+        .map_err(|_| TunSessionError::Command("failed to parse default-route listing".into()))?;
     Ok(rows
         .into_iter()
         .map(|r| DefaultRouteRow {
@@ -1924,7 +1897,7 @@ fn recover_orphaned_tun_state_with(
     match orphaned_dns_interfaces(runner) {
         Ok(indices) => {
             for index in indices {
-                match set_dns(runner, index, DnsTarget::Dhcp, &[]) {
+                match set_dns(runner, index, DnsTarget::Dhcp) {
                     Ok(()) => report.dns_reset_interfaces.push(index),
                     Err(detail) => errors.push(format!(
                         "failed to reset orphaned DNS (interface index {index}): {detail}"
@@ -1981,7 +1954,7 @@ fn orphaned_dns_interfaces(runner: &dyn Runner) -> Result<Vec<u32>, TunSessionEr
         return Ok(Vec::new());
     }
     serde_json::from_str::<Vec<u32>>(trimmed)
-        .map_err(|e| TunSessionError::Command(format!("failed to parse orphaned DNS listing: {e}")))
+        .map_err(|_| TunSessionError::Command("failed to parse orphaned DNS listing".into()))
 }
 
 fn restore_route(
@@ -2017,11 +1990,11 @@ fn accept_restoration(
 fn powershell(runner: &dyn Runner, script: &str) -> Result<String, TunSessionError> {
     let output = runner
         .run("powershell", &ps_args(script))
-        .map_err(|e| TunSessionError::Command(format!("failed to spawn PowerShell: {e}")))?;
+        .map_err(|_| TunSessionError::Command("failed to spawn PowerShell".into()))?;
     if !output.status.success() {
         return Err(TunSessionError::Command(format!(
-            "a PowerShell preflight command failed: {}",
-            command_detail(&output, &[], 300)
+            "a PowerShell preflight command failed ({})",
+            helper_failure(&output)
         )));
     }
     Ok(decode_console(&output.stdout))
@@ -3327,9 +3300,18 @@ mod tests {
         let fake = FakeRunner::default();
         fake.push(0, "[]".as_bytes(), b"");
         assert_eq!(powershell(&fake, "x").unwrap(), "[]");
-        fake.push(1, b"", "Get-NetRoute : 拒绝访问".as_bytes());
+        fake.push(
+            1,
+            b"",
+            "Get-NetRoute : 拒绝访问 192.168.1.53 {12345678-1234-1234-1234-123456789abc}"
+                .as_bytes(),
+        );
         let err = powershell(&fake, "x").unwrap_err().to_string();
-        assert!(err.contains("拒绝访问"), "{err}");
+        // G-36: raw helper output never enters the error.
+        assert!(err.contains("exit code 1"), "{err}");
+        assert!(!err.contains("拒绝访问"), "{err}");
+        assert!(!err.contains("192.168.1.53"), "{err}");
+        assert!(!err.contains("12345678"), "{err}");
         let src = include_str!("tun_windows.rs").replace("\r\n", "\n");
         // The two preflight scripts and readiness probe end with `exit 0` and UTF-8
         // output, so a silenced lookup cannot turn into "preflight failed".
@@ -3347,11 +3329,8 @@ mod tests {
         assert_eq!(decode_console(b""), "");
         // Not UTF-8: decoded with the OEM code page, never a panic.
         assert!(!decode_console(&[0xD2, 0xD4, 0xCC, 0xAB, 0xCD, 0xF8]).is_empty());
-        let o = out(5, b"", b"");
-        assert_eq!(command_detail(&o, &[], 50), "exit code 5, no output");
-        let o = out(1, b"a   b\r\n", b"c");
-        assert_eq!(command_detail(&o, &[], 50), "a b c");
-        assert_eq!(command_detail(&o, &[], 2), "a …");
+        let o = out(5, b"sensitive stdout", b"sensitive stderr");
+        assert_eq!(helper_failure(&o), "exit code 5");
     }
 
     #[test]
