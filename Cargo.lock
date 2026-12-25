@@ -1488,16 +1488,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nextfo-ipc"
-version = "0.1.0"
-dependencies = [
- "nextfo-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "nextfo-netwatch"
 version = "0.1.0"
 dependencies = [
@@ -1566,10 +1556,6 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
 ]
-
-[[package]]
-name = "nextfo-svc"
-version = "0.1.0"
 
 [[package]]
 name = "nextfo-ui"

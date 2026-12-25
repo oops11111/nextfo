@@ -60,8 +60,9 @@ the Ubuntu CI job (`-p nextfo-service`). LAN detection, debounce and the
 re-apply state machine live in `crates/nextfo-netwatch` (also in the Ubuntu
 job); see "Network change and sleep / wake" below.
 
-The older placeholder crate `nextfo-svc` is left unchanged; `nextfo-service`
-supersedes it and the placeholder can be removed in a later cleanup PR.
+The M1 placeholder crates `nextfo-svc` and `nextfo-ipc` (protocol v1)
+were removed in the S-46 cleanup; `nextfo-service` is the only service
+and protocol implementation.
 
 Dependency: `windows-service` 0.8.1 (Mullvad, `MIT OR Apache-2.0`), used
 only for the service entry point, the control handler and the SCM calls; it
