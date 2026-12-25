@@ -150,6 +150,11 @@ Consequences:
   others → TCP). The landing is never permitted directly in two-hop mode.
   Domains require pre-resolved IPs (`--first-hop-ip`); an unresolved domain
   is an error and nothing is applied. The guard never resolves names.
+  The first-hop address must be public unicast: private, CGNAT,
+  link-local, and ULA addresses are rejected (G-23), so a rebound
+  resolution cannot turn the first-hop permit into a LAN permit. A
+  landing/front reachable only at a LAN address is therefore not
+  supported by the guard.
 - **LAN exception** is only the current NIC subnet (IPv4 `/16` or longer,
   IPv6 `/48` or longer), not all RFC1918. Each `--lan` prefix must also lie
   inside IPv4 private `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,

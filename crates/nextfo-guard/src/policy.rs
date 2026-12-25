@@ -236,7 +236,8 @@ pub enum PolicyError {
     UnresolvedDomain,
     /// Port 0.
     ZeroPort,
-    /// A first-hop address is unspecified, loopback, or multicast.
+    /// A first-hop address is unspecified, loopback, multicast, or a
+    /// private / CGNAT / link-local / ULA address (G-23).
     BadFirstHopAddr,
     /// Too many first-hop addresses.
     TooManyFirstHopAddrs(usize),
@@ -264,7 +265,7 @@ impl fmt::Display for PolicyError {
             PolicyError::ZeroPort => write!(f, "first-hop port must not be 0"),
             PolicyError::BadFirstHopAddr => write!(
                 f,
-                "first-hop address must be a unicast, non-loopback, specified address (address not printed)"
+                "first-hop address must be a public unicast address: not loopback, multicast, private, CGNAT, link-local, or ULA (address not printed)"
             ),
             PolicyError::TooManyFirstHopAddrs(n) => write!(
                 f,
@@ -323,8 +324,33 @@ fn classify(host: &str) -> Option<IpAddr> {
 /// Whether `ip` may be a first-hop permit target (shared by policy
 /// building and status read-back verification, G-22).
 pub(crate) fn first_hop_addr_permitted(ip: IpAddr) -> bool {
-    !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast())
-        && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
+    // G-23: the first hop is the public landing/front. A private,
+    // CGNAT, link-local, or ULA address here would punch a tier-15
+    // permit into the LAN (e.g. a rebound DNS answer pointing the
+    // landing name at a LAN service); LAN access already has its own
+    // scoped exception. Documentation ranges stay allowed for tests
+    // and offline plans.
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.octets()[0] == 0
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+                || v4.octets()[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || (v6.segments()[0] & 0xffc0) == 0xfec0)
+        }
+    }
 }
 
 /// Validates `input` and builds the fail-closed policy.
@@ -615,6 +641,41 @@ mod tests {
                 text.contains("100.64.0.0/10") && text.contains("fc00::/7"),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn private_first_hop_addresses_are_rejected() {
+        // G-23: no tier-15 permit into the LAN, literal or resolved.
+        for bad in [
+            "10.0.0.5",
+            "172.16.0.5",
+            "172.31.255.5",
+            "192.168.1.1",
+            "100.64.0.5",
+            "100.127.0.5",
+            "169.254.1.5",
+            "0.1.2.3",
+            "240.0.0.5",
+            "::ffff:192.168.1.1",
+            "fd00::5",
+            "fc00::5",
+            "fe80::5",
+            "fec0::5",
+        ] {
+            assert_eq!(
+                build_policy(&input(hop(bad, &[]))).unwrap_err(),
+                PolicyError::BadFirstHopAddr,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            build_policy(&input(hop("example.com", &["203.0.113.10", "192.168.1.1"]))).unwrap_err(),
+            PolicyError::BadFirstHopAddr
+        );
+        // Public and documentation addresses still build.
+        for ok in ["203.0.113.10", "198.51.100.10", "8.8.8.8", "2001:db8::10"] {
+            assert!(build_policy(&input(hop(ok, &[]))).is_ok(), "{ok}");
         }
     }
 }
