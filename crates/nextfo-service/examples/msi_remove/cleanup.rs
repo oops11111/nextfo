@@ -1153,6 +1153,101 @@ fn repair_root_policy_at(data: &Path, repairable: fn(&File) -> bool) -> Result<b
     verdict
 }
 
+/// Upper bound on objects the install-time repair will inspect. The known
+/// layout is three levels deep; anything larger is not a service tree.
+const MAX_REPAIR_OBJECTS: usize = 4096;
+
+/// One object whose DACL the repair will reset, collected read-only first so
+/// a refusal anywhere leaves the whole tree untouched (I-22).
+struct RepairTarget {
+    path: PathBuf,
+    dir: bool,
+}
+
+/// Walk exactly the objects the uninstall `plan_owned` trusted-checks:
+/// the managed layout plus ordinary plain files at any level. Every object
+/// must already be service-private, or be repairable by a DACL reset alone
+/// (owner already acceptable); a read-only managed file is refused here
+/// because the uninstall preflight refuses it too and no DACL reset fixes
+/// that. Returns the reset list; writes nothing.
+fn collect_repair_targets(
+    path: &Path,
+    kind: Kind,
+    repairable: fn(&File) -> bool,
+    private_after_reset: &dyn Fn(&File) -> bool,
+    targets: &mut Vec<RepairTarget>,
+    seen: &mut usize,
+) -> Result<(), &'static str> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_READONLY};
+    *seen += 1;
+    if *seen > MAX_REPAIR_OBJECTS {
+        return Err("tree-too-large");
+    }
+    let dir = kind != Kind::File;
+    let file = open(path, READ_CONTROL).map_err(|_| "tree-open")?;
+    check(&file, dir).map_err(|_| "tree-check")?;
+    if !dir
+        && file.metadata().map_err(|_| "tree-meta")?.file_attributes() & FILE_ATTRIBUTE_READONLY
+            != 0
+    {
+        return Err("tree-readonly");
+    }
+    if !private_to_service(&file) {
+        if !repairable(&file) || !private_after_reset(&file) {
+            return Err("tree-policy");
+        }
+        targets.push(RepairTarget {
+            path: path.to_owned(),
+            dir,
+        });
+    }
+    if dir {
+        for entry in fs::read_dir(path).map_err(|_| "tree-read")? {
+            let entry = entry.map_err(|_| "tree-read")?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or("tree-name")?;
+            if let Some(next) = child(kind, name) {
+                collect_repair_targets(
+                    &entry.path(),
+                    next,
+                    repairable,
+                    private_after_reset,
+                    targets,
+                    seen,
+                )?;
+                continue;
+            }
+            // Ordinary plain files are preserved by uninstall but still
+            // trusted-checked there, so they get the same repair rule.
+            let meta = entry.metadata().map_err(|_| "tree-meta")?;
+            if !ordinary_name(kind, name)
+                || !meta.is_file()
+                || meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)
+                    != 0
+            {
+                return Err("tree-unexpected");
+            }
+            *seen += 1;
+            if *seen > MAX_REPAIR_OBJECTS {
+                return Err("tree-too-large");
+            }
+            let retained = open(&entry.path(), READ_CONTROL).map_err(|_| "tree-open")?;
+            check(&retained, false).map_err(|_| "tree-check")?;
+            if !private_to_service(&retained) {
+                if !repairable(&retained) || !private_after_reset(&retained) {
+                    return Err("tree-policy");
+                }
+                targets.push(RepairTarget {
+                    path: entry.path(),
+                    dir: false,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn repair_inner(
     root: &Path,
     run: &Path,
@@ -1227,51 +1322,32 @@ fn repair_inner(
             });
         }
     }
-    // The service's own subdirectories carry the same inherited policy. The
-    // uninstall action walks them, so each one that exists is repaired and
-    // read back with the same rule. This runs before the root rewrite so a
-    // refused subdirectory leaves the tree untouched. `logs` may have been
-    // created with owner SYSTEM by the service; that is not repairable, so
-    // it is only accepted when it already is the exact private policy.
-    let mut changed = false;
-    for name in ["run", "logs", "config"] {
-        let path = root.join(name);
-        let Ok(file) = open(&path, READ_CONTROL) else {
-            continue;
-        };
-        check(&file, true).map_err(|_| "subdir-check")?;
-        if private_to_service(&file) {
-            continue;
-        }
-        if !repairable(&file) {
-            return Err("subdir-policy");
-        }
-        // The same owner is kept by the reset, so a subdirectory whose owner
-        // the uninstall preflight will not accept is refused before any write.
-        if !private_after_reset(&file) {
-            return Err(if name == "run" {
-                "run-policy"
-            } else if name == "logs" {
-                "logs-policy"
-            } else {
-                "config-policy"
-            });
-        }
-        reset_private(&path, true).map_err(|_| "reset-subdir")?;
-        changed = true;
-        let check_file = open(&path, READ_CONTROL).map_err(|_| "reopen-subdir")?;
-        check(&check_file, true).map_err(|_| "recheck-subdir")?;
+    // I-22: repair every object the uninstall action trusted-checks, not
+    // just the root and the run/logs/config directories. A file carrying
+    // an inherited-write DACL used to pass install and then refuse every
+    // uninstall. Collection is read-only: any refusal (unrepairable
+    // policy, owner the reset cannot fix, read-only managed file, unknown
+    // entry) leaves the tree untouched. `logs` may have been created with
+    // owner SYSTEM by the service; that is not repairable, so it is only
+    // accepted when it already is the exact private policy.
+    let mut targets = Vec::new();
+    let mut seen = 0usize;
+    collect_repair_targets(
+        root,
+        Kind::Product,
+        repairable,
+        private_after_reset,
+        &mut targets,
+        &mut seen,
+    )?;
+    let changed = !targets.is_empty();
+    for target in &targets {
+        reset_private(&target.path, target.dir).map_err(|_| "reset-tree")?;
+        let check_file = open(&target.path, READ_CONTROL).map_err(|_| "reopen-tree")?;
+        check(&check_file, target.dir).map_err(|_| "recheck-tree")?;
         if !private_to_service(&check_file) {
-            return Err("readback-subdir");
+            return Err("readback-tree");
         }
-    }
-    // Everything above is read-only until a repairable object is rewritten.
-    if !private_to_service(&root_file) {
-        if !repairable(&root_file) {
-            return Err("root-policy");
-        }
-        reset_private(root, true).map_err(|_| "reset-root")?;
-        changed = true;
     }
     // Verify on disk with fresh handles: the uninstall preflight must accept
     // exactly this state.

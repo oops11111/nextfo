@@ -352,3 +352,61 @@ fn diagnose_root_entries_lists_unknown_directories_with_policy_codes() {
         entries[0]
     );
 }
+
+#[test]
+fn repair_collection_covers_files_and_refuses_uninstall_blockers() {
+    // I-22: collection mirrors the uninstall trusted-check walk. Policy
+    // verdicts are substituted; layout and read-only refusal are real.
+    let base = temp("repair-tree");
+    let root = base.join("Nextfo");
+    fs::create_dir_all(root.join("run")).unwrap();
+    fs::create_dir_all(root.join("logs")).unwrap();
+    fs::write(root.join("logs/audit.log"), b"x").unwrap();
+    fs::write(root.join("notes.txt"), b"keep").unwrap();
+    let mut targets = Vec::new();
+    let mut seen = 0;
+    collect_repair_targets(
+        &root,
+        Kind::Product,
+        |_| true,
+        &|_| true,
+        &mut targets,
+        &mut seen,
+    )
+    .unwrap();
+    // Root, run, logs, the log file and the ordinary file are all visited;
+    // none is service-private under temp permissions, so all are targets.
+    assert_eq!(seen, 5);
+    assert_eq!(targets.len(), 5);
+    assert!(targets.iter().any(|t| t.path.ends_with("audit.log") && !t.dir));
+    assert!(targets.iter().any(|t| t.path.ends_with("notes.txt") && !t.dir));
+
+    // A read-only managed file would refuse every uninstall; repair must
+    // refuse it up front instead of installing over it.
+    let mut perms = fs::metadata(root.join("logs/audit.log"))
+        .unwrap()
+        .permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(root.join("logs/audit.log"), perms).unwrap();
+    let mut targets = Vec::new();
+    let mut seen = 0;
+    assert_eq!(
+        collect_repair_targets(&root, Kind::Product, |_| true, &|_| true, &mut targets, &mut seen),
+        Err("tree-readonly")
+    );
+    let mut perms = fs::metadata(root.join("logs/audit.log"))
+        .unwrap()
+        .permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(root.join("logs/audit.log"), perms).unwrap();
+
+    // Unknown nested directory: refused, not silently skipped.
+    fs::create_dir_all(root.join("config/stray")).unwrap();
+    let mut targets = Vec::new();
+    let mut seen = 0;
+    assert_eq!(
+        collect_repair_targets(&root, Kind::Product, |_| true, &|_| true, &mut targets, &mut seen),
+        Err("tree-unexpected")
+    );
+    fs::remove_dir_all(base).unwrap();
+}
