@@ -166,6 +166,37 @@ fn classify_policy(file: &File) -> Policy {
     }
 }
 
+/// How a directory's security descriptor would be classified once it has the
+/// protected SYSTEM/Administrators DACL that [`reset_private`] applies: the
+/// owner is left as it is, so a tree owned by the current (non-admin) user
+/// stays `Policy::Other` and the uninstall preflight will keep refusing it.
+/// The install-time repair uses this to decide whether rewriting the DACL
+/// alone can produce a tree the uninstall action accepts.
+fn private_once_reset(file: &File) -> bool {
+    let mut owner = null_mut();
+    let mut sd = null_mut();
+    // SAFETY: the file stays open; the owner pointer is borrowed from the
+    // descriptor until LocalFree below.
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    let admin_owned = status == 0 && !sd.is_null() && owner_is_admin(owner);
+    if !sd.is_null() {
+        // SAFETY: release the descriptor returned by GetSecurityInfo.
+        unsafe { LocalFree(sd) };
+    }
+    admin_owned
+}
+
 /// True for the exact service-private policy the uninstall action accepts:
 /// owner Administrators, and every grant is SYSTEM or Administrators (read
 /// only grants to other principals are harmless and do not reject).
@@ -1105,7 +1136,14 @@ fn repair_root_policy_at(data: &Path, repairable: fn(&File) -> bool) -> Result<b
         admin_may_repair(root, token) || primary.is_some_and(|p| admin_may_repair(root, p))
     };
     // SAFETY: token handle is owned by this fn.
-    let verdict = repair_inner(&root, &run, &mut pins, repairable, &may_repair);
+    let verdict = repair_inner(
+        &root,
+        &run,
+        &mut pins,
+        repairable,
+        &may_repair,
+        &private_once_reset,
+    );
     // SAFETY: token handles are owned by this fn.
     unsafe { CloseHandle(token) };
     if let Some(primary) = primary {
@@ -1121,6 +1159,7 @@ fn repair_inner(
     pins: &mut Vec<File>,
     repairable: fn(&File) -> bool,
     may_repair: &dyn Fn(&File) -> bool,
+    private_after_reset: &dyn Fn(&File) -> bool,
 ) -> Result<bool, &'static str> {
     // Only attributes are needed to find the tree: a SYSTEM-private root
     // denies READ_CONTROL to a non-elevated token, which must not be
@@ -1146,6 +1185,15 @@ fn repair_inner(
     // readable with the exact service policy; the checks below then decide.
     if !may_repair(&root_file) && !private_to_service(&root_file) {
         return Err("not-admin");
+    }
+    // The reset below keeps the owner and only replaces the DACL. A tree
+    // owned by a principal other than Administrators/SYSTEM (for example the
+    // non-elevated user who ran a first install) is still refused by the
+    // uninstall preflight afterwards, so rewriting it would change the tree
+    // without producing a state that can be removed. Leave it untouched and
+    // report the refusal before any write.
+    if !private_to_service(&root_file) && !private_after_reset(&root_file) {
+        return Err("root-policy");
     }
     // The known root may contain the service's own subdirectories and
     // ordinary plain files; anything else is not a tree this action may
@@ -1197,6 +1245,17 @@ fn repair_inner(
         }
         if !repairable(&file) {
             return Err("subdir-policy");
+        }
+        // The same owner is kept by the reset, so a subdirectory whose owner
+        // the uninstall preflight will not accept is refused before any write.
+        if !private_after_reset(&file) {
+            return Err(if name == "run" {
+                "run-policy"
+            } else if name == "logs" {
+                "logs-policy"
+            } else {
+                "config-policy"
+            });
         }
         reset_private(&path, true).map_err(|_| "reset-subdir")?;
         changed = true;

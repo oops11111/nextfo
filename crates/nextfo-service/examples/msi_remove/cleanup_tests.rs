@@ -258,12 +258,21 @@ fn repair_root_policy_refuses_unknown_trees_before_any_write() {
     fs::create_dir_all(k.join("config")).unwrap();
     let err = repair_root_policy_at(&known, private_to_service).unwrap_err();
     assert!(
-        !matches!(err, "unexpected-entry"),
+        !matches!(
+            err,
+            "unexpected-entry" | "unexpected-dir" | "unexpected-reparse"
+        ),
         "known service subdirectories must be accepted, got {err}"
     );
-    // The test token is a non-elevated admin (Administrators is deny-only),
-    // so the tree it owns is not rewritten; that is the not-admin refusal.
-    assert_eq!(err, "not-admin");
+    // This tree is owned by the test user, which may or may not be an
+    // elevated administrator (the GitHub runner runs as one, a desktop
+    // session does not). Either way the reset keeps the owner, so the tree
+    // is refused before any write: not-admin when the token may not repair,
+    // root-policy when it may but the owner would still be refused.
+    assert!(
+        matches!(err, "not-admin" | "root-policy"),
+        "unexpected refusal {err}"
+    );
 
     // Classification of the directory policy the install-time repair acts
     // on: only a protected Administrators-owned DACL is "Private"; a
@@ -295,9 +304,14 @@ fn repair_refuses_before_rewriting_a_root_with_a_system_owned_subdirectory() {
         !matches!(err, "unexpected-entry" | "unexpected-dir"),
         "known layout entries must not be refused, got {err}"
     );
-    // This test token is not an elevated admin, so the identity gate fires
-    // before any scan or rewrite; nothing under the root may change.
-    assert_eq!(err, "not-admin");
+    // A non-elevated token is stopped by the identity gate before any scan
+    // or rewrite; an elevated admin on a runner reaches the owner precheck,
+    // which refuses because the reset keeps the test user as owner. Nothing
+    // under the root may change either way.
+    assert!(
+        matches!(err, "not-admin" | "root-policy"),
+        "unexpected refusal {err}"
+    );
     let logs = open(&root.join("logs"), READ_CONTROL).unwrap();
     assert_eq!(classify_policy(&logs), Policy::Other);
 }
@@ -314,5 +328,16 @@ fn diagnose_root_entries_lists_unknown_directories_with_policy_codes() {
     fs::create_dir_all(root.join("stray-dir")).unwrap();
     fs::write(root.join("stray.txt"), b"x").unwrap();
     let entries = diagnose_root_entries_for(&root);
-    assert_eq!(entries, vec!["stray-dir;dir;other".to_string()]);
+    // The policy code depends on the token: a desktop user owns the stray
+    // directory (other), while a runner's elevated admin token creates it
+    // with owner Administrators and inherited write grants (inherited-write).
+    assert_eq!(entries.len(), 1);
+    assert!(
+        matches!(
+            entries[0].as_str(),
+            "stray-dir;dir;other" | "stray-dir;dir;inherited-write"
+        ),
+        "unexpected entry code {}",
+        entries[0]
+    );
 }
