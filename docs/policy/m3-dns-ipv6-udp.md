@@ -21,11 +21,12 @@ All application DNS must go through the tunnel.
   `enhanced-mode: fake-ip`, and `respect-rules: true`. The synthetic range
   `198.19.0.1/16` is separate from the TUN gateway subnet. This lets the
   sidecar answer eligible queries without waiting for upstream DoH.
-  The `*.lan` and `*.local` filters exclude those names from synthetic
-  responses. Upstream queries still go through the landing. The filters
-  do not enable direct access to a LAN resolver or guarantee local discovery.
-- Nameservers are DoH to well-known anycast addresses, so default-nameserver
-  (DIRECT) is not needed to resolve resolver hostnames.
+  There is no fake-ip filter for `*.lan`/`*.local` (G-21): filtered
+  names would resolve for real through the landing DoH, leaking LAN
+  names. LAN access by literal IP still uses the LAN permit.
+- Nameservers are DoH to well-known anycast IP literals and no
+  default-nameserver is emitted (G-21): a plaintext default resolver
+  could re-resolve the landing hostname on the physical interface.
 - `tun.dns-hijack: true` is set. On Windows, clash-rs v0.10.12 also sets
   the TUN adapter's DNS to `1.1.1.1` so that queries can be hijacked (Windows
   only accepts a DNS server on port 53; it cannot point the adapter at a

@@ -333,8 +333,8 @@ fn e_compat_golden_ss_cipher_case_is_normalized_in_both_contexts() {
 fn e_compat_golden_fixture_output_snapshot() {
     // Both snapshots include the TUN fake-IP settings. The legacy digest
     // normalizes the version comment and Hysteria2 refusal as before.
-    assert_eq!(fixture_digest(true, |_| {}), "020e0b528fadb55779bfb1a39d89daef92325bc64e4de3a94c67cf4c698150f8");
-    assert_eq!(fixture_digest(false, |_| {}), "36525a5d2f8bacb6b9468560f075e6ca56c7aaf72c51b82553fa99b74f44854a");
+    assert_eq!(fixture_digest(true, |_| {}), "f0c2594d66eecdcf3f15252a749178356cb81e55f8aa583d6c5b9b85de983d50");
+    assert_eq!(fixture_digest(false, |_| {}), "39a0fa2be249eba3ee0443419b79813746d4995a53e6b3b197a30eed053dd1c3");
 }
 
 fn fixture_digest(legacy: bool, mut check: impl FnMut(&str)) -> String {
