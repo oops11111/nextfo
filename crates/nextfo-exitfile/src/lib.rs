@@ -95,6 +95,36 @@ pub enum ExitFileError {
     TooLarge,
 }
 
+/// Cap on YAML alias references (C-30). A landing file is one node
+/// and needs no aliases; the cap bounds clone expansion into the
+/// `landings` list before the exactly-one check runs. Deep nesting
+/// is bounded by the YAML/JSON parsers' own recursion budgets.
+const MAX_YAML_ALIAS_REFS: usize = 64;
+
+/// Counts `*anchor` alias references textually (C-30); see the
+/// subscription parser's identical scan.
+fn count_yaml_alias_refs(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'*' {
+            continue;
+        }
+        let prev_ok = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'[' | b'{' | b',' | b':'
+            );
+        let next_ok = bytes
+            .get(i + 1)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
+        if prev_ok && next_ok {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Largest exit file accepted (C-16). A landing file is one node;
 /// this is generous headroom, not a format expectation.
 pub const MAX_EXIT_FILE_BYTES: usize = 1024 * 1024;
@@ -124,6 +154,9 @@ pub fn parse_str(text: &str) -> Result<ExitFile, ExitFileError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(ExitFileError::EmptyFile);
+    }
+    if !trimmed.starts_with('{') && count_yaml_alias_refs(trimmed) > MAX_YAML_ALIAS_REFS {
+        return Err(ExitFileError::TooLarge);
     }
     if trimmed.starts_with('{') {
         let raw: RawFile = serde_json::from_str(trimmed).map_err(|e| {
@@ -1125,6 +1158,28 @@ landing:
             }
             other => panic!("expected ss-aead, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn yaml_alias_expansion_and_deep_nesting_are_bounded() {
+        // C-30: many aliases to one landing abort as TooLarge
+        // instead of cloning each copy before the count check.
+        let mut doc = String::from(
+            "base: &b {name: s, protocol: ss-aead, server: 203.0.113.10, port: 8388, method: aes-256-gcm, password: pw123456}\nlandings: [",
+        );
+        for _ in 0..(MAX_YAML_ALIAS_REFS + 1) {
+            doc.push_str("*b,");
+        }
+        doc.push_str("]\n");
+        assert_eq!(parse_str(&doc), Err(ExitFileError::TooLarge));
+        // Deep nesting is rejected by the parsers' recursion budgets.
+        let deep_yaml = format!("landing: {}{}\n", "[".repeat(500), "]".repeat(500));
+        assert!(parse_str(&deep_yaml).is_err());
+        let deep_json = format!("{{\"landing\": {}{}}}", "[".repeat(500), "]".repeat(500));
+        assert!(matches!(
+            parse_str(&deep_json),
+            Err(ExitFileError::InvalidJson(_))
+        ));
     }
 
     #[test]

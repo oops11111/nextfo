@@ -27,6 +27,7 @@ use nextfo_core::secret::{
     zero_string as zero_string_capacity, zero_vec as zero_bytes_capacity, SecretBytes,
 };
 use nextfo_core::{NodeId, ProxyKind, ProxyNode, Secret, VlessRealityFront, VlessWsOpts};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
@@ -374,18 +375,10 @@ pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
     // the whole document and discarding every usable node. Only a
     // structurally invalid document (not YAML, `proxies` not a list)
     // still fails the parse as a whole.
-    let doc: ClashDoc = serde_yaml::from_str(text).map_err(|e| {
-        SubError::InvalidYaml(match e.location() {
-            Some(loc) => format!("line {}, column {}", loc.line(), loc.column()),
-            None => "unknown position".to_string(),
-        })
-    })?;
+    let doc = parse_clash_doc(text)?;
     let Some(proxies) = doc.proxies else {
         return Err(SubError::NoProxies);
     };
-    if proxies.len() > MAX_SUBSCRIPTION_ENTRIES {
-        return Err(SubError::TooLarge);
-    }
     let mut result = ParseResult::default();
     for mut entry_value in proxies {
         let (name, type_name) = clash_entry_label(&entry_value);
@@ -434,6 +427,373 @@ pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
     Ok(result)
 }
 
+/// Deepest YAML nesting accepted inside a proxy entry (C-30). Real
+/// entries nest a handful of levels (`ws-opts.headers`); the cap
+/// stops parser/visitor recursion long before stack limits.
+const MAX_YAML_ENTRY_DEPTH: usize = 64;
+/// Budget for the expanded entry tree (C-30): one unit per node plus
+/// one per string byte, summed over all entries. A non-alias
+/// document charges at most roughly its own byte size (input is
+/// capped at 4 MiB), so 8M units leaves headroom for legitimate
+/// merge-anchor expansion while aborting alias blow-ups
+/// (`*a` repeated / nested anchors) during materialization instead
+/// of after gigabytes of clones. Entry count is separately capped
+/// at [`MAX_SUBSCRIPTION_ENTRIES`] during the same pass, so a flat
+/// list of 200k aliases to one entry aborts at the cap instead of
+/// cloning every copy first (measured: 350 KB of aliases took
+/// ~17 s in a debug build before this bound).
+const MAX_YAML_EXPANDED_CHARGE: usize = 8 * 1024 * 1024;
+/// Cap on alias references in the whole document (C-30), bounding
+/// expansion work in sections this parser ignores (`rules:`,
+/// `proxy-groups:`), which the entry budget does not charge. The
+/// scan is textual, so a `*word` inside a quoted name counts too;
+/// the cap is set far above any plausible legitimate count (one
+/// merge alias per entry at the entry cap is 4096).
+const MAX_YAML_ALIAS_REFS: usize = 32768;
+/// Sentinel error message distinguishing budget aborts (reported as
+/// [`SubError::TooLarge`]) from structural YAML errors. It carries
+/// no input data.
+const YAML_TOO_LARGE_SENTINEL: &str = "nextfo-yaml-too-large";
+
+/// Counts `*anchor` alias references textually (C-30). An alias
+/// starts after whitespace or a flow indicator and is followed by
+/// an anchor-name character.
+fn count_yaml_alias_refs(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'*' {
+            continue;
+        }
+        let prev_ok = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'[' | b'{' | b',' | b':'
+            );
+        let next_ok = bytes
+            .get(i + 1)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
+        if prev_ok && next_ok {
+            count += 1;
+        }
+    }
+    count
+}
+
+struct YamlBudget {
+    charge: usize,
+}
+
+impl YamlBudget {
+    fn add<E: de::Error>(&mut self, units: usize) -> Result<(), E> {
+        self.charge = self.charge.saturating_add(units);
+        if self.charge > MAX_YAML_EXPANDED_CHARGE {
+            return Err(E::custom(YAML_TOO_LARGE_SENTINEL));
+        }
+        Ok(())
+    }
+}
+
+/// Parses the document shell, materializing proxy entries through
+/// the budgeted [`CheckedValueSeed`] visitor (C-30) instead of
+/// plain `serde_yaml::Value`, whose alias clones were unbounded
+/// until after the whole tree existed. Duplicate mapping keys are
+/// rejected in the visitor, matching `Value`'s own behaviour
+/// (C-31); unknown top-level sections are skipped unmaterialized.
+fn parse_clash_doc(text: &str) -> Result<ClashDoc, SubError> {
+    if count_yaml_alias_refs(text) > MAX_YAML_ALIAS_REFS {
+        return Err(SubError::TooLarge);
+    }
+    let mut budget = YamlBudget { charge: 0 };
+    let mut documents = serde_yaml::Deserializer::from_str(text);
+    let Some(deserializer) = documents.next() else {
+        return Err(SubError::NoProxies);
+    };
+    let doc = ClashDocSeed {
+        budget: &mut budget,
+    }
+    .deserialize(deserializer)
+    .map_err(|e: serde_yaml::Error| {
+        if e.to_string().contains(YAML_TOO_LARGE_SENTINEL) {
+            SubError::TooLarge
+        } else {
+            SubError::InvalidYaml(match e.location() {
+                Some(loc) => format!("line {}, column {}", loc.line(), loc.column()),
+                None => "unknown position".to_string(),
+            })
+        }
+    })?;
+    if documents.next().is_some() {
+        return Err(SubError::InvalidYaml("multiple documents".to_string()));
+    }
+    Ok(doc)
+}
+
+struct ClashDocSeed<'a> {
+    budget: &'a mut YamlBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for ClashDocSeed<'_> {
+    type Value = ClashDoc;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<ClashDoc, D::Error> {
+        deserializer.deserialize_map(ClashDocVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct ClashDocVisitor<'a> {
+    budget: &'a mut YamlBudget,
+}
+
+impl<'de> Visitor<'de> for ClashDocVisitor<'_> {
+    type Value = ClashDoc;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a Clash YAML mapping")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ClashDoc, A::Error> {
+        let mut proxies: Option<Option<Vec<serde_yaml::Value>>> = None;
+        while let Some(key) = map.next_key::<serde_yaml::Value>()? {
+            if key.as_str() == Some("proxies") {
+                if proxies.is_some() {
+                    return Err(de::Error::custom("duplicate field `proxies`"));
+                }
+                proxies = Some(map.next_value_seed(ProxiesSeed {
+                    budget: self.budget,
+                })?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(ClashDoc {
+            proxies: proxies.flatten(),
+        })
+    }
+}
+
+struct ProxiesSeed<'a> {
+    budget: &'a mut YamlBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for ProxiesSeed<'_> {
+    type Value = Option<Vec<serde_yaml::Value>>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_option(ProxiesVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct ProxiesVisitor<'a> {
+    budget: &'a mut YamlBudget,
+}
+
+impl<'de> Visitor<'de> for ProxiesVisitor<'_> {
+    type Value = Option<Vec<serde_yaml::Value>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of proxy entries")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(EntriesVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct EntriesVisitor<'a> {
+    budget: &'a mut YamlBudget,
+}
+
+impl<'de> Visitor<'de> for EntriesVisitor<'_> {
+    type Value = Option<Vec<serde_yaml::Value>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of proxy entries")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut entries = Vec::new();
+        while let Some(entry) = seq.next_element_seed(CheckedValueSeed {
+            budget: self.budget,
+            depth: 1,
+        })? {
+            entries.push(entry);
+            if entries.len() > MAX_SUBSCRIPTION_ENTRIES {
+                return Err(de::Error::custom(YAML_TOO_LARGE_SENTINEL));
+            }
+        }
+        Ok(Some(entries))
+    }
+}
+
+/// Budgeted `serde_yaml::Value` materialization (C-30): charges
+/// every expanded node and string byte against a shared budget,
+/// caps nesting depth, and rejects duplicate mapping keys (C-31)
+/// the way plain `Value` deserialization did.
+struct CheckedValueSeed<'a> {
+    budget: &'a mut YamlBudget,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for CheckedValueSeed<'_> {
+    type Value = serde_yaml::Value;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<serde_yaml::Value, D::Error> {
+        deserializer.deserialize_any(CheckedValueVisitor {
+            budget: self.budget,
+            depth: self.depth,
+        })
+    }
+}
+
+struct CheckedValueVisitor<'a> {
+    budget: &'a mut YamlBudget,
+    depth: usize,
+}
+
+impl CheckedValueVisitor<'_> {
+    fn check_depth<E: de::Error>(&self) -> Result<(), E> {
+        if self.depth > MAX_YAML_ENTRY_DEPTH {
+            return Err(E::custom(YAML_TOO_LARGE_SENTINEL));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Visitor<'de> for CheckedValueVisitor<'_> {
+    type Value = serde_yaml::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        self.budget.add(1)?;
+        Ok(value.into())
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        self.budget.add(1)?;
+        Ok(value.into())
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        self.budget.add(1)?;
+        Ok(value.into())
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        self.budget.add(1)?;
+        Ok(serde_yaml::Value::Number(value.into()))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        self.budget.add(1 + value.len())?;
+        Ok(value.into())
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        self.budget.add(1 + value.len())?;
+        Ok(value.into())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.budget.add(1)?;
+        Ok(serde_yaml::Value::Null)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.budget.add(1)?;
+        Ok(serde_yaml::Value::Null)
+    }
+
+    fn visit_some<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        CheckedValueSeed {
+            budget: self.budget,
+            depth: self.depth,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        self.check_depth()?;
+        self.budget.add(1)?;
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(CheckedValueSeed {
+            budget: self.budget,
+            depth: self.depth + 1,
+        })? {
+            items.push(item);
+        }
+        Ok(serde_yaml::Value::Sequence(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        self.check_depth()?;
+        self.budget.add(1)?;
+        let mut mapping = serde_yaml::Mapping::new();
+        let mut seen_keys: Vec<serde_yaml::Value> = Vec::new();
+        while let Some(key) = map.next_key_seed(CheckedValueSeed {
+            budget: self.budget,
+            depth: self.depth + 1,
+        })? {
+            let value = map.next_value_seed(CheckedValueSeed {
+                budget: self.budget,
+                depth: self.depth + 1,
+            })?;
+            if seen_keys.contains(&key) {
+                // Key text is not echoed: it could be a misplaced
+                // secret (C-28).
+                return Err(de::Error::custom("duplicate mapping key"));
+            }
+            seen_keys.push(key.clone());
+            mapping.insert(key, value);
+        }
+        Ok(serde_yaml::Value::Mapping(mapping))
+    }
+
+    fn visit_enum<A: de::EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        self.check_depth()?;
+        let (tag, variant) = data.variant::<String>()?;
+        let value = variant.newtype_variant_seed(CheckedValueSeed {
+            budget: self.budget,
+            depth: self.depth + 1,
+        })?;
+        Ok(serde_yaml::Value::Tagged(Box::new(
+            serde_yaml::value::TaggedValue {
+                tag: serde_yaml::value::Tag::new(tag),
+                value,
+            },
+        )))
+    }
+}
+
 /// Best-effort `name` / `type` label for a raw Clash entry, used when
 /// the entry itself cannot be deserialized. Non-string values label
 /// as absent / `unknown` rather than being rendered.
@@ -461,7 +821,6 @@ fn clash_entry_label(entry: &serde_yaml::Value) -> (Option<String>, String) {
     (name, type_name)
 }
 
-#[derive(Deserialize)]
 struct ClashDoc {
     proxies: Option<Vec<serde_yaml::Value>>,
 }
@@ -2175,7 +2534,7 @@ mod tests {
         // C-29: derived Debug on the intermediate structs printed
         // password/uuid/Reality key/header values verbatim.
         let secret = "fixture-secret-value";
-        let doc: ClashDoc = serde_yaml::from_str(&format!(
+        let doc = parse_clash_doc(&format!(
             "proxies:\n  - {{name: a, type: vless, server: 203.0.113.1, port: 443, uuid: {secret}, password: {secret}, reality-opts: {{public-key: {secret}}}, ws-opts: {{path: /{secret}, headers: {{Authorization: {secret}}}}}}}\n"
         ))
         .unwrap();
@@ -2186,6 +2545,49 @@ mod tests {
         let debug = format!("{entry:?}");
         assert!(!debug.contains(secret), "{debug}");
         assert!(debug.contains("***"), "{debug}");
+    }
+
+    #[test]
+    fn clash_yaml_expansion_is_bounded() {
+        // C-30: flat alias list aborts at the entry cap during
+        // materialization instead of cloning every copy first.
+        let mut doc = String::from(
+            "base: &b {name: a, type: ss, server: 203.0.113.1, port: 443, cipher: aes-256-gcm, password: pw123456}\nproxies:\n",
+        );
+        for _ in 0..(MAX_SUBSCRIPTION_ENTRIES + 100) {
+            doc.push_str("  - *b\n");
+        }
+        assert_eq!(parse_clash_yaml(&doc), Err(SubError::TooLarge));
+        // Nested anchors (billion-laughs shape) inside one entry are
+        // rejected by the expanded-charge budget or the YAML
+        // library's own budget, never materialized in full.
+        let mut doc = String::from(
+            "proxies:\n  - name: a\n    type: ss\n    server: 203.0.113.1\n    port: 443\n    cipher: aes-256-gcm\n    password: pw123456\n    plugin-opts:\n      l0: &a0 [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]\n",
+        );
+        for i in 1..18 {
+            doc.push_str(&format!("      l{i}: &a{i} [*a{}, *a{}]\n", i - 1, i - 1));
+        }
+        assert!(parse_clash_yaml(&doc).is_err());
+        // Deep flow nesting hits the depth cap.
+        let doc = format!(
+            "proxies:\n  - {{name: a, type: ss, server: 203.0.113.1, port: 443, cipher: aes-256-gcm, password: pw123456, plugin-opts: {}{}}}\n",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        assert_eq!(parse_clash_yaml(&doc), Err(SubError::TooLarge));
+        // Alias references in ignored sections are capped textually.
+        let mut doc = String::from("x: [");
+        for _ in 0..(MAX_YAML_ALIAS_REFS + 1) {
+            doc.push_str("*b,");
+        }
+        doc.push_str("]\nproxies: []\n");
+        assert_eq!(parse_clash_yaml(&doc), Err(SubError::TooLarge));
+        // Legitimate merge anchors and tagged entries still parse.
+        let doc = "base: &b {cipher: aes-256-gcm}\nproxies:\n  - {<<: *b, name: a, type: ss, server: 203.0.113.1, port: 443, password: pw123456}\n  - !!map {name: c, type: ss, server: 203.0.113.2, port: 443, cipher: aes-128-gcm, password: pw123456}\n";
+        let parsed = parse_clash_yaml(doc).unwrap();
+        assert_eq!(parsed.nodes.len(), 2);
+        // A second YAML document is not silently ignored.
+        assert!(parse_clash_yaml("proxies: []\n---\nproxies: []\n").is_err());
     }
 
     #[test]
