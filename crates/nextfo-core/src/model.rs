@@ -216,13 +216,33 @@ impl RedactionSecrets {
     /// case-insensitively. Values shorter than three characters are
     /// ignored, matching the service redaction rule.
     pub fn mentioned_in(&self, text: &str) -> bool {
-        let lower = text.to_ascii_lowercase();
-        self.values.iter().filter(|v| v.len() >= 3).any(|v| {
-            lower.contains(&v.to_ascii_lowercase())
-                || redaction_encoded_forms(v)
-                    .iter()
-                    .any(|f| lower.contains(&f.to_ascii_lowercase()))
-        })
+        // C-34: every comparison copy (lowercased text, lowercased
+        // value, percent-encoded forms and their lowercases) can
+        // carry the secret itself, so each buffer is zeroed before
+        // it drops instead of being left in freed heap.
+        let mut lower = text.to_ascii_lowercase();
+        let mut found = false;
+        for value in self.values.iter().filter(|v| v.len() >= 3) {
+            let mut value_lower = value.to_ascii_lowercase();
+            found = lower.contains(&value_lower);
+            crate::secret::zero_string(&mut value_lower);
+            if !found {
+                let mut forms = redaction_encoded_forms(value);
+                for form in &mut forms {
+                    let mut form_lower = form.to_ascii_lowercase();
+                    if lower.contains(&form_lower) {
+                        found = true;
+                    }
+                    crate::secret::zero_string(&mut form_lower);
+                    crate::secret::zero_string(form);
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        crate::secret::zero_string(&mut lower);
+        found
     }
 }
 
@@ -723,6 +743,10 @@ mod tests {
         let set = front.redaction_secrets();
         assert!(set.mentioned_in("echo p@ss w0rd-front"));
         assert!(set.mentioned_in("echo p%40ss%20w0rd-front"));
+        // C-34: lower-case percent hex matches too, after the
+        // comparison copies were made zero-on-drop.
+        assert!(set.mentioned_in("echo p%40ss%20w0rd-front".to_ascii_lowercase().as_str()));
+        assert!(!set.mentioned_in("echo p%40ss%20other-front"));
         assert!(set.mentioned_in("echo obfs-secret-value"));
         assert!(!format!("{set:?}").contains("p@ss"));
     }
