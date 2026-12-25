@@ -426,6 +426,44 @@ pub fn build_policy(input: &GuardInput) -> Result<GuardPolicy, PolicyError> {
     })
 }
 
+/// Re-validates a [`GuardPolicy`] that may have been constructed
+/// directly through its public fields, bypassing [`build_policy`]
+/// (G-25). An empty first-hop list is the explicit block-only policy
+/// (MSI rollback); everything else must satisfy the same checks
+/// `build_policy` applies.
+pub(crate) fn validate_guard_policy(policy: &GuardPolicy) -> Result<(), PolicyError> {
+    if policy.port == 0 {
+        return Err(PolicyError::ZeroPort);
+    }
+    if policy.first_hop_addrs.len() > MAX_FIRST_HOP_ADDRS {
+        return Err(PolicyError::TooManyFirstHopAddrs(
+            policy.first_hop_addrs.len(),
+        ));
+    }
+    for ip in &policy.first_hop_addrs {
+        if !first_hop_addr_permitted(*ip) {
+            return Err(PolicyError::BadFirstHopAddr);
+        }
+    }
+    if let TunPermit::Luid(0) = policy.tun {
+        return Err(PolicyError::ZeroLuid);
+    }
+    for p in &policy.lan {
+        if !lan_prefix_allowed(p) {
+            return Err(PolicyError::LanNotPrivate(p.to_string()));
+        }
+        let min = if p.is_ipv4() {
+            MIN_LAN_PREFIX_V4
+        } else {
+            MIN_LAN_PREFIX_V6
+        };
+        if p.len() < min {
+            return Err(PolicyError::LanTooBroad(p.to_string()));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

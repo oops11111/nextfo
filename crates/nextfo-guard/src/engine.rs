@@ -7,8 +7,8 @@
 
 use std::fmt;
 
-use crate::policy::{GuardPolicy, PolicyError};
-use crate::rules::{generate_rules, Rule};
+use crate::policy::{validate_guard_policy, GuardPolicy, PolicyError};
+use crate::rules::{generate_rules, validate_rule_set, Rule};
 use crate::status::GuardStatus;
 use crate::unlock::{
     require_acknowledgement, require_apply_acknowledgement, AckRequired, ApplyAckRequired,
@@ -49,6 +49,8 @@ pub enum GuardError {
     },
     /// Fault injected by an ignored admin test.
     Injected,
+    /// An explicit rule list failed validation (G-25); nothing changed.
+    InvalidRuleSet(&'static str),
     /// The transaction abort itself failed (G-24). The staged changes
     /// may or may not have been discarded, so neither "previous policy
     /// kept" nor "rolled back" may be claimed from this error alone.
@@ -111,6 +113,9 @@ impl fmt::Display for GuardError {
                 Ok(())
             }
             GuardError::Injected => write!(f, "injected test fault"),
+            GuardError::InvalidRuleSet(reason) => {
+                write!(f, "invalid rule set: {reason}; nothing was changed")
+            }
             GuardError::AbortFailed { cause, abort } => write!(
                 f,
                 "apply/cleanup failed ({cause}) and aborting the WFP transaction also failed ({abort}); the installed state is unknown. Check `nextfo-cli guard status` before trusting the block, and remove it with `nextfo-cli guard unlock --i-understand` if it is not the intended policy"
@@ -187,6 +192,9 @@ pub fn status() -> Result<GuardStatus, GuardError> {
 /// ([`GuardError::KeptPrevious`]); only a failed first install runs
 /// [`cleanup`] ([`GuardError::RolledBack`]).
 pub fn apply(policy: &GuardPolicy) -> Result<ApplyReport, GuardError> {
+    // G-25: `GuardPolicy` fields are public, so re-validate instead of
+    // trusting that `build_policy` produced this value.
+    validate_guard_policy(policy)?;
     apply_rules(&generate_rules(policy))
 }
 
@@ -200,9 +208,22 @@ pub fn apply_acknowledged(
     apply(policy)
 }
 
-/// Installs an explicit rule list (used by [`apply`] and by ignored admin
-/// tests with narrow documentation-range rules).
+/// Installs an explicit rule list after validating it as a complete
+/// fail-closed set (G-25): an empty or partial list can never replace
+/// the installed policy through this entry point.
 pub fn apply_rules(rules: &[Rule]) -> Result<ApplyReport, GuardError> {
+    validate_rule_set(rules).map_err(GuardError::InvalidRuleSet)?;
+    imp::apply_rules(rules, None)
+}
+
+/// Installs an explicit rule list without validation, for the ignored
+/// real-WFP admin tests with narrow documentation-range rules only.
+/// Never use in production: a partial set replaces the whole policy.
+/// Only built with the `fault-injection` cargo feature (off by
+/// default).
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn apply_rules_unchecked(rules: &[Rule]) -> Result<ApplyReport, GuardError> {
     imp::apply_rules(rules, None)
 }
 
@@ -266,7 +287,10 @@ mod tests {
         assert_eq!(cleanup(), Err(GuardError::WindowsOnly));
         assert_eq!(emergency_unlock(true), Err(GuardError::WindowsOnly));
         assert_eq!(status(), Err(GuardError::WindowsOnly));
-        assert_eq!(apply_rules(&[]), Err(GuardError::WindowsOnly));
+        assert!(matches!(
+            apply_rules(&[]),
+            Err(GuardError::InvalidRuleSet(_))
+        ));
     }
 
     #[test]
@@ -288,5 +312,40 @@ mod tests {
         assert!(text.contains("transaction aborted"));
         assert!(text.contains("guard cleanup --i-understand"));
         assert!(text.contains("m4-wfp-recovery.md"));
+    }
+
+    #[test]
+    fn public_apply_entries_validate_before_any_engine_call() {
+        // G-25: empty/partial rule sets and hand-built policies are
+        // rejected on every platform, before WFP is touched.
+        assert!(matches!(
+            apply_rules(&[]),
+            Err(GuardError::InvalidRuleSet(_))
+        ));
+        let block_only = GuardPolicy {
+            role: crate::policy::HopRole::Landing,
+            first_hop_addrs: vec![],
+            port: 443,
+            transport: crate::policy::Transport::Tcp,
+            tun: crate::policy::TunPermit::Pending,
+            lan: vec![],
+        };
+        // Block-only is a valid policy; on non-Windows it reaches the
+        // engine stub, on Windows this test would install filters, so
+        // only assert the validation half there via apply_rules.
+        #[cfg(not(windows))]
+        assert_eq!(apply(&block_only), Err(GuardError::WindowsOnly));
+        let mut private_hop = block_only.clone();
+        private_hop.first_hop_addrs = vec!["192.168.1.1".parse().unwrap()];
+        assert_eq!(
+            apply(&private_hop),
+            Err(GuardError::Policy(PolicyError::BadFirstHopAddr))
+        );
+        let mut public_lan = block_only;
+        public_lan.lan = vec!["203.0.113.0/24".parse().unwrap()];
+        assert!(matches!(
+            apply(&public_lan),
+            Err(GuardError::Policy(PolicyError::LanNotPrivate(_)))
+        ));
     }
 }

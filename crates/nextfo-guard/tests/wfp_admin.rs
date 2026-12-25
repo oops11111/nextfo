@@ -15,17 +15,15 @@
 //! with the `fault-injection` feature (off by default).
 //!
 //! Not run on K93 (waiting for permission).
-#![cfg(windows)]
+#![cfg(all(windows, feature = "fault-injection"))]
 
 use std::net::IpAddr;
 
-#[cfg(feature = "fault-injection")]
-use nextfo_guard::engine::apply_rules_with_fault;
+use nextfo_guard::engine::{apply_rules_unchecked, apply_rules_with_fault};
 use nextfo_guard::policy::Prefix;
 use nextfo_guard::rules::{Action, Condition, Family, PortMatch, Proto, RuleKind, Tier};
-#[cfg(feature = "fault-injection")]
 use nextfo_guard::GuardError;
-use nextfo_guard::{apply_rules, cleanup, emergency_unlock, status, Rule};
+use nextfo_guard::{cleanup, emergency_unlock, status, Rule};
 
 fn narrow_rules() -> Vec<Rule> {
     let host: IpAddr = "203.0.113.10".parse().unwrap();
@@ -66,7 +64,7 @@ fn install_then_cleanup_removes_only_nextfo_objects() {
     cleanup().expect("initial cleanup");
     assert_clean();
 
-    let report = apply_rules(&narrow_rules()).expect("apply narrow rules");
+    let report = apply_rules_unchecked(&narrow_rules()).expect("apply narrow rules");
     assert_eq!(report.filters_added, 2);
     let s = status().expect("status after apply");
     assert!(s.provider_present && s.sublayer_present);
@@ -87,15 +85,14 @@ fn install_then_cleanup_removes_only_nextfo_objects() {
 #[ignore = "installs real persistent WFP objects; Windows Administrator only; never in CI"]
 fn reapply_replaces_in_one_transaction() {
     cleanup().expect("initial cleanup");
-    apply_rules(&narrow_rules()).expect("first apply");
-    let second = apply_rules(&narrow_rules()).expect("second apply");
+    apply_rules_unchecked(&narrow_rules()).expect("first apply");
+    let second = apply_rules_unchecked(&narrow_rules()).expect("second apply");
     assert_eq!(second.replaced.filters_deleted, 2);
     assert_eq!(status().expect("status").filters.len(), 2);
     emergency_unlock(true).expect("unlock");
     assert_clean();
 }
 
-#[cfg(feature = "fault-injection")]
 #[test]
 #[ignore = "installs real persistent WFP objects; Windows Administrator only; never in CI"]
 fn half_apply_failure_aborts_and_cleans_up() {
@@ -111,7 +108,6 @@ fn half_apply_failure_aborts_and_cleans_up() {
     assert_clean();
 }
 
-#[cfg(feature = "fault-injection")]
 #[test]
 #[ignore = "installs real persistent WFP objects; Windows Administrator only; never in CI"]
 fn abort_before_commit_leaves_nothing() {
@@ -126,19 +122,18 @@ fn abort_before_commit_leaves_nothing() {
 #[ignore = "installs real persistent WFP objects; Windows Administrator only; never in CI"]
 fn unlock_after_previous_install_restores_clean_state() {
     cleanup().expect("initial cleanup");
-    apply_rules(&narrow_rules()).expect("apply");
+    apply_rules_unchecked(&narrow_rules()).expect("apply");
     // Simulate a crashed CLI: no state, a fresh call path, only the fixed keys.
     let report = emergency_unlock(true).expect("unlock");
     assert_eq!(report.filters_deleted, 2);
     assert_clean();
 }
 
-#[cfg(feature = "fault-injection")]
 #[test]
 #[ignore = "installs real persistent WFP objects; Windows Administrator only; never in CI"]
 fn failed_reapply_keeps_previous_policy() {
     cleanup().expect("initial cleanup");
-    apply_rules(&narrow_rules()).expect("first apply");
+    apply_rules_unchecked(&narrow_rules()).expect("first apply");
     let rules = narrow_rules();
     for at in [0, 1, rules.len()] {
         let err = apply_rules_with_fault(&rules, at).expect_err("fault must fail");

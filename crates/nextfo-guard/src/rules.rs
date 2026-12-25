@@ -38,6 +38,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::ids::{filter_key, Guid, FILTER_NAME_PREFIX};
 use crate::policy::{GuardPolicy, Prefix, Transport, TunPermit};
+use crate::status::{permit_shape_verified, ConditionShape};
 
 /// Filter action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,6 +509,86 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
     );
 
     b.rules
+}
+
+/// Reduces a generated condition to its read-back shape (G-22/G-25).
+pub(crate) fn condition_shape(c: &Condition) -> ConditionShape {
+    match *c {
+        Condition::RemotePrefix(p) => ConditionShape::RemotePrefix(p),
+        Condition::RemotePort(PortMatch::Single(p)) => ConditionShape::RemotePort(p, p),
+        Condition::RemotePort(PortMatch::Range(lo, hi)) => ConditionShape::RemotePort(lo, hi),
+        Condition::LocalPort(PortMatch::Single(p)) => ConditionShape::LocalPort(p, p),
+        Condition::LocalPort(PortMatch::Range(lo, hi)) => ConditionShape::LocalPort(lo, hi),
+        Condition::Protocol(p) => ConditionShape::Protocol(p.number()),
+        Condition::LocalInterface(luid) => ConditionShape::LocalInterface(luid),
+    }
+}
+
+/// Validates an explicit rule list before it may replace the installed
+/// policy (G-25). The public apply path must never install an empty or
+/// partial set: both unconditional default blocks are required, indices
+/// are sequential, every permit is a generated shape (G-22), and blocks
+/// are the generated name-resolution / public-v6 / default shapes.
+/// Returns a static reason on failure.
+pub(crate) fn validate_rule_set(rules: &[Rule]) -> Result<(), &'static str> {
+    if rules.is_empty() {
+        return Err("empty rule set would replace the guard with no filters");
+    }
+    for (i, rule) in rules.iter().enumerate() {
+        if usize::from(rule.index) != i {
+            return Err("rule indices must be sequential from 0");
+        }
+        let shapes: Vec<ConditionShape> = rule.conditions.iter().map(condition_shape).collect();
+        match rule.action {
+            Action::Permit => {
+                if !permit_shape_verified(rule.family.as_str(), Some(rule.tier.weight()), &shapes) {
+                    return Err("permit rule is not a generated fail-closed shape");
+                }
+            }
+            Action::Block => match rule.kind {
+                RuleKind::Default => {
+                    if rule.tier != Tier::DefaultBlock || !rule.conditions.is_empty() {
+                        return Err("default block must be unconditional at the default tier");
+                    }
+                }
+                RuleKind::NameResolution => {
+                    let ok = rule.tier == Tier::NameResolutionBlock
+                        && matches!(
+                            shapes.as_slice(),
+                            [ConditionShape::RemotePort(53, 53)
+                                | ConditionShape::RemotePort(853, 853)
+                                | ConditionShape::RemotePort(5353, 5353)
+                                | ConditionShape::RemotePort(5355, 5355)
+                                | ConditionShape::RemotePort(137, 139)]
+                        );
+                    if !ok {
+                        return Err("name-resolution block is not a generated shape");
+                    }
+                }
+                RuleKind::PublicV6 => {
+                    let ok = rule.tier == Tier::PublicV6Block
+                        && rule.family == Family::V6
+                        && matches!(
+                            shapes.as_slice(),
+                            [ConditionShape::RemotePrefix(p)] if p.to_string() == "2000::/3"
+                        );
+                    if !ok {
+                        return Err("public-v6 block is not a generated shape");
+                    }
+                }
+                _ => return Err("block rule kind is not a generated block kind"),
+            },
+        }
+    }
+    for family in [Family::V4, Family::V6] {
+        if !rules
+            .iter()
+            .any(|r| r.family == family && r.kind == RuleKind::Default && r.action == Action::Block)
+        {
+            return Err("rule set is missing an unconditional default block");
+        }
+    }
+    Ok(())
 }
 
 /// One audit line per rule, stable enough to assert on.
@@ -1034,5 +1115,31 @@ mod tests {
             interface: NIC,
         };
         assert_eq!(decide(&rules, unicast), Action::Block);
+    }
+
+    #[test]
+    fn validate_rule_set_accepts_generated_and_rejects_partial() {
+        // G-25: the generated set passes; empty, block-less, widened,
+        // and mis-indexed sets do not.
+        assert!(validate_rule_set(&single_hop()).is_ok());
+        assert!(validate_rule_set(&[]).is_err());
+        let mut no_blocks = single_hop();
+        no_blocks.retain(|r| r.kind != RuleKind::Default);
+        for (i, r) in no_blocks.iter_mut().enumerate() {
+            r.index = i as u16;
+        }
+        assert!(validate_rule_set(&no_blocks).is_err());
+        let mut widened = single_hop();
+        widened[4].conditions.clear(); // first-hop permit, unconditional
+        assert!(validate_rule_set(&widened).is_err());
+        let mut misindexed = single_hop();
+        misindexed[0].index = 9;
+        assert!(validate_rule_set(&misindexed).is_err());
+        let mut one_family = single_hop();
+        one_family.retain(|r| !(r.kind == RuleKind::Default && r.family == Family::V6));
+        for (i, r) in one_family.iter_mut().enumerate() {
+            r.index = i as u16;
+        }
+        assert!(validate_rule_set(&one_family).is_err());
     }
 }
