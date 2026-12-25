@@ -116,16 +116,48 @@ impl FileHopCache {
                 return Err("hop-cache directory does not exist".into());
             }
         }
-        let tmp = self.path.with_extension("txt.tmp");
-        fs::write(&tmp, render_cache(map))
-            .map_err(|e| format!("failed to write hop-cache: {e}"))?;
-        if self.path.exists() {
-            let _ = fs::remove_file(&self.path);
+        // G-34: write atomically. The old path used one fixed tmp
+        // name (concurrent writers clobbered each other, and a
+        // planted link at that name was followed), then deleted the
+        // live cache before renaming — a crash in between lost the
+        // cache entirely. Use a unique create_new tmp in the same
+        // directory, fsync it, and rename over the destination
+        // (rename replaces atomically on Unix and Windows).
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = self
+            .path
+            .with_extension(format!("txt.tmp-{}-{nonce}-{seq}", std::process::id()));
+        let write_tmp = || -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(render_cache(map).as_bytes())?;
+            file.sync_all()
+        };
+        if let Err(e) = write_tmp() {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to write hop-cache: {e}"));
         }
         fs::rename(&tmp, &self.path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             format!("failed to replace hop-cache: {e}")
-        })
+        })?;
+        // Best-effort directory fsync so the rename itself is durable.
+        #[cfg(unix)]
+        if let Some(dir) = self.path.parent() {
+            if let Ok(dir_file) = fs::File::open(dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -652,6 +684,33 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("example.com 203.0.113.20"));
         assert!(!text.contains("203.0.113.10"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_cache_write_is_atomic_and_leaves_no_tmp() {
+        // G-34: no fixed tmp name to plant/clobber, no delete-then-
+        // rename window, no tmp litter after success or replacement.
+        let dir = unique_dir();
+        let path = dir.join(CACHE_FILE_NAME);
+        // A planted link at the old fixed tmp name is never followed.
+        let target = dir.join("target.txt");
+        fs::write(&target, b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, path.with_extension("txt.tmp")).unwrap();
+        let mut cache = FileHopCache::new(path.clone());
+        cache.store("example.com", &[ip("203.0.113.10")]).unwrap();
+        cache.store("example.com", &[ip("203.0.113.20")]).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(cache.load("example.com"), Some(vec![ip("203.0.113.20")]));
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.contains(".tmp-")),
+            "tmp litter: {names:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
