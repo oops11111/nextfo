@@ -1,7 +1,9 @@
 //! Imported exits: list them and choose one. The service owns the files; this
 //! only shows metadata. Nothing is requested until the user asks.
 use super::*;
-use crate::model::{exit_change_allowed, Resident};
+use crate::model::{
+    exit_change_allowed, exit_delete_confirm_live, Resident, EXIT_DELETE_CONFIRM_WINDOW,
+};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -9,8 +11,9 @@ pub(super) struct ExitPicker {
     pending: Option<(Instant, u64)>,
     shown: Option<(Vec<ExitInfo>, Option<String>)>,
     failed: bool,
-    /// The exit whose delete button was pressed once.
-    confirm: Option<String>,
+    /// The exit whose delete button was pressed once, and when; the
+    /// confirmation expires (U-15).
+    confirm: Option<(String, Instant)>,
     /// Subscription link being typed; cleared as soon as it is sent.
     link: String,
     /// Import time of the saved exit when `shown` was taken; a later exit-file
@@ -81,7 +84,18 @@ impl NextfoApp {
         let mut chosen = None;
         let mut asked = None;
         let mut removed = None;
-        let confirm = self.exits.confirm.clone();
+        // U-15: an armed confirmation expires instead of waiting forever
+        // for a stray click; repaint when it lapses so the label resets.
+        if let Some((_, armed_at)) = self.exits.confirm {
+            let now = Instant::now();
+            if exit_delete_confirm_live(armed_at, now) {
+                let left = EXIT_DELETE_CONFIRM_WINDOW - now.duration_since(armed_at);
+                ui.ctx().request_repaint_after(left);
+            } else {
+                self.exits.confirm = None;
+            }
+        }
+        let confirm = self.exits.confirm.as_ref().map(|(id, _)| id.clone());
         match &self.exits.shown {
             None => {
                 let button = egui::Button::new(t(Key::ExitsShow));
@@ -168,8 +182,8 @@ impl NextfoApp {
             let text = RichText::new(t(Key::ExitsFailed));
             ui.label(text.size(12.).color(c(palette::OCHRE_RED)));
         }
-        if asked.is_some() {
-            self.exits.confirm = asked;
+        if let Some(id) = asked {
+            self.exits.confirm = Some((id, Instant::now()));
         }
         if show {
             self.request_exits(Job::ListExits);

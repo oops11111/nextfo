@@ -4,6 +4,7 @@
 //! is unit-tested here with a fake backend.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use nextfo_service::protocol::{
     BlockReason, CheckReport, CountryCode, EgressCheck, ErrorCode, FirstHopCheck, FrontEntry,
@@ -164,6 +165,17 @@ impl Resident {
 /// service's idle-session precondition.
 pub fn exit_change_allowed(idle: bool, resident: Option<Resident>) -> bool {
     idle && matches!(resident, Some(Resident::Unprotected | Resident::Blocked(_)))
+}
+
+/// How long an armed exit-delete confirmation stays live (U-15). After
+/// this the button falls back to plain "delete", so a stray later click
+/// cannot confirm a deletion armed long ago.
+pub const EXIT_DELETE_CONFIRM_WINDOW: Duration = Duration::from_secs(10);
+
+/// Whether a delete confirmation armed at `armed_at` is still live.
+pub fn exit_delete_confirm_live(armed_at: Instant, now: Instant) -> bool {
+    now.checked_duration_since(armed_at)
+        .is_some_and(|elapsed| elapsed < EXIT_DELETE_CONFIRM_WINDOW)
 }
 
 impl Shape {
@@ -2102,6 +2114,25 @@ pub(crate) mod tests {
         assert!(!exit_change_allowed(true, Some(Resident::Connecting)));
         assert!(!exit_change_allowed(true, None));
         assert!(!exit_change_allowed(false, Some(Resident::Unprotected)));
+    }
+
+    #[test]
+    fn exit_delete_confirm_expires() {
+        // U-15: armed confirmation dies after the window.
+        let armed = Instant::now();
+        assert!(exit_delete_confirm_live(armed, armed));
+        assert!(exit_delete_confirm_live(
+            armed,
+            armed + EXIT_DELETE_CONFIRM_WINDOW - Duration::from_millis(1)
+        ));
+        assert!(!exit_delete_confirm_live(
+            armed,
+            armed + EXIT_DELETE_CONFIRM_WINDOW
+        ));
+        assert!(!exit_delete_confirm_live(
+            armed,
+            armed + Duration::from_secs(3600)
+        ));
     }
 
     pub(crate) fn report(egress: EgressCheck, country: Option<CountryCode>) -> CheckReport {
