@@ -315,7 +315,11 @@ impl SessionHost for WindowsHost {
         let marker = RestoreMarker::begin(&run_dir)
             .map_err(|_| StartFailure::without_owner("network cleanup is unconfirmed"))?;
         let checkpoint = marker.clone();
-        steps.set_recovery_writer(std::sync::Arc::new(move |data| checkpoint.checkpoint(data)));
+        // G-31: a refused writer means no durable checkpoints; do not
+        // start a session that cannot be recovered after a crash.
+        steps
+            .set_recovery_writer(std::sync::Arc::new(move |data| checkpoint.checkpoint(data)))
+            .map_err(|_| StartFailure::without_owner("network cleanup is unconfirmed"))?;
         steps.set_protected_base(run_dir);
         // Own steps and pins before flow.start can produce any side effect.
         let mut running = Running {

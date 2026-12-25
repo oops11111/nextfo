@@ -469,8 +469,22 @@ impl WindowsTunSteps {
     }
 
     /// The service supplies persistence before the first route operation.
-    pub fn set_recovery_writer(&mut self, writer: nextfo_dataplane::tun_windows::RecoveryWriter) {
+    /// G-31: a late or repeated set used to be stored silently and
+    /// never reach the already-built route guard, so checkpoints
+    /// quietly never happened. Refuse instead: the writer must be set
+    /// exactly once, before start creates the route owner.
+    pub fn set_recovery_writer(
+        &mut self,
+        writer: nextfo_dataplane::tun_windows::RecoveryWriter,
+    ) -> Result<(), String> {
+        if self.routes.is_some() || self.running {
+            return Err("recovery writer must be set before the TUN session starts".into());
+        }
+        if self.recovery.is_some() {
+            return Err("recovery writer is already set".into());
+        }
         self.recovery = Some(writer);
+        Ok(())
     }
 
     /// Conservative in-memory ownership check, not a health probe.
@@ -723,6 +737,21 @@ mod tests {
         steps.physical_fixture = Some(physical);
 
         (steps, hop, lan, authority)
+    }
+
+    #[test]
+    fn recovery_writer_late_or_repeated_set_is_refused() {
+        // G-31: silently storing a late writer meant checkpoints
+        // never reached the route guard.
+        let writer = || {
+            std::sync::Arc::new(|_: &[u8]| Ok(())) as nextfo_dataplane::tun_windows::RecoveryWriter
+        };
+        let (mut steps, _, _, _) = fixture_steps();
+        steps.set_recovery_writer(writer()).unwrap();
+        assert!(steps.set_recovery_writer(writer()).is_err());
+        let (mut active, _) = active_fixture();
+        assert!(active.set_recovery_writer(writer()).is_err());
+        assert!(active.recovery.is_none());
     }
 
     #[test]

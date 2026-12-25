@@ -293,13 +293,20 @@ impl Record {
 }
 
 impl WindowsTunGuard {
-    /// Service only. Attach before any route or DNS change.
+    /// Service only. Attach before any route or DNS change. G-31:
+    /// re-attaching must not silently drop the journaled DNS undo
+    /// entries or a pending retirement; only the writer is replaced.
     pub fn with_recovery_writer(mut self, writer: RecoveryWriter) -> Self {
-        self.recovery = Some(Journal {
-            writer,
-            retirement_pending: false,
-            dns: vec![],
-        });
+        match &mut self.recovery {
+            Some(journal) => journal.writer = writer,
+            None => {
+                self.recovery = Some(Journal {
+                    writer,
+                    retirement_pending: false,
+                    dns: vec![],
+                });
+            }
+        }
         self
     }
 
