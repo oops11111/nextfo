@@ -73,6 +73,37 @@ fn new_code() -> String {
     String::from_utf16(&text[..38]).unwrap()
 }
 
+/// Stable component identity for one installed file (I-25). MSI component
+/// rules require a ComponentId to always mean the same keypath and
+/// contents across products; deriving it from the list index reassigned
+/// GUIDs to different files whenever list.txt order changed. Hash the
+/// install-relative path instead, so the same file keeps the same GUID in
+/// every build and a moved/renamed file gets a new one. Two FNV-1a lanes
+/// with distinct seeds fill the 128 bits; this is an identity, not a
+/// security boundary. GUIDs differ from the old index-derived ones for
+/// every file: safe here because there is no in-place upgrade — the old
+/// product must be fully uninstalled (removing its components) before a
+/// new package installs.
+fn component_guid(path: &str) -> String {
+    let mut lanes = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
+    for (i, lane) in lanes.iter_mut().enumerate() {
+        for byte in b"nextfo-component\0".iter().chain(path.as_bytes()) {
+            *lane ^= u64::from(*byte) + i as u64;
+            *lane = lane.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&lanes[0].to_le_bytes());
+    b[8..].copy_from_slice(&lanes[1].to_le_bytes());
+    b[6] = (b[6] & 0x0f) | 0x50; // version 5 shape
+    b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
+    format!(
+        "{{{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+        b[13], b[14], b[15]
+    )
+}
+
 fn main() {
     unsafe {
         let name = c(&std::env::args().nth(1).unwrap());
@@ -101,6 +132,7 @@ fn main() {
         ));
         let mut ds = BTreeMap::new();
         ds.insert(String::new(), "APPDIR".to_string());
+        let mut guids = std::collections::BTreeSet::new();
         let mut hdr = vec![];
         let mut data = vec![];
         let mut ui = 0;
@@ -138,9 +170,12 @@ fn main() {
                         format!("N{i:07}.BIN|{p}")
                     };
                     files += &format!("F{i}\tC{i}\t{leaf}\t{}\t\t\t512\t{i}\n", b.len());
-                    comps += &format!(
-                        "C{i}\t{{C2A09705-4729-48C1-B4C2-14F0A0{i:06}}}\t{d}\t256\t\tF{i}\n"
+                    let guid = component_guid(path);
+                    assert!(
+                        guids.insert(guid.clone()),
+                        "component GUID collision {path}"
                     );
+                    comps += &format!("C{i}\t{guid}\t{d}\t256\t\tF{i}\n");
                     fc += &format!("Main\tC{i}\n");
                     if path == "nextfo-ui.exe" {
                         ui = i

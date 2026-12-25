@@ -17,6 +17,10 @@ the staging tree or any user configuration.
   relative paths in list.txt. Run make.exe Nextfo-Fix20-x64.msi and verify.exe
   there. Independently compare every expanded CAB entry with its reviewed input.
   The builder generates fresh product and package codes per local build.
+  Component GUIDs are derived from each file's install-relative path, so
+  the same file keeps the same component identity across builds (they
+  differ from the old list-index GUIDs; the required full uninstall of the
+  old product removes its components first).
   A fresh install checks the actual resolved application directory in a
   deferred SYSTEM action. Only a missing or empty trusted directory under
   the native Program Files root is eligible, with no registered guard or
