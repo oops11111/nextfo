@@ -269,7 +269,9 @@ impl Dataplane for ClashRsSidecar {
         }
         // The scalar dns.listen config enables UDP only in pinned clash-rs.
         // Reserve that protocol while preparing, then release before spawn.
-        // The existing bind race remains; TUN hijack uses the in-process resolver.
+        // G-29: the freed port could be grabbed by a local racer, so
+        // after readiness the UDP table must show the child as the
+        // listener's sole owner (see TunJob::wait_dns_listener_owned).
         let dns_reservation = if tun_mode {
             Some(reserve_dns_listener()?)
         } else {
@@ -374,7 +376,16 @@ impl Dataplane for ClashRsSidecar {
                 })
                 .map_err(|error| DataplaneError::StartFailed(error.to_string()))
             });
+            // G-29: readiness does not prove the child owns the DNS
+            // listener — the reservation was dropped at spawn and a
+            // local racer could hold the port instead. Fail closed.
+            let dns_owned = ready.is_ok() && job.wait_dns_listener_owned();
             ready.map_err(|error| self.rollback_start(error))?;
+            if !dns_owned {
+                return Err(self.rollback_start(DataplaneError::StartFailed(
+                    "loopback DNS listener is not owned by the TUN sidecar".into(),
+                )));
+            }
             self.status = DataplaneStatus::Running;
             return Ok(());
         }

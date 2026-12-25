@@ -56,6 +56,7 @@ fn launch_tree(dir: &Path) -> TunJob {
         dir,
         Vec::new(),
         None,
+        None,
     )
     .unwrap()
 }
@@ -162,6 +163,30 @@ fn directory_pin_denies_write_open_but_allows_new_files_inside() {
 }
 
 #[test]
+fn dns_listener_rows_must_be_solely_owned_by_the_child() {
+    // G-29 raw table values: address/port in network byte order.
+    let addr = u32::from_ne_bytes([127, 0, 0, 1]);
+    let port = 49_152u16;
+    let raw_port = u32::from(port.swap_bytes());
+    assert!(dns_rows_owned_by(&[(addr, raw_port, 42)], port, 42));
+    // A racer holding the freed port rejects, alone or alongside.
+    assert!(!dns_rows_owned_by(&[(addr, raw_port, 7)], port, 42));
+    assert!(!dns_rows_owned_by(
+        &[(addr, raw_port, 42), (addr, raw_port, 7)],
+        port,
+        42
+    ));
+    // No listener yet, another port, or a wildcard bind do not count.
+    assert!(!dns_rows_owned_by(&[], port, 42));
+    assert!(!dns_rows_owned_by(
+        &[(addr, u32::from(53u16.swap_bytes()), 42)],
+        port,
+        42
+    ));
+    assert!(!dns_rows_owned_by(&[(0, raw_port, 42)], port, 42));
+}
+
+#[test]
 fn refuse_profile_created_during_version_probe() {
     use crate::clashrs_sidecar::{prepare_tun_session, sha256_file_hex};
     let dir = scratch();
@@ -237,6 +262,7 @@ fn native_job_rejects_expired_setup_before_creation() {
             &dir,
             Vec::new(),
             None,
+            None,
         )
         .err()
         .expect("expired launch")
@@ -289,6 +315,8 @@ fn native_job_tree_stop_and_retry() {
             process: owned.root_handle().unwrap(),
             job: owned.job.try_clone().unwrap(),
             _pins: Vec::new(),
+            pid: owned.pid,
+            dns_port: None,
         };
         assert!(probe.active().unwrap() >= 2);
         // SAFETY: GetProcessId requires query rights not granted to the waiter.

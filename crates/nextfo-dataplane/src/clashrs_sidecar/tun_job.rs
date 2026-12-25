@@ -12,6 +12,8 @@ use std::ptr::{null, null_mut};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::{
     Foundation::{DuplicateHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    NetworkManagement::IpHelper::{GetExtendedUdpTable, MIB_UDPROW_OWNER_PID, UDP_TABLE_OWNER_PID},
+    Networking::WinSock::AF_INET,
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -28,6 +30,10 @@ pub(super) struct TunJob {
     process: OwnedHandle,
     job: OwnedHandle,
     _pins: Vec<File>,
+    /// Child PID from process creation (G-29 listener-owner check).
+    pid: u32,
+    /// Reserved loopback DNS port the child must own, if any.
+    dns_port: Option<u16>,
 }
 
 fn invalid() -> io::Error {
@@ -135,6 +141,13 @@ impl TunJob {
             return Err(invalid());
         }
         let profile = pin_config(&config, yaml)?;
+        // G-29: remember the reserved port before the reservation is
+        // dropped at process creation; readiness must prove the child
+        // — not a racer who grabbed the freed port — owns the listener.
+        let dns_port = match &dns_reservation {
+            Some(socket) => Some(socket.local_addr().map_err(|_| invalid())?.port()),
+            None => None,
+        };
         let args = ["-d", path_text(&dir)?, "-c", path_text(&config)?];
         Self::launch(
             exe,
@@ -142,6 +155,7 @@ impl TunJob {
             &dir,
             vec![folder, image, profile],
             dns_reservation,
+            dns_port,
         )
     }
 
@@ -151,6 +165,7 @@ impl TunJob {
         directory: &Path,
         pins: Vec<File>,
         dns_reservation: Option<std::net::UdpSocket>,
+        dns_port: Option<u16>,
     ) -> io::Result<Self> {
         let program = path_text(exe)?;
         let app = wide(program)?;
@@ -232,6 +247,8 @@ impl TunJob {
                 process,
                 job,
                 _pins: pins,
+                pid: info.dwProcessId,
+                dns_port,
             })
         }
     }
@@ -267,6 +284,29 @@ impl TunJob {
         }
     }
 
+    /// G-29: the reservation socket is dropped at process creation so
+    /// the child can bind the loopback DNS port; a local racer could
+    /// grab the freed port first and answer hijacked DNS. Readiness is
+    /// therefore not enough: the UDP table must show this child as the
+    /// sole owner of 127.0.0.1:dns_port. Polls briefly because the
+    /// listener may lag SOCKS/TUN readiness. No reservation (tests)
+    /// needs no check; a missing or foreign-owned listener fails.
+    pub(super) fn wait_dns_listener_owned(&self) -> bool {
+        let Some(port) = self.dns_port else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if dns_listener_owned_by(port, self.pid) {
+                return true;
+            }
+            if self.root() != ChildObservation::Running || std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     fn active(&self) -> Result<u32, ()> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: the output is writable and sized for this information class.
@@ -281,6 +321,82 @@ impl TunJob {
         };
         (ok != 0).then_some(info.ActiveProcesses).ok_or(())
     }
+}
+
+/// Raw UDP-table row match (G-29): address and port are stored in
+/// network byte order. The child must be the only owner of the exact
+/// loopback endpoint; a foreign row for the same port rejects even if
+/// a child row also exists.
+fn dns_rows_owned_by(rows: &[(u32, u32, u32)], port: u16, pid: u32) -> bool {
+    let addr = u32::from_ne_bytes([127, 0, 0, 1]);
+    let raw_port = u32::from(port.swap_bytes());
+    let mut owned = false;
+    for &(row_addr, row_port, row_pid) in rows {
+        if row_addr == addr && row_port == raw_port {
+            if row_pid != pid {
+                return false;
+            }
+            owned = true;
+        }
+    }
+    owned
+}
+
+fn dns_listener_owned_by(port: u16, pid: u32) -> bool {
+    // ERROR_INSUFFICIENT_BUFFER: the table grew between sizing calls.
+    const INSUFFICIENT: u32 = 122;
+    let mut size: u32 = 0;
+    for _ in 0..4 {
+        // SAFETY: null table with a size pointer only asks for the
+        // required size; the buffer below is sized from that answer.
+        let rc = unsafe {
+            GetExtendedUdpTable(
+                null_mut(),
+                &mut size,
+                0,
+                u32::from(AF_INET),
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if rc != INSUFFICIENT || size == 0 {
+            return false;
+        }
+        let mut buf = vec![0u32; (size as usize).div_ceil(4)];
+        let mut written = size;
+        // SAFETY: buf holds `size` writable bytes, 4-byte aligned for
+        // the u32 count and rows the API writes.
+        let rc = unsafe {
+            GetExtendedUdpTable(
+                buf.as_mut_ptr().cast(),
+                &mut written,
+                0,
+                u32::from(AF_INET),
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if rc == INSUFFICIENT {
+            size = written;
+            continue;
+        }
+        if rc != 0 || written < 4 {
+            return false;
+        }
+        let count = buf[0] as usize;
+        let row_words = size_of::<MIB_UDPROW_OWNER_PID>() / 4;
+        if 1 + count.saturating_mul(row_words) > (written as usize) / 4 {
+            return false;
+        }
+        let rows: Vec<(u32, u32, u32)> = (0..count)
+            .map(|i| {
+                let base = 1 + i * row_words;
+                (buf[base], buf[base + 1], buf[base + 2])
+            })
+            .collect();
+        return dns_rows_owned_by(&rows, port, pid);
+    }
+    false
 }
 
 impl ChildControl for TunJob {
