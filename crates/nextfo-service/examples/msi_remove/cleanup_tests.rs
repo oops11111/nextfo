@@ -283,7 +283,14 @@ fn repair_root_policy_refuses_unknown_trees_before_any_write() {
     let d = policy.join("dir");
     fs::create_dir(&d).unwrap();
     let file = open(&d, READ_CONTROL).unwrap();
-    assert_eq!(classify_policy(&file), Policy::Other, "owner is the test user");
+    // A desktop user owns the directory (Other); a runner's elevated admin
+    // token creates it owned by Administrators with inherited write grants.
+    // Either way it is not the exact service-private policy.
+    assert!(
+        matches!(classify_policy(&file), Policy::Other | Policy::InheritedWrite),
+        "unexpected policy {:?}",
+        classify_policy(&file)
+    );
     drop(file);
 }
 
@@ -313,7 +320,11 @@ fn repair_refuses_before_rewriting_a_root_with_a_system_owned_subdirectory() {
         "unexpected refusal {err}"
     );
     let logs = open(&root.join("logs"), READ_CONTROL).unwrap();
-    assert_eq!(classify_policy(&logs), Policy::Other);
+    assert!(
+        matches!(classify_policy(&logs), Policy::Other | Policy::InheritedWrite),
+        "unexpected policy {:?}",
+        classify_policy(&logs)
+    );
 }
 
 #[test]
