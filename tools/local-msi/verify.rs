@@ -41,7 +41,7 @@ unsafe fn verify_shortcuts(db: u32) {
     ok(MsiDatabaseOpenViewW(db, query.as_ptr(), &mut view));
     ok(MsiViewExecute(view, 0));
     let mut row = 0;
-    for _ in 0..2 {
+    for _ in 0..1 {
         ok(MsiViewFetch(view, &mut row));
         ok(MsiCloseHandle(row));
     }
@@ -64,10 +64,7 @@ unsafe fn verify_shortcuts(db: u32) {
             .next(),
         Some("nextfo-ui.exe")
     );
-    for (name, directory, args) in [
-        ("StartNextfo", "ProgramMenuFolder", ""),
-        ("StartupNextfo", "StartupFolder", "--startup"),
-    ] {
+    for (name, directory, args) in [("StartNextfo", "ProgramMenuFolder", "")] {
         assert_eq!(
             cell(db, "Directory", "Directory_Parent", "Directory", directory),
             "TARGETDIR"
@@ -242,7 +239,7 @@ fn main() {
         ok(MsiCloseHandle(db));
         ok(MsiCloseHandle(h));
         println!(
-            "PASS MSI metadata, manual and --startup shortcut ownership, action binding, order {order:?}, 9 restricted condition scenarios"
+            "PASS MSI metadata, manual shortcut ownership (no autostart), action binding, order {order:?}, 9 restricted condition scenarios"
         );
     }
 }
