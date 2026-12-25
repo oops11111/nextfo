@@ -117,6 +117,8 @@ mod front_observations_cases {
                     assert_eq!(c.on_network_change(), NetChangeReport::NoSession);
                 }
                 2 => {
+                    // S-42: imports need an idle session.
+                    send(&mut c, &mut tx, Request::Disconnect);
                     assert!(send(
                         &mut c,
                         &mut tx,
@@ -129,6 +131,8 @@ mod front_observations_cases {
                     .is_none());
                 }
                 3 => {
+                    // S-42: imports need an idle session.
+                    send(&mut c, &mut tx, Request::Disconnect);
                     assert!(send(
                         &mut c,
                         &mut tx,

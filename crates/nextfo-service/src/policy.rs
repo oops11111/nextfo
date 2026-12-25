@@ -132,10 +132,23 @@ pub fn policy(request: &Request) -> RequestPolicy {
         Request::Disconnect => change(AuditOp::Disconnect),
         Request::Unlock { .. } | Request::ReleaseProtection { .. } => change(AuditOp::Unlock),
         Request::Retry => change(AuditOp::Retry),
-        Request::ImportLanding { .. } => gated(Op::ImportLanding, change(AuditOp::ImportLanding)),
-        Request::ImportSubscription { .. } => {
-            gated(Op::UpdateSubscription, change(AuditOp::ImportSubscription))
-        }
+        // S-42: importing activates the new landing (or replaces the
+        // front source), so a running session's Retry would silently
+        // switch exits. Same idle precondition as SelectExit/ImportExits.
+        Request::ImportLanding { .. } => RequestPolicy {
+            gate: Gate::Central(
+                Op::ImportLanding,
+                Precondition::IdleSession("disconnect before importing a landing"),
+            ),
+            ..change(AuditOp::ImportLanding)
+        },
+        Request::ImportSubscription { .. } => RequestPolicy {
+            gate: Gate::Central(
+                Op::UpdateSubscription,
+                Precondition::IdleSession("disconnect before importing a subscription"),
+            ),
+            ..change(AuditOp::ImportSubscription)
+        },
         // Its session and guard conditions are still in the handler.
         Request::UpdateSubscription { .. } => {
             gated(Op::UpdateSubscription, change(AuditOp::UpdateSubscription))
@@ -189,6 +202,26 @@ mod tests {
     }
 
     #[test]
+    fn imports_need_an_idle_session() {
+        // S-42: an import must not change the exit or front source
+        // under a running session.
+        assert_eq!(
+            gate(Request::ImportLanding { path: "x".into() }),
+            Gate::Central(
+                Op::ImportLanding,
+                Precondition::IdleSession("disconnect before importing a landing")
+            )
+        );
+        assert_eq!(
+            gate(Request::ImportSubscription { path: "x".into() }),
+            Gate::Central(
+                Op::UpdateSubscription,
+                Precondition::IdleSession("disconnect before importing a subscription")
+            )
+        );
+    }
+
+    #[test]
     fn plain_reads_need_nothing() {
         assert_eq!(policy(&Request::Status), read(None));
     }
@@ -201,14 +234,6 @@ mod tests {
             (Request::OpenLogDir, Op::OpenLogDir),
             (Request::ListFronts, Op::ListFronts),
             (Request::FrontObservations, Op::ListFronts),
-            (
-                Request::ImportLanding { path: "x".into() },
-                Op::ImportLanding,
-            ),
-            (
-                Request::ImportSubscription { path: "x".into() },
-                Op::UpdateSubscription,
-            ),
         ] {
             let expected = Gate::Central(op, Precondition::None);
             assert_eq!(gate(request), expected, "{op:?}");
