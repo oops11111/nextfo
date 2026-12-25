@@ -13,10 +13,13 @@
 //! because only leftover session directories are cleaned). The legacy
 //! CLI location `%USERPROFILE%\.nextfo\first-hop-cache.txt` is
 //! deprecated: the service must never read it (a user-writable file must
-//! not choose the address the service permits), so CLI entries reach the
-//! service only by migration. The CLI therefore uses
-//! [`MigratingFileHopCache`]: reads canonical-then-legacy, writes
-//! canonical (merging legacy entries in, never deleting the legacy file)
+//! not choose the address the service permits). G-14: legacy entries are
+//! never copied into the canonical file either — a planted legacy entry
+//! for another hostname must not become an address the service trusts.
+//! Only a fresh resolution for the host being stored reaches canonical.
+//! The CLI therefore uses [`MigratingFileHopCache`]: reads
+//! canonical-then-legacy (its own fallback), writes canonical (existing
+//! canonical entries plus the fresh one, never deleting the legacy file)
 //! when the run directory already exists, and falls back to writing the
 //! legacy file when canonical is inaccessible (unelevated CLI, service
 //! never installed) so standalone cache semantics are not silently lost.
@@ -177,24 +180,24 @@ impl HopCache for MigratingFileHopCache {
         if addrs.is_empty() {
             return Err("refusing to cache an empty address list".into());
         }
-        // Merge legacy under primary so migrated entries survive, then
-        // the fresh resolution wins. The legacy file is never deleted.
-        let mut map = self
-            .legacy
-            .as_ref()
-            .map(FileHopCache::read_map)
-            .unwrap_or_default();
-        map.extend(self.primary.read_map());
-        map.insert(key, addrs.to_vec());
+        // G-14: only the fresh resolution for this host may enter the
+        // canonical file. Legacy entries are user-writable and are
+        // never copied across; other canonical entries are preserved.
+        let mut map = self.primary.read_map();
+        map.insert(key.clone(), addrs.to_vec());
         match self.primary.write_map(&map) {
             Ok(()) => Ok(()),
             Err(primary_error) => match &self.legacy {
                 // Canonical inaccessible (unelevated, run directory not
                 // created by the service): keep standalone semantics by
-                // writing the merged map to the legacy file instead.
-                Some(legacy) => legacy
-                    .write_map(&map)
-                    .map_err(|legacy_error| format!("{primary_error}; {legacy_error}")),
+                // writing legacy-plus-fresh to the legacy file instead.
+                Some(legacy) => {
+                    let mut legacy_map = legacy.read_map();
+                    legacy_map.insert(key, addrs.to_vec());
+                    legacy
+                        .write_map(&legacy_map)
+                        .map_err(|legacy_error| format!("{primary_error}; {legacy_error}"))
+                }
                 None => Err(primary_error),
             },
         }
@@ -230,7 +233,18 @@ pub fn canonical_cache_path() -> Option<PathBuf> {
 
 /// [`canonical_cache_path`] over an explicit `ProgramData` value.
 pub fn canonical_cache_path_from(program_data: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let program_data = program_data.filter(|value| !value.is_empty())?;
+    // G-14: the environment is caller-controlled. Accept only an
+    // absolute local drive path (the shape Windows sets); a relative
+    // or UNC value must not redirect the trusted cache location.
+    let program_data = program_data.filter(|value| {
+        let text = value.to_string_lossy();
+        let bytes = text.as_bytes();
+        bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+            && !text.contains("..")
+    })?;
     Some(
         PathBuf::from(program_data)
             .join("Nextfo")
@@ -671,10 +685,20 @@ mod tests {
         );
         assert_eq!(canonical_cache_path_from(None), None);
         assert_eq!(canonical_cache_path_from(Some("".into())), None);
+        // G-14: caller-controlled environment shapes are refused.
+        assert_eq!(canonical_cache_path_from(Some("relative".into())), None);
+        assert_eq!(
+            canonical_cache_path_from(Some("\\\\server\\share".into())),
+            None
+        );
+        assert_eq!(
+            canonical_cache_path_from(Some("C:\\ProgramData\\..\\evil".into())),
+            None
+        );
     }
 
     #[test]
-    fn migrating_cache_merges_legacy_into_primary_and_prefers_primary() {
+    fn migrating_cache_never_copies_legacy_into_primary() {
         let dir = unique_dir();
         let primary_path = dir.join("run").join(CACHE_FILE_NAME);
         fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
@@ -694,16 +718,13 @@ mod tests {
             cache.load("front.example.com"),
             Some(vec![ip("203.0.113.30")])
         );
-        // A store migrates the legacy-only entry into the primary file
-        // and leaves the legacy file in place.
+        // G-14: a store writes only the fresh entry to primary; the
+        // legacy-only entry must not cross into the trusted file.
         cache
             .store("new.example.com", &[ip("203.0.113.40")])
             .unwrap();
         let reopened = FileHopCache::new(primary_path);
-        assert_eq!(
-            reopened.load("front.example.com"),
-            Some(vec![ip("203.0.113.30")])
-        );
+        assert_eq!(reopened.load("front.example.com"), None);
         assert_eq!(reopened.load("example.com"), Some(vec![ip("203.0.113.20")]));
         assert_eq!(
             reopened.load("new.example.com"),
