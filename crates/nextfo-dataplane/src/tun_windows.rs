@@ -1770,8 +1770,9 @@ fn cleanup_split_defaults(runner: &dyn Runner) -> Result<(), String> {
            }}\n\
            if ($rows.Count -ne 1) {{ return 'conflict' }}\n\
            $rows[0] | Remove-NetRoute -Confirm:$false -ErrorAction Stop\n\
-           $left = @(Get-SplitRows $destination |\n\
-             Where-Object {{ $_.InterfaceIndex -eq $adapters[0].ifIndex }})\n\
+           # G-13: re-check every interface, not just the TUN adapter:\n\
+           # a duplicate row elsewhere still blackholes or bypasses.\n\
+           $left = @(Get-SplitRows $destination)\n\
            if ($left.Count -eq 0) {{ return 'removed' }}\n\
            return 'conflict'\n\
          }}\n\
@@ -3185,6 +3186,13 @@ mod tests {
             script.contains("$adapters = @(Get-NetAdapter -Name 'nextfo'")
                 && script.contains("if ($adapters.Count -ne 1)"),
             "cleanup requires exactly one same-named adapter: {script}"
+        );
+        // G-13: after removal the leftover check covers every
+        // interface; a same-key row elsewhere must yield conflict,
+        // not a false 'removed'.
+        assert!(
+            script.contains("$left = @(Get-SplitRows $destination)"),
+            "leftover check is interface-wide: {script}"
         );
         assert!(
             script.contains("function Get-SplitRows") && !script.contains("if ($adapter)"),
