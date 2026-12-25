@@ -449,3 +449,35 @@ fn normal_retirement_failure_keeps_owner_and_retries_only_the_smaller_record() {
     assert!(!g.has_cleanup_resources());
     journal::replay_with(&log.latest(), fake.as_ref()).unwrap();
 }
+
+#[test]
+fn replay_stuck_entry_does_not_stall_later_entries() {
+    // G-10: an Uncertain route still present stays pending, but the
+    // Created route behind it is still removed and retired.
+    let route = |last: u8| {
+        serde_json::json!({
+            "destination": format!("192.0.2.{last}"),
+            "prefix": 32,
+            "interface": 12,
+            "next_hop": "192.0.2.1",
+        })
+    };
+    let record = serde_json::json!({
+        "version": 1,
+        "primary": {"index": 12, "guid": identity(12)},
+        "routes": [[route(9), "Uncertain"], [route(10), "Created"]],
+        "dns": [],
+        "check_splits": false,
+    })
+    .to_string()
+    .into_bytes();
+    let log = Arc::new(Recording::default());
+    let replay = Fake::default();
+    replay.give(PRESENT);
+    replay.give(REMOVED);
+    assert!(journal::replay_with_writer(&record, &replay, log.writer()).is_err());
+    assert_eq!(replay.calls().len(), 2);
+    assert!(replay.calls()[1].contains("Remove-NetRoute"));
+    let saved: serde_json::Value = serde_json::from_slice(&log.latest()).unwrap();
+    assert_eq!(saved["routes"].as_array().unwrap().len(), 1);
+}

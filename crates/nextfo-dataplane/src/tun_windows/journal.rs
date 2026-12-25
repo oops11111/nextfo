@@ -470,23 +470,63 @@ pub(super) fn replay_with_writer(
     }
     let mut record: Record = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     record.validate()?;
-    // Retire each verified family or route before advancing. No later
-    // mutation is permitted if the durable record could not be replaced.
-    while let Some(entry) = record.dns.first().cloned() {
-        entry.restore(runner, |family| {
-            retire_dns(&mut record.dns, 0, family);
+    // G-10: one stuck entry (a removed NIC, an Uncertain route still
+    // present) must not stall the whole replay forever. Attempt every
+    // entry, retire and durably save each success, keep failures in
+    // the record, and report pending at the end. A save failure still
+    // aborts: no later mutation without a durable record.
+    let mut incomplete = false;
+    let mut i = 0;
+    while i < record.dns.len() {
+        let entry = record.dns[i].clone();
+        let before = record.dns.len();
+        match entry.restore(runner, |family| {
+            retire_dns(&mut record.dns, i, family);
             record.save(&writer)
-        })?;
+        }) {
+            Ok(()) => {
+                // Fully retired entries shrink the list; a partially
+                // retired entry stays and is not retried this replay.
+                if record.dns.len() == before {
+                    i += 1;
+                }
+            }
+            Err(_) => {
+                incomplete = true;
+                i += 1;
+            }
+        }
     }
-    while let Some((route, owner)) = record.routes.first() {
-        restore_exact(runner, &record.primary.guid, route, *owner).map_err(|_| pending())?;
-        record.routes.remove(0);
-        record.save(&writer)?;
+    let mut i = 0;
+    while i < record.routes.len() {
+        let (route, owner) = &record.routes[i];
+        match restore_exact(runner, &record.primary.guid, route, *owner) {
+            Ok(()) => {
+                record.routes.remove(i);
+                record.save(&writer)?;
+            }
+            Err(_) => {
+                incomplete = true;
+                i += 1;
+            }
+        }
     }
     if record.check_splits {
-        check_splits(runner)?;
-        record.check_splits = false;
-        record.save(&writer)?;
+        // Split defaults have no create receipt in the record, so
+        // replay still never deletes them (ownership rule); presence
+        // keeps the record pending for the orphan-recovery command,
+        // but no longer blocks retiring everything above.
+        match check_splits(runner) {
+            Ok(()) => {
+                record.check_splits = false;
+                record.save(&writer)?;
+            }
+            Err(_) => incomplete = true,
+        }
     }
-    Ok(())
+    if incomplete {
+        Err(pending())
+    } else {
+        Ok(())
+    }
 }
