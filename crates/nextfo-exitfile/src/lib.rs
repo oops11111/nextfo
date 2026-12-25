@@ -34,7 +34,32 @@ pub struct ExitFile {
     /// Rust callers now receive a protected value instead of a plain
     /// string. Use `is_some()` for availability and [`Secret::expose`] only
     /// where the original, trimmed address is required. Never log it.
+    ///
+    /// Plain `http://` is still accepted for compatibility (C-35):
+    /// a check endpoint on the user's own VPS may have no
+    /// certificate, and rejecting it here would also break loading
+    /// already-stored exits, since import and load share this
+    /// parser. But an http response can be forged by anyone on the
+    /// landing-to-check-server path, so exit verification over http
+    /// proves less than over https; callers should surface
+    /// [`ExitFile::check_url_is_plaintext_http`] at import time.
     pub check_url: Option<Secret>,
+}
+
+impl ExitFile {
+    /// Whether the configured check URL uses plaintext `http://`
+    /// (C-35), in which case the exit-check response is forgeable
+    /// on the landing-side network path. `false` when no check URL
+    /// is configured or it uses https. Import paths should warn on
+    /// `true`; stored exits keep loading either way.
+    pub fn check_url_is_plaintext_http(&self) -> bool {
+        self.check_url.as_ref().is_some_and(|url| {
+            let value = url.expose().trim_start();
+            value
+                .get(..7)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        })
+    }
 }
 
 /// Errors raised while parsing a landing file.
@@ -632,6 +657,7 @@ mod tests {
             file.check_url.as_ref().map(Secret::expose),
             Some("https://check.example.com/ip")
         );
+        assert!(!file.check_url_is_plaintext_http());
         match &file.landing.params {
             LandingParams::VlessReality {
                 uuid,
@@ -678,6 +704,7 @@ mod tests {
     fn parses_ss_aead_without_check_url() {
         let file = parse_fixture("ss-aead-no-checkurl.yaml").unwrap();
         assert_eq!(file.check_url, None);
+        assert!(!file.check_url_is_plaintext_http());
         assert!(file.landing.enabled_for_connect());
         match &file.landing.params {
             LandingParams::SsAead { method, password } => {
@@ -698,6 +725,8 @@ mod tests {
             file.check_url.as_ref().map(Secret::expose),
             Some("http://check.example.com/ip")
         );
+        // C-35: http stays loadable but is explicitly classifiable.
+        assert!(file.check_url_is_plaintext_http());
         match &file.landing.params {
             LandingParams::Hysteria2 { password, sni } => {
                 assert_eq!(password.expose(), "example-password-not-real");
