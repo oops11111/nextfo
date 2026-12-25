@@ -118,7 +118,9 @@ impl<'a> WfpBackend<'a> {
 impl Drop for WfpBackend<'_> {
     fn drop(&mut self) {
         if self.in_txn {
-            txn_flow::Backend::abort(self);
+            // Panic safety only: the explicit flow path reports abort
+            // failures (G-24); drop has nowhere to report to.
+            let _ = txn_flow::Backend::abort(self);
         }
     }
 }
@@ -145,13 +147,18 @@ impl txn_flow::Backend for WfpBackend<'_> {
         Ok(())
     }
 
-    fn abort(&mut self) {
-        if self.in_txn {
-            unsafe {
-                let _ = FwpmTransactionAbort0(self.engine.0);
-            }
-            self.in_txn = false;
+    fn abort(&mut self) -> Result<(), GuardError> {
+        if !self.in_txn {
+            return Ok(());
         }
+        // G-24: surface the return code. `in_txn` stays set on
+        // failure so drop retries the abort instead of forgetting an
+        // open transaction.
+        check("FwpmTransactionAbort0", unsafe {
+            FwpmTransactionAbort0(self.engine.0)
+        })?;
+        self.in_txn = false;
+        Ok(())
     }
 
     fn cleanup_in_txn(&mut self) -> Result<CleanupReport, GuardError> {

@@ -33,8 +33,10 @@ pub(crate) trait Backend {
     fn begin(&mut self) -> Result<(), GuardError>;
     /// `FwpmTransactionCommit0`.
     fn commit(&mut self) -> Result<(), GuardError>;
-    /// `FwpmTransactionAbort0`. Best effort; errors are ignored.
-    fn abort(&mut self);
+    /// `FwpmTransactionAbort0`. A failure is reported (G-24), never
+    /// silently dropped: the caller cannot claim the transaction was
+    /// discarded.
+    fn abort(&mut self) -> Result<(), GuardError>;
     /// Deletes every Nextfo object inside the open transaction.
     fn cleanup_in_txn(&mut self) -> Result<CleanupReport, GuardError>;
     /// Adds the Nextfo provider and sublayer inside the open transaction.
@@ -51,10 +53,16 @@ fn in_txn<B: Backend, T>(
 ) -> Result<T, GuardError> {
     backend.begin()?;
     let result = body(backend).and_then(|value| backend.commit().map(|()| value));
-    if result.is_err() {
-        backend.abort();
+    match result {
+        Ok(value) => Ok(value),
+        Err(cause) => match backend.abort() {
+            Ok(()) => Err(cause),
+            Err(abort) => Err(GuardError::AbortFailed {
+                cause: Box::new(cause),
+                abort: Box::new(abort),
+            }),
+        },
     }
-    result
 }
 
 /// Deletes every Nextfo object in one transaction.
@@ -100,6 +108,10 @@ pub(crate) fn apply<B: Backend>(
     });
     match attempt {
         Ok(report) => Ok(report),
+        // G-24: the abort failed, so the staged state is unknown; do
+        // not run the kept-previous / first-install classification
+        // (and especially not a cleanup that assumes a clean abort).
+        Err(cause @ GuardError::AbortFailed { .. }) => Err(cause),
         Err(cause) if had_previous == Some(true) => {
             // G-15: do not claim the previous policy is still enforced
             // on the strength of the pre-attempt probe alone. Re-probe
@@ -147,6 +159,7 @@ mod tests {
         Provider,
         Filter(usize),
         Commit,
+        Abort,
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -221,13 +234,15 @@ mod tests {
             self.committed = self.staged.take().expect("commit without txn");
             Ok(())
         }
-        fn abort(&mut self) {
+        fn abort(&mut self) -> Result<(), GuardError> {
             self.aborts += 1;
+            self.trip(Fail::Abort, "FwpmTransactionAbort0")?;
             self.staged = None;
             if self.remove_on_abort {
                 // Another administrator removed the policy externally.
                 self.committed = State::default();
             }
+            Ok(())
         }
         fn cleanup_in_txn(&mut self) -> Result<CleanupReport, GuardError> {
             self.cleanups += 1;
@@ -528,5 +543,40 @@ mod tests {
         assert_eq!(r.filters_deleted, 2);
         assert!(f.committed.is_clean());
         assert!(cleanup(&mut f).unwrap().was_noop());
+    }
+
+    #[test]
+    fn abort_failure_is_reported_not_classified() {
+        // G-24: a failed abort surfaces as AbortFailed carrying both
+        // errors; it is neither KeptPrevious nor RolledBack, and no
+        // follow-up cleanup transaction runs on a dirty abort.
+        let mut f = installed();
+        f.fail = Some(Fail::Abort);
+        let err = apply(&mut f, &new_rules(), Some(0)).expect_err("fault + abort failure");
+        match &err {
+            GuardError::AbortFailed { cause, abort } => {
+                assert_eq!(**cause, GuardError::Injected);
+                assert!(matches!(
+                    **abort,
+                    GuardError::Wfp {
+                        op: "FwpmTransactionAbort0",
+                        ..
+                    }
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(err.to_string().contains("state is unknown"), "{err}");
+        assert_eq!(f.begins, 1, "no cleanup txn after a failed abort");
+        // Cleanup path reports it the same way.
+        let mut f = Fake {
+            fail: Some(Fail::Abort),
+            ..Default::default()
+        };
+        // Force the body to fail so abort is attempted: commit fault
+        // would mask the abort fault in the fake's single-fault model,
+        // so use apply on a clean fake instead.
+        let err = apply(&mut f, &new_rules(), Some(1)).expect_err("fault + abort failure");
+        assert!(matches!(err, GuardError::AbortFailed { .. }), "{err:?}");
     }
 }

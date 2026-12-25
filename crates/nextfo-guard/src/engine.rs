@@ -49,6 +49,15 @@ pub enum GuardError {
     },
     /// Fault injected by an ignored admin test.
     Injected,
+    /// The transaction abort itself failed (G-24). The staged changes
+    /// may or may not have been discarded, so neither "previous policy
+    /// kept" nor "rolled back" may be claimed from this error alone.
+    AbortFailed {
+        /// The original failure that triggered the abort.
+        cause: Box<GuardError>,
+        /// The abort failure.
+        abort: Box<GuardError>,
+    },
     /// Re-apply failed while a Nextfo policy was already installed. The
     /// transaction was aborted, so the previous policy is still in force
     /// (fail-closed). No cleanup ran.
@@ -72,6 +81,9 @@ impl GuardError {
             GuardError::Wfp { code, .. } => *code == ERROR_ACCESS_DENIED || *code == E_ACCESSDENIED,
             GuardError::RolledBack { cause, .. } | GuardError::KeptPrevious { cause } => {
                 cause.is_access_denied()
+            }
+            GuardError::AbortFailed { cause, abort } => {
+                cause.is_access_denied() || abort.is_access_denied()
             }
             _ => false,
         }
@@ -99,6 +111,10 @@ impl fmt::Display for GuardError {
                 Ok(())
             }
             GuardError::Injected => write!(f, "injected test fault"),
+            GuardError::AbortFailed { cause, abort } => write!(
+                f,
+                "apply/cleanup failed ({cause}) and aborting the WFP transaction also failed ({abort}); the installed state is unknown. Check `nextfo-cli guard status` before trusting the block, and remove it with `nextfo-cli guard unlock --i-understand` if it is not the intended policy"
+            ),
             GuardError::KeptPrevious { cause } => write!(
                 f,
                 "re-apply failed ({cause}); transaction aborted; the previous Nextfo policy is still installed and enforced (fail-closed). Fix the cause and re-run apply, or remove it with `nextfo-cli guard unlock --i-understand`"
