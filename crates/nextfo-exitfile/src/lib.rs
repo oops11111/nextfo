@@ -43,10 +43,12 @@ pub enum ExitFileError {
     /// The file was empty or contained only whitespace.
     #[error("empty file")]
     EmptyFile,
-    /// The text was not valid YAML.
+    /// The text was not valid YAML. Payload is position only: the
+    /// serde message can quote the offending scalar, which may be a
+    /// misplaced secret (C-28).
     #[error("invalid yaml: {0}")]
     InvalidYaml(String),
-    /// The text was not valid JSON.
+    /// The text was not valid JSON. Payload is position only (C-28).
     #[error("invalid json: {0}")]
     InvalidJson(String),
     /// The file was not valid UTF-8.
@@ -64,12 +66,14 @@ pub enum ExitFileError {
     /// A required field was missing or empty.
     #[error("missing field: {0}")]
     MissingField(&'static str),
-    /// `protocol` was not recognized.
-    #[error("unknown protocol: {0}")]
-    UnknownProtocol(String),
+    /// `protocol` was not recognized. The value is not echoed: a
+    /// misplaced secret must not reach logs through the error (C-28).
+    #[error("unknown protocol")]
+    UnknownProtocol,
     /// Shadowsocks method is not one of the supported AEAD methods.
-    #[error("unsupported ss method: {0}")]
-    UnsupportedSsMethod(String),
+    /// The value is not echoed (C-28).
+    #[error("unsupported ss method")]
+    UnsupportedSsMethod,
     /// `port` was missing or zero.
     #[error("invalid port")]
     InvalidPort,
@@ -77,11 +81,12 @@ pub enum ExitFileError {
     #[error("invalid check_url")]
     InvalidCheckUrl,
     /// VLESS `flow` was present and is not `xtls-rprx-vision`.
-    #[error("unsupported vless flow: {0}")]
-    UnsupportedFlow(String),
-    /// `network` was present and is not `tcp`.
-    #[error("unsupported network: {0}")]
-    UnsupportedNetwork(String),
+    /// The value is not echoed (C-28).
+    #[error("unsupported vless flow")]
+    UnsupportedFlow,
+    /// `network` was present and is not `tcp`. Value not echoed (C-28).
+    #[error("unsupported network")]
+    UnsupportedNetwork,
     /// A transport/plugin field this format does not support was present.
     #[error("unsupported field: {0}")]
     UnsupportedField(&'static str),
@@ -121,12 +126,17 @@ pub fn parse_str(text: &str) -> Result<ExitFile, ExitFileError> {
         return Err(ExitFileError::EmptyFile);
     }
     if trimmed.starts_with('{') {
-        let raw: RawFile =
-            serde_json::from_str(trimmed).map_err(|e| ExitFileError::InvalidJson(e.to_string()))?;
+        let raw: RawFile = serde_json::from_str(trimmed).map_err(|e| {
+            ExitFileError::InvalidJson(format!("line {}, column {}", e.line(), e.column()))
+        })?;
         raw.into_exit_file()
     } else {
-        let raw: RawFile =
-            serde_yaml::from_str(trimmed).map_err(|e| ExitFileError::InvalidYaml(e.to_string()))?;
+        let raw: RawFile = serde_yaml::from_str(trimmed).map_err(|e| {
+            ExitFileError::InvalidYaml(match e.location() {
+                Some(loc) => format!("line {}, column {}", loc.line(), loc.column()),
+                None => "unknown position".to_string(),
+            })
+        })?;
         raw.into_exit_file()
     }
 }
@@ -374,7 +384,7 @@ impl RawLanding {
             .filter(|s| !s.is_empty())
         {
             if !network.eq_ignore_ascii_case("tcp") {
-                return Err(ExitFileError::UnsupportedNetwork(network.to_string()));
+                return Err(ExitFileError::UnsupportedNetwork);
             }
             // P1-21 residual: `network: tcp` is meaningful only for the
             // TCP landings. On Hysteria2 (UDP) it would be silently
@@ -453,7 +463,7 @@ impl RawLanding {
                     .unwrap_or(DEFAULT_VLESS_FLOW)
                     .to_string();
                 if flow != DEFAULT_VLESS_FLOW {
-                    return Err(ExitFileError::UnsupportedFlow(flow));
+                    return Err(ExitFileError::UnsupportedFlow);
                 }
                 let mut reality = self
                     .reality
@@ -478,8 +488,8 @@ impl RawLanding {
             }
             "ss-aead" => {
                 let method_name = required_string(self.method.take(), "method")?;
-                let method = SsMethod::parse_name(&method_name)
-                    .ok_or(ExitFileError::UnsupportedSsMethod(method_name))?;
+                let method =
+                    SsMethod::parse_name(&method_name).ok_or(ExitFileError::UnsupportedSsMethod)?;
                 let password =
                     Secret::new(required_secret_string(self.password.take(), "password")?);
                 LandingParams::SsAead { method, password }
@@ -491,7 +501,7 @@ impl RawLanding {
                     Secret::new(required_secret_string(self.password.take(), "password")?);
                 LandingParams::Hysteria2 { password, sni }
             }
-            other => return Err(ExitFileError::UnknownProtocol(other.to_string())),
+            _other => return Err(ExitFileError::UnknownProtocol),
         };
 
         let support = nextfo_core::capability::landing_capabilities(&params).support;
@@ -681,10 +691,7 @@ landing:
             "server_name: \"example.com\"\n  flow: xtls-rprx-origin",
         ))
         .unwrap_err();
-        assert_eq!(
-            err,
-            ExitFileError::UnsupportedFlow("xtls-rprx-origin".into())
-        );
+        assert_eq!(err, ExitFileError::UnsupportedFlow);
         // Non-TCP network.
         for network in ["ws", "grpc", "xhttp"] {
             let text = base.replace(
@@ -693,7 +700,7 @@ landing:
             );
             assert_eq!(
                 parse_str(&text).unwrap_err(),
-                ExitFileError::UnsupportedNetwork(network.into()),
+                ExitFileError::UnsupportedNetwork,
                 "{network}"
             );
         }
@@ -784,12 +791,10 @@ landing:
 
     #[test]
     fn rejects_unknown_protocol() {
-        match parse_fixture("unknown-protocol.yaml").unwrap_err() {
-            ExitFileError::UnknownProtocol(name) => {
-                assert_eq!(name, "not-a-real-protocol");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_eq!(
+            parse_fixture("unknown-protocol.yaml").unwrap_err(),
+            ExitFileError::UnknownProtocol
+        );
     }
 
     #[test]
@@ -810,11 +815,33 @@ landing:
     }
 
     #[test]
-    fn rejects_unsupported_ss_method() {
-        match parse_fixture("ss-bad-method.yaml").unwrap_err() {
-            ExitFileError::UnsupportedSsMethod(method) => assert_eq!(method, "rc4-md5"),
-            other => panic!("unexpected error: {other:?}"),
+    fn errors_never_echo_misplaced_secret() {
+        // C-28: document-level serde errors and field-value errors must
+        // not carry the offending value into logs.
+        let secret = "fixture-secret-value";
+        let docs = [
+            format!("version: {secret}\nlanding: {{}}\n"),
+            format!("{{\"version\": \"{secret}\"}}"),
+            format!(
+                "version: 1\nlanding:\n  name: x\n  protocol: {secret}\n  server: 203.0.113.10\n  port: 443\n"
+            ),
+            format!(
+                "version: 1\nlanding:\n  name: x\n  protocol: ss-aead\n  server: 203.0.113.10\n  port: 443\n  method: {secret}\n  password: pw\n"
+            ),
+        ];
+        for doc in docs {
+            let err = parse_str(&doc).unwrap_err();
+            assert!(!err.to_string().contains(secret), "{err}");
+            assert!(!format!("{err:?}").contains(secret), "{err:?}");
         }
+    }
+
+    #[test]
+    fn rejects_unsupported_ss_method() {
+        assert_eq!(
+            parse_fixture("ss-bad-method.yaml").unwrap_err(),
+            ExitFileError::UnsupportedSsMethod
+        );
     }
 
     #[test]
@@ -1047,7 +1074,7 @@ landing:
             let text = text.replace(" AES-256-GCM ", bad);
             assert_eq!(
                 parse_str(&text).unwrap_err(),
-                ExitFileError::UnsupportedSsMethod(bad.into()),
+                ExitFileError::UnsupportedSsMethod,
                 "{bad}"
             );
         }

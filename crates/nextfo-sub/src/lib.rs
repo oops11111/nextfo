@@ -92,6 +92,9 @@ fn zero_query_pairs(pairs: &mut [(String, String)]) {
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SubError {
     /// The text was not valid YAML when a Clash document was expected.
+    /// Payload is position only ("line L, column C"): the serde message
+    /// can quote the offending scalar, which may be a misplaced secret
+    /// (C-28), so it must never be carried here.
     #[error("invalid yaml: {0}")]
     InvalidYaml(String),
     /// The document had no `proxies` list and was not share-link text.
@@ -371,8 +374,12 @@ pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
     // the whole document and discarding every usable node. Only a
     // structurally invalid document (not YAML, `proxies` not a list)
     // still fails the parse as a whole.
-    let doc: ClashDoc =
-        serde_yaml::from_str(text).map_err(|e| SubError::InvalidYaml(e.to_string()))?;
+    let doc: ClashDoc = serde_yaml::from_str(text).map_err(|e| {
+        SubError::InvalidYaml(match e.location() {
+            Some(loc) => format!("line {}, column {}", loc.line(), loc.column()),
+            None => "unknown position".to_string(),
+        })
+    })?;
     let Some(proxies) = doc.proxies else {
         return Err(SubError::NoProxies);
     };
@@ -2240,6 +2247,16 @@ mod tests {
             SubError::InvalidYaml(_) => {}
             other => panic!("expected invalid yaml, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn document_error_never_echoes_misplaced_secret() {
+        // C-28: a secret pasted where a list belongs must not come back
+        // in the error (serde quotes the offending scalar).
+        let err = parse_clash_yaml("proxies: fixture-secret-value\n").unwrap_err();
+        assert!(matches!(err, SubError::InvalidYaml(_)));
+        assert!(!err.to_string().contains("fixture-secret-value"), "{err}");
+        assert!(!format!("{err:?}").contains("fixture-secret-value"));
     }
 
     #[test]
