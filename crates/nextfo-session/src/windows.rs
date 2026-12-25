@@ -197,6 +197,9 @@ pub struct WindowsTunSteps {
     /// S-13 live TUN-presence probe throttle / consecutive-miss count.
     last_tun_presence_probe: Option<Instant>,
     tun_presence_misses: u32,
+    /// G-17: LUID observed at setup; the live probe must match it, not
+    /// merely find some up adapter with the TUN name.
+    tun_luid: Option<u64>,
 }
 
 /// Passive facts from the owned process and recovery ledger. Degraded
@@ -395,6 +398,7 @@ impl WindowsTunSteps {
                 recorded_dns_applied: false,
                 last_tun_presence_probe: None,
                 tun_presence_misses: 0,
+                tun_luid: None,
             },
             hop,
             lan,
@@ -514,6 +518,7 @@ impl TunSteps for WindowsTunSteps {
         self.start_dataplane()?;
         let luid = tun_adapter_luid(TUN_ADAPTER_NAME, Duration::from_secs(15))
             .map_err(|e| e.to_string())?;
+        self.tun_luid = Some(luid);
         self.recorded_tun_ready = true;
         Ok(luid)
     }
@@ -545,12 +550,23 @@ impl TunSteps for WindowsTunSteps {
             return Ok(());
         }
         self.last_tun_presence_probe = Some(now);
-        let observation = match nextfo_netwatch::windows::enumerate_adapters() {
-            Ok(adapters) if tun_adapter_present(&adapters, TUN_ADAPTER_NAME) => {
-                TunPresenceObservation::Present
-            }
-            Ok(_) => TunPresenceObservation::Absent,
-            Err(_) => TunPresenceObservation::Unobservable,
+        // G-17: presence means the unique adapter with the TUN name is
+        // up AND its LUID equals the one permitted at setup. A same-name
+        // replacement adapter is Absent, not healthy. (Gateway address
+        // and split/DNS state are still not measured: Partial.)
+        let observation = match self.tun_luid {
+            Some(expected) => match tun_adapter_luid(TUN_ADAPTER_NAME, Duration::from_secs(2)) {
+                Ok(luid) if luid == expected => TunPresenceObservation::Present,
+                Ok(_) => TunPresenceObservation::Absent,
+                Err(_) => TunPresenceObservation::Absent,
+            },
+            None => match nextfo_netwatch::windows::enumerate_adapters() {
+                Ok(adapters) if tun_adapter_present(&adapters, TUN_ADAPTER_NAME) => {
+                    TunPresenceObservation::Present
+                }
+                Ok(_) => TunPresenceObservation::Absent,
+                Err(_) => TunPresenceObservation::Unobservable,
+            },
         };
         match observation {
             TunPresenceObservation::Present => {
@@ -586,6 +602,7 @@ impl TunSteps for WindowsTunSteps {
     }
 
     fn restore(&mut self) -> Result<(), String> {
+        self.tun_luid = None;
         self.recorded_tun_ready = false;
         self.recorded_dns_applied = false;
         self.last_tun_presence_probe = None;

@@ -198,9 +198,15 @@ impl SessionHost for WindowsHost {
     ) -> Option<crate::diagnostics::RunningObservation> {
         use crate::diagnostics as d;
         use nextfo_dataplane::clashrs_sidecar::ChildObservation as C;
-        // Recorded setup state only (S-13): never live TUN/DNS health.
-        // Live evidence is the throttled TUN-presence probe inside
-        // check_dataplane, which surfaces as a session failure, not here.
+        // G-17: status observation is the service's periodic tick, so
+        // run the throttled live probe here. A fatal verdict stops the
+        // session (block kept, unlock is never done here) instead of
+        // reporting Connected forever on recorded state alone.
+        if running.session.is_some()
+            && nextfo_session::TunSteps::check_dataplane(&mut running.steps).is_err()
+        {
+            let _ = self.stop(running);
+        }
         let facts = running.steps.passive_observation();
         Some(d::RunningObservation {
             owner: owner.clone(),
