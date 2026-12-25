@@ -956,18 +956,10 @@ fn prepare_tun_session(
     // Keep the exact hashed image read-locked through the probe and spawn.
     let pin = verify_clash_rs_binary_with(&dest_exe, Some(build_pin), probe)?;
     let config_path = workdir.join(CONFIG_FILE);
-    use std::io::Write;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&config_path)
-        .and_then(|mut file| file.write_all(yaml))
-        .map_err(|_| {
-            DataplaneError::StartFailed("failed to create temporary TUN profile".into())
-        })?;
-    if !protected {
-        tighten_acl(&config_path)?;
-    }
+    // G-30: same exclusive-create path as the offline profile.
+    write_secret_file(&config_path, yaml, protected).map_err(|_| {
+        DataplaneError::StartFailed("failed to create temporary TUN profile".into())
+    })?;
     Ok((dest_exe, config_path, pin))
 }
 
@@ -1003,12 +995,43 @@ fn session_dir_name() -> String {
     format!("{}-{nonce}", std::process::id())
 }
 
+/// G-30: create the secret-bearing profile exclusively. `fs::write`
+/// followed a pre-planted symlink at `path` and truncated whatever it
+/// pointed at, then tightened the ACL only after the secrets were
+/// already on disk under inherited permissions. `create_new` refuses
+/// any existing entry (link included); on Unix the file is 0600 from
+/// creation, on Windows it is share-read while written. A failed
+/// write/tighten removes the partial file rather than leaving secrets
+/// behind under an unconfirmed ACL.
 fn write_secret_file(path: &Path, bytes: &[u8], protected: bool) -> Result<(), DataplaneError> {
-    fs::write(path, bytes).map_err(|e| {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    let fail = |e: std::io::Error| {
         DataplaneError::StartFailed(format!("failed to write temporary profile: {e}"))
-    })?;
+    };
+    let mut file = options.open(path).map_err(fail)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(path);
+        return Err(fail(e));
+    }
     if !protected {
-        tighten_acl(path)?;
+        if let Err(e) = tighten_acl(path) {
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -2328,6 +2351,34 @@ mod tests {
         assert_allowed_addresses(&text);
         assert!(text.contains("203.0.113.10"), "fixture server missing");
         assert!(text.contains("127.0.0.1"), "loopback bind missing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_profile_refuses_existing_file_or_link() {
+        // G-30: a pre-planted entry at the profile path must be
+        // refused, never followed/truncated.
+        let dir = tempfile_dir();
+        let target = dir.join("target.txt");
+        fs::write(&target, b"keep").unwrap();
+        let path = dir.join(CONFIG_FILE);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&path, b"planted").unwrap();
+        assert!(write_secret_file(&path, b"secret", false).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        // A second write over a real profile is refused too.
+        let fresh = dir.join("fresh.yaml");
+        write_secret_file(&fresh, b"secret", false).unwrap();
+        assert!(write_secret_file(&fresh, b"overwrite", false).is_err());
+        assert_eq!(fs::read(&fresh).unwrap(), b"secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
