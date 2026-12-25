@@ -390,21 +390,23 @@ pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
             _ => false,
         };
         if !is_mapping {
-            result.skipped.push(SkippedNode {
+            skip(
+                &mut result,
                 name,
                 type_name,
-                reason: "invalid proxy entry: not a mapping".to_string(),
-            });
+                "invalid proxy entry: not a mapping".to_string(),
+            );
             continue;
         }
         // Anchored common fields (`<<: *anchor`) must merge the same
         // way they did when the whole document deserialized at once.
         if entry_value.apply_merge().is_err() {
-            result.skipped.push(SkippedNode {
+            skip(
+                &mut result,
                 name,
                 type_name,
-                reason: "invalid proxy entry: bad merge key".to_string(),
-            });
+                "invalid proxy entry: bad merge key".to_string(),
+            );
             continue;
         }
         match serde_yaml::from_value::<ClashProxy>(entry_value) {
@@ -416,11 +418,12 @@ pub fn parse_clash_yaml(text: &str) -> Result<ParseResult, SubError> {
             }
             // The serde error is not echoed: it can quote the offending
             // value, which may be a password.
-            Err(_) => result.skipped.push(SkippedNode {
+            Err(_) => skip(
+                &mut result,
                 name,
                 type_name,
-                reason: "invalid proxy entry: field type mismatch".to_string(),
-            }),
+                "invalid proxy entry: field type mismatch".to_string(),
+            ),
         }
     }
     dedup_nodes(&mut result);
@@ -1039,11 +1042,7 @@ fn ingest_clash_entry(entry: &ClashProxy, result: &mut ParseResult) {
     match type_name.as_str() {
         "ss" | "ss-aead" => match clash_ss(entry, name) {
             Ok(node) => result.nodes.push(node),
-            Err(reason) => result.skipped.push(SkippedNode {
-                name: entry.name.clone(),
-                type_name,
-                reason,
-            }),
+            Err(reason) => skip(result, entry.name.clone(), type_name, reason),
         },
         "vmess" => match clash_uuid_node(entry, name, |uuid| ProxyKind::Vmess { uuid }) {
             Ok(node) => result.nodes.push(node),
@@ -1083,11 +1082,50 @@ fn ingest_clash_entry(entry: &ClashProxy, result: &mut ParseResult) {
     }
 }
 
+/// Longest display label kept for a node name (C-32).
+const MAX_NODE_NAME_CHARS: usize = 128;
+/// Longest type label kept for a skipped entry (C-32).
+const MAX_TYPE_NAME_CHARS: usize = 64;
+/// Longest skip reason kept (C-32).
+const MAX_SKIP_REASON_CHARS: usize = 256;
+
+/// Makes an untrusted display label safe to show and log (C-32):
+/// control characters (including newlines and ANSI escapes) and
+/// bidi/format controls become spaces, so a crafted name cannot
+/// forge extra log lines or reorder displayed text, and the label
+/// is truncated to `max_chars` with an ellipsis marker.
+fn sanitize_label(value: &str, max_chars: usize) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// Records a skipped entry with sanitized labels (C-32). Every
+/// skipped entry goes through here so no raw name/type/reason
+/// reaches callers, logs, or the UI.
 fn skip(result: &mut ParseResult, name: Option<String>, type_name: String, reason: String) {
     result.skipped.push(SkippedNode {
-        name,
-        type_name,
-        reason,
+        name: name
+            .map(|n| sanitize_label(&n, MAX_NODE_NAME_CHARS))
+            .filter(|n| !n.is_empty()),
+        type_name: sanitize_label(&type_name, MAX_TYPE_NAME_CHARS),
+        reason: sanitize_label(&reason, MAX_SKIP_REASON_CHARS),
     });
 }
 
@@ -1489,40 +1527,34 @@ pub fn parse_share_links(text: &str) -> Result<ParseResult, SubError> {
         match share_scheme(line) {
             Some("wireguard://") | Some("ssh://") | Some("ssr://") => {
                 let type_name = line.split("://").next().unwrap_or("unknown").to_string();
-                result.skipped.push(SkippedNode {
-                    name: fragment_name(line),
-                    type_name: type_name.clone(),
-                    reason: format!("unsupported share-link type: {type_name}"),
-                });
+                skip(
+                    &mut result,
+                    fragment_name(line),
+                    type_name.clone(),
+                    format!("unsupported share-link type: {type_name}"),
+                );
             }
             Some(_) => match parse_share_link(line) {
                 Ok(node) => result.nodes.push(node),
                 Err(err) if is_skipped_front_reason(&err) => {
                     let type_name = line.split("://").next().unwrap_or("unknown").to_string();
-                    result.skipped.push(SkippedNode {
-                        name: fragment_name(line),
-                        type_name,
-                        reason: err,
-                    });
+                    skip(&mut result, fragment_name(line), type_name, err);
                 }
                 // Any other per-line failure skips just that line with
                 // its reason instead of aborting the whole file: one
                 // bad entry must not discard every usable node.
                 Err(err) => {
                     let type_name = line.split("://").next().unwrap_or("unknown").to_string();
-                    result.skipped.push(SkippedNode {
-                        name: fragment_name(line),
-                        type_name,
-                        reason: err,
-                    });
+                    skip(&mut result, fragment_name(line), type_name, err);
                 }
             },
             None => {
-                result.skipped.push(SkippedNode {
-                    name: fragment_name(line),
-                    type_name: "unknown".to_string(),
-                    reason: "not a supported share link".to_string(),
-                });
+                skip(
+                    &mut result,
+                    fragment_name(line),
+                    "unknown".to_string(),
+                    "not a supported share link".to_string(),
+                );
             }
         }
     }
@@ -1545,11 +1577,12 @@ fn dedup_nodes(result: &mut ParseResult) {
         if seen.insert(node.id.clone()) {
             kept.push(node);
         } else {
-            result.skipped.push(SkippedNode {
-                name: Some(node.name.clone()),
-                type_name: node.kind.protocol_key().to_string(),
-                reason: "duplicate node id; first occurrence kept".to_string(),
-            });
+            skip(
+                result,
+                Some(node.name.clone()),
+                node.kind.protocol_key().to_string(),
+                "duplicate node id; first occurrence kept".to_string(),
+            );
         }
     }
     result.nodes = kept;
@@ -2242,6 +2275,14 @@ fn from_hex(byte: u8) -> Option<u8> {
 
 fn proxy_node(name: String, server: String, port: u16, kind: ProxyKind) -> ProxyNode {
     let id = compute_node_id(kind.protocol_key(), &server, port, &kind);
+    // C-32: the display name is untrusted subscription text; it is
+    // shown in the UI and written to logs.
+    let name = sanitize_label(&name, MAX_NODE_NAME_CHARS);
+    let name = if name.is_empty() {
+        kind.protocol_key().to_string()
+    } else {
+        name
+    };
     ProxyNode {
         id,
         name,
@@ -2704,6 +2745,31 @@ mod tests {
         let parsed = parse_share_links(link).unwrap();
         assert!(parsed.nodes.is_empty());
         assert_eq!(parsed.skipped.len(), 1);
+    }
+
+    #[test]
+    fn labels_are_sanitized_and_capped() {
+        // C-32: newline/ANSI/bidi in a name cannot forge log lines,
+        // and over-long labels are truncated.
+        let long = "x".repeat(500);
+        let doc = format!(
+            "proxies:\n  - name: \"evil\\nFORGED\\u001b[31m\\u202eevil {long}\"\n    type: wireguard\n  - name: \"ok\\nname\"\n    type: ss\n    server: 203.0.113.1\n    port: 443\n    cipher: aes-256-gcm\n    password: pw123456\n"
+        );
+        let parsed = parse_clash_yaml(&doc).unwrap();
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].name, "ok name");
+        let skipped = &parsed.skipped[0];
+        let name = skipped.name.as_deref().unwrap();
+        assert!(!name.contains('\n'), "{name:?}");
+        assert!(!name.contains('\u{1b}'), "{name:?}");
+        assert!(!name.contains('\u{202e}'), "{name:?}");
+        assert!(name.chars().count() <= MAX_NODE_NAME_CHARS + 1, "{name:?}");
+        assert!(name.ends_with('…'), "{name:?}");
+        // Share-link fragment names go through the same cleaning.
+        let parsed =
+            parse_share_links("ss://aes-256-gcm:pw123456@203.0.113.1:443#bad%0AFORGED%1B%5B31m")
+                .unwrap();
+        assert_eq!(parsed.nodes[0].name, "bad FORGED [31m");
     }
 
     #[test]

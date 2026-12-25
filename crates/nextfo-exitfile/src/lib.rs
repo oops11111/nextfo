@@ -398,7 +398,10 @@ impl RawLanding {
     fn into_config(mut self) -> Result<LandingConfig, ExitFileError> {
         // Secret fields stay in `self` until consumed, so an early
         // error return drops them through the zeroing `Drop` (P1-31).
-        let name = required_string(self.name.take(), "name")?;
+        let name = sanitize_label(&required_string(self.name.take(), "name")?);
+        if name.is_empty() {
+            return Err(ExitFileError::MissingField("name"));
+        }
         let protocol = required_string(self.protocol.take(), "protocol")?;
         let server = required_string(self.server.take(), "server")?;
         let port = match self.port.take() {
@@ -551,6 +554,31 @@ impl RawLanding {
 /// Password fields are never trimmed (C-15): leading/trailing spaces
 /// can be part of the real password. Only a truly empty value counts
 /// as missing.
+/// Makes the landing display name safe to show and log (C-32):
+/// control and bidi/format characters become spaces and the name
+/// is capped at 128 chars, matching the subscription parser.
+fn sanitize_label(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= 128 {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(128).collect();
+    out.push('…');
+    out
+}
+
 fn required_secret_string(
     value: Option<String>,
     field: &'static str,
@@ -1180,6 +1208,20 @@ landing:
             parse_str(&deep_json),
             Err(ExitFileError::InvalidJson(_))
         ));
+    }
+
+    #[test]
+    fn landing_name_is_sanitized_and_capped() {
+        // C-32: control characters in the display name cannot forge
+        // log lines; over-long names are truncated.
+        let long = "x".repeat(500);
+        let text = format!(
+            "version: 1\nlanding:\n  name: \"evil\\nFORGED {long}\"\n  protocol: ss-aead\n  server: 203.0.113.10\n  port: 8388\n  method: aes-256-gcm\n  password: pw123456\n"
+        );
+        let file = parse_str(&text).unwrap();
+        assert!(!file.landing.name.contains('\n'), "{:?}", file.landing.name);
+        assert!(file.landing.name.chars().count() <= 129);
+        assert!(file.landing.name.ends_with('…'));
     }
 
     #[test]
