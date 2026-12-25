@@ -443,7 +443,7 @@ impl SessionHost for WindowsHost {
         name: &str,
         protocol: &str,
         bytes: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         // Only an address literal is looked up: a host name is never resolved
         // for a label.
@@ -458,7 +458,9 @@ impl SessionHost for WindowsHost {
             country,
             imported_at: now.map_or(0, |d| d.as_secs()),
         };
-        self.store()?.record_exit(sid, exit, bytes).map(|_| ())
+        self.store()?
+            .record_exit(sid, exit, bytes)
+            .map(|(_, added)| added)
     }
 
     fn list_exits(&mut self, sid: &str) -> Result<(ExitList, Option<ExitId>), String> {

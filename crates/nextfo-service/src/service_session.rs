@@ -384,6 +384,7 @@ pub trait SessionHost {
     /// Reads `item` for `sid`; `Ok(None)` when it was never stored.
     fn store_read(&mut self, sid: &str, item: StoreItem) -> Result<Option<Vec<u8>>, String>;
     /// Remembers an imported exit file in the caller's exit list.
+    /// `Ok(true)` only when a new entry was added (S-45).
     fn record_exit(
         &mut self,
         _sid: &str,
@@ -391,8 +392,8 @@ pub trait SessionHost {
         _name: &str,
         _protocol: &str,
         _bytes: &[u8],
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<bool, String> {
+        Ok(true)
     }
     /// The caller's exit list and the active entry.
     fn list_exits(&mut self, _sid: &str) -> Result<(ExitList, Option<ExitId>), String> {
@@ -1199,6 +1200,9 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             _ => return Err(failed("give one file or one link")),
         };
         let parsed = fronts_from_bytes(&bytes)?;
+        // S-45: duplicates (within this batch or already listed) neither
+        // consume the MAX_EXITS budget nor count as a successful import.
+        let mut seen: Vec<SecretBytes> = Vec::new();
         let mut added = 0;
         for node in &parsed.nodes {
             if added == MAX_EXITS {
@@ -1207,17 +1211,26 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             let Some((file, protocol)) = exit_file_from_node(node) else {
                 continue;
             };
+            if seen.iter().any(|s| **s == *file) {
+                continue;
+            }
             let name = clean_name(&node.name);
             let kind = ExitKind::LinkNode;
             let recorded = self.host.record_exit(dir, kind, &name, protocol, &file);
-            if recorded.is_err() {
-                // The list is full or the store failed; keep what was added.
-                break;
+            seen.push(file);
+            match recorded {
+                Ok(true) => added += 1,
+                Ok(false) => {}
+                Err(_) => {
+                    // The list is full or the store failed; keep what was added.
+                    break;
+                }
             }
-            added += 1;
         }
         if added == 0 {
-            return Err(failed("no node here could be added as an exit"));
+            return Err(failed(
+                "no new node here could be added as an exit (already listed, or none usable)",
+            ));
         }
         Ok(())
     }
@@ -1693,11 +1706,11 @@ mod tests {
             _name: &str,
             _protocol: &str,
             _bytes: &[u8],
-        ) -> Result<(), String> {
+        ) -> Result<bool, String> {
             if self.record_exit_error {
                 return Err("exit list is full".into());
             }
-            Ok(())
+            Ok(true)
         }
         fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
             self.log.push(format!("store_write {}", item.file_name()));

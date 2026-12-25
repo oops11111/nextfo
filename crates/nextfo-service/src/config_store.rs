@@ -343,17 +343,24 @@ impl ConfigStore {
     /// Adds an exit file to the list unless an entry already holds the same
     /// bytes, and returns its id. If it is the file just written to
     /// `landing.yaml`, it becomes the selected exit.
-    pub fn record_exit(&self, sid: &str, exit: NewExit<'_>, blob: &[u8]) -> Result<ExitId, String> {
+    /// Returns the id and whether a new entry was added (`false` when the
+    /// same bytes were already listed, S-45).
+    pub fn record_exit(
+        &self,
+        sid: &str,
+        exit: NewExit<'_>,
+        blob: &[u8],
+    ) -> Result<(ExitId, bool), String> {
         let list = self.load_exit_list(sid)?;
-        let id = match self.find_exit(sid, &list, blob)? {
-            Some(id) => id,
-            None => self.add_exit(sid, exit, blob)?,
+        let (id, added) = match self.find_exit(sid, &list, blob)? {
+            Some(id) => (id, false),
+            None => (self.add_exit(sid, exit, blob)?, true),
         };
         let pending = self.read_legacy(sid, StoreItem::Landing)?;
         if pending.map(SecretBytes::from).as_deref() == Some(blob) {
             self.activate_exit(sid, id)?;
         }
-        Ok(id)
+        Ok((id, added))
     }
 
     /// The list and the entry `connect` would use now.
@@ -505,10 +512,12 @@ mod tests {
     fn recording_is_deduplicated_and_activation_switches_the_landing() {
         let base = temp_base("activate");
         let s = ConfigStore::new(base.clone(), plain_dir);
-        let a = s.record_exit(SID_A, link_exit("a"), b"exit-a").unwrap();
-        let b = s.record_exit(SID_A, link_exit("b"), b"exit-b").unwrap();
-        let again = s.record_exit(SID_A, link_exit("c"), b"exit-a").unwrap();
+        let (a, added) = s.record_exit(SID_A, link_exit("a"), b"exit-a").unwrap();
+        assert!(added);
+        let (b, _) = s.record_exit(SID_A, link_exit("b"), b"exit-b").unwrap();
+        let (again, added) = s.record_exit(SID_A, link_exit("c"), b"exit-a").unwrap();
         assert_eq!(again, a);
+        assert!(!added, "duplicate bytes are not a new exit");
         assert_eq!(s.list_exits(SID_A).unwrap().0.len(), 2);
         assert_eq!(s.list_exits(SID_A).unwrap().1, None);
 
@@ -536,13 +545,13 @@ mod tests {
         let pending = base.join(SID_A).join("landing.yaml");
 
         s.write(SID_A, StoreItem::Landing, b"file-a").unwrap();
-        let a = s.record_exit(SID_A, link_exit("a"), b"file-a").unwrap();
+        let (a, _) = s.record_exit(SID_A, link_exit("a"), b"file-a").unwrap();
         assert!(!pending.exists());
         let used = s.read(SID_A, StoreItem::Landing).unwrap();
         assert_eq!(used.as_deref(), Some(&b"file-a"[..]));
 
         // Adding another exit does not switch to it.
-        let b = s.record_exit(SID_A, link_exit("b"), b"node-b").unwrap();
+        let (b, _) = s.record_exit(SID_A, link_exit("b"), b"node-b").unwrap();
         assert_eq!(s.list_exits(SID_A).unwrap().1, Some(a));
         s.activate_exit(SID_A, b).unwrap();
         let used = s.read(SID_A, StoreItem::Landing).unwrap();
