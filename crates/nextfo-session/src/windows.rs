@@ -42,6 +42,10 @@ impl GuardOps for RealGuard {
     fn cleanup(&mut self) -> Result<CleanupReport, GuardError> {
         nextfo_guard::cleanup()
     }
+    fn previous_block_present(&mut self) -> bool {
+        // Conservative: an unreadable status cannot disprove a block.
+        nextfo_guard::status().map_or(true, |s| !s.is_clean())
+    }
 }
 
 /// The live LAN detector for the adapter chosen at connect time.
@@ -663,6 +667,9 @@ mod tests {
             }
             fn cleanup(&mut self) -> Result<CleanupReport, GuardError> {
                 panic!("startup never unlocks")
+            }
+            fn previous_block_present(&mut self) -> bool {
+                false
             }
         }
         let (mut steps, hop, lan, _) = fixture_steps();

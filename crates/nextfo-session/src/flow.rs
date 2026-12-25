@@ -41,6 +41,12 @@ pub trait GuardOps {
     fn apply(&mut self, policy: &GuardPolicy) -> Result<ApplyReport, GuardError>;
     /// Removes every Nextfo WFP object.
     fn cleanup(&mut self) -> Result<CleanupReport, GuardError>;
+    /// G-33: whether a previous Nextfo policy is still installed.
+    /// Read-only probe for failures that happen before `apply` is
+    /// reached, where no `KeptPrevious` error exists to derive it
+    /// from. Implementations must answer conservatively (`true`)
+    /// when presence cannot be disproven.
+    fn previous_block_present(&mut self) -> bool;
 }
 
 /// TUN session steps (real: routes + clash-rs + DNS on Windows).
@@ -265,20 +271,29 @@ pub fn start(
     say: &mut dyn FnMut(String),
     warn: &mut dyn FnMut(String),
 ) -> Result<ActiveSession, Outcome> {
+    // G-33: failures before `apply` cannot derive kept_previous from
+    // a KeptPrevious error; probe instead of hardcoding false, which
+    // told the user no block remained while a previous one was still
+    // installed (and suppressed the unlock hint).
+    let phase1_failed = |guard: &mut dyn GuardOps, warn: &mut dyn FnMut(String)| {
+        let kept_previous = guard.previous_block_present();
+        if kept_previous {
+            warn(format!(
+                "a previous Nextfo block is still installed. Remove it with: {UNLOCK_COMMAND}"
+            ));
+        }
+        Outcome::Phase1Failed { kept_previous }
+    };
     if let Err(why) = steps.validate_plan(first_hop, lan) {
         warn(why);
-        return Err(Outcome::Phase1Failed {
-            kept_previous: false,
-        });
+        return Err(phase1_failed(guard, warn));
     }
     // Phase 1: block before any TUN / route / DNS change.
     let phase1 = match assemble_policy(first_hop, lan, None) {
         Ok(p) => p,
         Err(e) => {
             warn(format!("guard policy rejected; TUN not started: {e}"));
-            return Err(Outcome::Phase1Failed {
-                kept_previous: false,
-            });
+            return Err(phase1_failed(guard, warn));
         }
     };
     match guard.apply(&phase1) {
@@ -773,6 +788,9 @@ mod tests {
             self.installed = false;
             Ok(CleanupReport::default())
         }
+        fn previous_block_present(&mut self) -> bool {
+            self.installed || self.fail_kept_previous
+        }
     }
 
     #[derive(Default)]
@@ -1191,6 +1209,41 @@ mod tests {
             );
             assert_eq!(g.cleanups, 0);
             assert_eq!(lines.join("\n").contains(UNLOCK_COMMAND), kept);
+        }
+    }
+
+    #[test]
+    fn phase1_failure_before_apply_probes_previous_block() {
+        // G-33: policy assembly fails before apply is reached; a
+        // previous block must still be reported (with the unlock
+        // hint), not hardcoded away.
+        for installed in [false, true] {
+            let mut g = FakeGuard {
+                installed,
+                ..Default::default()
+            };
+            let mut s = FakeSteps::default();
+            let l = landing("example.com");
+            let hop = first_hop_input(&l, &[], None);
+            let mut errs = Vec::new();
+            let out = start(
+                &mut g,
+                &mut s,
+                &hop,
+                &lan(),
+                Debouncer::default(),
+                &mut |_| {},
+                &mut |line| errs.push(line),
+            )
+            .unwrap_err();
+            assert_eq!(
+                out,
+                Outcome::Phase1Failed {
+                    kept_previous: installed
+                }
+            );
+            assert_eq!(errs.join("\n").contains(UNLOCK_COMMAND), installed);
+            assert!(s.log().is_empty());
         }
     }
 
