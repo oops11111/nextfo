@@ -570,7 +570,11 @@ impl Removal for Local {
     fn open(&mut self) -> Result<bool> {
         match self.manager.open_service(
             SERVICE_NAME,
-            Access::QUERY_STATUS | Access::QUERY_CONFIG | Access::STOP | Access::DELETE,
+            Access::QUERY_STATUS
+                | Access::QUERY_CONFIG
+                | Access::STOP
+                | Access::DELETE
+                | Access::START,
         ) {
             Ok(s) => {
                 self.service = Some(s);
@@ -708,6 +712,101 @@ pub extern "system" fn NextfoRemoveGuard(install: u32) -> u32 {
 #[no_mangle]
 pub extern "system" fn NextfoCommitCleanup(install: u32) -> u32 {
     execute(install, true)
+}
+/// MSI rollback only (I-21). Sequenced before NextfoRemoveGuard so it is
+/// written to the rollback script first and therefore runs after MSI has
+/// restored the files. Re-registers/starts the guard service if removal
+/// deleted it and re-applies a block-only WFP policy if the guard was
+/// unlocked, so a rolled-back uninstall does not leave the product
+/// registered but unprotected. The drained session itself is not restored;
+/// the user reconnects from the UI (blocked state, fail-closed).
+#[no_mangle]
+pub extern "system" fn NextfoRollbackGuard(install: u32) -> u32 {
+    std::panic::catch_unwind(|| {
+        if !authorized_rollback(install) {
+            report(install, Failure::Identity);
+            return 1603;
+        }
+        info(install, "rollback guard restore begin");
+        match restore_guard_after_rollback(install) {
+            Ok(()) => {
+                info(install, "rollback guard restore ok");
+                0
+            }
+            Err(err) => {
+                report(install, err);
+                1603
+            }
+        }
+    })
+    .unwrap_or_else(|_| {
+        info(install, "unexpected internal failure, rollback incomplete");
+        1603
+    })
+}
+fn authorized_rollback(install: u32) -> bool {
+    // SAFETY: session handle supplied by Windows Installer. Only the
+    // rollback phase may run this entry point.
+    const ROLLBACK: i32 = 17;
+    const COMMIT: i32 = 18;
+    let correct_phase =
+        unsafe { MsiGetMode(install, ROLLBACK) != 0 && MsiGetMode(install, COMMIT) == 0 };
+    correct_phase && nextfo_service::windows::pipe::system_installer_identity()
+}
+fn restore_guard_after_rollback(install: u32) -> Result<()> {
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .map_err(|_| Failure::Query)?;
+    let mut local = Local {
+        install,
+        pins: Vec::new(),
+        process: None,
+        manager,
+        service: None,
+        deadline: Instant::now() + Duration::from_secs(45),
+    };
+    if local.open()? {
+        // Removal did not delete the service. Only touch a registration
+        // that is exactly ours, and start it if it is stopped.
+        local.verify()?;
+        if local.state()? == ServiceState::Stopped {
+            local
+                .service()?
+                .start::<&str>(&[])
+                .map_err(|_| Failure::Stop)?;
+            info(install, "rollback: existing guard service started");
+        }
+    } else {
+        // Files are restored before this action runs (rollback script
+        // order), so the registered executable exists again.
+        let exe = format!(r"{}\Nextfo\nextfo-cli.exe", program_files()?);
+        nextfo_service::windows::scm::install(std::path::Path::new(&exe))
+            .map_err(|_| Failure::Delete)?;
+        info(install, "rollback: guard service re-registered and started");
+    }
+    // Re-block only when removal actually unlocked. A still-installed
+    // session policy is left alone; an unreadable status fails closed
+    // by reporting, never by assuming protection.
+    let status = nextfo_guard::engine::status().map_err(|_| Failure::Guard)?;
+    if status.is_clean() {
+        let policy = nextfo_guard::GuardPolicy {
+            role: nextfo_guard::HopRole::Landing,
+            first_hop_addrs: Vec::new(),
+            port: 443,
+            transport: nextfo_guard::Transport::Tcp,
+            tun: nextfo_guard::TunPermit::Pending,
+            lan: Vec::new(),
+        };
+        nextfo_guard::apply(&policy).map_err(|_| Failure::Guard)?;
+        let status = nextfo_guard::engine::status().map_err(|_| Failure::Guard)?;
+        if !status.has_default_blocks() {
+            return Err(Failure::Guard);
+        }
+        info(install, "rollback: block-only WFP policy re-applied");
+    }
+    Ok(())
 }
 fn authorized_action(install: u32, commit: bool) -> bool {
     // SAFETY: session handle supplied by Windows Installer. Reject immediate,

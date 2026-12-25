@@ -125,6 +125,18 @@ fn main() {
             ),
             "19"
         );
+        // I-21: rollback action (DLL + rollback + deferred + no-impersonate)
+        // bound to the same GuardAction stream and entry-point name.
+        for (col, v) in [
+            ("Type", "3329"),
+            ("Source", "GuardAction"),
+            ("Target", "NextfoRollbackGuard"),
+        ] {
+            assert_eq!(
+                cell(db, "CustomAction", col, "Action", "NextfoRollbackGuard"),
+                v
+            );
+        }
         let prop = |k| cell(db, "Property", "Value", "Property", k);
         assert_eq!(prop("ALLUSERS"), "1");
         verify_shortcuts(db);
@@ -158,6 +170,7 @@ fn main() {
             setter,
             check,
             "NextfoRequireRollback",
+            "NextfoRollbackGuard",
             action,
             commit,
             "RemoveShortcuts",
@@ -172,6 +185,16 @@ fn main() {
         assert_eq!(
             c,
             cell(db, "InstallExecuteSequence", "Condition", "Action", commit)
+        );
+        assert_eq!(
+            cell(
+                db,
+                "InstallExecuteSequence",
+                "Condition",
+                "Action",
+                "NextfoRollbackGuard"
+            ),
+            c
         );
         let gate = cell(
             db,

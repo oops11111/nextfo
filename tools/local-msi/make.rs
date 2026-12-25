@@ -292,7 +292,7 @@ fn main() {
         // Only the cached Binary stream can supply code to the deferred action.
         t!("Binary", "Name", "Name Data", "s72 v0", "");
         t!("CustomAction","Action","Action Type Source Target","s72 i2 S72 S255",
-            "NextfoSetTarget\t51\tNextfoCheckInstall\t[APPDIR]|[ProductCode]\nNextfoCheckInstall\t3073\tGuardAction\tNextfoCheckInstall\nNextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tUse full uninstall to remove NextfoGuard before reinstalling.");
+            "NextfoSetTarget\t51\tNextfoCheckInstall\t[APPDIR]|[ProductCode]\nNextfoCheckInstall\t3073\tGuardAction\tNextfoCheckInstall\nNextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoRollbackGuard\t3329\tGuardAction\tNextfoRollbackGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tUse full uninstall to remove NextfoGuard before reinstalling.");
         let mut action_view = 0;
         ok(MsiDatabaseOpenViewA(
             db,
@@ -312,6 +312,8 @@ fn main() {
         seq += "NextfoSetTarget\tNOT Installed\t710\nNextfoCheckInstall\tNOT Installed\t720\n";
         // InstallValidate 600, InstallInitialize 700, RemoveFiles 1100.
         seq+="NextfoRejectMaintenance\tInstalled AND (UPGRADINGPRODUCTCODE OR ((HASGUARD OR &Main=2) AND NOT (REMOVE~=\"ALL\")))\t650\n";
+        seq +=
+            "NextfoRollbackGuard\tInstalled AND REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE\t749\n";
         seq +=
             "NextfoRemoveGuard\tInstalled AND REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE\t750\n";
         seq+="NextfoRequireRollback\tInstalled AND REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE AND (RollbackDisabled OR DISABLEROLLBACK)\t725\n";

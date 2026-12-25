@@ -30,6 +30,12 @@ target, arguments, ownership and action order, and that it is the only
 shortcut row.
 
 Only full removal schedules the privileged drain, WFP unlock and SCM removal.
+A rollback custom action is sequenced immediately before the removal action:
+if a later uninstall step fails and MSI rolls back, it re-registers and
+starts the guard service (files are restored first) and re-applies a
+block-only WFP policy when the guard had been unlocked, so the product is
+not left registered but unprotected. The drained session is not restored;
+reconnect from the UI.
 Preflight checks the data tree before service removal. At commit, the
 installer checks and pins the tree again before deleting recognized
 machine-owned files. It preserves other trusted regular files and their
