@@ -90,7 +90,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Offline rendering checks (not ignored)
-        run: cargo test -p nextfo-dataplane --test sidecar_profile_check
+        run: cargo test --locked -p nextfo-dataplane --test sidecar_profile_check
 
       - name: Generated profiles vs real clash-rs (ignored suite)
-        run: cargo test -p nextfo-dataplane --test sidecar_profile_check -- --ignored --nocapture
+        run: cargo test --locked -p nextfo-dataplane --test sidecar_profile_check -- --ignored --nocapture
