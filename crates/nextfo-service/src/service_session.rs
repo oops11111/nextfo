@@ -1082,27 +1082,44 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
                 "landing is not connect-ready; saved landing unchanged",
             ));
         }
-        // Keep the exit being replaced, then remember the new one. The list
-        // is bookkeeping: a failure there must not undo a valid import.
+        // S-43: record both exits before replacing landing.yaml. A list
+        // failure (full list, store error) aborts the import with the
+        // previous exit still in place, instead of leaving connect
+        // using an exit the list does not show. Recording the new exit
+        // first only lists it; it becomes selected once landing.yaml
+        // holds its bytes and the second record activates it.
         if let Ok(Some(old)) = self.host.store_read(dir, StoreItem::Landing) {
             let old = SecretBytes::from(old);
             if let Ok(previous) = landing_summary(&old) {
-                let _ = self.host.record_exit(
-                    dir,
-                    ExitKind::LandingFile,
-                    "previous",
-                    &previous.protocol,
-                    &old,
-                );
+                self.host
+                    .record_exit(
+                        dir,
+                        ExitKind::LandingFile,
+                        "previous",
+                        &previous.protocol,
+                        &old,
+                    )
+                    .map_err(|e| {
+                        failed(format!(
+                            "could not record the previous exit; import aborted: {e}"
+                        ))
+                    })?;
             }
         }
+        let name = exit_name(path);
+        self.host
+            .record_exit(dir, ExitKind::LandingFile, &name, &summary.protocol, &bytes)
+            .map_err(|e| failed(format!("could not record the exit; import aborted: {e}")))?;
         self.host
             .store_write(dir, StoreItem::Landing, &bytes)
             .map_err(|e| failed(format!("could not store the landing: {e}")))?;
-        let name = exit_name(path);
-        let _ = self
-            .host
-            .record_exit(dir, ExitKind::LandingFile, &name, &summary.protocol, &bytes);
+        self.host
+            .record_exit(dir, ExitKind::LandingFile, &name, &summary.protocol, &bytes)
+            .map_err(|e| {
+                failed(format!(
+                    "landing imported but its selection was not recorded: {e}"
+                ))
+            })?;
         Ok(summary)
     }
 
@@ -1111,6 +1128,32 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         caller: Option<&CallerIdentity>,
     ) -> Result<(ExitList, Option<ExitId>), SessionError> {
         let dir = caller_store(caller)?;
+        let (list, active) = self.host.list_exits(dir).map_err(failed)?;
+        if active.is_some() {
+            return Ok((list, active));
+        }
+        // S-43 migration: a landing.yaml from before the exit list (or
+        // an import whose recording failed) is connectable but unlisted.
+        // Record it now so it is visible and removable; a recording
+        // failure is reported, never swallowed.
+        let Some(bytes) = self
+            .host
+            .store_read(dir, StoreItem::Landing)
+            .map_err(failed)?
+            .map(SecretBytes::from)
+        else {
+            return Ok((list, active));
+        };
+        let summary = landing_summary(&bytes)?;
+        self.host
+            .record_exit(
+                dir,
+                ExitKind::LandingFile,
+                "previous",
+                &summary.protocol,
+                &bytes,
+            )
+            .map_err(|e| failed(format!("could not record the saved exit: {e}")))?;
         self.host.list_exits(dir).map_err(failed)
     }
 
@@ -1432,6 +1475,7 @@ mod tests {
         observed: Option<crate::diagnostics::RunningObservation>,
         child_observation: Option<crate::diagnostics::ProcessObservation>,
         recorded: (bool, bool),
+        record_exit_error: bool,
         dirty: (bool, bool),
     }
 
@@ -1625,6 +1669,19 @@ mod tests {
                 Some(e) => Err(e.clone()),
                 None => Ok(()),
             }
+        }
+        fn record_exit(
+            &mut self,
+            _sid: &str,
+            _kind: ExitKind,
+            _name: &str,
+            _protocol: &str,
+            _bytes: &[u8],
+        ) -> Result<(), String> {
+            if self.record_exit_error {
+                return Err("exit list is full".into());
+            }
+            Ok(())
         }
         fn store_write(&mut self, sid: &str, item: StoreItem, bytes: &[u8]) -> Result<(), String> {
             self.log.push(format!("store_write {}", item.file_name()));
@@ -1919,6 +1976,26 @@ mod tests {
         let summary = s.import_landing(EXIT_PATH, Some(&user)).unwrap();
         assert_eq!(summary.protocol, "hysteria2");
         assert!(!summary.connect_ready);
+    }
+
+    #[test]
+    fn import_aborts_when_recording_the_exit_fails() {
+        // S-43: a full exit list must not leave connect using an
+        // unlisted exit; the previous landing stays in place.
+        let user = standard_user();
+        let mut h = host_for(&user.sid);
+        h.record_exit_error = true;
+        let mut s = ServiceSession::new(h);
+        let SessionError::Failed(m) = s.import_landing(EXIT_PATH, Some(&user)).unwrap_err() else {
+            panic!()
+        };
+        assert!(m.contains("import aborted"), "{m}");
+        assert!(
+            !s.host()
+                .store
+                .contains_key(&(user.sid.clone(), "landing.yaml")),
+            "landing.yaml must not be written"
+        );
     }
 
     #[test]
