@@ -195,6 +195,8 @@ impl<H: Copy, T> NotificationOwner<H, T> {
 
 /// Registration can fail after one or more handles have already been
 /// returned. In that case `owner` must remain alive until normal shutdown.
+/// G-32: a partial owner is enabled, so the surviving registration
+/// still delivers events (degraded coverage, not silent loss).
 ///
 /// S-29 recovery contract: cancellation is attempted once per
 /// registration and never retried (a failed `CancelMibChangeNotify2`
@@ -214,6 +216,17 @@ fn registration_failure(owner: ChangeNotifier, code: u32) -> RegisterFailure {
         drop(owner);
         None
     } else {
+        // G-32: partial registration must not lose events forever.
+        // The context was never enabled, so the surviving
+        // registration's events latched in `pending` and were never
+        // delivered for the life of the process. Enable it: the
+        // surviving source now delivers (and replays the latched
+        // event once). Coverage is degraded — the failed source is
+        // still missing and callers still see the failure — but it
+        // is no longer silently deaf.
+        if let Some(context) = owner.owner.context.as_deref() {
+            context.enable();
+        }
         Some(owner)
     };
     RegisterFailure {
@@ -372,6 +385,16 @@ mod cancellation_tests {
         assert_eq!(delivered.load(Ordering::SeqCst), 0);
         let failure = registration_failure(me, 87);
         let mut owner = failure.owner.expect("partial registration retains owner");
+        // G-32: the latched event replays once when the partial owner
+        // is enabled, and the surviving source keeps delivering.
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
+        owner
+            .owner
+            .context
+            .as_deref()
+            .expect("partial owner retains callback context")
+            .dispatch();
+        assert_eq!(delivered.load(Ordering::SeqCst), 2);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         let mut calls = Vec::new();
         let complete = owner.owner.shutdown_once(|handle| {
