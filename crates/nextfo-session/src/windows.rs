@@ -492,6 +492,9 @@ impl TunSteps for WindowsTunSteps {
     fn refresh_retryable(&self) -> bool {
         !self.invalidated
     }
+    fn invalidate_refresh(&mut self) {
+        self.invalidated = true;
+    }
     fn refresh_succeeded(&mut self) {
         self.transient_refresh_failures = 0;
     }

@@ -31,7 +31,7 @@ use nextfo_guard::{
 };
 use nextfo_netwatch::{Debouncer, LanDetector, LanReapplier, PolicyApplier, ReapplyOutcome};
 
-use crate::lan::LanSelection;
+use crate::lan::{LanSelection, MAX_TRANSIENT_REFRESH_FAILURES};
 use crate::UNLOCK_COMMAND;
 
 /// Guard engine operations used by a session (real: `nextfo_guard`).
@@ -53,6 +53,9 @@ pub trait TunSteps {
     fn refresh_retryable(&self) -> bool {
         false
     }
+    /// G-16: the kept-previous refresh budget is exhausted; mark the
+    /// session invalidated so cleanup runs with the block kept.
+    fn invalidate_refresh(&mut self) {}
     /// Called once after a complete successful refresh, including unchanged LAN.
     fn refresh_succeeded(&mut self) {}
     fn validate_refresh(&mut self) -> Result<(), String> {
@@ -163,6 +166,9 @@ impl PolicyApplier for CheckedGuardApplier<'_> {
 #[derive(Debug)]
 pub struct ActiveSession {
     reapplier: LanReapplier,
+    /// G-16: consecutive kept-previous refreshes (detector, policy or
+    /// apply failures included), reset by any successful refresh.
+    consecutive_kept_previous: u32,
 }
 
 impl ActiveSession {
@@ -214,11 +220,21 @@ impl ActiveSession {
         let outcome = self.refresh_checked(guard, detector, &mut |policy| {
             steps.validate_refresh_policy(policy)
         });
-        if matches!(
-            outcome,
-            ReapplyOutcome::Unchanged | ReapplyOutcome::Applied { .. }
-        ) {
-            steps.refresh_succeeded();
+        match &outcome {
+            ReapplyOutcome::Unchanged | ReapplyOutcome::Applied { .. } => {
+                self.consecutive_kept_previous = 0;
+                steps.refresh_succeeded();
+            }
+            ReapplyOutcome::KeptPrevious { .. } if steps.refresh_retryable() => {
+                // G-16: detector/policy/apply failures count against
+                // the same bounded budget as validation transients;
+                // they must not keep the stale LAN exception forever.
+                self.consecutive_kept_previous = self.consecutive_kept_previous.saturating_add(1);
+                if self.consecutive_kept_previous > MAX_TRANSIENT_REFRESH_FAILURES {
+                    steps.invalidate_refresh();
+                }
+            }
+            _ => {}
         }
         outcome
     }
@@ -333,6 +349,7 @@ pub fn start(
     require_live(steps, warn)?;
     Ok(ActiveSession {
         reapplier: LanReapplier::new(guard_input(first_hop, lan, Some(luid)), debouncer),
+        consecutive_kept_previous: 0,
     })
 }
 
@@ -529,9 +546,15 @@ impl LiveLan for Live<'_> {
         let outcome = self
             .session
             .refresh_with_steps(self.guard, self.detector, self.steps);
-        if matches!(outcome, ReapplyOutcome::KeptPrevious { .. }) && !self.steps.refresh_retryable()
-        {
-            *self.dataplane_failed = true;
+        if matches!(outcome, ReapplyOutcome::KeptPrevious { .. }) {
+            if self.steps.refresh_retryable() {
+                // G-16: the consumed event must not be the last retry;
+                // re-arm the debounce so the refresh is retried on a
+                // timer even without another network event.
+                self.session.network_event(now_ms);
+            } else {
+                *self.dataplane_failed = true;
+            }
         }
         outcome
     }
@@ -1352,7 +1375,9 @@ mod tests {
                 live.poll(due),
                 ReapplyOutcome::KeptPrevious { .. }
             ));
-            assert_eq!(live.deadline(), None);
+            // G-16: a retryable kept-previous re-arms the debounce
+            // instead of consuming the event for good.
+            assert!(live.deadline().is_some());
             assert_eq!(live.poll(due), ReapplyOutcome::NotDue);
             Ok(())
         };
