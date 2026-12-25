@@ -1914,8 +1914,15 @@ fn parse_vmess_link(line: &str) -> Result<ProxyNode, String> {
     let json_result = decode_b64_text(&decoded_body);
     zero_string_capacity(&mut decoded_body);
     let mut json = json_result?;
-    let value_result: Result<serde_json::Value, String> =
-        serde_json::from_str(&json).map_err(|e| format!("invalid vmess json: {e}"));
+    // C-31: plain `serde_json::Value` keeps the last duplicate key
+    // silently, so a link could carry two `add`/`id` values and
+    // different readers would disagree on the node. The checked
+    // visitor rejects duplicates at every object level. The serde
+    // error is not echoed: it can quote the offending value (C-28).
+    let mut deserializer = serde_json::Deserializer::from_str(&json);
+    let value_result: Result<serde_json::Value, String> = CheckedJsonSeed
+        .deserialize(&mut deserializer)
+        .map_err(|_| "invalid vmess json".to_string());
     zero_string_capacity(&mut json);
     let mut value = value_result?;
     let extracted = (|| {
@@ -1941,6 +1948,93 @@ fn parse_vmess_link(line: &str) -> Result<ProxyNode, String> {
             uuid: Secret::new(uuid),
         },
     ))
+}
+
+/// `serde_json::Value` materialization that rejects duplicate
+/// object keys (C-31) instead of silently keeping the last value.
+struct CheckedJsonSeed;
+
+impl<'de> DeserializeSeed<'de> for CheckedJsonSeed {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<serde_json::Value, D::Error> {
+        deserializer.deserialize_any(CheckedJsonVisitor)
+    }
+}
+
+struct CheckedJsonVisitor;
+
+impl<'de> Visitor<'de> for CheckedJsonVisitor {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(value)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_some<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        CheckedJsonSeed.deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(CheckedJsonSeed)? {
+            items.push(item);
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                // Key text is not echoed (C-28).
+                return Err(de::Error::custom("duplicate object key"));
+            }
+            let value = map.next_value_seed(CheckedJsonSeed)?;
+            object.insert(key, value);
+        }
+        Ok(serde_json::Value::Object(object))
+    }
 }
 
 fn parse_uri_link(
@@ -2588,6 +2682,28 @@ mod tests {
         assert_eq!(parsed.nodes.len(), 2);
         // A second YAML document is not silently ignored.
         assert!(parse_clash_yaml("proxies: []\n---\nproxies: []\n").is_err());
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected_not_last_wins() {
+        // C-31: Clash entry duplicates (known, unknown, nested) fail
+        // the document instead of silently keeping the last value.
+        for doc in [
+            "proxies:\n  - {name: a, name: b, type: ss, server: 203.0.113.1, port: 443, cipher: aes-256-gcm, password: pw123456}\n",
+            "proxies:\n  - {name: a, type: ss, server: 203.0.113.1, port: 443, cipher: aes-256-gcm, cipher: aes-128-gcm, password: pw123456}\n",
+            "proxies:\n  - {name: a, type: ss, server: 203.0.113.1, port: 443, cipher: aes-256-gcm, password: pw123456, foo: 1, foo: 2}\n",
+            "proxies:\n  - {name: a, type: vless, server: 203.0.113.1, port: 443, uuid: u1, network: ws, ws-opts: {path: /a, path: /b}}\n",
+            "proxies: []\nproxies: []\n",
+        ] {
+            assert!(parse_clash_yaml(doc).is_err(), "{doc}");
+        }
+        // vmess JSON duplicates skip the link instead of last-wins.
+        // Base64 of {"add":"203.0.113.1","add":"203.0.113.2",
+        // "port":443,"id":"u1","ps":"a"}.
+        let link = "vmess://eyJhZGQiOiIyMDMuMC4xMTMuMSIsImFkZCI6IjIwMy4wLjExMy4yIiwicG9ydCI6NDQzLCJpZCI6InUxIiwicHMiOiJhIn0=";
+        let parsed = parse_share_links(link).unwrap();
+        assert!(parsed.nodes.is_empty());
+        assert_eq!(parsed.skipped.len(), 1);
     }
 
     #[test]
