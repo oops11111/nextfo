@@ -403,22 +403,49 @@ mod tests {
     }
 }
 
+// Bind only the two shell/allocator functions absent from the service
+// feature set, as in cleanup::program_data.
 #[link(name = "shell32")]
 extern "system" {
-    fn SHGetFolderPathW(hwnd: usize, folder: i32, token: usize, flags: u32, buf: *mut u16) -> i32;
+    fn SHGetKnownFolderPath(
+        id: *const windows_sys::core::GUID,
+        flags: u32,
+        token: windows_sys::Win32::Foundation::HANDLE,
+        path: *mut *mut u16,
+    ) -> i32;
+}
+#[link(name = "ole32")]
+extern "system" {
+    fn CoTaskMemFree(ptr: *mut std::ffi::c_void);
 }
 fn program_files() -> Result<String> {
-    let mut path = [0u16; 260];
-    // SAFETY: MAX_PATH writable buffer, CSIDL_PROGRAM_FILES in a native x64 DLL.
-    if unsafe { SHGetFolderPathW(0, 0x26, 0, 0, path.as_mut_ptr()) } != 0 {
-        return Err(Failure::Identity);
-    }
-    let len = path
-        .iter()
-        .position(|x| *x == 0)
-        .filter(|len| *len > 2)
-        .ok_or(Failure::Identity)?;
-    String::from_utf16(&path[..len]).map_err(|_| Failure::Identity)
+    // FOLDERID_ProgramFiles. SHGetFolderPathW's MAX_PATH buffer could
+    // truncate or fail on a relocated Program Files root and falsely
+    // refuse uninstall (I-26); the known-folder API returns the full path.
+    const PROGRAM_FILES: windows_sys::core::GUID =
+        windows_sys::core::GUID::from_u128(0x905e63b6_c1bf_494e_b29c_65b732d3d21a);
+    const KF_FLAG_DONT_VERIFY: u32 = 0x4000;
+    let mut p = std::ptr::null_mut();
+    // SAFETY: the shell supplies a terminated string on success. Free any
+    // allocation even when the call failed. Do not ask the shell to create it.
+    let text = unsafe {
+        let hr = SHGetKnownFolderPath(
+            &PROGRAM_FILES,
+            KF_FLAG_DONT_VERIFY,
+            std::ptr::null_mut(),
+            &mut p,
+        );
+        let text = (hr >= 0 && !p.is_null()).then(|| {
+            let mut len = 0;
+            while *p.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16(std::slice::from_raw_parts(p, len)).ok()
+        });
+        CoTaskMemFree(p.cast());
+        text.flatten()
+    };
+    text.filter(|t| t.len() > 2).ok_or(Failure::Identity)
 }
 struct Local {
     manager: ServiceManager,
