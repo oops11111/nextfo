@@ -84,6 +84,25 @@ fn pin_regular(path: &Path) -> io::Result<File> {
     Ok(pin)
 }
 
+/// G-28: pin the session directory share-read-only, like the image and
+/// profile pins. Sharing write let another process open the directory
+/// for write (add/delete entries) while the sidecar ran from it; the
+/// child only needs to create files inside, which a share-read pin on
+/// the directory itself does not block. Without FILE_SHARE_DELETE the
+/// directory also cannot be renamed or deleted under the child.
+fn pin_directory(dir: &Path) -> io::Result<File> {
+    let pin = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    let metadata = pin.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid());
+    }
+    Ok(pin)
+}
+
 fn pin_config(config: &Path, yaml: &[u8]) -> io::Result<File> {
     let pin = pin_regular(config)?;
     identity(&pin)?;
@@ -111,15 +130,7 @@ impl TunJob {
         if exe != dir.join("clash-rs.exe") || config != dir.join(CONFIG_FILE) {
             return Err(invalid());
         }
-        let folder = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(&dir)?;
-        let metadata = folder.metadata()?;
-        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(invalid());
-        }
+        let folder = pin_directory(&dir)?;
         if identity(&pin_regular(exe)?)? != identity(&image)? {
             return Err(invalid());
         }

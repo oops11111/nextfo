@@ -143,6 +143,25 @@ fn config_pin_denies_changes_and_refuses_mismatch() {
 }
 
 #[test]
+fn directory_pin_denies_write_open_but_allows_new_files_inside() {
+    // G-28: the session directory pin must not share write. Another
+    // process opening the directory for write (entry add/delete) is
+    // refused, while creating a new file inside — what the sidecar
+    // does for its cache — still works.
+    let dir = scratch();
+    let pin = pin_directory(&dir).unwrap();
+    assert!(OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&dir)
+        .is_err());
+    assert!(fs::remove_dir(&dir).is_err());
+    fs::write(dir.join("cache.db"), b"sidecar").unwrap();
+    drop(pin);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn refuse_profile_created_during_version_probe() {
     use crate::clashrs_sidecar::{prepare_tun_session, sha256_file_hex};
     let dir = scratch();
