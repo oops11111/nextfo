@@ -37,7 +37,22 @@ pub fn installed() -> Option<&'static GeoTable> {
 }
 
 fn load(path: &Path) -> Option<GeoTable> {
-    let file = std::fs::File::open(path).ok()?;
+    // S-47: same no-link stance as fs_trust — a link beside the exe must
+    // not redirect the table read. On Windows the check is through the
+    // opened handle (no swap between check and read).
+    #[cfg(windows)]
+    let file = crate::windows::fs_trust::open_regular_no_follow(path).ok()?;
+    #[cfg(not(windows))]
+    let file = {
+        if std::fs::symlink_metadata(path)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
     let mut text = String::new();
     let mut bounded = file.take(MAX_TABLE_BYTES + 1);
     bounded.read_to_string(&mut text).ok()?;
@@ -299,6 +314,21 @@ mod tests {
         assert_eq!(t.lookup(ip("203.0.113.1")), None);
         let comments = GeoTable::parse("# only a comment\n\n").unwrap();
         assert!(comments.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_table_is_refused() {
+        let dir = std::env::temp_dir().join(format!("nextfo-geo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.csv");
+        std::fs::write(&real, SAMPLE).unwrap();
+        let link = dir.join(TABLE_FILE);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(load(&link).is_none(), "link must not be followed");
+        assert!(load(&real).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
