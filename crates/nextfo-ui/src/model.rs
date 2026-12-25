@@ -157,6 +157,15 @@ impl Resident {
     }
 }
 
+/// Whether the exit list may be changed (switch or delete) right now: no
+/// exit request in flight and no session running. While protected or
+/// connecting the buttons stay disabled instead of relying on the service
+/// to refuse (U-14); blocked-without-session still allows it, matching the
+/// service's idle-session precondition.
+pub fn exit_change_allowed(idle: bool, resident: Option<Resident>) -> bool {
+    idle && matches!(resident, Some(Resident::Unprotected | Resident::Blocked(_)))
+}
+
 impl Shape {
     /// Colour of the shape.
     pub fn color(self) -> Rgb {
@@ -2080,6 +2089,20 @@ pub(crate) mod tests {
     include!("model_subscription_tests.rs");
     include!("model_unlock_tests.rs");
     use nextfo_service::protocol::SessionState;
+
+    #[test]
+    fn exit_change_is_refused_while_a_session_runs() {
+        // U-14: switch and delete share this gate.
+        assert!(exit_change_allowed(true, Some(Resident::Unprotected)));
+        assert!(exit_change_allowed(
+            true,
+            Some(Resident::Blocked(BlockKind::UserDisconnected))
+        ));
+        assert!(!exit_change_allowed(true, Some(Resident::Protected)));
+        assert!(!exit_change_allowed(true, Some(Resident::Connecting)));
+        assert!(!exit_change_allowed(true, None));
+        assert!(!exit_change_allowed(false, Some(Resident::Unprotected)));
+    }
 
     pub(crate) fn report(egress: EgressCheck, country: Option<CountryCode>) -> CheckReport {
         CheckReport {

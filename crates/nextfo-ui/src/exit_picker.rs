@@ -1,7 +1,7 @@
 //! Imported exits: list them and choose one. The service owns the files; this
 //! only shows metadata. Nothing is requested until the user asks.
 use super::*;
-use crate::model::Resident;
+use crate::model::{exit_change_allowed, Resident};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -71,12 +71,9 @@ impl NextfoApp {
             self.exits.shown = None;
         }
         let idle = self.exits.pending.is_none() && self.landing_idle();
-        // The service changes the exit only while no session runs.
-        let can_switch = idle
-            && matches!(
-                self.vm.resident(),
-                Some(Resident::Unprotected | Resident::Blocked(_))
-            );
+        // The service changes the exit only while no session runs; delete
+        // is gated the same way (U-14), not left clickable while protected.
+        let can_switch = exit_change_allowed(idle, self.vm.resident());
         // A link is downloaded directly, which the service allows only while
         // nothing is blocked.
         let can_fetch = idle && matches!(self.vm.resident(), Some(Resident::Unprotected));
@@ -124,7 +121,10 @@ impl NextfoApp {
                                 t(Key::ExitsRemove)
                             };
                             let text = RichText::new(label).color(c(palette::OCHRE_RED));
-                            if ui.add_enabled(idle, egui::Button::new(text)).clicked() {
+                            if ui
+                                .add_enabled(can_switch, egui::Button::new(text))
+                                .clicked()
+                            {
                                 if armed {
                                     removed = Some(exit.id.clone());
                                 } else {
