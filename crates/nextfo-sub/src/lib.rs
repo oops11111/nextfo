@@ -461,12 +461,12 @@ fn clash_entry_label(entry: &serde_yaml::Value) -> (Option<String>, String) {
     (name, type_name)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ClashDoc {
     proxies: Option<Vec<serde_yaml::Value>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ClashProxy {
     name: Option<String>,
     #[serde(rename = "type")]
@@ -519,7 +519,7 @@ struct ClashProxy {
     tls_key: Option<serde_yaml::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ClashRealityOpts {
     #[serde(rename = "public-key")]
     public_key: Option<String>,
@@ -527,16 +527,80 @@ struct ClashRealityOpts {
     short_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ClashWsOpts {
     path: Option<String>,
     headers: Option<BTreeMap<String, String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ClashGrpcOpts {
     #[serde(rename = "grpc-service-name")]
     grpc_service_name: Option<String>,
+}
+
+// C-29: the intermediate Clash structs hold plaintext passwords,
+// uuids, Reality keys and header values between deserialization and
+// conversion into `Secret`s. Derived `Debug` printed them verbatim;
+// these hand-written impls show only presence, never values (the
+// entry `Value` tree in `ClashDoc` is reduced to a count for the
+// same reason).
+impl std::fmt::Debug for ClashDoc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClashDoc")
+            .field("proxies", &self.proxies.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ClashProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClashProxy")
+            .field("name", &self.name)
+            .field("type_name", &self.type_name)
+            .field("server_present", &self.server.is_some())
+            .field("port_present", &self.port.is_some())
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("uuid", &self.uuid.as_ref().map(|_| "***"))
+            .field("auth", &self.auth.as_ref().map(|_| "***"))
+            .field("obfs_password", &self.obfs_password.as_ref().map(|_| "***"))
+            .field("reality_opts", &self.reality_opts)
+            .field("ws_opts", &self.ws_opts)
+            .field("grpc_opts", &self.grpc_opts)
+            .field("plugin_opts_present", &self.plugin_opts.is_some())
+            .field("tls_cert_present", &self.tls_cert.is_some())
+            .field("tls_key_present", &self.tls_key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ClashRealityOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClashRealityOpts")
+            .field("public_key", &self.public_key.as_ref().map(|_| "***"))
+            .field("short_id_present", &self.short_id.is_some())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ClashWsOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClashWsOpts")
+            .field("path_present", &self.path.is_some())
+            .field("headers", &self.headers.as_ref().map(|h| h.len()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ClashGrpcOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClashGrpcOpts")
+            .field(
+                "grpc_service_name_present",
+                &self.grpc_service_name.is_some(),
+            )
+            .finish()
+    }
 }
 
 /// Zeroes every string a parsed Clash entry owns (P1-31), including
@@ -2104,6 +2168,24 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/sub")
             .join(name)
+    }
+
+    #[test]
+    fn clash_intermediate_debug_redacts_secrets() {
+        // C-29: derived Debug on the intermediate structs printed
+        // password/uuid/Reality key/header values verbatim.
+        let secret = "fixture-secret-value";
+        let doc: ClashDoc = serde_yaml::from_str(&format!(
+            "proxies:\n  - {{name: a, type: vless, server: 203.0.113.1, port: 443, uuid: {secret}, password: {secret}, reality-opts: {{public-key: {secret}}}, ws-opts: {{path: /{secret}, headers: {{Authorization: {secret}}}}}}}\n"
+        ))
+        .unwrap();
+        let debug = format!("{doc:?}");
+        assert!(!debug.contains(secret), "{debug}");
+        let entry: ClashProxy =
+            serde_yaml::from_value(doc.proxies.unwrap().into_iter().next().unwrap()).unwrap();
+        let debug = format!("{entry:?}");
+        assert!(!debug.contains(secret), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
     }
 
     #[test]

@@ -103,12 +103,23 @@ impl fmt::Debug for VlessRealityFront {
 }
 
 /// WebSocket options for a VLESS front hop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VlessWsOpts {
     /// WebSocket path. Must be non-empty for a usable `ws+tls` front.
     pub path: String,
     /// Optional headers. The `Host` header is the usual SNI/host override.
     pub headers: BTreeMap<String, String>,
+}
+
+// C-29: header values (and a token-bearing path) must not reach
+// logs through derived `Debug`; only presence and counts show.
+impl fmt::Debug for VlessWsOpts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VlessWsOpts")
+            .field("path_present", &!self.path.is_empty())
+            .field("headers", &self.headers.len())
+            .finish()
+    }
 }
 
 /// Protocol-specific landing parameters.
@@ -647,6 +658,22 @@ mod tests {
         assert_eq!(ok.front_protocol_or_skip().unwrap(), "anytls");
         assert_eq!(ok.protocol_key(), "anytls");
         assert!(!format!("{ok:?}").contains("example-password-not-real"));
+    }
+
+    #[test]
+    fn vless_ws_opts_debug_redacts_path_and_headers() {
+        // C-29: derived Debug printed header values verbatim.
+        let ws = VlessWsOpts {
+            path: "/ws?token=fixture-secret-value".into(),
+            headers: BTreeMap::from([(
+                "Authorization".to_string(),
+                "Bearer fixture-secret-value".to_string(),
+            )]),
+        };
+        let debug = format!("{ws:?}");
+        assert!(!debug.contains("fixture-secret-value"), "{debug}");
+        assert!(!debug.contains("Authorization"), "{debug}");
+        assert!(debug.contains("headers: 1"), "{debug}");
     }
 
     #[test]
