@@ -320,7 +320,9 @@ fn classify(host: &str) -> Option<IpAddr> {
     unbracketed.parse::<IpAddr>().ok()
 }
 
-fn first_hop_addr_ok(ip: IpAddr) -> bool {
+/// Whether `ip` may be a first-hop permit target (shared by policy
+/// building and status read-back verification, G-22).
+pub(crate) fn first_hop_addr_permitted(ip: IpAddr) -> bool {
     !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast())
         && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
 }
@@ -350,7 +352,7 @@ pub fn build_policy(input: &GuardInput) -> Result<GuardPolicy, PolicyError> {
         // landing address gets a V6-layer permit that real IPv4 traffic to it
         // never matches.
         let ip = ip.to_canonical();
-        if !first_hop_addr_ok(ip) {
+        if !first_hop_addr_permitted(ip) {
             return Err(PolicyError::BadFirstHopAddr);
         }
         if !addrs.contains(&ip) {

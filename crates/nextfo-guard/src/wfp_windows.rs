@@ -39,7 +39,7 @@ use crate::ids::{
 };
 use crate::policy::Prefix;
 use crate::rules::{Action, Condition, Family, PortMatch, Rule};
-use crate::status::{GuardStatus, StatusFilter};
+use crate::status::{permit_shape_verified, ConditionShape, GuardStatus, StatusFilter};
 use crate::txn_flow;
 use crate::unlock::{plan_cleanup, CleanupReport, ObservedFilter};
 
@@ -272,14 +272,28 @@ fn read_filter(filter: &FWPM_FILTER0) -> EnumeratedFilter {
     };
     // Cleanup deliberately accepts any one match. Positive evidence requires
     // all three identities and the actual rule shape on the expected layer.
-    let default_block = observed.provider == Some(PROVIDER_KEY)
+    let owned = observed.provider == Some(PROVIDER_KEY)
         && observed.sublayer == SUBLAYER_KEY
         && crate::ids::is_nextfo_filter_key(observed.key)
-        && family != "other"
-        && action == "block"
-        && filter.numFilterConditions == 0
-        && filter.flags.contains(FWPM_FILTER_FLAG_PERSISTENT)
+        && family != "other";
+    let enabled_persistent = filter.flags.contains(FWPM_FILTER_FLAG_PERSISTENT)
         && !filter.flags.contains(FWPM_FILTER_FLAG_DISABLED);
+    let default_block =
+        owned && action == "block" && filter.numFilterConditions == 0 && enabled_persistent;
+    // G-22: a permit is only reported as a Nextfo permit when its
+    // read-back conditions are exactly a generated shape. An
+    // unconditional or widened permit carrying Nextfo identities is
+    // reported as `other`, which voids `has_default_blocks` instead of
+    // letting two good default blocks vouch for the whole set.
+    let action = if action == "permit"
+        && !(owned
+            && enabled_persistent
+            && permit_shape_verified(family, filter_weight(filter), &condition_shapes(filter)))
+    {
+        "other"
+    } else {
+        action
+    };
     EnumeratedFilter {
         observed,
         status: StatusFilter {
@@ -289,6 +303,120 @@ fn read_filter(filter: &FWPM_FILTER0) -> EnumeratedFilter {
             action,
         },
     }
+}
+
+/// The `FWP_UINT8` tier weight, when the filter carries one.
+fn filter_weight(filter: &FWPM_FILTER0) -> Option<u8> {
+    if filter.weight.r#type == FWP_UINT8 {
+        Some(unsafe { filter.weight.Anonymous.uint8 })
+    } else {
+        None
+    }
+}
+
+/// Reduces read-back conditions to [`ConditionShape`]s. Any field, match
+/// type, or value type the generator never emits becomes
+/// [`ConditionShape::Unknown`], which never verifies (G-22).
+fn condition_shapes(filter: &FWPM_FILTER0) -> Vec<ConditionShape> {
+    if filter.numFilterConditions == 0 {
+        return Vec::new();
+    }
+    if filter.filterCondition.is_null() {
+        return vec![ConditionShape::Unknown];
+    }
+    // SAFETY: WFP owns the condition array for the duration of the
+    // enumeration callback; `numFilterConditions` is its length.
+    let conditions = unsafe {
+        std::slice::from_raw_parts(filter.filterCondition, filter.numFilterConditions as usize)
+    };
+    conditions.iter().map(condition_shape).collect()
+}
+
+fn condition_shape(condition: &FWPM_FILTER_CONDITION0) -> ConditionShape {
+    use ConditionShape::*;
+    let value = &condition.conditionValue;
+    if condition.fieldKey == FWPM_CONDITION_IP_REMOTE_ADDRESS
+        && condition.matchType == FWP_MATCH_EQUAL
+    {
+        if value.r#type == FWP_V4_ADDR_MASK {
+            let ptr = unsafe { value.Anonymous.v4AddrMask };
+            if ptr.is_null() {
+                return Unknown;
+            }
+            // SAFETY: non-null WFP-owned value of the declared type.
+            let v4 = unsafe { &*ptr };
+            let len = v4.mask.count_ones();
+            let contiguous = len == 0 || v4.mask == u32::MAX << (32 - len);
+            if !contiguous || v4.addr & !v4.mask != 0 {
+                return Unknown;
+            }
+            return Prefix::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4.addr)),
+                len as u8,
+            )
+            .map(RemotePrefix)
+            .unwrap_or(Unknown);
+        }
+        if value.r#type == FWP_V6_ADDR_MASK {
+            let ptr = unsafe { value.Anonymous.v6AddrMask };
+            if ptr.is_null() {
+                return Unknown;
+            }
+            // SAFETY: non-null WFP-owned value of the declared type.
+            let v6 = unsafe { &*ptr };
+            let addr = std::net::Ipv6Addr::from(v6.addr);
+            return match Prefix::new(std::net::IpAddr::V6(addr), v6.prefixLength) {
+                Ok(p) if p.addr() == std::net::IpAddr::V6(addr) => RemotePrefix(p),
+                _ => Unknown,
+            };
+        }
+        return Unknown;
+    }
+    let port = |make: fn(u16, u16) -> ConditionShape| -> ConditionShape {
+        if condition.matchType == FWP_MATCH_EQUAL && value.r#type == FWP_UINT16 {
+            let p = unsafe { value.Anonymous.uint16 };
+            make(p, p)
+        } else if condition.matchType == FWP_MATCH_RANGE && value.r#type == FWP_RANGE_TYPE {
+            let ptr = unsafe { value.Anonymous.rangeValue };
+            if ptr.is_null() {
+                return Unknown;
+            }
+            // SAFETY: non-null WFP-owned value of the declared type.
+            let range = unsafe { &*ptr };
+            if range.valueLow.r#type != FWP_UINT16 || range.valueHigh.r#type != FWP_UINT16 {
+                return Unknown;
+            }
+            let lo = unsafe { range.valueLow.Anonymous.uint16 };
+            let hi = unsafe { range.valueHigh.Anonymous.uint16 };
+            make(lo, hi)
+        } else {
+            Unknown
+        }
+    };
+    if condition.fieldKey == FWPM_CONDITION_IP_REMOTE_PORT {
+        return port(RemotePort);
+    }
+    if condition.fieldKey == FWPM_CONDITION_IP_LOCAL_PORT {
+        return port(LocalPort);
+    }
+    if condition.fieldKey == FWPM_CONDITION_IP_PROTOCOL
+        && condition.matchType == FWP_MATCH_EQUAL
+        && value.r#type == FWP_UINT8
+    {
+        return Protocol(unsafe { value.Anonymous.uint8 });
+    }
+    if condition.fieldKey == FWPM_CONDITION_IP_LOCAL_INTERFACE
+        && condition.matchType == FWP_MATCH_EQUAL
+        && value.r#type == FWP_UINT64
+    {
+        let ptr = unsafe { value.Anonymous.uint64 };
+        if ptr.is_null() {
+            return Unknown;
+        }
+        // SAFETY: non-null WFP-owned value of the declared type.
+        return LocalInterface(unsafe { *ptr });
+    }
+    Unknown
 }
 
 /// `Ok(true)` on success, `Ok(false)` when the object does not exist.
@@ -655,6 +783,55 @@ mod readback_tests {
             changed = filter;
             changed.action.r#type = FWP_ACTION_PERMIT;
             assert!(!read_filter(&changed).status.default_block);
+        }
+    }
+
+    #[test]
+    fn generated_permits_verify_and_widened_permits_are_other() {
+        // G-22 round-trip: every generated permit reads back as a
+        // permit; stripping its conditions or changing its tier makes
+        // it `other`, never a counted permit.
+        use crate::policy::{build_policy, FirstHopInput, GuardInput, HopRole, Transport};
+        let policy = build_policy(&GuardInput {
+            first_hop: FirstHopInput {
+                role: HopRole::Landing,
+                host: "203.0.113.10".into(),
+                resolved: vec![],
+                port: 443,
+                transport: Transport::TcpUdp,
+            },
+            tun_luid: Some(0x1234),
+            lan: vec![
+                "192.168.50.0/24".parse().unwrap(),
+                "fd00::/64".parse().unwrap(),
+            ],
+            extra_lan: vec![],
+        })
+        .unwrap();
+        for rule in crate::rules::generate_rules(&policy) {
+            let mut storage = FilterStorage::default();
+            let filter = build_filter(&rule, &mut storage);
+            let found = read_filter(&filter).status;
+            assert_eq!(
+                found.action,
+                rule.action.as_str(),
+                "{}",
+                rule.display_name()
+            );
+            if rule.action == Action::Permit {
+                let mut widened = filter;
+                widened.numFilterConditions = 0;
+                widened.filterCondition = null_mut();
+                assert_eq!(read_filter(&widened).status.action, "other");
+                let mut retiered = filter;
+                retiered.weight.Anonymous.uint8 = 15;
+                if rule.tier.weight() != 15 {
+                    assert_eq!(read_filter(&retiered).status.action, "other");
+                }
+                let mut disabled = filter;
+                disabled.flags |= FWPM_FILTER_FLAG_DISABLED;
+                assert_eq!(read_filter(&disabled).status.action, "other");
+            }
         }
     }
 }
