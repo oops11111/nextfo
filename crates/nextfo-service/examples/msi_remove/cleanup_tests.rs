@@ -378,8 +378,28 @@ fn repair_collection_covers_files_and_refuses_uninstall_blockers() {
     // none is service-private under temp permissions, so all are targets.
     assert_eq!(seen, 5);
     assert_eq!(targets.len(), 5);
-    assert!(targets.iter().any(|t| t.path.ends_with("audit.log") && !t.dir));
-    assert!(targets.iter().any(|t| t.path.ends_with("notes.txt") && !t.dir));
+    let file_id = |file: &File| {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the borrowed file is open and the output buffer is writable.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        assert_ne!(ok, 0);
+        (
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        )
+    };
+    let mut actual: Vec<_> = targets
+        .iter()
+        .filter(|target| !target.dir)
+        .map(|target| file_id(&target.file))
+        .collect();
+    let mut expected = ["logs/audit.log", "notes.txt"]
+        .map(|name| file_id(&open(&root.join(name), READ_CONTROL).unwrap()));
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+    drop(targets);
 
     // A read-only managed file would refuse every uninstall; repair must
     // refuse it up front instead of installing over it.
@@ -394,6 +414,7 @@ fn repair_collection_covers_files_and_refuses_uninstall_blockers() {
         collect_repair_targets(&root, Kind::Product, |_| true, &|_| true, &mut targets, &mut seen),
         Err("tree-readonly")
     );
+    drop(targets);
     let mut perms = fs::metadata(root.join("logs/audit.log"))
         .unwrap()
         .permissions();
@@ -408,6 +429,7 @@ fn repair_collection_covers_files_and_refuses_uninstall_blockers() {
         collect_repair_targets(&root, Kind::Product, |_| true, &|_| true, &mut targets, &mut seen),
         Err("tree-unexpected")
     );
+    drop(targets);
     fs::remove_dir_all(base).unwrap();
 }
 
