@@ -91,33 +91,33 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 pub mod palette {
     use super::Rgb;
     /// Charcoal background.
-    pub const PAPER: Rgb = Rgb(0x12, 0x14, 0x17);
+    pub const PAPER: Rgb = Rgb(0xF8, 0xF8, 0xF4);
     /// Card background.
-    pub const CARD: Rgb = Rgb(0x1C, 0x20, 0x26);
+    pub const CARD: Rgb = Rgb(0xFF, 0xFF, 0xFF);
     /// Body text.
-    pub const INK: Rgb = Rgb(0xF5, 0xF7, 0xFB);
+    pub const INK: Rgb = Rgb(0x19, 0x1B, 0x18);
     /// Secondary text.
-    pub const MUTED: Rgb = Rgb(0xA4, 0xAD, 0xBA);
+    pub const MUTED: Rgb = Rgb(0x8A, 0x8A, 0x82);
     /// 石灰 (unprotected).
-    pub const STONE: Rgb = Rgb(0x87, 0x92, 0xA4);
+    pub const STONE: Rgb = Rgb(0x9A, 0x9A, 0x92);
     /// 钢蓝 (connecting).
-    pub const STEEL_BLUE: Rgb = Rgb(0x83, 0xB8, 0xFF);
+    pub const STEEL_BLUE: Rgb = Rgb(0x19, 0x1B, 0x18);
     /// 青绿 (protected).
-    pub const TEAL: Rgb = Rgb(0x10, 0xB9, 0x81);
+    pub const TEAL: Rgb = Rgb(0x0A, 0x8A, 0x5F);
     /// 赭红 (blocked).
-    pub const OCHRE_RED: Rgb = Rgb(0xFF, 0x8B, 0x74);
+    pub const OCHRE_RED: Rgb = Rgb(0xC0, 0x39, 0x2B);
     /// Deeper 赭红 banner (link failed / guard unreadable).
-    pub const OCHRE_DEEP: Rgb = Rgb(0x65, 0x2E, 0x23);
+    pub const OCHRE_DEEP: Rgb = Rgb(0xE8, 0xB4, 0xAC);
     /// Lighter 赭红 banner (you disconnected / found at startup).
-    pub const OCHRE_LIGHT: Rgb = Rgb(0x79, 0x38, 0x2C);
+    pub const OCHRE_LIGHT: Rgb = Rgb(0xF6, 0xDC, 0xD6);
     /// Text on the light banner (same hue).
-    pub const OCHRE_TEXT: Rgb = Rgb(0xFF, 0xD6, 0xCC);
+    pub const OCHRE_TEXT: Rgb = Rgb(0x8F, 0x2B, 0x1E);
     /// Amber (unlock overlay triangle only).
-    pub const AMBER: Rgb = Rgb(0xD1, 0x9A, 0x1E);
+    pub const AMBER: Rgb = Rgb(0xB7, 0x79, 0x00);
     /// White.
     pub const WHITE: Rgb = Rgb(0xFF, 0xFF, 0xFF);
     /// Focus ring.
-    pub const FOCUS_BLUE: Rgb = Rgb(0xAA, 0x9A, 0xFF);
+    pub const FOCUS_BLUE: Rgb = Rgb(0x0A, 0x8A, 0x5F);
 }
 
 impl Resident {
@@ -824,6 +824,8 @@ pub enum View {
     ExitPanel,
     /// 「加速（可选）」 panel.
     AccelPanel,
+    /// Settings page (bottom navigation).
+    Settings,
 }
 
 /// Panel work in flight.

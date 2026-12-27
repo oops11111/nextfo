@@ -559,7 +559,6 @@ pub(super) fn own_app(
         tray_rx,
         tray: None,
         exiting: false,
-        textures: Vec::new(),
         first_run: None,
         marker: None,
         side_tx,

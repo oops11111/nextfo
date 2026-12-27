@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Id, Layout, Margin,
-    RichText, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+    RichText, Stroke, StrokeKind, Vec2, ViewportCommand,
 };
 use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -33,7 +33,7 @@ use crate::model::{
 };
 
 /// Fixed client area in logical points. eframe applies the monitor's DPI.
-pub const WINDOW_SIZE: [f32; 2] = [480.0, 560.0];
+pub const WINDOW_SIZE: [f32; 2] = [420.0, 640.0];
 const DIALOG_WIDTH: f32 = 324.;
 #[path = "dashboard.rs"]
 mod dashboard;
@@ -469,7 +469,6 @@ struct NextfoApp {
     tray_rx: Receiver<TrayMsg>,
     tray: Option<Tray>,
     exiting: bool,
-    textures: Vec<(Shape, TextureHandle)>,
     first_run: Option<FirstRun>,
     marker: Option<PathBuf>,
     side_tx: Sender<SideMsg>,
@@ -584,7 +583,6 @@ impl NextfoApp {
             tray_rx,
             tray,
             exiting: false,
-            textures: Vec::new(),
             first_run,
             marker,
             side_tx,
@@ -1112,20 +1110,6 @@ impl NextfoApp {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    fn texture(&mut self, ctx: &egui::Context, shape: Shape) -> TextureHandle {
-        if let Some((_, t)) = self.textures.iter().find(|(s, _)| *s == shape) {
-            return t.clone();
-        }
-        let size = 96u32;
-        let img = egui::ColorImage::from_rgba_unmultiplied(
-            [size as usize, size as usize],
-            &icons::render(shape, size),
-        );
-        let t = ctx.load_texture(format!("shape-{shape:?}"), img, TextureOptions::LINEAR);
-        self.textures.push((shape, t.clone()));
-        t
-    }
-
     fn handle_status(&mut self, status: Result<StatusReport, crate::model::Failure>) {
         if let Some(fr) = &mut self.first_run {
             use nextfo_service::startup_trace::{mark, Stage};
@@ -1188,14 +1172,14 @@ impl NextfoApp {
         let lang = self.vm.lang;
         let b = self.vm.main_button();
         let (fill, text, stroke) = match b.style {
-            ButtonStyle::Solid(rgb) => (c(rgb), c(palette::PAPER), Stroke::NONE),
+            ButtonStyle::Solid(rgb) => (c(rgb), Color32::WHITE, Stroke::NONE),
             ButtonStyle::Outline if b.label == Key::BtnDisconnect => {
-                (c(palette::TEAL), c(palette::PAPER), Stroke::NONE)
+                (c(palette::INK), Color32::WHITE, Stroke::NONE)
             }
             ButtonStyle::Outline => (
-                Color32::TRANSPARENT,
+                Color32::WHITE,
                 c(palette::INK),
-                Stroke::new(1.5, c(palette::INK)),
+                Stroke::new(1.0, c(palette::STONE)),
             ),
         };
         let width = ui.available_width();
@@ -1207,8 +1191,8 @@ impl NextfoApp {
         )
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(width, 48.0));
+        .corner_radius(CornerRadius::same(27))
+        .min_size(Vec2::new(width, 54.0));
         let response = ui
             .vertical_centered(|ui| ui.add_enabled(self.vm.main_enabled(), button))
             .inner;
@@ -1252,28 +1236,13 @@ impl NextfoApp {
 
     fn panel_header(&mut self, ui: &mut egui::Ui, title: Key) {
         let lang = self.vm.lang;
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    self.vm.panel_busy().is_none(),
-                    egui::Button::new(
-                        RichText::new(Key::PanelBack.text(lang)).color(c(palette::TEAL)),
-                    )
-                    .frame(false)
-                    .min_size(Vec2::new(58., 32.)),
-                )
-                .clicked()
-            {
-                self.vm.show(View::Main);
-            }
-            ui.label(
-                RichText::new(title.text(lang))
-                    .size(20.)
-                    .strong()
-                    .color(c(palette::INK)),
-            );
-        });
-        ui.add_space(8.);
+        ui.label(
+            RichText::new(title.text(lang))
+                .size(24.)
+                .strong()
+                .color(c(palette::INK)),
+        );
+        ui.add_space(10.);
     }
     fn panel_status(&self, ui: &mut egui::Ui) {
         let lang = self.vm.lang;
@@ -1743,12 +1712,12 @@ fn wide_button(ui: &mut egui::Ui, text: &str, fill: Rgb, enabled: bool) -> bool 
         RichText::new(text)
             .size(15.0)
             .strong()
-            .color(c(palette::PAPER)),
+            .color(Color32::WHITE),
     )
     .fill(c(fill))
     .stroke(Stroke::new(1.0, c(fill)))
-    .corner_radius(CornerRadius::same(8))
-    .min_size(Vec2::new(width, 40.0));
+    .corner_radius(CornerRadius::same(22))
+    .min_size(Vec2::new(width, 44.0));
     ui.vertical_centered(|ui| ui.add_enabled(enabled, button))
         .inner
         .clicked()
@@ -1758,10 +1727,10 @@ fn wide_button(ui: &mut egui::Ui, text: &str, fill: Rgb, enabled: bool) -> bool 
 fn outline_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
     let width = ui.available_width();
     let button = egui::Button::new(RichText::new(text).size(14.0).color(c(palette::INK)))
-        .fill(Color32::TRANSPARENT)
+        .fill(Color32::WHITE)
         .stroke(border())
-        .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(width, 36.0));
+        .corner_radius(CornerRadius::same(20))
+        .min_size(Vec2::new(width, 40.0));
     ui.vertical_centered(|ui| ui.add_enabled(enabled, button))
         .inner
         .clicked()
@@ -1777,8 +1746,8 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
             spread: 0,
             color: Color32::from_black_alpha(40),
         })
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 12))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
@@ -2445,6 +2414,60 @@ impl eframe::App for NextfoApp {
 }
 
 impl NextfoApp {
+    /// Per-page floating buttons, clear of the big button and nav bar.
+    fn page_fabs(&mut self, ctx: &egui::Context) {
+        let lang = self.vm.lang;
+        match self.vm.view() {
+            View::Main => {
+                let check = self.secondary_action(SecondaryAction::Send(Command::Check));
+                if Self::fab(
+                    ctx,
+                    "fab-home-check",
+                    196.,
+                    dashboard::Glyph::Checked,
+                    false,
+                    check.label.text(lang),
+                    check.enabled,
+                ) {
+                    self.send(Command::Check);
+                }
+            }
+            View::ExitPanel => {
+                let idle = self.landing_idle() && !self.landing.waiting();
+                if Self::fab(
+                    ctx,
+                    "fab-exit-import",
+                    196.,
+                    dashboard::Glyph::File,
+                    true,
+                    Key::ActImportExit.text(lang),
+                    idle,
+                ) && self.vm.panel_pick()
+                {
+                    self.pick_file(ctx);
+                }
+            }
+            View::AccelPanel => {
+                let idle = self.backend_started
+                    && self.vm.panel_busy().is_none()
+                    && self.vm.pending().is_none();
+                if Self::fab(
+                    ctx,
+                    "fab-accel-import",
+                    196.,
+                    dashboard::Glyph::Speed,
+                    true,
+                    Key::ImportSubscription.text(lang),
+                    idle,
+                ) && self.vm.panel_pick_subscription()
+                {
+                    self.pick_file(ctx);
+                }
+            }
+            View::Settings | View::Diagnostics => {}
+        }
+    }
+
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::Frame::new()
@@ -2472,22 +2495,39 @@ impl NextfoApp {
                     }
                     return;
                 }
-                match self.vm.view() {
-                    View::Diagnostics => unreachable!("diagnostics precedes first-run view"),
-                    View::ExitPanel => {
-                        ui.add_space(10.0);
-                        self.exit_panel(ui);
-                        return;
+                // Reserve the bottom strip for the navigation bar; page
+                // content and footers stay above it.
+                let full = ui.available_rect_before_wrap();
+                let page = egui::Rect::from_min_max(
+                    full.min,
+                    egui::pos2(full.right(), full.bottom() - 86.),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
+                    ui.shrink_clip_rect(page);
+                    match self.vm.view() {
+                        View::Diagnostics => {
+                            unreachable!("diagnostics precedes first-run view")
+                        }
+                        View::ExitPanel => {
+                            ui.add_space(10.0);
+                            self.exit_panel(ui);
+                        }
+                        View::AccelPanel => {
+                            ui.add_space(10.0);
+                            self.accel_panel(ui);
+                        }
+                        View::Settings => {
+                            ui.add_space(10.0);
+                            self.settings_panel(ui);
+                        }
+                        View::Main => self.dashboard(ui),
                     }
-                    View::AccelPanel => {
-                        ui.add_space(10.0);
-                        self.accel_panel(ui);
-                        return;
-                    }
-                    View::Main => {}
-                }
-                self.dashboard(ui);
+                });
             });
+        if self.first_run.is_none() && self.vm.view() != View::Diagnostics {
+            self.page_fabs(&ctx);
+            self.bottom_nav(&ctx);
+        }
         self.unlock_overlay(&ctx);
         self.cleanup_overlay(&ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.vm.overlay().is_some() {

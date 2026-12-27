@@ -145,7 +145,7 @@ fn render_at(
 #[test]
 fn native_window_is_locked_to_the_previous_minimum() {
     let viewport = window_viewport();
-    let fixed = Some(Vec2::new(480., 560.));
+    let fixed = Some(Vec2::new(420., 640.));
     assert_eq!(viewport.inner_size, fixed);
     assert_eq!(viewport.min_inner_size, fixed);
     assert_eq!(viewport.max_inner_size, fixed);
@@ -160,14 +160,14 @@ fn dashboard_keeps_compact_rows_and_primary_action_at_all_scales() {
     // Larger synthetic surfaces exercise the old breakpoints. The native
     // window only uses the first size, regardless of the monitor's DPI.
     for (width, height, dpi) in [
-        (480., 560., 1.0),
-        (480., 560., 1.25),
-        (480., 560., 1.5),
-        (480., 560., 2.0),
+        (420., 640., 1.0),
+        (420., 640., 1.25),
+        (420., 640., 1.5),
+        (420., 640., 2.0),
         (519., 580., 1.5),
         (520., 670., 1.25),
         (719., 670., 1.5),
-        (720., 560., 2.),
+        (720., 640., 2.),
         (840., 670., 1.25),
     ] {
         for lang in [Lang::Zh, Lang::En] {

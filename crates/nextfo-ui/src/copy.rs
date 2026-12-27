@@ -152,6 +152,17 @@ copy_table! {
     AccelUnlisted => "个节点未列出", "more nodes not listed";
     AccelNoList => "还没有节点，请更新订阅或导入节点文件", "No nodes yet. Update or import a file.";
 
+    // Bottom navigation and the home connection flow (2026-12-27 redesign).
+    // 「主页」/「语言」 glyphs are outside the embedded subset, hence 主 / 中文.
+    NavHome => "主", "Home";
+    NavSettings => "设置", "Settings";
+    FlowExit => "选出口", "Exit";
+    FlowFront => "前置加速", "Front";
+    FlowTunnel => "建隧道", "Tunnel";
+    FlowCheck => "验出口", "Verify";
+    LangLabel => "中文 / English", "中文 / English";
+    AboutRow => "关于", "About";
+
     // Secondary actions (last row).
     ActImportExit => "导入出口文件", "Import exit file";
     Brand => "Nextfo Guard", "Nextfo Guard";

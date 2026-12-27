@@ -3,13 +3,13 @@ use super::*;
 use crate::model::{Resident, Secondary};
 use egui::{pos2, vec2, Align2, FontId, Pos2, Rect, Sense};
 
-const VIOLET: Color32 = Color32::from_rgb(161, 132, 255);
-const EDGE: Color32 = Color32::from_rgb(50, 57, 67);
-const HOVER: Color32 = Color32::from_rgb(37, 43, 52);
+const VIOLET: Color32 = Color32::from_rgb(10, 138, 95);
+const EDGE: Color32 = Color32::from_rgb(231, 231, 222);
+const HOVER: Color32 = Color32::from_rgb(240, 240, 234);
 // Outline of interactive controls (outline buttons, checkboxes, text fields).
 // EDGE is only 1.4:1 against CARD, too faint to find a control by; this grey
 // is 3.6:1 on CARD and 4.0:1 on PAPER (WCAG 1.4.11 asks for 3:1).
-const EDGE_CONTROL: Color32 = Color32::from_rgb(107, 118, 135);
+const EDGE_CONTROL: Color32 = Color32::from_rgb(154, 154, 146);
 /// Decorative rules and card outlines.
 pub(super) fn border() -> Stroke {
     Stroke::new(1., EDGE)
@@ -19,15 +19,15 @@ pub(super) fn control_border() -> Stroke {
     Stroke::new(1., EDGE_CONTROL)
 }
 pub(super) fn setup_style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    let mut v = egui::Visuals::dark();
+    ctx.set_theme(egui::Theme::Light);
+    let mut v = egui::Visuals::light();
     v.override_text_color = Some(c(palette::INK));
     v.panel_fill = c(palette::PAPER);
     v.window_fill = c(palette::CARD);
     v.faint_bg_color = HOVER;
-    v.extreme_bg_color = Color32::from_rgb(15, 17, 21);
+    v.extreme_bg_color = Color32::WHITE;
     v.hyperlink_color = c(palette::TEAL);
-    v.selection.bg_fill = Color32::from_rgb(15, 85, 68);
+    v.selection.bg_fill = Color32::from_rgb(214, 240, 228);
     v.selection.stroke = Stroke::new(1.5, c(palette::TEAL));
     v.widgets.noninteractive.bg_stroke = border();
     v.widgets.inactive.bg_stroke = control_border();
@@ -62,7 +62,7 @@ pub(super) fn action_button(label: &str, size: Vec2, primary: bool) -> egui::But
         .size(14.)
         .strong()
         .color(if primary {
-            c(palette::PAPER)
+            Color32::WHITE
         } else {
             c(palette::INK)
         });
@@ -77,7 +77,7 @@ pub(super) fn action_button(label: &str, size: Vec2, primary: bool) -> egui::But
         } else {
             control_border()
         })
-        .corner_radius(8)
+        .corner_radius(21)
         .min_size(size)
 }
 pub(super) fn panel_footer(
@@ -270,7 +270,7 @@ impl NextfoApp {
                         },
                     ))
                     .fill(if selected {
-                        Color32::from_rgb(20, 52, 44)
+                        Color32::from_rgb(214, 240, 228)
                     } else {
                         Color32::TRANSPARENT
                     })
@@ -289,55 +289,32 @@ impl NextfoApp {
     fn hero(&mut self, ui: &mut egui::Ui) {
         let state = self.vm.resident();
         let lang = self.vm.lang;
-        let size = 42.;
-        ui.vertical_centered(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(size + 8.), Sense::hover());
-            let col = match state {
-                Some(Resident::Protected) => c(palette::TEAL),
-                Some(r) => c(r.shape().color()),
-                None => c(palette::STONE),
-            };
-            let p = ui.painter();
-            for (rad, a) in [(0.71, 0.055), (0.585, 0.08)] {
-                p.circle_filled(r.center(), size * rad, col.gamma_multiply(a));
-                p.circle_stroke(
-                    r.center(),
-                    size * rad,
-                    Stroke::new(1., col.gamma_multiply(0.15)),
-                );
-            }
-            match state {
-                Some(Resident::Protected) => draw_glyph(p, r.center(), size, Glyph::Checked, col),
-                Some(Resident::Connecting | Resident::Blocked(_)) => {
-                    let texture = self.texture(ui.ctx(), self.vm.tray_shape());
-                    p.image(
-                        texture.id(),
-                        Rect::from_center_size(r.center(), Vec2::splat(size)),
-                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                        Color32::WHITE,
-                    );
-                }
-                _ => draw_glyph(p, r.center(), size, Glyph::Shield, col),
-            }
+        // B redesign: big left-aligned state word, green when protected,
+        // ink when unprotected, red when blocked.
+        let word_color = match state {
+            Some(Resident::Protected) => c(palette::TEAL),
+            Some(Resident::Blocked(_)) => c(palette::OCHRE_RED),
+            _ => c(palette::INK),
+        };
+        ui.add_space(14.);
+        ui.label(
+            RichText::new(self.vm.state_word().text(lang))
+                .size(38.)
+                .strong()
+                .color(word_color),
+        );
+        if let Some(line) = self.vm.state_line() {
             ui.label(
-                RichText::new(self.vm.state_word().text(lang))
-                    .size(25.)
-                    .strong()
-                    .color(c(palette::INK)),
+                RichText::new(line.text(lang))
+                    .size(14.)
+                    .color(c(palette::MUTED)),
             );
-            if let Some(line) = self.vm.state_line() {
-                ui.label(
-                    RichText::new(line.text(lang))
-                        .size(14.)
-                        .color(c(palette::MUTED)),
-                );
-            }
-        });
+        }
         if let Some(b) = self.vm.banner() {
             egui::Frame::new()
                 .fill(c(b.fill()))
-                .corner_radius(9)
-                .inner_margin(Margin::symmetric(12, 7))
+                .corner_radius(12)
+                .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
@@ -355,7 +332,295 @@ impl NextfoApp {
                     .color(c(palette::OCHRE_TEXT)),
             );
         }
+        self.flow_steps(ui);
     }
+
+    /// Home connection flow: 选出口 -> 前置加速 -> 建隧道 -> 验出口,
+    /// lit from the real resident state (never ahead of it).
+    fn flow_steps(&self, ui: &mut egui::Ui) {
+        let lang = self.vm.lang;
+        let has_exit =
+            self.vm.meta.landing_file.is_some() || self.vm.meta.landing_protocol.is_some();
+        // done = steps completed; cur = step in progress.
+        let (done, cur): (usize, Option<usize>) = match self.vm.resident() {
+            Some(Resident::Protected) => (4, None),
+            Some(Resident::Connecting) => (2, Some(2)),
+            Some(Resident::Blocked(_)) => (2, Some(2)),
+            Some(Resident::Unprotected) if has_exit => (1, Some(1)),
+            _ => (0, Some(0)),
+        };
+        let labels = [
+            Key::FlowExit,
+            Key::FlowFront,
+            Key::FlowTunnel,
+            Key::FlowCheck,
+        ];
+        ui.add_space(10.);
+        ui.columns(4, |cols| {
+            for (i, label) in labels.iter().enumerate() {
+                let is_done = i < done;
+                let is_cur = cur == Some(i);
+                let fill = if is_done {
+                    c(palette::TEAL)
+                } else if is_cur {
+                    c(palette::INK)
+                } else {
+                    Color32::from_rgb(236, 236, 229)
+                };
+                let text_col = if is_done {
+                    c(palette::TEAL)
+                } else if is_cur {
+                    c(palette::INK)
+                } else {
+                    c(palette::STONE)
+                };
+                cols[i].vertical_centered(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+                    let p = ui.painter();
+                    p.circle_filled(r.center(), 15., fill);
+                    let mark = if is_done {
+                        "\u{2713}".to_string()
+                    } else {
+                        (i + 1).to_string()
+                    };
+                    p.text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        mark,
+                        FontId::proportional(13.),
+                        if is_done || is_cur {
+                            Color32::WHITE
+                        } else {
+                            c(palette::STONE)
+                        },
+                    );
+                    ui.label(RichText::new(label.text(lang)).size(11.).color(text_col));
+                });
+            }
+        });
+        ui.add_space(6.);
+    }
+
+    /// Bottom navigation: 主 / 出口 / 前置 / 设置. Drawn over the page
+    /// bottom; pages reserve space for it in `draw_ui`.
+    pub(super) fn bottom_nav(&mut self, ctx: &egui::Context) {
+        let lang = self.vm.lang;
+        let view = self.vm.view();
+        let items: [(Glyph, Key, View); 4] = [
+            (Glyph::Shield, Key::NavHome, View::Main),
+            (Glyph::Server, Key::CardExit, View::ExitPanel),
+            (Glyph::Speed, Key::ActionAccel, View::AccelPanel),
+            (Glyph::Diag, Key::NavSettings, View::Settings),
+        ];
+        let mut go: Option<View> = None;
+        egui::Area::new(Id::unique("nextfo-bottom-nav"))
+            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0., -14.))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(border())
+                    .corner_radius(18)
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 3],
+                        blur: 14,
+                        spread: 0,
+                        color: Color32::from_black_alpha(28),
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.;
+                            for (glyph, label, target) in items {
+                                let on = view == target;
+                                let col = if on {
+                                    c(palette::TEAL)
+                                } else {
+                                    c(palette::STONE)
+                                };
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(82., 44.), Sense::click());
+                                let p = ui.painter();
+                                draw_glyph(p, r.center() - vec2(0., 9.), 19., glyph, col);
+                                p.text(
+                                    r.center() + vec2(0., 13.),
+                                    Align2::CENTER_CENTER,
+                                    label.text(lang),
+                                    FontId::proportional(12.),
+                                    col,
+                                );
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        true,
+                                        label.text(lang),
+                                    )
+                                });
+                                if resp.clicked() && !on {
+                                    go = Some(target);
+                                }
+                            }
+                        });
+                    });
+            });
+        if let Some(target) = go {
+            self.dispatch_nav(target);
+        }
+    }
+
+    fn dispatch_nav(&mut self, target: View) {
+        match target {
+            View::AccelPanel => {
+                self.vm.show(View::AccelPanel);
+                self.sub_input.clear();
+                self.list_fronts();
+            }
+            other => self.vm.show(other),
+        }
+    }
+
+    /// One round floating action button; returns true when clicked.
+    pub(super) fn fab(
+        ctx: &egui::Context,
+        id: &'static str,
+        bottom: f32,
+        glyph: Glyph,
+        primary: bool,
+        label: &str,
+        enabled: bool,
+    ) -> bool {
+        let mut clicked = false;
+        egui::Area::new(Id::unique(id))
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-18., -bottom))
+            .show(ctx, |ui| {
+                let fill = if primary {
+                    c(palette::INK)
+                } else {
+                    Color32::WHITE
+                };
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(48.), Sense::click());
+                let p = ui.painter();
+                p.circle_filled(
+                    r.center() + vec2(0., 2.),
+                    24.,
+                    Color32::from_black_alpha(26),
+                );
+                p.circle_filled(r.center(), 24., fill);
+                if !primary {
+                    p.circle_stroke(r.center(), 24., border());
+                }
+                draw_glyph(
+                    p,
+                    r.center(),
+                    21.,
+                    glyph,
+                    if primary {
+                        Color32::WHITE
+                    } else if enabled {
+                        c(palette::INK)
+                    } else {
+                        c(palette::STONE)
+                    },
+                );
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+                clicked = enabled && resp.clicked();
+                resp.on_hover_text(label);
+            });
+        clicked
+    }
+
+    /// Settings page: real actions only (language, diagnostics, log
+    /// folder, emergency unlock, about). No decorative switches.
+    pub(super) fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        let lang = self.vm.lang;
+        let t = |k: Key| k.text(lang);
+        ui.label(
+            RichText::new(t(Key::NavSettings))
+                .size(24.)
+                .strong()
+                .color(c(palette::INK)),
+        );
+        ui.add_space(12.);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t(Key::LangLabel)).size(15.));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (l, label) in [(Lang::En, "EN"), (Lang::Zh, "ZH")] {
+                        let selected = l == self.vm.lang;
+                        let b = egui::Button::new(RichText::new(label).size(12.).strong().color(
+                            if selected {
+                                c(palette::TEAL)
+                            } else {
+                                c(palette::MUTED)
+                            },
+                        ))
+                        .fill(if selected {
+                            Color32::from_rgb(214, 240, 228)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(7)
+                        .min_size(vec2(40., 27.));
+                        if ui.add(b).clicked() {
+                            self.vm.lang = l;
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(10.);
+        let diag = self.secondary_action(SecondaryAction::Diagnostics);
+        let log = self.secondary_action(SecondaryAction::Send(Command::OpenLogDir));
+        let unlock = self.secondary_action(SecondaryAction::OpenUnlock);
+        let mut clicked: Option<Secondary> = None;
+        for (glyph, s) in [
+            (Glyph::Diag, diag),
+            (Glyph::Folder, log),
+            (Glyph::Unlock, unlock),
+        ] {
+            let label = s.label.text(lang);
+            let color = if s.danger {
+                c(palette::OCHRE_RED)
+            } else {
+                c(palette::INK)
+            };
+            let w = ui.available_width();
+            let btn = egui::Button::new("")
+                .fill(Color32::WHITE)
+                .stroke(border())
+                .corner_radius(14)
+                .min_size(vec2(w, 52.));
+            let resp = ui.add_enabled(s.enabled, btn);
+            let r = resp.rect;
+            draw_glyph(
+                ui.painter(),
+                r.left_center() + vec2(24., 0.),
+                19.,
+                glyph,
+                if s.enabled { color } else { c(palette::STONE) },
+            );
+            ui.painter().text(
+                r.left_center() + vec2(44., 0.),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(15.),
+                if s.enabled { color } else { c(palette::STONE) },
+            );
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, s.enabled, label));
+            if resp.clicked() {
+                clicked = Some(s);
+            }
+            ui.add_space(10.);
+        }
+        card(ui, |ui| {
+            kv_row(ui, t(Key::AboutRow), t(Key::Brand));
+            kv_row(ui, t(Key::GuardReady), t(Key::FooterProtected));
+        });
+        if let Some(s) = clicked {
+            self.dispatch_secondary(s);
+        }
+    }
+
     // Keep dispatch keyed by intent when the menu ordering changes.
     pub(super) fn secondary_action(&self, action: SecondaryAction) -> Secondary {
         self.vm

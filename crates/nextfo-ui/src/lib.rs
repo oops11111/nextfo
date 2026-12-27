@@ -1,4 +1,4 @@
-//! 跨步 / Nextfo desktop UI (M6): a fixed 480×560 logical point
+//! 跨步 / Nextfo desktop UI (M6): a fixed 420×640 logical point
 //! eframe / egui window plus a tray icon, Chinese by default with
 //! an EN toggle.
 //!

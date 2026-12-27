@@ -118,7 +118,6 @@ fn fixture(scene: Scene, lang: Lang) -> (NextfoApp, Receiver<Ticketed<Job>>) {
         tray_rx,
         tray: None,
         exiting: false,
-        textures: Vec::new(),
         first_run: None,
         marker: None,
         side_tx,
