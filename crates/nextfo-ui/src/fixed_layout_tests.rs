@@ -64,6 +64,7 @@ fn render_at(
                 .is_some());
             fr.import_finished(Ok(LandingSummary {
                 check_url_present: None,
+                check_url_plaintext_http: false,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             }));

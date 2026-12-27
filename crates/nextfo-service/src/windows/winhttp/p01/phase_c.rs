@@ -65,7 +65,11 @@ const IO_BUDGET: Duration = Duration::from_secs(4);
 const RUN_BUDGET: Duration = Duration::from_secs(10);
 const APPROVAL_WAIT: Duration = Duration::from_secs(60);
 /// S-32: preparation/review/release records must expire within this window.
-const MAX_RECORD_LIFETIME_SECS: u64 = 3600;
+// S-32 residual tightening without a signing identity: shorten the
+// forgeable window from one hour to fifteen minutes. Records are
+// produced immediately before the run, so this does not change the
+// workflow; author identity still requires signing (undecided).
+const MAX_RECORD_LIFETIME_SECS: u64 = 900;
 const APPROVAL_DIR_ENV: &str = "NEXTFO_P01_PHASE_C_APPROVAL_DIR";
 const CONSUMED_DIR_ENV: &str = "NEXTFO_P01_PHASE_C_CONSUMED_DIR";
 // Standard access rights (same literals as fs_trust).

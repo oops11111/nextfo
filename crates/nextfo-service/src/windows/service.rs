@@ -144,8 +144,17 @@ fn stop_wait_diagnostic(checkpoint: u32, elapsed: Duration) -> Option<String> {
         3 => "network-change notifier quiescence",
         _ => "stop cleanup",
     };
+    // S-9: no timeout may fake Stopped or kill cleanup mid-restore,
+    // so the wait stays unbounded by design; past five minutes the
+    // diagnostic escalates so an operator can tell a stuck cleanup
+    // from a slow one and intervene (reboot keeps the block).
+    let escalated = if elapsed >= Duration::from_secs(300) {
+        " ESCALATED: cleanup appears stuck; operator intervention required, do not kill the service (reboot keeps the block)"
+    } else {
+        ""
+    };
     Some(format!(
-        "nextfo-service: stop still pending after {}s (checkpoint {checkpoint}: waiting on {waiting_on}); the WFP block stays and Stopped is not reported until cleanup actually finishes",
+        "nextfo-service: stop still pending after {}s (checkpoint {checkpoint}: waiting on {waiting_on}); the WFP block stays and Stopped is not reported until cleanup actually finishes{escalated}",
         elapsed.as_secs()
     ))
 }
@@ -716,6 +725,9 @@ mod tests {
             (3, "notifier quiescence"),
         ] {
             let line = stop_wait_diagnostic(checkpoint, Duration::from_secs(95)).unwrap();
+            assert!(!line.contains("ESCALATED"), "{line}");
+            let stuck = stop_wait_diagnostic(checkpoint, Duration::from_secs(301)).unwrap();
+            assert!(stuck.contains("ESCALATED"), "{stuck}");
             assert!(line.contains("stop still pending after 95s"), "{line}");
             assert!(line.contains(phase), "{line}");
             assert!(line.contains("Stopped is not reported"), "{line}");

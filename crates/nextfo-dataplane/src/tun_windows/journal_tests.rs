@@ -190,6 +190,28 @@ fn preexisting_and_unreceipted_split_defaults_never_deleted_by_replay() {
     g.restore().unwrap();
 }
 
+#[test]
+fn authenticated_replay_deletes_split_defaults_exact_key_only() {
+    // G-10: same record shape as the unauthenticated guard test, but
+    // the authenticated entry may run the exact-key split cleanup.
+    let fake = Arc::new(Fake::default());
+    let log = Arc::new(Recording::default());
+    let mut g = setup(&fake, &log);
+    fake.give(r#"{"state":"preexisting"}"#);
+    fake.give(ABSENT);
+    g.apply_planned_routes(&[]).unwrap();
+    let replay = Fake::default();
+    replay.give(r#"{"lower":"removed","upper":"removed"}"#);
+    journal::replay_authenticated_with(&log.latest(), &replay).unwrap();
+    assert_eq!(replay.calls().len(), 1);
+    assert!(replay.calls()[0].contains("nextfo-split-default-cleanup"));
+    // A conflicting row is left alone and keeps the record pending.
+    replay.give(r#"{"lower":"conflict","upper":"absent"}"#);
+    assert!(journal::replay_authenticated_with(&log.latest(), &replay).is_err());
+    fake.give(r#"{"lower":"absent","upper":"absent"}"#);
+    g.restore().unwrap();
+}
+
 fn changed(v4: bool, v6: bool) -> PhysicalNic {
     let mut state = nic();
     if v4 {
@@ -315,7 +337,8 @@ fn dns_second_checkpoint_failure_keeps_first_family_for_retry() {
 fn malformed_future_and_oversized_records_fail_before_helpers() {
     let (data, _) = dns_record();
     let replay = Fake::default();
-    let mut altered: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    let plain = journal::unseal_record(&data).unwrap();
+    let mut altered: serde_json::Value = serde_json::from_slice(&plain).unwrap();
     altered["version"] = serde_json::json!(2);
     let wrong_version = altered.to_string();
     altered["version"] = serde_json::json!(1);
@@ -381,11 +404,11 @@ fn replay_commits_each_route_before_moving_on_and_retries_only_outstanding_work(
     let writer = Arc::new(Recording::default());
     replay.give(REMOVED);
     replay.give(r#"{"state":"conflict"}"#);
-    assert!(journal::replay_with_writer(&data, &replay, writer.writer()).is_err());
+    assert!(journal::replay_with_writer(&data, &replay, writer.writer(), false).is_err());
     assert_eq!(writer.records.lock().unwrap().len(), 1);
     let next = writer.latest();
     replay.give(REMOVED);
-    journal::replay_with_writer(&next, &replay, writer.writer()).unwrap();
+    journal::replay_with_writer(&next, &replay, writer.writer(), false).unwrap();
     assert_eq!(replay.calls().len(), 3);
     assert!(replay.calls()[1] == replay.calls()[2]);
     journal::replay_with(&writer.latest(), &replay).unwrap();
@@ -394,7 +417,7 @@ fn replay_commits_each_route_before_moving_on_and_retries_only_outstanding_work(
     let failing = Arc::new(Recording::default());
     *failing.fail_at.lock().unwrap() = Some(0);
     replay.give(REMOVED);
-    assert!(journal::replay_with_writer(&data, &replay, failing.writer()).is_err());
+    assert!(journal::replay_with_writer(&data, &replay, failing.writer(), false).is_err());
     assert_eq!(replay.calls().len(), 4);
 }
 
@@ -406,12 +429,12 @@ fn replay_checkpoint_retires_one_dns_family_and_stops_on_writer_failure() {
     snapshot(&replay, &changed(true, true));
     replay.give("");
     snapshot(&replay, &changed(false, true));
-    assert!(journal::replay_with_writer(&data, &replay, writer.writer()).is_err());
+    assert!(journal::replay_with_writer(&data, &replay, writer.writer(), false).is_err());
     let next = writer.latest();
     snapshot(&replay, &changed(false, true));
     replay.give("");
     snapshot(&replay, &nic());
-    journal::replay_with_writer(&next, &replay, writer.writer()).unwrap();
+    journal::replay_with_writer(&next, &replay, writer.writer(), false).unwrap();
     assert_eq!(replay.calls().len(), 7);
     assert!(replay.calls()[5].contains("AddressFamily IPv6"));
     let failing = Arc::new(Recording::default());
@@ -419,7 +442,7 @@ fn replay_checkpoint_retires_one_dns_family_and_stops_on_writer_failure() {
     snapshot(&replay, &changed(true, true));
     replay.give("");
     snapshot(&replay, &changed(false, true));
-    assert!(journal::replay_with_writer(&data, &replay, failing.writer()).is_err());
+    assert!(journal::replay_with_writer(&data, &replay, failing.writer(), false).is_err());
     assert_eq!(replay.calls().len(), 10);
 }
 #[test]
@@ -475,11 +498,32 @@ fn replay_stuck_entry_does_not_stall_later_entries() {
     let replay = Fake::default();
     replay.give(PRESENT);
     replay.give(REMOVED);
-    assert!(journal::replay_with_writer(&record, &replay, log.writer()).is_err());
+    assert!(journal::replay_with_writer(&record, &replay, log.writer(), false).is_err());
     assert_eq!(replay.calls().len(), 2);
     assert!(replay.calls()[1].contains("Remove-NetRoute"));
-    let saved: serde_json::Value = serde_json::from_slice(&log.latest()).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&journal::unseal_record(&log.latest()).unwrap()).unwrap();
     assert_eq!(saved["routes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn tampered_sealed_record_fails_before_helpers() {
+    // G-27: a checkpoint is DPAPI-sealed by the journal itself;
+    // flipping any sealed byte (or truncating) fails authentication
+    // before a single helper call, and the writer never sees plain
+    // JSON.
+    let (data, _) = dns_record();
+    assert!(!data.starts_with(b"{"));
+    let replay = Fake::default();
+    for at in [0, data.len() / 2, data.len() - 1] {
+        let mut tampered = data.clone();
+        tampered[at] ^= 0xff;
+        assert!(
+            journal::replay_with(&tampered, &replay).is_err(),
+            "byte {at}"
+        );
+    }
+    assert!(replay.calls().is_empty());
 }
 
 #[test]

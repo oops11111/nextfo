@@ -1145,6 +1145,7 @@ mod tests {
     fn import_text_has_no_node_details() {
         let t = import_text(&nextfo_service::LandingSummary {
             check_url_present: None,
+            check_url_plaintext_http: false,
             protocol: "vless-reality".into(),
             connect_ready: true,
         });
@@ -1154,6 +1155,7 @@ mod tests {
         );
         let t = import_text(&nextfo_service::LandingSummary {
             check_url_present: None,
+            check_url_plaintext_http: false,
             protocol: "hysteria2".into(),
             connect_ready: false,
         });

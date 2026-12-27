@@ -735,6 +735,8 @@ pub fn run_worker(
     let mut recovery: Option<(std::time::Instant, u8)> = None;
     let mut ticket = 0;
     let mut queued = None;
+    // P1-39: jobs drained while coalescing queued refreshes (below).
+    let mut pending: std::collections::VecDeque<Ticketed<Job>> = Default::default();
     let publish = |ticket, value| {
         let sent = updates.send(Ticketed { ticket, value }).is_ok();
         if sent {
@@ -743,7 +745,7 @@ pub fn run_worker(
         sent
     };
     loop {
-        let next = match queued.take() {
+        let mut next = match pending.pop_front().or_else(|| queued.take()) {
             Some(job) => Some(job),
             None => match jobs.try_recv() {
                 Ok(job) => Some(job),
@@ -751,6 +753,38 @@ pub fn run_worker(
                 Err(TryRecvError::Disconnected) => return,
             },
         };
+        // P1-39: the pipe is single-client, so a poll cannot run beside a
+        // command on a second connection; true separation needs a
+        // multi-client service. What the UI can do is stop queued polls
+        // from delaying commands: refreshes that piled up during a long
+        // command coalesce into the one poll after it, and a queued real
+        // job runs before any of them.
+        if matches!(
+            next.as_ref().map(|j| &j.value),
+            Some(Job::Refresh | Job::StartupRefresh(_))
+        ) {
+            let mut drained = 0;
+            loop {
+                drained += 1;
+                if drained > 64 {
+                    break;
+                }
+                match jobs.try_recv() {
+                    Ok(job) if matches!(job.value, Job::Refresh | Job::StartupRefresh(_)) => {}
+                    Ok(job) => pending.push_back(job),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        if pending.is_empty() {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some(job) = pending.pop_front() {
+                next = Some(job);
+            }
+        }
         if let Some(Ticketed {
             ticket: incoming,
             value: job,
@@ -1102,6 +1136,39 @@ mod tests {
     use crate::model::{Resident, ViewModel};
 
     #[test]
+    fn queued_refreshes_coalesce_and_never_delay_a_real_job() {
+        // P1-39: three refreshes queued ahead of a list request must not
+        // each trigger a poll before the request runs.
+        let (job_tx, job_rx) = mpsc::channel();
+        let (up_tx, up_rx) = mpsc::channel();
+        for _ in 0..3 {
+            job_tx.send(tag(Job::Refresh)).unwrap();
+        }
+        job_tx.send(tag(Job::ListExits(Instant::now()))).unwrap();
+        job_tx.send(tag(Job::Stop)).unwrap();
+        let mut fake = FakeBackend {
+            status: Some(status(UiState::Unprotected, 1)),
+            replies: [Ok(Response::Exits {
+                exits: vec![],
+                selected: None,
+            })]
+            .into(),
+            ..Default::default()
+        };
+        run_worker(&mut fake, &job_rx, &up_tx, &|| {}, Duration::ZERO);
+        let updates: Vec<_> = up_rx.try_iter().map(|u| u.value).collect();
+        assert!(
+            matches!(updates.first(), Some(Update::Exits(..))),
+            "the real job runs first: {updates:?}"
+        );
+        assert_eq!(
+            fake.seen,
+            vec![Request::ListExits],
+            "no poll ran ahead of the queued job"
+        );
+    }
+
+    #[test]
     fn commands_map_to_protocol_v2_requests() {
         match request_for(Command::Connect, None) {
             Request::Connect { params } => {
@@ -1326,6 +1393,7 @@ mod tests {
         fake.replies.push_back(Ok(Response::Imported {
             landing: LandingSummary {
                 check_url_present: None,
+                check_url_plaintext_http: false,
                 protocol: "ss-aead".into(),
                 connect_ready: true,
             },
@@ -1343,6 +1411,7 @@ mod tests {
             run_data_call(&mut fake, DataCall::Import(path.clone())),
             DataReply::Imported(Ok(LandingSummary {
                 check_url_present: None,
+                check_url_plaintext_http: false,
                 protocol: "ss-aead".into(),
                 connect_ready: true
             }))
@@ -1394,6 +1463,7 @@ mod tests {
         fake.replies.push_back(Ok(Response::Imported {
             landing: LandingSummary {
                 check_url_present: None,
+                check_url_plaintext_http: false,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             },

@@ -90,6 +90,7 @@ fn first_exit() -> FirstRun {
     assert!(fr.file_picked(Some(path)).is_some());
     fr.import_finished(Ok(LandingSummary {
         check_url_present: None,
+        check_url_plaintext_http: false,
         protocol: "vless-reality".into(),
         connect_ready: true,
     }));

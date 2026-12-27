@@ -65,6 +65,27 @@ fn in_txn<B: Backend, T>(
     }
 }
 
+/// Adds auxiliary filters (inbound recv-accept set, boot-time set)
+/// in their own transaction, after the outbound set has committed.
+/// A failure aborts only this transaction: the outbound fail-closed
+/// set stays installed, and the caller reports the auxiliary failure
+/// instead of claiming the whole apply failed or silently degrading.
+#[cfg(any(windows, test))]
+pub(crate) fn add_auxiliary<B: Backend>(
+    backend: &mut B,
+    rules: &[Rule],
+) -> Result<usize, GuardError> {
+    if rules.is_empty() {
+        return Ok(0);
+    }
+    in_txn(backend, |b| {
+        for rule in rules {
+            b.add_filter(rule)?;
+        }
+        Ok(rules.len())
+    })
+}
+
 /// Deletes every Nextfo object in one transaction.
 pub(crate) fn cleanup<B: Backend>(backend: &mut B) -> Result<CleanupReport, GuardError> {
     in_txn(backend, |b| b.cleanup_in_txn())
@@ -148,7 +169,7 @@ mod tests {
     include!("txn_seed_tests.rs");
     use super::*;
     use crate::policy::Prefix;
-    use crate::rules::{Action, Condition, Family, RuleKind, Tier};
+    use crate::rules::{Action, Condition, Direction, Family, RuleKind, Tier};
 
     /// Where the fake fails.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +298,8 @@ mod tests {
             index,
             action: Action::Block,
             family: Family::V4,
+            direction: Direction::Outbound,
+            boot_time: false,
             tier: Tier::DefaultBlock,
             kind: RuleKind::Default,
             label,
@@ -320,6 +343,24 @@ mod tests {
         assert!(report.replaced.was_noop());
         assert_eq!(f.committed.filters, vec!["new-a", "new-b", "new-c"]);
         assert_eq!((f.commits, f.aborts), (1, 0));
+    }
+
+    #[test]
+    fn auxiliary_failure_aborts_only_itself() {
+        // G-8/G-9: the auxiliary (inbound/boot) transaction failing
+        // must leave the already-committed outbound set untouched.
+        let mut f = installed();
+        let aux = vec![rule(0, "aux-a"), rule(1, "aux-b")];
+        f.fail = Some(Fail::Filter(1));
+        assert!(add_auxiliary(&mut f, &aux).is_err());
+        assert_eq!(f.committed, old_state());
+        f.fail = None;
+        assert_eq!(add_auxiliary(&mut f, &aux).unwrap(), 2);
+        assert_eq!(
+            f.committed.filters,
+            vec!["old-a", "old-b", "aux-a", "aux-b"]
+        );
+        assert_eq!(add_auxiliary(&mut f, &[]).unwrap(), 0);
     }
 
     #[test]

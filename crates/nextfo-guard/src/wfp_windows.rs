@@ -23,22 +23,25 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_IP_LOCAL_INTERFACE,
     FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-    FWPM_FILTER_FLAG_DISABLED, FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SUBLAYER0,
-    FWPM_SUBLAYER_FLAG_PERSISTENT, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0,
-    FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE,
-    FWP_UINT16, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
-    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_DISABLED,
+    FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
+    FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWP_ACTION_BLOCK,
+    FWP_ACTION_FLAG_TERMINATING, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
+    FWP_FILTER_ENUM_FLAG_BOOTTIME_ONLY, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL,
+    FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT64, FWP_UINT8,
+    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
+    FWP_VALUE0_0,
 };
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
 use crate::engine::{ApplyReport, GuardError};
 use crate::ids::{
-    Guid, PROVIDER_DESCRIPTION, PROVIDER_KEY, PROVIDER_NAME, SUBLAYER_DESCRIPTION, SUBLAYER_KEY,
-    SUBLAYER_NAME, SUBLAYER_WEIGHT,
+    boot_filter_key, Guid, MAX_BOOT_FILTERS, PROVIDER_DESCRIPTION, PROVIDER_KEY, PROVIDER_NAME,
+    SUBLAYER_DESCRIPTION, SUBLAYER_KEY, SUBLAYER_NAME, SUBLAYER_WEIGHT,
 };
 use crate::policy::Prefix;
-use crate::rules::{Action, Condition, Family, PortMatch, Rule};
+use crate::rules::{Action, Condition, Direction, Family, PortMatch, Rule};
 use crate::status::{permit_shape_verified, ConditionShape, GuardStatus, StatusFilter};
 use crate::txn_flow;
 use crate::unlock::{plan_cleanup, CleanupReport, ObservedFilter};
@@ -184,10 +187,42 @@ struct EnumeratedFilter {
 }
 
 fn enumerate_filters(engine: &Engine) -> Result<Vec<EnumeratedFilter>, GuardError> {
+    let mut out = enumerate_filters_inner(engine, None)?;
+    // G-8: a default enumeration may exclude boot-time filters, so
+    // status/cleanup would not account for the boot set. A second,
+    // boot-time-only enumeration is best-effort: its failure or an
+    // empty result never hides the persistent set, and cleanup also
+    // deletes the boot key range by key.
+    if let Ok(boot) = enumerate_filters_inner(engine, Some(FWP_FILTER_ENUM_FLAG_BOOTTIME_ONLY)) {
+        for filter in boot {
+            if !out.iter().any(|f| f.observed.key == filter.observed.key) {
+                out.push(filter);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn enumerate_filters_inner(
+    engine: &Engine,
+    enum_flags: Option<u32>,
+) -> Result<Vec<EnumeratedFilter>, GuardError> {
     let mut enum_handle = HANDLE(null_mut());
+    let template = enum_flags.map(|flags| FWPM_FILTER_ENUM_TEMPLATE0 {
+        flags,
+        enumType: FWP_FILTER_ENUM_OVERLAPPING,
+        actionMask: FWP_ACTION_FLAG_TERMINATING,
+        ..Default::default()
+    });
     #[cfg(any(test, feature = "private-native-status-timing"))]
     let timing = crate::native_status_timing::begin(crate::native_status_timing::Stage::EnumCreate);
-    let rc = unsafe { FwpmFilterCreateEnumHandle0(engine.0, None, &mut enum_handle) };
+    let rc = unsafe {
+        FwpmFilterCreateEnumHandle0(
+            engine.0,
+            template.as_ref().map(|t| t as *const _),
+            &mut enum_handle,
+        )
+    };
     #[cfg(any(test, feature = "private-native-status-timing"))]
     timing.finish(Some(rc), 0);
     check("FwpmFilterCreateEnumHandle0", rc)?;
@@ -258,12 +293,16 @@ fn read_filter(filter: &FWPM_FILTER0) -> EnumeratedFilter {
     } else {
         unsafe { filter.displayData.name.to_string() }.unwrap_or_default()
     };
-    let family = if filter.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V4 {
-        "v4"
+    let (family, inbound) = if filter.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V4 {
+        ("v4", false)
     } else if filter.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V6 {
-        "v6"
+        ("v6", false)
+    } else if filter.layerKey == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 {
+        ("v4", true)
+    } else if filter.layerKey == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 {
+        ("v6", true)
     } else {
-        "other"
+        ("other", false)
     };
     let action = if filter.action.r#type == FWP_ACTION_PERMIT {
         "permit"
@@ -285,8 +324,19 @@ fn read_filter(filter: &FWPM_FILTER0) -> EnumeratedFilter {
         && family != "other";
     let enabled_persistent = filter.flags.contains(FWPM_FILTER_FLAG_PERSISTENT)
         && !filter.flags.contains(FWPM_FILTER_FLAG_DISABLED);
-    let default_block =
-        owned && action == "block" && filter.numFilterConditions == 0 && enabled_persistent;
+    // G-8: a boot-time permit verifies by the same shape rules; a
+    // boot-time default block never counts toward has_default_blocks
+    // (that requires the persistent outbound set, below).
+    let enabled_boot = filter.flags.contains(FWPM_FILTER_FLAG_BOOTTIME)
+        && !filter.flags.contains(FWPM_FILTER_FLAG_DISABLED);
+    // Only an outbound default block counts toward
+    // `has_default_blocks`: an inbound block must never vouch for a
+    // missing outbound set (G-9).
+    let default_block = owned
+        && !inbound
+        && action == "block"
+        && filter.numFilterConditions == 0
+        && enabled_persistent;
     // G-22: a permit is only reported as a Nextfo permit when its
     // read-back conditions are exactly a generated shape. An
     // unconditional or widened permit carrying Nextfo identities is
@@ -294,7 +344,7 @@ fn read_filter(filter: &FWPM_FILTER0) -> EnumeratedFilter {
     // letting two good default blocks vouch for the whole set.
     let action = if action == "permit"
         && !(owned
-            && enabled_persistent
+            && (enabled_persistent || enabled_boot)
             && permit_shape_verified(family, filter_weight(filter), &condition_shapes(filter)))
     {
         "other"
@@ -445,6 +495,16 @@ fn cleanup_in_txn(engine: &Engine) -> Result<CleanupReport, GuardError> {
     let mut report = CleanupReport::default();
     for key in &plan.filters {
         let key = guid(*key);
+        let rc = unsafe { FwpmFilterDeleteByKey0(engine.0, &key) };
+        if found_or_missing("FwpmFilterDeleteByKey0", rc, FWP_E_FILTER_NOT_FOUND)? {
+            report.filters_deleted += 1;
+        }
+    }
+    // G-8: boot-time filters may not appear in a default enumeration,
+    // so delete the deterministic boot key range by key as well.
+    // Not-found is the normal case when no boot set was installed.
+    for index in 0..MAX_BOOT_FILTERS {
+        let key = guid(boot_filter_key(index));
         let rc = unsafe { FwpmFilterDeleteByKey0(engine.0, &key) };
         if found_or_missing("FwpmFilterDeleteByKey0", rc, FWP_E_FILTER_NOT_FOUND)? {
             report.filters_deleted += 1;
@@ -668,11 +728,17 @@ fn build_filter(rule: &Rule, storage: &mut FilterStorage) -> FWPM_FILTER0 {
             name: PWSTR(storage.name.as_mut_ptr()),
             description: PWSTR(storage.description.as_mut_ptr()),
         },
-        flags: FWPM_FILTER_FLAG_PERSISTENT,
+        flags: if rule.boot_time {
+            FWPM_FILTER_FLAG_BOOTTIME
+        } else {
+            FWPM_FILTER_FLAG_PERSISTENT
+        },
         providerKey: &mut *storage.provider_key,
-        layerKey: match rule.family {
-            Family::V4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            Family::V6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        layerKey: match (rule.direction, rule.family) {
+            (Direction::Outbound, Family::V4) => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            (Direction::Outbound, Family::V6) => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            (Direction::Inbound, Family::V4) => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            (Direction::Inbound, Family::V6) => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
         },
         subLayerKey: guid(SUBLAYER_KEY),
         weight: FWP_VALUE0 {
@@ -738,7 +804,35 @@ pub fn apply_rules(rules: &[Rule], fault: Option<usize>) -> Result<ApplyReport, 
     // If the engine cannot be opened nothing was changed; no rollback needed.
     let engine = Engine::open()?;
     let mut backend = WfpBackend::new(&engine);
-    let result = txn_flow::apply(&mut backend, rules, fault);
+    // G-9: the outbound set commits first, in the transaction that
+    // also deletes every previous Nextfo object (including the old
+    // auxiliary set). Inbound filters follow in their own
+    // transaction, so a rejected recv-accept add (unverified layer /
+    // condition acceptance on a live machine) aborts only itself:
+    // outbound fail-closed stays installed and the failure is
+    // reported as AuxiliaryFiltersFailed, never silently dropped
+    // and never misreported as a failed apply.
+    let outbound: Vec<Rule> = rules
+        .iter()
+        .filter(|r| r.direction == Direction::Outbound && !r.boot_time)
+        .cloned()
+        .collect();
+    let inbound: Vec<Rule> = rules
+        .iter()
+        .filter(|r| r.direction == Direction::Inbound || r.boot_time)
+        .cloned()
+        .collect();
+    let result = txn_flow::apply(&mut backend, &outbound, fault).and_then(|mut report| {
+        match txn_flow::add_auxiliary(&mut backend, &inbound) {
+            Ok(added) => {
+                report.filters_added += added;
+                Ok(report)
+            }
+            Err(cause) => Err(GuardError::AuxiliaryFiltersFailed {
+                cause: Box::new(cause),
+            }),
+        }
+    });
     drop(backend);
     result
 }
@@ -755,6 +849,8 @@ mod readback_tests {
                 index: 3,
                 action: Action::Block,
                 family,
+                direction: Direction::Outbound,
+                boot_time: false,
                 tier: Tier::DefaultBlock,
                 kind: RuleKind::Default,
                 label: "all",

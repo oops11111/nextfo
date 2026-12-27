@@ -856,6 +856,7 @@ fn landing_summary(bytes: &[u8]) -> Result<LandingSummary, SessionError> {
     let file = landing_from_bytes(bytes)?;
     Ok(LandingSummary {
         check_url_present: Some(file.check_url.is_some()),
+        check_url_plaintext_http: file.check_url_is_plaintext_http(),
         protocol: landing_protocol(&file.landing).into(),
         connect_ready: file.landing.enabled_for_connect(),
     })
@@ -1990,6 +1991,7 @@ mod tests {
                 // The fixture exit file carries a check_url; only its
                 // presence is reported, never the URL.
                 check_url_present: Some(true),
+                check_url_plaintext_http: false,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             }

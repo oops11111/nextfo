@@ -1,11 +1,25 @@
 //! Versioned undo log. Only the service supplies a durable writer. Never
 //! accept unsealed user input here or retain a command line in a checkpoint.
+//!
+//! Authentication (G-27): every checkpoint this module writes is
+//! DPAPI-sealed here (user scope, domain entropy, SHA-256 frame)
+//! before the writer sees it, and replay verifies the seal before
+//! parsing. The service additionally seals the whole marker, so a
+//! record is authenticated at both layers. Legacy plain-JSON records
+//! written before this seal existed are still accepted on replay
+//! (shape-validated as before) so an upgrade cannot strand a pending
+//! recovery; that acceptance is the remaining Partial until a
+//! release drops it.
 use super::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Replace the previous record durably *before* returning success.
 pub type RecoveryWriter = Arc<dyn Fn(&[u8]) -> std::io::Result<()> + Send + Sync>;
 const MAX_BYTES: usize = 64 * 1024;
+const MAX_SEALED: usize = MAX_BYTES + 16 * 1024;
+const SEAL_MAGIC: &[u8] = b"NXJR1";
+const SEAL_DOMAIN: &[u8] = b"NextfoGuard/tun-journal/v1";
 const VERSION: u8 = 1;
 // G-26: entry counts are bounded independently of the byte cap, so a
 // record cannot turn replay into unbounded helper invocations.
@@ -18,6 +32,103 @@ fn invalid() -> TunSessionError {
 }
 fn pending() -> TunSessionError {
     TunSessionError::Command("TUN recovery could not be verified".into())
+}
+
+fn dpapi(input: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    if input.is_empty() || input.len() > MAX_SEALED {
+        return None;
+    }
+    let blob = |bytes: &[u8]| CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: both input slices stay live and immutable for this
+    // synchronous call. No optional UI, description, or machine-wide
+    // decryption scope: only the same user (the service account)
+    // can unseal.
+    let ok = unsafe {
+        if protect {
+            CryptProtectData(
+                &blob(input),
+                std::ptr::null(),
+                &blob(SEAL_DOMAIN),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &blob(input),
+                std::ptr::null_mut(),
+                &blob(SEAL_DOMAIN),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        }
+    };
+    if ok == 0 || out.pbData.is_null() {
+        return None;
+    }
+    // SAFETY: DPAPI allocated exactly cbData bytes on success; the
+    // buffer belongs to this function until LocalFree on both paths.
+    unsafe {
+        let len = out.cbData as usize;
+        let result = if (1..=MAX_SEALED).contains(&len) {
+            let output = std::slice::from_raw_parts_mut(out.pbData, len);
+            let bytes = output.to_vec();
+            output.fill(0);
+            Some(bytes)
+        } else {
+            None
+        };
+        LocalFree(out.pbData.cast());
+        result
+    }
+}
+
+/// Seals a serialized record for the writer (G-27).
+fn seal_record(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() > MAX_BYTES {
+        return None;
+    }
+    let mut frame = Sha256::digest(data).to_vec();
+    frame.extend_from_slice(data);
+    let sealed = dpapi(&frame, true);
+    frame.fill(0);
+    let mut out = SEAL_MAGIC.to_vec();
+    out.extend_from_slice(&sealed?);
+    Some(out)
+}
+
+/// Verifies and opens a sealed record. Legacy plain-JSON records
+/// (pre-seal) pass through unchanged for migration; anything else
+/// must carry a valid seal and digest.
+pub(super) fn unseal_record(bytes: &[u8]) -> Result<Vec<u8>, TunSessionError> {
+    let Some(sealed) = bytes.strip_prefix(SEAL_MAGIC) else {
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid());
+        }
+        return Ok(bytes.to_vec());
+    };
+    if bytes.len() > MAX_SEALED {
+        return Err(invalid());
+    }
+    let mut frame = dpapi(sealed, false).ok_or_else(invalid)?;
+    if !(32..=MAX_BYTES + 32).contains(&frame.len())
+        || frame[..32] != Sha256::digest(&frame[32..])[..]
+    {
+        frame.fill(0);
+        return Err(invalid());
+    }
+    Ok(frame.split_off(32))
 }
 
 pub(super) struct Journal {
@@ -73,7 +184,7 @@ impl Device {
         // Only validated GUIDs and numeric interface indices reach this helper.
         format!(
             r#"$nic = @(Get-NetAdapter -InterfaceIndex {i} -IncludeHidden -ErrorAction Stop)
-if ($nic.Count -ne 1 -or -not $nic[0].HardwareInterface -or $nic[0].InterfaceIndex -ne {i} -or [guid]$nic[0].InterfaceGuid -ne [guid]'{guid}') {{ exit 2 }}"#,
+if ($nic.Count -ne 1 -or $nic[0].InterfaceIndex -ne {i} -or [guid]$nic[0].InterfaceGuid -ne [guid]'{guid}') {{ exit 2 }}"#,
             i = self.index,
             guid = self.guid
         )
@@ -233,7 +344,10 @@ impl Record {
         if data.len() > MAX_BYTES {
             return Err(invalid());
         }
-        writer(&data).map_err(|_| TunSessionError::Command("TUN recovery checkpoint failed".into()))
+        let sealed = seal_record(&data)
+            .ok_or_else(|| TunSessionError::Command("TUN recovery checkpoint failed".into()))?;
+        writer(&sealed)
+            .map_err(|_| TunSessionError::Command("TUN recovery checkpoint failed".into()))
     }
 
     fn validate(&self) -> Result<(), TunSessionError> {
@@ -490,37 +604,61 @@ exit 0"#
     }
 }
 
-/// Replay a recovery record. **Authentication boundary (G-27):**
-/// `bytes` must already have been authenticated by the caller — the
-/// service unseals its DPAPI-protected, digest-checked marker before
-/// calling this, and the writer re-seals every retirement checkpoint.
-/// This function performs no MAC/signature check of its own; what it
-/// does enforce is record shape (version, counts, device identity,
-/// public bypass destinations, DNS values matching live state before
-/// any restore), so an unauthenticated record still cannot delete
+/// Replay a recovery record. **Authentication (G-27):** records
+/// written by this module are DPAPI-sealed here and the seal is
+/// verified before parsing; the service additionally unseals its own
+/// DPAPI-protected, digest-checked marker before calling this, and
+/// the writer re-seals every retirement checkpoint at both layers.
+/// Legacy plain-JSON records (pre-seal) are still accepted for
+/// migration and rely on the caller's seal plus the shape checks
+/// below (version, counts, device identity, public bypass
+/// destinations, DNS values matching live state before any
+/// restore), so even an unauthenticated legacy record cannot delete
 /// split defaults, unlock the network, or reset DNS that does not
 /// currently hold the hijack target. Never feed it bytes read from a
 /// user-writable location. No implicit Drop cleanup and no fallback
 /// to scanning for familiar route/DNS values.
 pub fn replay_recovery(bytes: &[u8], writer: RecoveryWriter) -> Result<(), TunSessionError> {
     let _cleanup = crate::windows_helper::enter_cleanup();
-    replay_with_writer(bytes, &SystemRunner, writer)
+    replay_with_writer(bytes, &SystemRunner, writer, false)
+}
+
+/// G-10: replay for a record the caller has authenticated (the service
+/// unseals its DPAPI-protected, digest-checked marker). Only this entry
+/// may delete split defaults, and only through the exact-key cleanup
+/// (unique TUN adapter, destination + gateway match, conflict rows left
+/// alone): the authenticated `check_splits` flag is the ownership
+/// evidence the unauthenticated path lacks. Never call this with bytes
+/// from a user-writable location.
+pub fn replay_recovery_authenticated(
+    bytes: &[u8],
+    writer: RecoveryWriter,
+) -> Result<(), TunSessionError> {
+    let _cleanup = crate::windows_helper::enter_cleanup();
+    replay_with_writer(bytes, &SystemRunner, writer, true)
 }
 
 #[cfg(test)]
 pub(super) fn replay_with(bytes: &[u8], runner: &dyn Runner) -> Result<(), TunSessionError> {
-    replay_with_writer(bytes, runner, Arc::new(|_| Ok(())))
+    replay_with_writer(bytes, runner, Arc::new(|_| Ok(())), false)
+}
+
+#[cfg(test)]
+pub(super) fn replay_authenticated_with(
+    bytes: &[u8],
+    runner: &dyn Runner,
+) -> Result<(), TunSessionError> {
+    replay_with_writer(bytes, runner, Arc::new(|_| Ok(())), true)
 }
 
 pub(super) fn replay_with_writer(
     bytes: &[u8],
     runner: &dyn Runner,
     writer: RecoveryWriter,
+    authenticated: bool,
 ) -> Result<(), TunSessionError> {
-    if bytes.len() > MAX_BYTES {
-        return Err(invalid());
-    }
-    let mut record: Record = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let bytes = unseal_record(bytes)?;
+    let mut record: Record = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     record.validate()?;
     // G-10: one stuck entry (a removed NIC, an Uncertain route still
     // present) must not stall the whole replay forever. Attempt every
@@ -564,11 +702,17 @@ pub(super) fn replay_with_writer(
         }
     }
     if record.check_splits {
-        // Split defaults have no create receipt in the record, so
-        // replay still never deletes them (ownership rule); presence
-        // keeps the record pending for the orphan-recovery command,
-        // but no longer blocks retiring everything above.
-        match check_splits(runner) {
+        // Split defaults have no create receipt in the record. The
+        // unauthenticated path never deletes them (ownership rule);
+        // presence keeps the record pending for the orphan-recovery
+        // command. The authenticated path (G-10) may delete through
+        // the exact-key cleanup only.
+        let splits = if authenticated {
+            super::cleanup_split_defaults(runner).map_err(|_| pending())
+        } else {
+            check_splits(runner)
+        };
+        match splits {
             Ok(()) => {
                 record.check_splits = false;
                 record.save(&writer)?;

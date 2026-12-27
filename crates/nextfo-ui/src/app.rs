@@ -767,6 +767,7 @@ impl NextfoApp {
                 }
             }
             Action::Import(path) => {
+                self.landing.note_import_path(&path);
                 if self
                     .queue(Job::Data(DataCall::Import(
                         path.to_string_lossy().into_owned(),
@@ -848,6 +849,7 @@ impl NextfoApp {
                         }
                         return;
                     }
+                    self.landing.note_import_path(&path);
                     if self
                         .queue(Job::Data(DataCall::Import(
                             path.to_string_lossy().into_owned(),
@@ -2976,6 +2978,7 @@ mod first_run_data_queue_tests {
             .unwrap();
         fr.import_finished(Ok(LandingSummary {
             check_url_present: None,
+            check_url_plaintext_http: false,
             protocol: "vless-reality".into(),
             connect_ready: true,
         }));
@@ -3106,6 +3109,7 @@ mod first_run_data_queue_tests {
                     Case::Import => DataReply::Imported(if success {
                         Ok(LandingSummary {
                             check_url_present: None,
+                            check_url_plaintext_http: false,
                             protocol: "vless-reality".into(),
                             connect_ready: true,
                         })
@@ -3532,6 +3536,7 @@ mod panel_import_queue_tests {
                 DataReply::Imported(if success {
                     Ok(LandingSummary {
                         check_url_present: None,
+                        check_url_plaintext_http: false,
                         protocol: "vless-reality".into(),
                         connect_ready: true,
                     })
@@ -3960,6 +3965,7 @@ mod first_run_connect_queue_tests {
             .unwrap();
         fr.import_finished(Ok(LandingSummary {
             check_url_present: None,
+            check_url_plaintext_http: false,
             protocol: "vless-reality".into(),
             connect_ready: true,
         }));
@@ -4365,6 +4371,7 @@ mod cleanup_queue_tests {
                     if case == 1 {
                         fr.import_finished(Ok(LandingSummary {
                             check_url_present: None,
+                            check_url_plaintext_http: false,
                             protocol: "vless-reality".into(),
                             connect_ready: true,
                         }));

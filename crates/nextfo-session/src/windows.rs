@@ -11,8 +11,8 @@ use nextfo_core::{LandingConfig, ProxyNode};
 use nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME;
 use nextfo_dataplane::route_exceptions::{classify_host, HostLiteral};
 use nextfo_dataplane::tun_windows::{
-    preflight_default_route, resolve_before_tun, tun_adapter_luid, PhysicalNic, TunSessionError,
-    WindowsTunGuard,
+    preflight_default_route, probe_tun_path, resolve_before_tun, tun_adapter_luid, PhysicalNic,
+    TunSessionError, WindowsTunGuard,
 };
 use nextfo_dataplane::{ClashRsSidecar, Dataplane};
 use nextfo_guard::{ApplyReport, CleanupReport, FirstHopInput, GuardError, GuardPolicy};
@@ -570,8 +570,10 @@ impl TunSteps for WindowsTunSteps {
         self.last_tun_presence_probe = Some(now);
         // G-17: presence means the unique adapter with the TUN name is
         // up AND its LUID equals the one permitted at setup. A same-name
-        // replacement adapter is Absent, not healthy. (Gateway address
-        // and split/DNS state are still not measured: Partial.)
+        // replacement adapter is Absent, not healthy. Presence alone is
+        // not enough: the gateway address, both split routes, and (once
+        // applied) the DNS hijack pair must also still be intact, or
+        // the probe counts as a miss under the same fatal bound.
         let observation = match self.tun_luid {
             Some(expected) => match tun_adapter_luid(TUN_ADAPTER_NAME, Duration::from_secs(2)) {
                 Ok(luid) if luid == expected => TunPresenceObservation::Present,
@@ -586,6 +588,16 @@ impl TunSteps for WindowsTunSteps {
                 Err(_) => TunPresenceObservation::Unobservable,
             },
         };
+        let observation = match observation {
+            TunPresenceObservation::Present => match probe_tun_path(self.plan.egress().index) {
+                Ok(path) if path.intact(self.recorded_dns_applied) => {
+                    TunPresenceObservation::Present
+                }
+                Ok(_) => TunPresenceObservation::Absent,
+                Err(_) => TunPresenceObservation::Unobservable,
+            },
+            other => other,
+        };
         match observation {
             TunPresenceObservation::Present => {
                 self.tun_presence_misses = 0;
@@ -595,7 +607,7 @@ impl TunSteps for WindowsTunSteps {
                 self.tun_presence_misses = self.tun_presence_misses.saturating_add(1);
                 if tun_presence_miss_is_fatal(self.tun_presence_misses) {
                     Err(
-                        "TUN adapter not observed up while the dataplane process runs; restoring routes and DNS"
+                        "TUN adapter/path not observed intact while the dataplane process runs; restoring routes and DNS"
                             .into(),
                     )
                 } else {

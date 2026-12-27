@@ -308,6 +308,7 @@ mod tests {
                 .unwrap();
             fr.import_finished(Ok(nextfo_service::protocol::LandingSummary {
                 check_url_present: Some(true),
+                check_url_plaintext_http: false,
                 protocol: "vless".into(),
                 connect_ready: true,
             }));

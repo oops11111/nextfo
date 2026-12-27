@@ -139,8 +139,9 @@ after a failed stop; a CLI/service retry command is the intended
 wiring and does not exist yet.
 
 If the process died and no owner or ledger survives, the dataplane
-orphan recovery (`recover_orphaned_tun_state`, also not yet wired to a
-command) cleans only exact-match leftovers: DNS reset to DHCP on
+orphan recovery (`recover_orphaned_tun_state`, wired as
+`nextfo-cli guard recover-orphaned --i-understand` and run by the
+service after a pending journal replay) cleans only exact-match leftovers: DNS reset to DHCP on
 interfaces whose IPv4 and IPv6 servers are exactly the hijack pair,
 the verified split-default cleanup, and the IPv6 block route on its
 exact key. Landing/front bypass host routes are deliberately not

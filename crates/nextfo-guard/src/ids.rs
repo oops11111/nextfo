@@ -52,6 +52,18 @@ pub const FILTER_KEY_BASE: Guid = Guid::from_u128(0x7f30e8bf_c7ab_49b8_8566_9a41
 /// Mask selecting the fixed (non-index) part of a Nextfo filter key.
 pub const FILTER_KEY_PREFIX_MASK: u128 = !0xffff_u128;
 
+/// Base of every Nextfo boot-time filter key (G-8). A separate key
+/// range from the persistent set: `FWPM_FILTER_FLAG_BOOTTIME` and
+/// `FWPM_FILTER_FLAG_PERSISTENT` cannot share a filter, so the boot
+/// set is a duplicate set with its own keys, removed by the same
+/// cleanup/unlock path.
+pub const BOOT_FILTER_KEY_BASE: Guid = Guid::from_u128(0x7f30e8bf_c7ab_49b8_8566_9a4100b50000);
+
+/// Number of boot-time filter keys cleanup deletes by key. The
+/// generated boot set is 6 filters; the bound leaves room to grow
+/// without changing the recovery contract.
+pub const MAX_BOOT_FILTERS: u16 = 16;
+
 /// Display name of the provider (visible in `netsh wfp show state`).
 pub const PROVIDER_NAME: &str = "Nextfo Guard";
 
@@ -78,9 +90,20 @@ pub const fn filter_key(index: u16) -> Guid {
     Guid::from_u128(FILTER_KEY_BASE.0 | index as u128)
 }
 
-/// Whether `key` is in the Nextfo filter-key range.
+/// Deterministic key of the boot-time filter at `index` in the boot set.
+pub const fn boot_filter_key(index: u16) -> Guid {
+    Guid::from_u128(BOOT_FILTER_KEY_BASE.0 | index as u128)
+}
+
+/// Whether `key` is in the Nextfo boot-time filter-key range.
+pub const fn is_boot_filter_key(key: Guid) -> bool {
+    key.0 & FILTER_KEY_PREFIX_MASK == BOOT_FILTER_KEY_BASE.0
+}
+
+/// Whether `key` is in either Nextfo filter-key range (persistent or
+/// boot-time), so cleanup and status account for both sets.
 pub const fn is_nextfo_filter_key(key: Guid) -> bool {
-    key.0 & FILTER_KEY_PREFIX_MASK == FILTER_KEY_BASE.0
+    key.0 & FILTER_KEY_PREFIX_MASK == FILTER_KEY_BASE.0 || is_boot_filter_key(key)
 }
 
 #[cfg(test)]
@@ -109,8 +132,12 @@ mod tests {
         assert!(is_nextfo_filter_key(filter_key(u16::MAX)));
         assert!(!is_nextfo_filter_key(PROVIDER_KEY));
         assert!(!is_nextfo_filter_key(SUBLAYER_KEY));
+        // The boot-time range is Nextfo's too (G-8), and distinct.
+        assert!(is_nextfo_filter_key(boot_filter_key(0)));
+        assert!(is_boot_filter_key(boot_filter_key(MAX_BOOT_FILTERS - 1)));
+        assert!(!is_boot_filter_key(filter_key(0)));
         assert!(!is_nextfo_filter_key(Guid::from_u128(
-            0x7f30e8bf_c7ab_49b8_8566_9a4100b50000
+            0x7f30e8bf_c7ab_49b8_8566_9a4100b60000
         )));
     }
 

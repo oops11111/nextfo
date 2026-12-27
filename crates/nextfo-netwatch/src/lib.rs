@@ -25,9 +25,15 @@ mod pktmon_capability;
 mod pktmon_contract;
 // Provider-independent P0-2 witness model; synthetic tests only. This is
 // the sole witness contract; do not add a second verdict elsewhere.
-// G-35: production wiring is a design decision (P0-2 remains HOLD);
-// the contract is completed here, but nothing in production consumes
-// it yet — do not treat a synthetic verdict as path evidence.
+// G-35: production wiring remains blocked, deliberately. P0-2 is NOT
+// ACCEPTED (docs/plans/front-quality-p0-2-isolated-experiment.md):
+// wiring a witness verdict into production before the E0 ABI/lifecycle
+// review, E1/E2 native stages, and the E3 controlled matrix with
+// independent ground truth would manufacture path evidence the
+// experiment has not earned, and each native stage needs its own
+// authorization. The contract is complete; the blocker is evidence and
+// authorization, not code. Do not treat a synthetic verdict as path
+// evidence, and do not wire this in to close G-35 on paper.
 #[cfg(test)]
 mod provider_witness_contract;
 // D2 is deliberately unreachable from production consumers until later review.

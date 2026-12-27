@@ -45,7 +45,7 @@ pub use policy::{
     build_policy, FirstHopInput, GuardInput, GuardPolicy, HopRole, PolicyError, Prefix, Transport,
     TunPermit,
 };
-pub use rules::{audit_lines, generate_rules, Redaction, Rule};
+pub use rules::{audit_lines, generate_rules, Direction, Redaction, Rule};
 pub use status::GuardStatus;
 pub use unlock::{
     require_acknowledgement, require_apply_acknowledgement, AckRequired, ApplyAckRequired,

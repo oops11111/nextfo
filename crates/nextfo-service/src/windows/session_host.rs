@@ -185,7 +185,19 @@ impl SessionHost for WindowsHost {
         };
         let _cleanup = nextfo_dataplane::windows_helper::enter_cleanup();
         RestoreMarker::recover(dir, |bytes, writer| {
-            nextfo_dataplane::tun_windows::replay_recovery(bytes, writer).is_ok()
+            if nextfo_dataplane::tun_windows::replay_recovery_authenticated(bytes, writer.clone())
+                .is_ok()
+            {
+                return true;
+            }
+            // G-3/G-10: replay alone can stay pending forever on split
+            // defaults (no create receipt, replay never deletes them).
+            // Run the exact-match orphan cleanup, then replay once more
+            // so the record can retire. Replay first matters: it
+            // restores snapshotted DNS originals, which the orphan
+            // reset-to-DHCP would otherwise destroy.
+            let _ = nextfo_dataplane::tun_windows::recover_orphaned_tun_state();
+            nextfo_dataplane::tun_windows::replay_recovery_authenticated(bytes, writer).is_ok()
         })
         .is_ok()
     }
@@ -205,6 +217,11 @@ impl SessionHost for WindowsHost {
         if running.session.is_some()
             && nextfo_session::TunSteps::check_dataplane(&mut running.steps).is_err()
         {
+            // S-13: the probe measures adapter presence/LUID only;
+            // forwarding and DNS correctness remain unmeasured (no
+            // in-tunnel probe exists). Log the fixed category so a
+            // silent teardown is diagnosable after the fact.
+            eprintln!("nextfo-service: TUN adapter probe failed; stopping session, block kept");
             let _ = self.stop(running);
         }
         let facts = running.steps.passive_observation();
@@ -547,7 +564,15 @@ impl SessionHost for WindowsHost {
 
     fn first_hop_cache_present(&mut self) -> Option<bool> {
         let dir = self.run_dir.as_ref()?;
-        Some(dir.join(CACHE_FILE_NAME).is_file())
+        // S-17 convergence: canonical counts only as a real regular
+        // file in the secured run directory; a planted link must not
+        // read as converged (G-14 trust boundary).
+        let path = dir.join(CACHE_FILE_NAME);
+        Some(
+            std::fs::symlink_metadata(&path)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false),
+        )
     }
 }
 

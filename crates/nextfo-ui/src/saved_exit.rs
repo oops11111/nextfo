@@ -10,6 +10,40 @@ pub(super) struct SavedExit {
     attempted: bool,
     pending: Option<(Instant, u64)>,
     notice: Option<Key>,
+    /// C-35: the file being imported carries a plaintext http check
+    /// address (local scan; the service reply has no such flag yet).
+    plaintext_check: bool,
+}
+
+/// C-35: bounded local scan of an exit file for a plaintext `http://`
+/// check address, so the import can warn. The service accepts http
+/// (a self-hosted VPS may have no certificate) and its reply carries
+/// no plaintext flag, so this is a display hint, not a gate: a missed
+/// or extra warning changes nothing about the import itself.
+pub(super) fn check_url_plaintext(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(1 << 20).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines().any(|line| {
+        let line = line.trim().trim_start_matches(['"', '\'']);
+        let Some(rest) = line.strip_prefix("check_url") else {
+            return false;
+        };
+        let rest = rest.trim_start_matches(['"', '\'', ' ', '\t']);
+        let Some(value) = rest.strip_prefix([':', '=']) else {
+            return false;
+        };
+        value
+            .trim()
+            .trim_start_matches(['"', '\''])
+            .starts_with("http://")
+    })
 }
 
 impl SavedExit {
@@ -26,10 +60,16 @@ impl SavedExit {
         self.pending = None;
     }
 
+    pub(super) fn note_import_path(&mut self, path: &std::path::Path) {
+        self.plaintext_check = check_url_plaintext(path);
+    }
+
     pub(super) fn imported(&mut self, result: &Result<LandingSummary, Failure>) {
         self.attempted = true;
         self.pending = None;
+        let plaintext = std::mem::take(&mut self.plaintext_check);
         self.notice = match result {
+            Ok(s) if s.connect_ready && plaintext => Some(Key::CheckUrlPlaintext),
             Ok(s) if s.connect_ready => Some(Key::LandingSaved),
             Ok(_) => Some(Key::FrParseNotReady),
             Err(_) => None, // The picker already reports the classified failure.
@@ -40,7 +80,9 @@ impl SavedExit {
         let key = self.notice.unwrap_or(Key::LandingAutoSave);
         let color = match key {
             Key::LandingSaved | Key::LandingLoaded => palette::TEAL,
-            Key::LandingReadFailed | Key::FrParseNotReady => palette::OCHRE_RED,
+            Key::LandingReadFailed | Key::FrParseNotReady | Key::CheckUrlPlaintext => {
+                palette::OCHRE_RED
+            }
             _ => palette::MUTED,
         };
         ui.label(RichText::new(key.text(lang)).size(12.).color(c(color)));
@@ -167,6 +209,7 @@ mod tests {
         LandingSummary {
             protocol: "ss-aead".into(),
             check_url_present: Some(true),
+            check_url_plaintext_http: false,
             connect_ready: true,
         }
     }
@@ -346,5 +389,35 @@ mod tests {
             }
         );
         assert!(out.try_recv().is_err());
+    }
+
+    #[test]
+    fn plaintext_check_scan_reads_yaml_and_json_forms() {
+        let dir = std::env::temp_dir().join("nextfo-ui-plaintext-scan");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        assert!(check_url_plaintext(&write(
+            "a.yaml",
+            "check_url: http://example.com/ip\n"
+        )));
+        assert!(check_url_plaintext(&write(
+            "b.json",
+            "{\"check_url\": \"http://example.com/ip\"}\n"
+        )));
+        assert!(!check_url_plaintext(&write(
+            "c.yaml",
+            "check_url: https://example.com/ip\n"
+        )));
+        assert!(!check_url_plaintext(&write(
+            "d.yaml",
+            "# check_url: http://example.com/ip\nname: x\n"
+        )));
+        assert!(!check_url_plaintext(&dir.join("missing.yaml")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -21,7 +21,7 @@ use std::net::IpAddr;
 
 use nextfo_guard::engine::{apply_rules_unchecked, apply_rules_with_fault};
 use nextfo_guard::policy::Prefix;
-use nextfo_guard::rules::{Action, Condition, Family, PortMatch, Proto, RuleKind, Tier};
+use nextfo_guard::rules::{Action, Condition, Direction, Family, PortMatch, Proto, RuleKind, Tier};
 use nextfo_guard::GuardError;
 use nextfo_guard::{cleanup, emergency_unlock, status, Rule};
 
@@ -32,6 +32,8 @@ fn narrow_rules() -> Vec<Rule> {
             index: 0,
             action: Action::Permit,
             family: Family::V4,
+            direction: Direction::Outbound,
+            boot_time: false,
             tier: Tier::Permit,
             kind: RuleKind::FirstHop,
             label: "landing-tcp",
@@ -45,6 +47,8 @@ fn narrow_rules() -> Vec<Rule> {
             index: 1,
             action: Action::Block,
             family: Family::V4,
+            direction: Direction::Outbound,
+            boot_time: false,
             tier: Tier::DefaultBlock,
             kind: RuleKind::Default,
             label: "doc-range",

@@ -185,7 +185,62 @@ fn pe_header_ok(file: &mut std::fs::File) -> bool {
     // COFF Machine must be AMD64 (0x8664); optional header PE32+ (0x20b).
     let machine = u16::from_le_bytes([head[4], head[5]]);
     let magic = u16::from_le_bytes([head[24], head[25]]);
-    machine == 0x8664 && magic == 0x20b
+    if machine != 0x8664 || magic != 0x20b {
+        return false;
+    }
+    // U-1, short of a signature: the header must also be structurally
+    // the shipped console executable, not any AMD64 PE. A DLL, a GUI
+    // binary, a truncated section table or an entry point outside every
+    // section is rejected before elevation.
+    let sections = u16::from_le_bytes([head[6], head[7]]);
+    let optional_size = u16::from_le_bytes([head[20], head[21]]);
+    let characteristics = u16::from_le_bytes([head[22], head[23]]);
+    // IMAGE_FILE_EXECUTABLE_IMAGE set, IMAGE_FILE_DLL clear.
+    if !(1..=96).contains(&sections)
+        || optional_size < 240
+        || characteristics & 0x0002 == 0
+        || characteristics & 0x2000 != 0
+    {
+        return false;
+    }
+    let table_at = pe_at + 24 + u64::from(optional_size);
+    let table_end = table_at + u64::from(sections) * 40;
+    if table_end > meta.len() {
+        return false;
+    }
+    // Optional header fields (PE32+ offsets): entry point at 16,
+    // subsystem at 68 (3 = console, the CLI has no window).
+    let mut optional = [0u8; 240];
+    if file.seek(SeekFrom::Start(pe_at + 24)).is_err() || file.read_exact(&mut optional).is_err() {
+        return false;
+    }
+    let entry = u32::from_le_bytes(optional[16..20].try_into().unwrap());
+    let subsystem = u16::from_le_bytes([optional[68], optional[69]]);
+    if entry == 0 || subsystem != 3 {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(table_at)).is_err() {
+        return false;
+    }
+    let mut entry_in_section = false;
+    for _ in 0..sections {
+        let mut section = [0u8; 40];
+        if file.read_exact(&mut section).is_err() {
+            return false;
+        }
+        let virtual_size = u32::from_le_bytes(section[8..12].try_into().unwrap());
+        let virtual_at = u32::from_le_bytes(section[12..16].try_into().unwrap());
+        let raw_size = u32::from_le_bytes(section[16..20].try_into().unwrap());
+        let raw_at = u32::from_le_bytes(section[20..24].try_into().unwrap());
+        if raw_size > 0 && u64::from(raw_at) + u64::from(raw_size) > meta.len() {
+            return false;
+        }
+        let span = virtual_size.max(raw_size);
+        if entry >= virtual_at && entry < virtual_at.saturating_add(span) {
+            entry_in_section = true;
+        }
+    }
+    entry_in_section
 }
 
 /// `nextfo-cli.exe` in the directory of `ui_exe`.
@@ -652,13 +707,25 @@ mod tests {
         };
         // A minimal valid header: MZ, e_lfanew = 64, PE signature at
         // 64, AMD64 COFF machine, PE32+ optional-header magic.
-        let mut valid = vec![0u8; 90];
+        // MZ, e_lfanew = 64, PE at 64, AMD64, one section, 240-byte
+        // PE32+ optional header, console subsystem, entry in section.
+        let mut valid = vec![0u8; 64 + 24 + 240 + 40 + 16];
         valid[0] = b'M';
         valid[1] = b'Z';
         valid[0x3c] = 64;
         valid[64..68].copy_from_slice(b"PE\0\0");
         valid[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        valid[70..72].copy_from_slice(&1u16.to_le_bytes());
+        valid[84..86].copy_from_slice(&240u16.to_le_bytes());
+        valid[86..88].copy_from_slice(&0x0002u16.to_le_bytes());
         valid[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        valid[104..108].copy_from_slice(&0x1000u32.to_le_bytes());
+        valid[156..158].copy_from_slice(&3u16.to_le_bytes());
+        let section = 64 + 24 + 240;
+        valid[section + 8..section + 12].copy_from_slice(&16u32.to_le_bytes());
+        valid[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        valid[section + 16..section + 20].copy_from_slice(&16u32.to_le_bytes());
+        valid[section + 20..section + 24].copy_from_slice(&((section + 40) as u32).to_le_bytes());
         assert!(cli_looks_valid(&write("valid.exe", &valid)));
         let mut wrong_machine = valid.clone();
         wrong_machine[68..70].copy_from_slice(&0x14cu16.to_le_bytes());
@@ -684,6 +751,21 @@ mod tests {
         let mut past_eof = valid.clone();
         past_eof[0x3c] = 200;
         assert!(!cli_looks_valid(&write("past-eof.exe", &past_eof)));
+        let mut dll = valid.clone();
+        dll[86..88].copy_from_slice(&0x2002u16.to_le_bytes());
+        assert!(
+            !cli_looks_valid(&write("dll.exe", &dll)),
+            "a DLL is not the CLI"
+        );
+        let mut gui = valid.clone();
+        gui[156..158].copy_from_slice(&2u16.to_le_bytes());
+        assert!(
+            !cli_looks_valid(&write("gui.exe", &gui)),
+            "the CLI is console"
+        );
+        let mut stray_entry = valid.clone();
+        stray_entry[104..108].copy_from_slice(&0x9000u32.to_le_bytes());
+        assert!(!cli_looks_valid(&write("stray.exe", &stray_entry)));
         assert!(!cli_looks_valid(&write("empty.exe", &[])));
         assert!(!cli_looks_valid(&dir), "a directory is not a file");
         assert!(!cli_looks_valid(&dir.join("missing.exe")));

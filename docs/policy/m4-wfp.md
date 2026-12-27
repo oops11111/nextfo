@@ -37,52 +37,37 @@ The provider has **no** `serviceName`. BFE loads persistent objects at
 start only if their provider has no service name or that service is
 auto-start; with no service name the guard is always reloaded after a
 reboot (fail-closed) **once BFE has started and loaded the persistent
-objects**. There is no boot-time filter (`FWPM_FILTER_FLAG_BOOTTIME`
-is not used): the window between boot and BFE loading the objects is
-**not** covered, and no claim in this document covers it. Until a
-boot-time set lands, "reboot stays fail-closed" means "after BFE
-start", not "from the first packet". M5 must keep this in mind before
-attaching a service.
+objects**.
 
-Boot-time design constraints, verified against Microsoft's WFP
-documentation (P1-9 / G-8, 2026-12-13, reaffirmed 2026-12-25; not yet
-verified on a live machine). Acceptance for closing G-8, in order:
-(1) a permitted live run answering the open questions below;
-(2) a duplicate boot-time set with its own keys, installed and
-removed atomically with the persistent set (unlock/cleanup delete
-both, status accounts for both); (3) a reboot test proving no
-uncovered window and no bricked apply if a boot-time add is
-rejected. Until (1) exists, no boot-time code lands:
+Boot-time set (G-8, implemented 2026-12-26, **not yet verified on a
+live machine**): a duplicate minimal set with its own key range
+(`BOOT_FILTER_KEY_BASE`) and `FWPM_FILTER_FLAG_BOOTTIME` — loopback
+and broadcast/relay DHCP permits over unconditional default blocks,
+no TUN permit (a pre-reboot LUID may name a different adapter after
+reboot), no first-hop or LAN permit. It installs with the inbound
+set in a second transaction after the persistent outbound set
+commits, so a rejected BOOTTIME add aborts only itself and is
+reported as `AuxiliaryFiltersFailed` with outbound fail-closed in
+force; it can never take the persistent set down. Cleanup/unlock
+delete the boot key range by key (a default enumeration may exclude
+boot-time filters) and status merges a best-effort boot-time-only
+enumeration. Even if the boot set stayed enforced after BFE start
+instead of being disabled, its permits are a subset of the
+persistent permits and its default blocks sit at the same tier, so
+it cannot open or break the tunnel path.
 
-- `FWPM_FILTER_FLAG_BOOTTIME` and `FWPM_FILTER_FLAG_PERSISTENT`
-  cannot be set on the same filter. A boot-time set is therefore a
-  **second, duplicate filter set** with its own keys, not a flag
-  change on the existing set.
-- Boot-time filters are enforced from TCP/IP stack start and disabled
-  when BFE starts; the handoff to persistent filters is documented as
-  atomic when a provider has both, so there is no uncovered window
-  between the two sets.
-- Open questions that only a live machine can settle, and that block
-  implementation: whether `FwpmFilterAdd0` accepts BOOTTIME filters
-  at `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6` with every condition kind
-  this policy uses (remote prefix/port, local port, protocol, and
-  especially `FWPM_CONDITION_IP_LOCAL_INTERFACE` — a TUN LUID captured
-  before reboot may not name the same adapter after it, so the TUN
-  permit probably must be excluded from the boot-time set); whether
-  boot-time filters may sit in the persistent Nextfo sublayer under
-  the persistent provider; how cleanup/status must account for the
-  second set; and whether a rejected boot-time add inside the apply
-  transaction would abort the whole apply (it must not be able to
-  take the persistent set down with it). Blindly adding the flag
-  risks exactly that, so no boot-time code lands before a permitted
-  live run answers these.
-- Related unverified point: Microsoft's `FWPM_FILTER0` page says a
-  provider's filters are disabled when BFE starts if the provider has
-  no associated service name, which reads against the reload claim
-  above. Which behaviour the installed policy actually gets must be
-  read back from BFE (`guard status` flags) on a live machine after
-  a reboot; until then the reboot claim stays as written and
-  unproven either way.
+Still open, and only a permitted live run can settle them: whether
+`FwpmFilterAdd0` accepts BOOTTIME filters at the ALE auth-connect
+layers with these condition kinds, in the persistent Nextfo
+sublayer under the persistent provider; whether the boot set is
+actually enforced from TCP/IP stack start and handed off atomically
+at BFE start (reboot test); and the related point that Microsoft's
+`FWPM_FILTER0` page says a provider's filters are disabled when BFE
+starts if the provider has no associated service name, which reads
+against the reload claim above. Until that reboot test exists,
+"reboot stays fail-closed" is proven only "after BFE start"; the
+boot set is failure-isolated preparation, not a proven claim. M5
+must keep this in mind before attaching a service.
 
 ## Dynamic vs persistent sessions
 

@@ -122,6 +122,7 @@ copy_table! {
     LandingReload => "读取已保存出口", "Reload saved exit";
     LandingStored => "已保存的出口", "Saved exit";
     LandingSaved => "出口已保存，下次可直接使用", "Exit saved for future connections";
+    CheckUrlPlaintext => "出口已保存。检查地址是 http 明文，出口验证不安全", "Exit saved. Note: the check address uses plaintext http, so exit verification can be forged";
     LandingLoaded => "已读取本机保存的出口", "Saved exit loaded";
     LandingReading => "正在读取已保存的出口…", "Reading saved exit…";
     LandingReadFailed => "无法读取已保存的出口，请重试或选择文件", "Could not read the saved exit. Retry or choose a file.";

@@ -2869,6 +2869,7 @@ pub(crate) mod tests {
             Some("exit.yaml".into()),
             &LandingSummary {
                 check_url_present: Some(false),
+                check_url_plaintext_http: false,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             },
@@ -2946,6 +2947,7 @@ pub(crate) mod tests {
             Some("other.yaml".into()),
             &LandingSummary {
                 check_url_present: None,
+                check_url_plaintext_http: false,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             },
@@ -3081,6 +3083,7 @@ pub(crate) mod tests {
             &LandingSummary {
                 protocol: "ss-aead".into(),
                 check_url_present: Some(true),
+                check_url_plaintext_http: false,
                 connect_ready: true,
             },
             17,
@@ -3092,6 +3095,7 @@ pub(crate) mod tests {
             Ok(LandingSummary {
                 protocol: "hysteria2".into(),
                 check_url_present: Some(false),
+                check_url_plaintext_http: false,
                 connect_ready: false,
             }),
             23,
@@ -3125,6 +3129,7 @@ pub(crate) mod tests {
         vm.panel_imported(
             Ok(LandingSummary {
                 check_url_present: None,
+                check_url_plaintext_http: false,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             }),

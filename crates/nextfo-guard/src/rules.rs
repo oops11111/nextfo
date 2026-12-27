@@ -5,7 +5,8 @@
 //! filtering engine orders rules inside a tier.
 //!
 //! 1. permit: loopback, TUN, first hop, DHCP           (tier 15)
-//! 2. block: DNS 53, DoT 853, mDNS 5353, LLMNR 5355, NetBIOS 137-139 (tier 12)
+//! 2. block: DNS 53, DoT 853, DoQ 784, mDNS 5353, LLMNR 5355,
+//!    NetBIOS 137-139, known public DoH endpoints on 443 (tier 12)
 //! 3. permit: current LAN subnet, IPv6 link-local      (tier 8)
 //! 4. block: public IPv6 `2000::/3`                    (tier 2)
 //! 5. block: everything else, IPv4 and IPv6            (tier 1)
@@ -15,28 +16,40 @@
 //! the TUN adapter is permitted first, DNS anywhere else hits the block tier before
 //! the LAN permit can see it.
 //!
-//! Direction scope (G-9, explicit limit): every rule sits on the ALE
-//! auth-connect (outbound) layers. There are no auth-recv-accept
-//! (inbound) or IP-forward rules: unsolicited inbound relies on the
-//! Windows Firewall default inbound block, and hotspot/ICS forwarding
-//! is not forced through the VPS by this guard. Adding inbound or
-//! forward blocks changes LAN-service, WSL/Hyper-V NAT and hotspot
-//! behaviour and needs a live-machine decision; until then the
-//! fail-closed claim is outbound-only and must be stated that way.
+//! Direction scope (G-9): outbound rules sit on the ALE auth-connect
+//! layers; a matching inbound set sits on the ALE auth-recv-accept
+//! layers (loopback / TUN / DHCP / LAN / link-local permits over an
+//! unconditional default block), so unsolicited inbound from public
+//! addresses is blocked even if the Windows Firewall inbound default
+//! is permissive. LAN services stay reachable from the LAN, and
+//! replies to outbound connections are stateful, not recv-accept.
+//! There are still no IP-forward rules: hotspot/ICS/WSL NAT
+//! forwarding is not forced through the VPS by this guard, because
+//! blocking the forward layers would break those features outright
+//! and needs a product decision. The inbound set is installed in a
+//! second transaction after the outbound set (see `wfp_windows`): a
+//! rejected recv-accept add can never take the outbound fail-closed
+//! set down with it, and the failure is reported, not hidden. Not
+//! yet verified on a live machine.
 //!
 //! LAN permit scope (G-18, explicit trade-off): the tier-8 LAN/link-local
 //! permits are all-protocol, all-port, with no interface condition, so
-//! LAN services keep working by IP. Name-resolution ports (53/853/5353/
-//! 5355/137-139) are blocked above them, but DoH on 443 or a proxy
-//! running on a LAN address is indistinguishable from a LAN service and
-//! remains reachable off-tunnel. "DNS only through the tunnel" therefore
-//! holds for port-53/853 resolvers, not for an adversary-controlled LAN
-//! endpoint; tightening further would break LAN access by design.
+//! LAN services keep working by IP. Name-resolution ports (53/853/784/
+//! 5353/5355/137-139) and 443 to the well-known public DoH anycast
+//! endpoints ([`KNOWN_DOH_ENDPOINTS`]) are blocked above them, but DoH
+//! to any other address, or a proxy running on a LAN address, is
+//! indistinguishable from a LAN service and remains reachable
+//! off-tunnel. "DNS only through the tunnel" therefore holds for
+//! port-53/853/784 resolvers and the known DoH endpoints, not for an
+//! adversary-controlled LAN endpoint or an unlisted DoH server;
+//! tightening further would break LAN access by design. The endpoint
+//! list is deliberately only long-lived anycast resolver addresses
+//! whose 443 service is DoH; it is not a general blocklist.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::ids::{filter_key, Guid, FILTER_NAME_PREFIX};
+use crate::ids::{boot_filter_key, filter_key, Guid, FILTER_NAME_PREFIX};
 use crate::policy::{
     GuardPolicy, Prefix, Transport, TunPermit, MAX_FIRST_HOP_ADDRS, MAX_LAN_PREFIXES,
 };
@@ -84,6 +97,25 @@ impl Family {
             Family::V4
         } else {
             Family::V6
+        }
+    }
+}
+
+/// Traffic direction / ALE layer pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6`.
+    Outbound,
+    /// `FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4/V6`.
+    Inbound,
+}
+
+impl Direction {
+    /// Short name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Direction::Outbound => "out",
+            Direction::Inbound => "in",
         }
     }
 }
@@ -235,6 +267,12 @@ pub struct Rule {
     pub action: Action,
     /// Layer family.
     pub family: Family,
+    /// Outbound (auth-connect) or inbound (auth-recv-accept).
+    pub direction: Direction,
+    /// Boot-time filter (`FWPM_FILTER_FLAG_BOOTTIME`, G-8) instead of
+    /// persistent. Boot rules carry their position in the boot set as
+    /// `index` and use the boot key range.
+    pub boot_time: bool,
     /// Weight tier.
     pub tier: Tier,
     /// Why the rule exists.
@@ -248,17 +286,27 @@ pub struct Rule {
 impl Rule {
     /// Deterministic Nextfo filter key.
     pub fn key(&self) -> Guid {
-        filter_key(self.index)
+        if self.boot_time {
+            boot_filter_key(self.index)
+        } else {
+            filter_key(self.index)
+        }
     }
 
     /// Display name stored in WFP. Never contains an address.
     pub fn display_name(&self) -> String {
+        let suffix = match (self.boot_time, self.direction) {
+            (true, _) => " boot",
+            (false, Direction::Inbound) => " in",
+            (false, Direction::Outbound) => "",
+        };
         format!(
-            "{FILTER_NAME_PREFIX}{} {} {} ({})",
+            "{FILTER_NAME_PREFIX}{} {} {} ({}{})",
             self.action.as_str(),
             self.kind.as_str(),
             self.label,
-            self.family.as_str()
+            self.family.as_str(),
+            suffix
         )
     }
 
@@ -287,8 +335,37 @@ fn prefix(s: &str) -> Prefix {
 /// enumeration bounded and makes the u16 index conversion total.
 pub const MAX_RULES: usize = 256;
 
+/// Well-known public DoH anycast endpoints blocked on 443 off-tunnel
+/// (G-18). Only long-lived resolver addresses whose 443 service is
+/// DoH (Cloudflare, Google, Quad9, AdGuard, OpenDNS). The TUN and
+/// first-hop permits sit in a higher tier, so tunnelled DoH and a
+/// first hop that happens to be one of these addresses still work.
+pub const KNOWN_DOH_ENDPOINTS: &[&str] = &[
+    "1.1.1.1",
+    "1.0.0.1",
+    "8.8.8.8",
+    "8.8.4.4",
+    "9.9.9.9",
+    "149.112.112.112",
+    "94.140.14.14",
+    "94.140.15.15",
+    "208.67.222.222",
+    "208.67.220.220",
+    "2606:4700:4700::1111",
+    "2606:4700:4700::1001",
+    "2001:4860:4860::8888",
+    "2001:4860:4860::8844",
+    "2620:fe::fe",
+    "2620:fe::9",
+    "2a10:50c0::ad1:ff",
+    "2a10:50c0::ad2:ff",
+];
+
 struct Builder {
     rules: Vec<Rule>,
+    direction: Direction,
+    boot_time: bool,
+    boot_count: u16,
 }
 
 impl Builder {
@@ -307,11 +384,19 @@ impl Builder {
             // instead of panicking here (G-26).
             return;
         }
-        let index = u16::try_from(self.rules.len()).expect("MAX_RULES fits u16");
+        let index = if self.boot_time {
+            let index = self.boot_count;
+            self.boot_count += 1;
+            index
+        } else {
+            u16::try_from(self.rules.len()).expect("MAX_RULES fits u16")
+        };
         self.rules.push(Rule {
             index,
             action,
             family,
+            direction: self.direction,
+            boot_time: self.boot_time,
             tier,
             kind,
             label,
@@ -324,7 +409,12 @@ impl Builder {
 pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
     use Action::*;
     use Condition::*;
-    let mut b = Builder { rules: Vec::new() };
+    let mut b = Builder {
+        rules: Vec::new(),
+        direction: Direction::Outbound,
+        boot_time: false,
+        boot_count: 0,
+    };
 
     // Tier: permits that must beat every block.
     b.push(
@@ -405,7 +495,7 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
         Tier::Permit,
         RuleKind::Dhcp,
         "dhcp-68-67",
-        dhcp4,
+        dhcp4.clone(),
     );
     // DHCPv6: All_DHCP_Relay_Agents_and_Servers (ff02::1:2), link-local
     // servers, and the IPv6 LAN prefix(es).
@@ -430,7 +520,7 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
         Tier::Permit,
         RuleKind::Dhcp,
         "dhcpv6-546-547",
-        dhcp6,
+        dhcp6.clone(),
     );
 
     // Tier: name resolution off the tunnel is blocked (beats the LAN permit).
@@ -456,6 +546,14 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
             family,
             Tier::NameResolutionBlock,
             RuleKind::NameResolution,
+            "doq-784",
+            vec![RemotePort(PortMatch::Single(784))],
+        );
+        b.push(
+            Block,
+            family,
+            Tier::NameResolutionBlock,
+            RuleKind::NameResolution,
             "mdns-5353",
             vec![RemotePort(PortMatch::Single(5353))],
         );
@@ -474,6 +572,21 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
             RuleKind::NameResolution,
             "netbios-137-139",
             vec![RemotePort(PortMatch::Range(137, 139))],
+        );
+    }
+
+    for endpoint in KNOWN_DOH_ENDPOINTS {
+        let addr: IpAddr = endpoint.parse().expect("built-in DoH endpoint");
+        b.push(
+            Block,
+            Family::of(addr),
+            Tier::NameResolutionBlock,
+            RuleKind::NameResolution,
+            "doh-endpoint",
+            vec![
+                RemotePrefix(Prefix::host(addr)),
+                RemotePort(PortMatch::Single(443)),
+            ],
         );
     }
 
@@ -523,6 +636,163 @@ pub fn generate_rules(policy: &GuardPolicy) -> Vec<Rule> {
         vec![],
     );
 
+    // Inbound set (G-9): same permits that keep local services alive,
+    // over an unconditional default block. No first-hop permit (the
+    // landing never initiates), no name-resolution tier (the default
+    // block covers it; LAN name services ride the LAN permit).
+    b.direction = Direction::Inbound;
+    b.push(
+        Permit,
+        Family::V4,
+        Tier::Permit,
+        RuleKind::Loopback,
+        "127.0.0.0/8",
+        vec![RemotePrefix(prefix("127.0.0.0/8"))],
+    );
+    b.push(
+        Permit,
+        Family::V6,
+        Tier::Permit,
+        RuleKind::Loopback,
+        "::1",
+        vec![RemotePrefix(Prefix::host(IpAddr::V6(Ipv6Addr::LOCALHOST)))],
+    );
+    if let TunPermit::Luid(luid) = policy.tun {
+        for family in [Family::V4, Family::V6] {
+            b.push(
+                Permit,
+                family,
+                Tier::Permit,
+                RuleKind::Tun,
+                "tun-interface",
+                vec![LocalInterface(luid)],
+            );
+        }
+    }
+    // DHCP replies arrive inbound (server 67 -> client 68); without
+    // this permit the inbound default block could starve the lease.
+    b.push(
+        Permit,
+        Family::V4,
+        Tier::Permit,
+        RuleKind::Dhcp,
+        "dhcp-68-67",
+        dhcp4.clone(),
+    );
+    b.push(
+        Permit,
+        Family::V6,
+        Tier::Permit,
+        RuleKind::Dhcp,
+        "dhcpv6-546-547",
+        dhcp6.clone(),
+    );
+    for lan in policy.lan.iter().take(MAX_LAN_PREFIXES) {
+        b.push(
+            Permit,
+            Family::of(lan.addr()),
+            Tier::Lan,
+            RuleKind::Lan,
+            "nic-subnet",
+            vec![RemotePrefix(*lan)],
+        );
+    }
+    b.push(
+        Permit,
+        Family::V6,
+        Tier::Lan,
+        RuleKind::LinkLocal,
+        "fe80::/10",
+        vec![RemotePrefix(prefix("fe80::/10"))],
+    );
+    b.push(
+        Block,
+        Family::V4,
+        Tier::DefaultBlock,
+        RuleKind::Default,
+        "all",
+        vec![],
+    );
+    b.push(
+        Block,
+        Family::V6,
+        Tier::DefaultBlock,
+        RuleKind::Default,
+        "all",
+        vec![],
+    );
+
+    // Boot-time set (G-8): the minimum that keeps the pre-BFE boot
+    // window fail-closed. No TUN permit (a LUID captured before
+    // reboot may name a different adapter after it), no first-hop or
+    // LAN permit (nothing legitimate needs them before BFE starts;
+    // the persistent set takes over at BFE start), DHCP limited to
+    // broadcast / relay / link-local so a lease can still be
+    // acquired. Installed with the inbound set in the auxiliary
+    // transaction: a rejected BOOTTIME add cannot take the
+    // persistent set down, and the failure is reported.
+    b.direction = Direction::Outbound;
+    b.boot_time = true;
+    b.push(
+        Permit,
+        Family::V4,
+        Tier::Permit,
+        RuleKind::Loopback,
+        "127.0.0.0/8",
+        vec![RemotePrefix(prefix("127.0.0.0/8"))],
+    );
+    b.push(
+        Permit,
+        Family::V6,
+        Tier::Permit,
+        RuleKind::Loopback,
+        "::1",
+        vec![RemotePrefix(Prefix::host(IpAddr::V6(Ipv6Addr::LOCALHOST)))],
+    );
+    b.push(
+        Permit,
+        Family::V4,
+        Tier::Permit,
+        RuleKind::Dhcp,
+        "dhcp-68-67",
+        vec![
+            Protocol(Proto::Udp),
+            LocalPort(PortMatch::Single(68)),
+            RemotePort(PortMatch::Single(67)),
+            RemotePrefix(Prefix::host(IpAddr::V4(Ipv4Addr::BROADCAST))),
+        ],
+    );
+    b.push(
+        Permit,
+        Family::V6,
+        Tier::Permit,
+        RuleKind::Dhcp,
+        "dhcpv6-546-547",
+        vec![
+            Protocol(Proto::Udp),
+            LocalPort(PortMatch::Single(546)),
+            RemotePort(PortMatch::Single(547)),
+            RemotePrefix(prefix("ff02::1:2/128")),
+            RemotePrefix(prefix("fe80::/10")),
+        ],
+    );
+    b.push(
+        Block,
+        Family::V4,
+        Tier::DefaultBlock,
+        RuleKind::Default,
+        "all",
+        vec![],
+    );
+    b.push(
+        Block,
+        Family::V6,
+        Tier::DefaultBlock,
+        RuleKind::Default,
+        "all",
+        vec![],
+    );
+
     b.rules
 }
 
@@ -552,9 +822,30 @@ pub(crate) fn validate_rule_set(rules: &[Rule]) -> Result<(), &'static str> {
     if rules.len() > MAX_RULES {
         return Err("rule set exceeds the maximum rule count");
     }
-    for (i, rule) in rules.iter().enumerate() {
-        if usize::from(rule.index) != i {
+    let mut persistent_index = 0usize;
+    let mut boot_index = 0usize;
+    for rule in rules {
+        // Persistent and boot sets have separate key spaces, each
+        // sequential from 0 (G-8).
+        let expected = if rule.boot_time {
+            let e = boot_index;
+            boot_index += 1;
+            e
+        } else {
+            let e = persistent_index;
+            persistent_index += 1;
+            e
+        };
+        if usize::from(rule.index) != expected {
             return Err("rule indices must be sequential from 0");
+        }
+        if rule.boot_time
+            && !matches!(
+                rule.kind,
+                RuleKind::Loopback | RuleKind::Dhcp | RuleKind::Default
+            )
+        {
+            return Err("boot-time rule is not a generated boot shape");
         }
         let shapes: Vec<ConditionShape> = rule.conditions.iter().map(condition_shape).collect();
         match rule.action {
@@ -564,21 +855,33 @@ pub(crate) fn validate_rule_set(rules: &[Rule]) -> Result<(), &'static str> {
                 }
             }
             Action::Block => match rule.kind {
+                _ if rule.direction == Direction::Inbound && rule.kind != RuleKind::Default => {
+                    return Err("inbound block is not a generated shape");
+                }
                 RuleKind::Default => {
                     if rule.tier != Tier::DefaultBlock || !rule.conditions.is_empty() {
                         return Err("default block must be unconditional at the default tier");
                     }
                 }
                 RuleKind::NameResolution => {
-                    let ok = rule.tier == Tier::NameResolutionBlock
-                        && matches!(
-                            shapes.as_slice(),
-                            [ConditionShape::RemotePort(53, 53)
-                                | ConditionShape::RemotePort(853, 853)
-                                | ConditionShape::RemotePort(5353, 5353)
-                                | ConditionShape::RemotePort(5355, 5355)
-                                | ConditionShape::RemotePort(137, 139)]
-                        );
+                    let port_block = matches!(
+                        shapes.as_slice(),
+                        [ConditionShape::RemotePort(53, 53)
+                            | ConditionShape::RemotePort(853, 853)
+                            | ConditionShape::RemotePort(784, 784)
+                            | ConditionShape::RemotePort(5353, 5353)
+                            | ConditionShape::RemotePort(5355, 5355)
+                            | ConditionShape::RemotePort(137, 139)]
+                    );
+                    // G-18: 443 to a known DoH endpoint host prefix.
+                    let doh_block = matches!(
+                        shapes.as_slice(),
+                        [ConditionShape::RemotePrefix(p), ConditionShape::RemotePort(443, 443)]
+                            if KNOWN_DOH_ENDPOINTS.iter().any(|e| {
+                                e.parse::<IpAddr>().is_ok_and(|a| Prefix::host(a) == *p)
+                            })
+                    );
+                    let ok = rule.tier == Tier::NameResolutionBlock && (port_block || doh_block);
                     if !ok {
                         return Err("name-resolution block is not a generated shape");
                     }
@@ -598,12 +901,27 @@ pub(crate) fn validate_rule_set(rules: &[Rule]) -> Result<(), &'static str> {
             },
         }
     }
+    for direction in [Direction::Outbound, Direction::Inbound] {
+        for family in [Family::V4, Family::V6] {
+            if !rules.iter().any(|r| {
+                !r.boot_time
+                    && r.direction == direction
+                    && r.family == family
+                    && r.kind == RuleKind::Default
+                    && r.action == Action::Block
+            }) {
+                return Err("rule set is missing an unconditional default block");
+            }
+        }
+    }
     for family in [Family::V4, Family::V6] {
-        if !rules
-            .iter()
-            .any(|r| r.family == family && r.kind == RuleKind::Default && r.action == Action::Block)
-        {
-            return Err("rule set is missing an unconditional default block");
+        if !rules.iter().any(|r| {
+            r.boot_time
+                && r.family == family
+                && r.kind == RuleKind::Default
+                && r.action == Action::Block
+        }) {
+            return Err("rule set is missing a boot-time default block");
         }
     }
     Ok(())
@@ -624,6 +942,11 @@ pub fn audit_lines(rules: &[Rule], redaction: Redaction) -> Vec<String> {
                 r.kind.as_str(),
                 r.label
             );
+            if r.boot_time {
+                line.push_str(" boot");
+            } else if r.direction == Direction::Inbound {
+                line.push_str(" in");
+            }
             for c in &r.conditions {
                 line.push(' ');
                 match c {
@@ -710,10 +1033,20 @@ fn condition_matches(c: &Condition, p: &Probe) -> bool {
 /// Returns `None` when no Nextfo rule matches (never happens with a
 /// generated set because of the default blocks).
 pub fn evaluate<'a>(rules: &'a [Rule], probe: &Probe) -> Option<&'a Rule> {
+    evaluate_direction(rules, probe, Direction::Outbound)
+}
+
+/// Pure model for one direction: the highest-tier matching rule of
+/// that direction decides.
+pub fn evaluate_direction<'a>(
+    rules: &'a [Rule],
+    probe: &Probe,
+    direction: Direction,
+) -> Option<&'a Rule> {
     let family = Family::of(probe.remote);
     rules
         .iter()
-        .filter(|r| r.family == family)
+        .filter(|r| !r.boot_time && r.family == family && r.direction == direction)
         .filter(|r| rule_matches(r, probe))
         .max_by(|a, b| a.tier.cmp(&b.tier).then(b.index.cmp(&a.index)))
 }
@@ -777,19 +1110,55 @@ mod tests {
             "permit v6 w=15 dhcp dhcpv6-546-547 proto=udp lport=546 rport=547 remote=ff02::1:2/128 remote=fe80::/10",
             "block v4 w=12 name-resolution dns-53 rport=53",
             "block v4 w=12 name-resolution dot-853 rport=853",
+            "block v4 w=12 name-resolution doq-784 rport=784",
             "block v4 w=12 name-resolution mdns-5353 rport=5353",
             "block v4 w=12 name-resolution llmnr-5355 rport=5355",
             "block v4 w=12 name-resolution netbios-137-139 rport=137-139",
             "block v6 w=12 name-resolution dns-53 rport=53",
             "block v6 w=12 name-resolution dot-853 rport=853",
+            "block v6 w=12 name-resolution doq-784 rport=784",
             "block v6 w=12 name-resolution mdns-5353 rport=5353",
             "block v6 w=12 name-resolution llmnr-5355 rport=5355",
             "block v6 w=12 name-resolution netbios-137-139 rport=137-139",
+            "block v4 w=12 name-resolution doh-endpoint remote=1.1.1.1/32 rport=443",
+            "block v4 w=12 name-resolution doh-endpoint remote=1.0.0.1/32 rport=443",
+            "block v4 w=12 name-resolution doh-endpoint remote=8.8.8.8/32 rport=443",
+            "block v4 w=12 name-resolution doh-endpoint remote=8.8.4.4/32 rport=443",
+            "block v4 w=12 name-resolution doh-endpoint remote=9.9.9.9/32 rport=443",
+            "block v4 w=12 name-resolution doh-endpoint remote=149.112.112.112/32 rport=443",
+            "block v4 w=12 name-resolution doh-endpoint remote=94.140.14.14/32 rport=443",
+            "block v4 w=12 name-resolution doh-endpoint remote=94.140.15.15/32 rport=443",
+            "block v4 w=12 name-resolution doh-endpoint remote=208.67.222.222/32 rport=443",
+            "block v4 w=12 name-resolution doh-endpoint remote=208.67.220.220/32 rport=443",
+            "block v6 w=12 name-resolution doh-endpoint remote=2606:4700:4700::1111/128 rport=443",
+            "block v6 w=12 name-resolution doh-endpoint remote=2606:4700:4700::1001/128 rport=443",
+            "block v6 w=12 name-resolution doh-endpoint remote=2001:4860:4860::8888/128 rport=443",
+            "block v6 w=12 name-resolution doh-endpoint remote=2001:4860:4860::8844/128 rport=443",
+            "block v6 w=12 name-resolution doh-endpoint remote=2620:fe::fe/128 rport=443",
+            "block v6 w=12 name-resolution doh-endpoint remote=2620:fe::9/128 rport=443",
+            "block v6 w=12 name-resolution doh-endpoint remote=2a10:50c0::ad1:ff/128 rport=443",
+            "block v6 w=12 name-resolution doh-endpoint remote=2a10:50c0::ad2:ff/128 rport=443",
             "permit v4 w=8 lan nic-subnet remote=192.168.50.0/24",
             "permit v6 w=8 link-local fe80::/10 remote=fe80::/10",
             "block v6 w=2 public-v6 2000::/3 remote=2000::/3",
             "block v4 w=1 default all",
             "block v6 w=1 default all",
+            "permit v4 w=15 loopback 127.0.0.0/8 in remote=127.0.0.0/8",
+            "permit v6 w=15 loopback ::1 in remote=::1/128",
+            "permit v4 w=15 tun tun-interface in if=tun",
+            "permit v6 w=15 tun tun-interface in if=tun",
+            "permit v4 w=15 dhcp dhcp-68-67 in proto=udp lport=68 rport=67 remote=255.255.255.255/32 remote=192.168.50.0/24",
+            "permit v6 w=15 dhcp dhcpv6-546-547 in proto=udp lport=546 rport=547 remote=ff02::1:2/128 remote=fe80::/10",
+            "permit v4 w=8 lan nic-subnet in remote=192.168.50.0/24",
+            "permit v6 w=8 link-local fe80::/10 in remote=fe80::/10",
+            "block v4 w=1 default all in",
+            "block v6 w=1 default all in",
+            "permit v4 w=15 loopback 127.0.0.0/8 boot remote=127.0.0.0/8",
+            "permit v6 w=15 loopback ::1 boot remote=::1/128",
+            "permit v4 w=15 dhcp dhcp-68-67 boot proto=udp lport=68 rport=67 remote=255.255.255.255/32",
+            "permit v6 w=15 dhcp dhcpv6-546-547 boot proto=udp lport=546 rport=547 remote=ff02::1:2/128 remote=fe80::/10",
+            "block v4 w=1 default all boot",
+            "block v6 w=1 default all boot",
         ];
         assert_eq!(lines, expected);
     }
@@ -819,11 +1188,24 @@ mod tests {
 
     #[test]
     fn indices_and_keys_are_sequential_and_unique() {
+        // Persistent and boot sets are each sequential in their own
+        // key space (G-8); keys never collide across the sets.
         let rules = single_hop();
-        for (i, r) in rules.iter().enumerate() {
-            assert_eq!(usize::from(r.index), i);
+        let mut persistent = 0usize;
+        let mut boot = 0usize;
+        for r in &rules {
+            if r.boot_time {
+                assert_eq!(usize::from(r.index), boot);
+                boot += 1;
+                assert!(crate::ids::is_boot_filter_key(r.key()));
+            } else {
+                assert_eq!(usize::from(r.index), persistent);
+                persistent += 1;
+                assert!(!crate::ids::is_boot_filter_key(r.key()));
+            }
             assert!(crate::ids::is_nextfo_filter_key(r.key()));
         }
+        assert_eq!(boot, 6);
         let mut keys: Vec<_> = rules.iter().map(Rule::key).collect();
         keys.sort();
         keys.dedup();
@@ -844,9 +1226,16 @@ mod tests {
             };
             assert_eq!(r.action, expected, "{}", r.display_name());
         }
-        // Generated list is already in descending tier order.
+        // Each direction's generated list is in descending tier order.
         let rules = single_hop();
-        assert!(rules.windows(2).all(|w| w[0].tier >= w[1].tier));
+        for direction in [Direction::Outbound, Direction::Inbound] {
+            let tiers: Vec<Tier> = rules
+                .iter()
+                .filter(|r| !r.boot_time && r.direction == direction)
+                .map(|r| r.tier)
+                .collect();
+            assert!(tiers.windows(2).all(|w| w[0] >= w[1]), "{direction:?}");
+        }
     }
 
     #[test]
@@ -898,6 +1287,8 @@ mod tests {
             (53, Proto::Tcp),
             (853, Proto::Tcp),
             (853, Proto::Udp),
+            (784, Proto::Udp),
+            (784, Proto::Tcp),
             (5353, Proto::Udp),
             (5355, Proto::Udp),
             (137, Proto::Udp),
@@ -930,6 +1321,102 @@ mod tests {
             decide(&rules, Probe::new(ip("203.0.113.53"), 53, Proto::Udp, TUN)),
             Action::Permit
         );
+    }
+
+    #[test]
+    fn known_doh_endpoints_blocked_off_tunnel_only() {
+        // G-18: 443 to a known DoH anycast endpoint is blocked on the
+        // physical NIC, permitted through the TUN, and other ports to
+        // the same address still hit the default block (not the LAN
+        // permit). An unlisted DoH server on a LAN address remains
+        // reachable: the stated residual.
+        let rules = single_hop();
+        for endpoint in KNOWN_DOH_ENDPOINTS {
+            let addr = ip(endpoint);
+            let hit = evaluate(&rules, &Probe::new(addr, 443, Proto::Tcp, NIC)).unwrap();
+            assert_eq!(hit.action, Action::Block, "{endpoint}");
+            assert_eq!(hit.label, "doh-endpoint", "{endpoint}");
+            assert_eq!(
+                decide(&rules, Probe::new(addr, 443, Proto::Udp, NIC)),
+                Action::Block,
+                "{endpoint}"
+            );
+            assert_eq!(
+                decide(&rules, Probe::new(addr, 443, Proto::Tcp, TUN)),
+                Action::Permit,
+                "{endpoint}"
+            );
+        }
+        // Residual, pinned so it is a decision and not an accident:
+        // DoH-shaped traffic to a LAN address is a LAN service.
+        assert_eq!(
+            decide(
+                &rules,
+                Probe::new(ip("192.168.50.53"), 443, Proto::Tcp, NIC)
+            ),
+            Action::Permit
+        );
+    }
+
+    #[test]
+    fn inbound_public_blocked_lan_and_tun_permitted() {
+        // G-9: unsolicited inbound from public addresses hits the
+        // inbound default block; LAN, loopback, TUN and DHCP replies
+        // are permitted. Outbound evaluation is unaffected.
+        let rules = single_hop();
+        let inbound = |probe: Probe| {
+            evaluate_direction(&rules, &probe, Direction::Inbound)
+                .expect("inbound default block always matches")
+                .action
+        };
+        assert_eq!(
+            inbound(Probe::new(ip("203.0.113.77"), 445, Proto::Tcp, NIC)),
+            Action::Block
+        );
+        assert_eq!(
+            inbound(Probe::new(ip("2001:db8::77"), 22, Proto::Tcp, NIC)),
+            Action::Block
+        );
+        assert_eq!(
+            inbound(Probe::new(ip("192.168.50.20"), 445, Proto::Tcp, NIC)),
+            Action::Permit
+        );
+        assert_eq!(
+            inbound(Probe::new(ip("fe80::1234"), 445, Proto::Tcp, NIC)),
+            Action::Permit
+        );
+        assert_eq!(
+            inbound(Probe::new(ip("203.0.113.77"), 8443, Proto::Tcp, TUN)),
+            Action::Permit
+        );
+        assert_eq!(
+            inbound(Probe::new(LOOPBACK_V4, 17890, Proto::Tcp, NIC)),
+            Action::Permit
+        );
+        let dhcp_reply = Probe {
+            remote: ip("192.168.50.1"),
+            remote_port: 67,
+            local_port: 68,
+            proto: Proto::Udp,
+            interface: NIC,
+        };
+        assert_eq!(inbound(dhcp_reply), Action::Permit);
+        // No first-hop inbound permit: the landing never initiates.
+        assert_eq!(
+            inbound(Probe::new(ip("203.0.113.10"), 443, Proto::Tcp, NIC)),
+            Action::Block
+        );
+        // validate_rule_set requires the inbound defaults too.
+        assert!(validate_rule_set(&rules).is_ok());
+        let mut no_inbound: Vec<Rule> = rules
+            .iter()
+            .filter(|r| r.direction == Direction::Outbound)
+            .cloned()
+            .collect();
+        for (i, r) in no_inbound.iter_mut().enumerate() {
+            r.index = i as u16;
+        }
+        assert!(validate_rule_set(&no_inbound).is_err());
     }
 
     #[test]
@@ -1153,6 +1640,18 @@ mod tests {
         let mut misindexed = single_hop();
         misindexed[0].index = 9;
         assert!(validate_rule_set(&misindexed).is_err());
+        // Boot defaults are required, and boot rules may not carry
+        // TUN/first-hop/LAN permits (stale LUID/subnet after reboot).
+        let mut no_boot: Vec<Rule> = single_hop().into_iter().filter(|r| !r.boot_time).collect();
+        assert!(validate_rule_set(&no_boot).is_err());
+        no_boot.retain(|r| r.kind != RuleKind::Default || r.direction == Direction::Inbound);
+        let mut boot_tun = single_hop();
+        let tun = boot_tun
+            .iter_mut()
+            .find(|r| r.boot_time && r.kind == RuleKind::Loopback)
+            .unwrap();
+        tun.kind = RuleKind::Tun;
+        assert!(validate_rule_set(&boot_tun).is_err());
         let mut one_family = single_hop();
         one_family.retain(|r| !(r.kind == RuleKind::Default && r.family == Family::V6));
         for (i, r) in one_family.iter_mut().enumerate() {

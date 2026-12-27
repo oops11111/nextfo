@@ -1786,6 +1786,7 @@ pub(crate) mod fakes {
             }
             Ok(LandingSummary {
                 check_url_present: None,
+                check_url_plaintext_http: false,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             })

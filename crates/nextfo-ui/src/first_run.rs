@@ -843,6 +843,7 @@ mod tests {
     fn landing(ready: bool) -> LandingSummary {
         LandingSummary {
             check_url_present: None,
+            check_url_plaintext_http: false,
             protocol: "vless-reality".into(),
             connect_ready: ready,
         }
@@ -1207,6 +1208,7 @@ mod tests {
         assert!(!fr.exit_can_continue());
         let late = Ok(LandingSummary {
             check_url_present: None,
+            check_url_plaintext_http: false,
             protocol: "vless-reality".into(),
             connect_ready: true,
         });
@@ -1221,6 +1223,7 @@ mod tests {
         if vm.accepts_ticket(old) {
             fr.import_finished(Ok(LandingSummary {
                 check_url_present: None,
+                check_url_plaintext_http: false,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             }));

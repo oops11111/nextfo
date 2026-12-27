@@ -47,6 +47,16 @@ pub(crate) enum GuardCommand {
         #[arg(long)]
         i_understand: bool,
     },
+    /// G-3 orphan recovery: clean exact-match TUN leftovers (hijack-pair
+    /// DNS reset to DHCP, split-default routes, IPv6 block route) after
+    /// the owning process died. Does not remove WFP filters; run
+    /// `guard unlock` separately to release the block. Administrator.
+    /// Requires --i-understand.
+    RecoverOrphaned {
+        /// Acknowledge: 我知道这会重置被劫持的 DNS 并删除残留路由
+        #[arg(long)]
+        i_understand: bool,
+    },
     /// Show Nextfo WFP provider / sublayer / filters (Administrator), or
     /// ask the NextfoGuard service with --via-service.
     Status {
@@ -132,6 +142,7 @@ pub(crate) fn run(cmd: GuardCommand) -> ExitCode {
             via_service,
         } => crate::service_cmd::via_release(i_understand, via_service),
         GuardCommand::Cleanup { i_understand } => run_cleanup(i_understand),
+        GuardCommand::RecoverOrphaned { i_understand } => run_recover_orphaned(i_understand),
         GuardCommand::Status { via_service: true } => crate::service_cmd::via_status(),
         GuardCommand::Status { .. } => run_status(),
         GuardCommand::Plan(args) => run_plan(args),
@@ -166,6 +177,41 @@ fn run_cleanup(i_understand: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => report_error(&e),
+    }
+}
+
+fn run_recover_orphaned(i_understand: bool) -> ExitCode {
+    if !i_understand {
+        eprintln!(
+            "nextfo-cli: recover-orphaned resets hijacked DNS to DHCP and deletes leftover split/IPv6-block routes. Re-run with --i-understand."
+        );
+        return ExitCode::from(2);
+    }
+    #[cfg(windows)]
+    {
+        match nextfo_dataplane::tun_windows::recover_orphaned_tun_state() {
+            Ok(report) => {
+                println!(
+                    "orphan recovery: DNS reset on {} interface(s), split defaults cleaned: {}, IPv6 block cleaned: {}",
+                    report.dns_reset_interfaces.len(),
+                    report.split_defaults_cleaned,
+                    report.ipv6_block_cleaned
+                );
+                println!(
+                    "WFP filters were not touched; the block stays until `guard unlock --i-understand`."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("nextfo-cli: orphan recovery incomplete: {e}");
+                ExitCode::from(1)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("nextfo-cli: recover-orphaned is Windows-only.");
+        ExitCode::from(1)
     }
 }
 

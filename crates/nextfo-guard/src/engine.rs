@@ -67,6 +67,15 @@ pub enum GuardError {
         /// The original failure.
         cause: Box<GuardError>,
     },
+    /// The outbound persistent set installed, but the auxiliary set
+    /// (inbound recv-accept and/or boot-time filters, installed in a
+    /// second transaction so a rejected auxiliary add cannot take the
+    /// outbound set down) failed. Outbound fail-closed is in force;
+    /// inbound/boot coverage is not. Nothing was rolled back.
+    AuxiliaryFiltersFailed {
+        /// The auxiliary transaction failure.
+        cause: Box<GuardError>,
+    },
     /// First install failed; the transaction was aborted and cleanup ran.
     RolledBack {
         /// The original failure.
@@ -81,9 +90,9 @@ impl GuardError {
     pub fn is_access_denied(&self) -> bool {
         match self {
             GuardError::Wfp { code, .. } => *code == ERROR_ACCESS_DENIED || *code == E_ACCESSDENIED,
-            GuardError::RolledBack { cause, .. } | GuardError::KeptPrevious { cause } => {
-                cause.is_access_denied()
-            }
+            GuardError::RolledBack { cause, .. }
+            | GuardError::KeptPrevious { cause }
+            | GuardError::AuxiliaryFiltersFailed { cause } => cause.is_access_denied(),
             GuardError::AbortFailed { cause, abort } => {
                 cause.is_access_denied() || abort.is_access_denied()
             }
@@ -123,6 +132,10 @@ impl fmt::Display for GuardError {
             GuardError::KeptPrevious { cause } => write!(
                 f,
                 "re-apply failed ({cause}); transaction aborted; the previous Nextfo policy is still installed and enforced (fail-closed). Fix the cause and re-run apply, or remove it with `nextfo-cli guard unlock --i-understand`"
+            ),
+            GuardError::AuxiliaryFiltersFailed { cause } => write!(
+                f,
+                "outbound fail-closed filters are installed, but the auxiliary inbound/boot-time filters failed ({cause}); inbound and boot-window coverage is NOT in force. Fix the cause and re-run apply, or remove everything with `nextfo-cli guard unlock --i-understand`"
             ),
             GuardError::RolledBack { cause, cleanup } => {
                 write!(f, "first install failed ({cause}); transaction aborted")?;

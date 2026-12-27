@@ -664,6 +664,13 @@ pub struct LandingSummary {
     /// service predating this field; the URL itself is never reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_url_present: Option<bool>,
+    /// C-35: the `check_url` is plaintext http, so the exit check can
+    /// be forged on the landing-side path. Omitted when false (https or
+    /// no check_url), so non-http replies stay byte-identical; an old
+    /// UI with deny_unknown_fields rejects only the http case, which
+    /// is the case that must not pass silently.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub check_url_plaintext_http: bool,
     /// Protocol family, e.g. `vless-reality`, `ss-aead`, `hysteria2`.
     pub protocol: String,
     /// Whether the landing can be used for `connect`.
@@ -1222,6 +1229,7 @@ mod tests {
         let r = Response::Imported {
             landing: LandingSummary {
                 check_url_present: None,
+                check_url_plaintext_http: false,
                 protocol: "vless-reality".into(),
                 connect_ready: true,
             },
@@ -1254,6 +1262,14 @@ mod tests {
         assert_eq!(
             text,
             r#"{"check_url_present":false,"protocol":"vless-reality","connect_ready":true}"#
+        );
+        assert_eq!(serde_json::from_str::<LandingSummary>(&text).unwrap(), s);
+        // C-35: plaintext http is on the wire; https/absent omits it.
+        s.check_url_plaintext_http = true;
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(
+            text.contains(r#""check_url_plaintext_http":true"#),
+            "{text}"
         );
         assert_eq!(serde_json::from_str::<LandingSummary>(&text).unwrap(), s);
     }

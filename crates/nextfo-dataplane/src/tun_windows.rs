@@ -34,6 +34,10 @@ pub enum TunSessionError {
     AdapterChanged,
     /// DNS inventory failed before any mutation on this pass.
     DnsSnapshotUnavailable,
+    /// NRPT rules with explicit name servers are present (G-12):
+    /// namespace-scoped DNS bypasses the per-NIC hijack, so starting
+    /// would leak those namespaces off-tunnel.
+    NrptDnsPresent,
     /// A helper command failed.
     Command(String),
     /// Building the exception list failed.
@@ -61,6 +65,9 @@ impl std::fmt::Display for TunSessionError {
             TunSessionError::DnsSnapshotUnavailable => {
                 f.write_str("DNS adapter snapshot unavailable")
             }
+            TunSessionError::NrptDnsPresent => f.write_str(
+                "NRPT DNS rules with explicit name servers are present;                  namespace-scoped DNS would bypass the tunnel. Remove or                  disable those NRPT rules first. Nothing was changed.",
+            ),
             TunSessionError::Command(why) => write!(f, "{why}"),
             TunSessionError::Exceptions(why) => write!(f, "{why}"),
         }
@@ -92,7 +99,7 @@ pub struct SystemRunner;
 mod journal;
 #[path = "restore_dns.rs"]
 mod restore_dns;
-pub use journal::{replay_recovery, RecoveryWriter};
+pub use journal::{replay_recovery, replay_recovery_authenticated, RecoveryWriter};
 impl Runner for SystemRunner {
     fn classify_dns(&self, nic: &mut PhysicalNic) -> Result<(), TunSessionError> {
         restore_dns::classify(nic)
@@ -194,7 +201,9 @@ pub struct PhysicalNic {
 /// Live default-route row used for preflight.
 #[derive(Debug, Clone)]
 pub struct DefaultRouteRow {
-    /// Adapter reports HardwareInterface=true; virtual switches are excluded.
+    /// Adapter reports HardwareInterface=true. Virtual-switch host
+    /// NICs report false and are still DNS-hijacked (G-12); only the
+    /// primary egress selection requires a physical adapter.
     pub physical: bool,
     /// False when the adapter lookup for this route failed (G-11): the
     /// row cannot be classified physical/virtual, so DNS coverage must
@@ -719,6 +728,97 @@ exit 0
     }
 }
 
+/// G-17 live path observation: one read-only snapshot of the TUN
+/// adapter, its gateway address, both split-default routes on it, and
+/// whether the egress interface still holds the exact DNS hijack pair.
+/// Only booleans leave PowerShell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunPathObservation {
+    pub adapter_up: bool,
+    pub gateway_address: bool,
+    pub lower_split: bool,
+    pub upper_split: bool,
+    pub dns_hijack_intact: bool,
+}
+
+impl TunPathObservation {
+    /// Path intact; DNS only counts when the session applied the hijack.
+    pub fn intact(&self, dns_applied: bool) -> bool {
+        self.adapter_up
+            && self.gateway_address
+            && self.lower_split
+            && self.upper_split
+            && (!dns_applied || self.dns_hijack_intact)
+    }
+}
+
+pub fn probe_tun_path(egress_index: u32) -> Result<TunPathObservation, TunSessionError> {
+    probe_tun_path_with(&SystemRunner, egress_index)
+}
+
+fn probe_tun_path_with(
+    runner: &dyn Runner,
+    egress_index: u32,
+) -> Result<TunPathObservation, TunSessionError> {
+    use crate::clashrs_config::{TUN_ADAPTER_NAME, TUN_GATEWAY};
+    let (gateway, prefix) = TUN_GATEWAY.split_once('/').expect("fixed TUN prefix");
+    let script = format!(
+        r#"{PS_UTF8}
+$ErrorActionPreference = 'Stop'
+# nextfo-tun-path-probe
+$up = $false; $address = $false; $lower = $false; $upper = $false; $dns = $false
+try {{
+  $adapters = @(Get-NetAdapter -Name '{TUN_ADAPTER_NAME}' -IncludeHidden -ErrorAction Stop)
+  if ($adapters.Count -eq 1 -and $adapters[0].Name -ceq '{TUN_ADAPTER_NAME}') {{
+    $a = $adapters[0]
+    $up = ([int]$a.InterfaceOperationalStatus -eq 1)
+    $address = @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+      Where-Object {{ $_.IPAddress -eq '{gateway}' -and $_.PrefixLength -eq {prefix} -and $_.AddressState -eq 'Preferred' }}).Count -gt 0
+    $routes = @(Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+    $lower = @($routes | Where-Object {{ $_.DestinationPrefix -eq '0.0.0.0/1' -and $_.NextHop -eq '{gateway}' }}).Count -gt 0
+    $upper = @($routes | Where-Object {{ $_.DestinationPrefix -eq '128.0.0.0/1' -and $_.NextHop -eq '{gateway}' }}).Count -gt 0
+  }}
+  $v4 = Get-DnsClientServerAddress -InterfaceIndex {egress_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue
+  $v6 = Get-DnsClientServerAddress -InterfaceIndex {egress_index} -AddressFamily IPv6 -ErrorAction SilentlyContinue
+  $dns = ($v4 -and @($v4.ServerAddresses).Count -eq 1 -and $v4.ServerAddresses[0] -eq '1.1.1.1' -and
+          $v6 -and @($v6.ServerAddresses).Count -eq 1 -and $v6.ServerAddresses[0] -eq '{IPV6_DNS_HIJACK_TARGET}')
+}} catch {{ }}
+@{{ up = $up; address = $address; lowerRoute = $lower; upperRoute = $upper; dnsHijack = $dns }} | ConvertTo-Json -Compress
+exit 0
+"#
+    );
+    let output = runner
+        .run("powershell", &ps_args(&script))
+        .map_err(|_| TunSessionError::Command("cannot inspect Nextfo TUN path".into()))?;
+    if !output.status.success() {
+        return Err(TunSessionError::Command(
+            "cannot inspect Nextfo TUN path".into(),
+        ));
+    }
+    parse_tun_path_probe(&decode_console(&output.stdout))
+        .ok_or_else(|| TunSessionError::Command("cannot inspect Nextfo TUN path".into()))
+}
+
+fn parse_tun_path_probe(text: &str) -> Option<TunPathObservation> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Probe {
+        up: bool,
+        address: bool,
+        lower_route: bool,
+        upper_route: bool,
+        dns_hijack: bool,
+    }
+    let probe: Probe = serde_json::from_str(text.trim()).ok()?;
+    Some(TunPathObservation {
+        adapter_up: probe.up,
+        gateway_address: probe.address,
+        lower_split: probe.lower_route,
+        upper_split: probe.upper_route,
+        dns_hijack_intact: probe.dns_hijack,
+    })
+}
+
 /// Accepts a LUID probe only when exactly one same-named adapter exists
 /// and it is operational. Anything else (missing, duplicated, down,
 /// malformed) means "poll again", never a LUID.
@@ -979,11 +1079,15 @@ impl WindowsTunGuard {
         // G-12: read back both families before counting this NIC as
         // hijacked. A write that silently scoped to one family (the
         // unverified Set-DnsClientServerAddress family behaviour) or
-        // was overridden must fail here, not report success. Scope
-        // limit, stated plainly: coverage is physical NICs holding an
-        // IPv4 default route; IPv6-only NICs, virtual switches,
-        // foreign TUNs and NRPT rules are not covered by this hijack
-        // (the WFP port-53 block is the backstop when the guard is on).
+        // was overridden must fail here, not report success. Coverage
+        // is every known adapter holding an IPv4 or IPv6 default
+        // route except foreign TUNs and our own TUN (virtual-switch
+        // host NICs included; identity is pinned by index + GUID).
+        // NRPT rules with name servers refuse the apply before any
+        // write. Residual: an adapter that gains a default route and
+        // DNS between refreshes, and the unverified family scoping of
+        // Set-DnsClientServerAddress itself (read-back above is the
+        // check).
         let mut expected = nic.clone();
         expected.dns_v4 = vec![hijack_v4];
         expected.dns_v4_dhcp = false;
@@ -1332,7 +1436,7 @@ try {{
   $shape = if ($text.Length -eq 38) {{ 'B' }} else {{ 'D' }}
   $expected = [guid]::ParseExact($text, $shape)
   $adapters = @(Get-NetAdapter -InterfaceIndex {index} -IncludeHidden -ErrorAction Stop)
-  if ($adapters.Count -ne 1 -or -not $adapters[0].HardwareInterface -or
+  if ($adapters.Count -ne 1 -or
       $adapters[0].InterfaceIndex -ne {index} -or $expected -eq [guid]::Empty -or
       [guid]($adapters[0].InterfaceGuid) -ne $expected) {{ exit 2 }}
   Set-DnsClientServerAddress -InterfaceIndex {index} {action}
@@ -1405,11 +1509,20 @@ fn list_default_routes() -> Result<Vec<DefaultRouteRow>, TunSessionError> {
 }
 
 fn list_default_routes_with(runner: &dyn Runner) -> Result<Vec<DefaultRouteRow>, TunSessionError> {
+    Ok(list_routes_and_nrpt_with(runner)?.0)
+}
+
+/// Default-route rows plus NRPT name-server state (`present`,
+/// `absent`, or `unknown` when detection failed; G-12). A bare-array
+/// listing (test fixtures) reports `absent`.
+fn list_routes_and_nrpt_with(
+    runner: &dyn Runner,
+) -> Result<(Vec<DefaultRouteRow>, String), TunSessionError> {
     let script = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
-$rows = Get-NetRoute -AddressFamily IPv4 -ErrorAction Stop |
-  Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1') } |
+$rows = Get-NetRoute -ErrorAction Stop |
+  Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0') } |
   Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
 $out = foreach ($r in $rows) {
   $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue
@@ -1424,24 +1537,42 @@ $out = foreach ($r in $rows) {
     mediaType = $(if ($a) { [string]$a.MediaType } else { '' })
   }
 }
-ConvertTo-Json -Compress -InputObject @($out)
+# NRPT rules with explicit name servers bypass per-NIC DNS (G-12).
+# Detection failure is reported as 'unknown', never as 'absent'.
+$nrpt = 'absent'
+try {
+  if (@(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.NameServers }).Count -gt 0) { $nrpt = 'present' }
+} catch { $nrpt = 'unknown' }
+[pscustomobject]@{ routes = @($out); nrpt = $nrpt } | ConvertTo-Json -Compress -Depth 4
 # Explicit success: a silenced error above (e.g. Get-NetAdapter for a
 # route on a non-adapter interface) must not leak into the exit code.
 exit 0
 "#;
     let text = powershell(runner, script)?;
-    parse_default_route_json(&text)
+    parse_routes_and_nrpt_json(&text)
 }
 
-fn parse_default_route_json(text: &str) -> Result<Vec<DefaultRouteRow>, TunSessionError> {
+fn parse_routes_and_nrpt_json(
+    text: &str,
+) -> Result<(Vec<DefaultRouteRow>, String), TunSessionError> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed == "null" {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), "absent".into()));
     }
-    // Avoid a serde_json hard dependency shape issue: tiny manual parse of
-    // the objects we emit (destination, ifIndex, alias, description, mediaType).
-    // Use serde_json if available via a lightweight split.
-    parse_rows_serde(trimmed)
+    if trimmed.starts_with('[') {
+        return Ok((parse_rows_serde(trimmed)?, "absent".into()));
+    }
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        routes: Vec<serde_json::Value>,
+        nrpt: String,
+    }
+    // G-36: serde errors can echo helper output values; fixed category.
+    let listing: Listing = serde_json::from_str(trimmed)
+        .map_err(|_| TunSessionError::Command("failed to parse default-route listing".into()))?;
+    let routes_json = serde_json::to_string(&listing.routes)
+        .map_err(|_| TunSessionError::Command("failed to parse default-route listing".into()))?;
+    Ok((parse_rows_serde(&routes_json)?, listing.nrpt))
 }
 
 fn default_true() -> bool {
@@ -1486,25 +1617,38 @@ pub fn read_physical_nic(index: u32, alias: &str) -> Result<PhysicalNic, TunSess
     read_physical_nic_with(&SystemRunner, index, alias)
 }
 
-/// Snapshots every physical NIC other than `primary_index` that holds an
-/// IPv4 default route (`0.0.0.0/0`), so the DNS hijack/restore can cover
-/// all of them. Read-only; any snapshot failure is an error, so a
-/// multi-NIC machine never starts with a known DNS leak on one NIC.
+/// Snapshots every adapter other than `primary_index` that holds an
+/// IPv4 or IPv6 default route, so the DNS hijack/restore can cover
+/// all of them (G-12: IPv6-only and virtual-switch host NICs
+/// included; foreign TUNs and our own TUN excluded). NRPT rules with
+/// explicit name servers refuse the snapshot: namespace DNS would
+/// bypass the hijack. Read-only; any snapshot failure is an error,
+/// so a multi-NIC machine never starts with a known DNS leak.
 fn snapshot_other_default_nics(
     runner: &dyn Runner,
     primary_index: u32,
 ) -> Result<Vec<PhysicalNic>, TunSessionError> {
+    let (rows, nrpt) = list_routes_and_nrpt_with(runner)?;
+    match nrpt.as_str() {
+        "absent" => {}
+        "present" => return Err(TunSessionError::NrptDnsPresent),
+        // Detection failed: do not claim coverage we cannot prove.
+        _ => return Err(TunSessionError::DnsSnapshotUnavailable),
+    }
     let mut nics = Vec::new();
-    for row in list_default_routes_with(runner)? {
-        if row.destination == "0.0.0.0/0" && !row.adapter_known && row.if_index != primary_index {
+    for row in rows {
+        let is_default = row.destination == "0.0.0.0/0" || row.destination == "::/0";
+        if is_default && !row.adapter_known && row.if_index != primary_index {
             // G-11: an unclassifiable default-route interface might be
-            // a second physical NIC whose DNS would stay unhijacked.
+            // a second NIC whose DNS would stay unhijacked.
             return Err(TunSessionError::DnsSnapshotUnavailable);
         }
-        if row.destination != "0.0.0.0/0"
-            || !row.physical
+        if !is_default
             || row.if_index == primary_index
             || is_foreign_tun_adapter(&row)
+            || row
+                .alias
+                .eq_ignore_ascii_case(crate::clashrs_config::TUN_ADAPTER_NAME)
             || nics.iter().any(|n: &PhysicalNic| n.index == row.if_index)
         {
             continue;
@@ -1529,7 +1673,7 @@ fn read_physical_nic_with<'a>(
 $ErrorActionPreference = 'Stop'
 $idx = {index}
 $adapter = Get-NetAdapter -InterfaceIndex $idx -ErrorAction Stop
-if (-not $adapter.HardwareInterface -or $adapter.Status -ne 'Up') {{ throw 'physical_adapter_unavailable' }}
+if ($adapter.Status -ne 'Up') {{ throw 'physical_adapter_unavailable' }}
 $addrs = Get-NetIPAddress -InterfaceIndex $idx -ErrorAction SilentlyContinue |
   Where-Object {{ $_.AddressFamily -in @('IPv4','IPv6') -and $_.PrefixOrigin -ne 'WellKnown' }} |
   ForEach-Object {{ '{{0}}/{{1}}' -f $_.IPAddress, $_.PrefixLength }}
@@ -1748,7 +1892,7 @@ exit 0"#
 /// cleanup reports an error (fail-closed: the caller keeps the block).
 /// The script never interprets localized helper text: only the JSON
 /// states it emits count as evidence.
-fn cleanup_split_defaults(runner: &dyn Runner) -> Result<(), String> {
+pub(super) fn cleanup_split_defaults(runner: &dyn Runner) -> Result<(), String> {
     use crate::clashrs_config::{TUN_ADAPTER_NAME, TUN_GATEWAY};
     let (gateway, _) = TUN_GATEWAY.split_once('/').expect("fixed TUN prefix");
     let script = format!(
@@ -1877,9 +2021,10 @@ pub struct OrphanRecoveryReport {
 ///   and are inert once the block is unlocked; remove them by hand if
 ///   the gateway is gone (see the M3 policy doc).
 ///
-/// Every step is attempted; failures are aggregated. Wiring point: a
-/// CLI/service recovery command run as Administrator, before or
-/// instead of `guard unlock` (unlock alone never restores DNS/routes).
+/// Every step is attempted; failures are aggregated. Wired as
+/// `nextfo-cli guard recover-orphaned --i-understand` (Administrator)
+/// and run by the service after a pending journal replay; unlock alone
+/// never restores DNS/routes.
 pub fn recover_orphaned_tun_state() -> Result<OrphanRecoveryReport, TunSessionError> {
     recover_orphaned_tun_state_with(&SystemRunner)
 }
@@ -2664,6 +2809,73 @@ mod tests {
     }
 
     #[test]
+    fn dns_hijack_covers_ipv6_only_and_virtual_default_nics() {
+        // G-12: a second NIC holding only ::/0, and a virtual-switch
+        // host NIC holding 0.0.0.0/0, are snapshotted and hijacked
+        // like a physical NIC instead of leaking DNS off-tunnel.
+        let fake = Arc::new(FakeRunner::default());
+        fake.push(
+            0,
+            br#"{"routes":[{"physical":true,"metric":10,"destination":"0.0.0.0/0","ifIndex":12,"alias":"Ethernet","description":"Realtek","mediaType":"802.3"},{"physical":true,"metric":20,"destination":"::/0","ifIndex":13,"alias":"Wi-Fi","description":"Intel Wireless","mediaType":"802.11"},{"physical":false,"metric":30,"destination":"0.0.0.0/0","ifIndex":14,"alias":"vEthernet (External)","description":"Hyper-V Virtual Ethernet Adapter","mediaType":"802.3"}],"nrpt":"absent"}"#,
+            b"",
+        );
+        fake.push(
+            0,
+            br#"{"identity":"wifi-guid","alias":"Wi-Fi","gateway":null,"subnets":[],"dns":[],"dns6":["fd00::53"],"dhcpDns":true,"dhcpDns6":false}"#,
+            b"",
+        );
+        fake.push(
+            0,
+            br#"{"identity":"veth-guid","alias":"vEthernet (External)","gateway":"192.168.9.1","subnets":[],"dns":[],"dns6":[],"dhcpDns":true}"#,
+            b"",
+        );
+        let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+        g.apply_physical_dns_hijack_target().unwrap();
+        let recorded: Vec<u32> = g.extra_dns_nics.iter().map(|n| n.index).collect();
+        assert_eq!(recorded, vec![13, 14]);
+        let calls = fake.calls();
+        // list + 2 snapshots + 3 NICs x 2 families.
+        assert_eq!(calls.len(), 9);
+        assert!(
+            script_of(&calls[5]).contains("-InterfaceIndex 13"),
+            "{}",
+            script_of(&calls[5])
+        );
+        assert!(
+            script_of(&calls[7]).contains("-InterfaceIndex 14"),
+            "{}",
+            script_of(&calls[7])
+        );
+        g.restore().unwrap();
+    }
+
+    #[test]
+    fn dns_apply_refuses_nrpt_name_servers() {
+        // G-12: NRPT namespace DNS bypasses the per-NIC hijack; apply
+        // refuses before any DNS write, and an NRPT detection failure
+        // ('unknown') refuses as an unavailable snapshot.
+        for (nrpt, present) in [("present", true), ("unknown", false)] {
+            let fake = Arc::new(FakeRunner::default());
+            fake.push(
+                0,
+                format!(r#"{{"routes":[],"nrpt":"{nrpt}"}}"#).as_bytes(),
+                b"",
+            );
+            let mut g = guard_with(fake.clone(), chinese_nic(true, vec![]));
+            let err = g.apply_physical_dns_hijack_target().unwrap_err();
+            if present {
+                assert!(matches!(err, TunSessionError::NrptDnsPresent), "{err}");
+            } else {
+                assert!(
+                    matches!(err, TunSessionError::DnsSnapshotUnavailable),
+                    "{err}"
+                );
+            }
+            assert_eq!(fake.calls().len(), 1, "no DNS write after refusal");
+        }
+    }
+
+    #[test]
     fn reapply_hijacks_a_nic_that_appeared_mid_session() {
         // P1-6: first apply sees only the primary NIC. A second
         // default-route NIC appears; re-invoking apply snapshots,
@@ -2896,7 +3108,6 @@ mod tests {
             assert!(check.contains("[guid]::ParseExact"));
             assert!(check.contains("Get-NetAdapter -InterfaceIndex"));
             assert!(check.contains("$adapters.Count -ne 1"));
-            assert!(check.contains("-not $adapters[0].HardwareInterface"));
             assert!(check.contains("$expected -eq [guid]::Empty"));
             assert!(check.contains("[guid]($adapters[0].InterfaceGuid) -ne $expected"));
             assert!(check.contains("exit 2"));
@@ -3111,6 +3322,28 @@ mod tests {
         let err = g.add_ipv6_unreachability().unwrap_err().to_string();
         assert!(err.contains("diagnostic unavailable"), "{err}");
         assert!(!err.contains("rows="), "{err}");
+    }
+
+    #[test]
+    fn tun_path_probe_parse_and_intact_verdict() {
+        let ok = parse_tun_path_probe(
+            r#"{"up":true,"address":true,"lowerRoute":true,"upperRoute":true,"dnsHijack":true}"#,
+        )
+        .unwrap();
+        assert!(ok.intact(true));
+        let dns_gone = TunPathObservation {
+            dns_hijack_intact: false,
+            ..ok
+        };
+        assert!(!dns_gone.intact(true));
+        assert!(dns_gone.intact(false));
+        let split_gone = TunPathObservation {
+            upper_split: false,
+            ..ok
+        };
+        assert!(!split_gone.intact(false));
+        assert!(parse_tun_path_probe("not json").is_none());
+        assert!(parse_tun_path_probe(r#"{"up":true}"#).is_none());
     }
 
     #[test]

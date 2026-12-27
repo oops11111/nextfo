@@ -8,6 +8,8 @@ description = "Nextfo LAN detection (physical NIC subnets), network-change debou
 
 [features]
 default = []
+# G-35: diagnostic opt-in only; production wiring blocked on P0-2
+# acceptance (see src/lib.rs). Do not enable from service/cli defaults.
 pktmon-native-diagnostic = [
     "windows-sys/Win32_System_LibraryLoader",
     "windows-sys/Win32_System_SystemInformation",
