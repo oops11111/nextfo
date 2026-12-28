@@ -3546,9 +3546,10 @@ mod tests {
         assert!(!err.contains("192.168.1.53"), "{err}");
         assert!(!err.contains("12345678"), "{err}");
         let src = include_str!("tun_windows.rs").replace("\r\n", "\n");
-        // The two preflight scripts and readiness probe end with `exit 0` and UTF-8
-        // output, so a silenced lookup cannot turn into "preflight failed".
-        assert_eq!(src.matches("\nexit 0\n\"#").count(), 3);
+        // The preflight scripts, readiness probe and G-12 route/NRPT
+        // inventory end with `exit 0` and UTF-8 output, so a silenced
+        // lookup cannot turn into "preflight failed".
+        assert_eq!(src.matches("\nexit 0\n\"#").count(), 4);
         assert!(
             src.matches("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8")
                 .count()
