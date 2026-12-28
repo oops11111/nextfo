@@ -202,6 +202,23 @@ impl SessionHost for WindowsHost {
         .is_ok()
     }
 
+    fn health_failure(
+        &mut self,
+        running: &mut Running,
+    ) -> Option<crate::diagnostics::DiagnosticFailure> {
+        use crate::diagnostics::{DiagnosticFailure, FailureKind as K, FailureStage as S};
+        use nextfo_session::windows::HealthFailure as H;
+        let (stage, kind) = match running.steps.check_health().err()? {
+            H::Plan => (S::Prepare, K::Failed),
+            H::Exited => (S::DataPlane, K::Exited),
+            H::ProcessUnknown => (S::DataPlane, K::Unknown),
+            H::Tun => (S::Tun, K::Failed),
+            H::TunUnknown => (S::Tun, K::Unknown),
+            H::Dns => (S::Dns, K::Failed),
+        };
+        Some(DiagnosticFailure { stage, kind })
+    }
+
     fn passive_running(
         &mut self,
         running: &mut Running,
@@ -210,20 +227,7 @@ impl SessionHost for WindowsHost {
     ) -> Option<crate::diagnostics::RunningObservation> {
         use crate::diagnostics as d;
         use nextfo_dataplane::clashrs_sidecar::ChildObservation as C;
-        // G-17: status observation is the service's periodic tick, so
-        // run the throttled live probe here. A fatal verdict stops the
-        // session (block kept, unlock is never done here) instead of
-        // reporting Connected forever on recorded state alone.
-        if running.session.is_some()
-            && nextfo_session::TunSteps::check_dataplane(&mut running.steps).is_err()
-        {
-            // S-13: the probe measures adapter presence/LUID only;
-            // forwarding and DNS correctness remain unmeasured (no
-            // in-tunnel probe exists). Log the fixed category so a
-            // silent teardown is diagnosable after the fact.
-            eprintln!("nextfo-service: TUN adapter probe failed; stopping session, block kept");
-            let _ = self.stop(running);
-        }
+
         let facts = running.steps.passive_observation();
         Some(d::RunningObservation {
             owner: owner.clone(),
@@ -402,7 +406,6 @@ impl SessionHost for WindowsHost {
         let outcome =
             session.refresh_with_steps(&mut RealGuard, &mut running.detector, &mut running.steps);
         if running.steps.invalidated() {
-            let _ = self.stop(running);
             return Err("connection plan invalidated; cleanup required and block kept".into());
         }
         match outcome {

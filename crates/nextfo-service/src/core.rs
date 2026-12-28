@@ -133,6 +133,10 @@ pub trait SessionBackend {
     fn set_observation_context(&mut self, context: d::ObservationContext) {
         self.set_diagnostic_generation(context.stamp);
     }
+    /// Refresh callbacks only check plan invalidation. Status ticks also probe health.
+    fn supervision_failure(&mut self, _refresh_only: bool) -> Option<d::DiagnosticFailure> {
+        None
+    }
     /// No fetch, reconnect, restore or WFP changes. Missing sources are unknown.
     fn passive_observation(&mut self) -> d::BackendObservation {
         d::BackendObservation::default()
@@ -652,9 +656,29 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             .set_observation_context(self.observation_context.clone());
         !self.generation_exhausted
     }
-    /// Current-owner invalidation shared by passive diagnostics and active
-    /// probe gates. Never restores resources or changes the guard policy.
+    // Keep automatic teardown at the same ownership boundary as Disconnect.
+    // Never apply unlock_on_exit on failure. Retain caller binding for Retry.
+    fn supervise(&mut self, refresh_only: bool) {
+        if self.state != SessionState::Connected || self.session.cleanup_pending() {
+            return;
+        }
+        let Some(failure) = self.session.supervision_failure(refresh_only) else {
+            return;
+        };
+        self.watch = Default::default();
+        self.advance_diagnostics();
+        self.note_diagnostic_failure(failure.stage, failure.kind);
+        if self.session.disconnect().is_ok() && !self.session.cleanup_pending() {
+            self.state = SessionState::Idle;
+            self.unlock_on_exit = false;
+        }
+        self.block_reason = Some(BlockReason::ConnectFailed);
+        self.bump();
+    }
+
+    /// Supervise first, then take a passive snapshot of the remaining owner.
     fn observe_owner(&mut self) -> (d::BackendObservation, bool) {
+        self.supervise(false);
         let context = self.observation_context.clone();
         let observation = self.session.passive_observation();
         let belongs = observation
@@ -1543,6 +1567,8 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(Op::Unlock, conn.caller()) {
                     return err(e.code, e.message);
                 }
+                // An elevated request may arrive before the next UI status tick.
+                self.supervise(false);
                 if self.state == SessionState::Connected {
                     return err(
                         ErrorCode::DisconnectFirst,
@@ -1572,7 +1598,9 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         if self.effective_session() != SessionState::Connected {
             return NetChangeReport::NoSession;
         }
-        match self.session.refresh_lan() {
+        let result = self.session.refresh_lan();
+        self.supervise(true);
+        match result {
             Ok(r) => NetChangeReport::Refreshed(r),
             Err(SessionError::Failed(m) | SessionError::Unsupported(m)) => {
                 NetChangeReport::KeptPrevious(m)

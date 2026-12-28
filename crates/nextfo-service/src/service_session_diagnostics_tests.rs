@@ -1,6 +1,156 @@
 // Included in service_session::tests: only fake host calls, no system operations.
 use crate::diagnostics as d;
 
+#[test]
+fn supervised_stop_retires_only_confirmed_owners_and_keeps_the_block() {
+    use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+    use crate::protocol::{
+        ErrorCode, Request, RequestLine, Response, PROTOCOL_VERSION, UNLOCK_CONFIRM,
+    };
+    for (network, fail) in [(false, false), (false, true), (true, false), (true, true)] {
+        let admin = elevated_admin();
+        let mut host = host_for(&admin.sid);
+        host.fatal_probe = !network;
+        host.invalid_plan = network;
+        host.child_observation = Some(d::ProcessObservation::Running);
+        if fail {
+            host.stop_results.push_back(Err("unconfirmed".into()));
+        }
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            ServiceSession::new(host),
+        );
+        let mut conn = Connection::with_caller(Some(admin));
+        let mut id = 0;
+        macro_rules! call {
+            ($req:expr) => {{
+                id += 1;
+                core.handle(&mut conn, RequestLine::new(id, $req)).line
+            }};
+        }
+        assert!(call!(Request::Hello {
+            version: PROTOCOL_VERSION,
+            client: "test".into()
+        })
+        .result
+        .is_some());
+        assert!(matches!(
+            call!(Request::Connect { params: params() }).result,
+            Some(Response::Connected)
+        ));
+        if network {
+            core.on_network_change();
+        }
+        for _ in 0..3 {
+            let _ = call!(Request::Status);
+        }
+        let stops =
+            |s: &ServiceSession<FakeHost>| s.host.log.iter().filter(|v| *v == "stop").count();
+        assert_eq!(stops(core.session()), 1);
+        assert_eq!(core.session().host.live_pins.get(), usize::from(fail));
+        assert!(core.guard().installed);
+        let Response::Diagnosed { report } = call!(Request::Diagnose).result.unwrap() else {
+            panic!()
+        };
+        assert_eq!(report.cleanup_pending, fail);
+        assert_eq!(
+            report.session,
+            if fail {
+                d::DiagnosticSession::CleanupPending
+            } else {
+                d::DiagnosticSession::Idle
+            }
+        );
+        assert_eq!(
+            report.last_failure.unwrap().stage,
+            if network {
+                d::FailureStage::Prepare
+            } else {
+                d::FailureStage::Tun
+            }
+        );
+        let unlock = || Request::Unlock {
+            confirm: UNLOCK_CONFIRM.into(),
+        };
+        if fail {
+            assert_eq!(
+                call!(unlock()).error.unwrap().code,
+                ErrorCode::DisconnectFirst
+            );
+            assert_eq!(core.guard().unlock_calls, 0);
+            assert!(matches!(
+                call!(Request::Disconnect).result,
+                Some(Response::Disconnected { block_kept: true })
+            ));
+        }
+        assert!(matches!(
+            call!(unlock()).result,
+            Some(Response::Unlocked { .. })
+        ));
+        assert_eq!(stops(core.session()), 1 + usize::from(fail));
+        assert_eq!(core.guard().unlock_calls, 1);
+        assert_eq!(core.session().host.live_pins.get(), 0);
+    }
+}
+
+#[test]
+fn emergency_unlock_before_poll_checks_health_only_after_authorization() {
+    use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+    use crate::protocol::{
+        ErrorCode, Request, RequestLine, Response, PROTOCOL_VERSION, UNLOCK_CONFIRM,
+    };
+    let user = standard_user();
+    let mut host = host_for(&user.sid);
+    host.fatal_probe = true;
+    let mut core = ServiceCore::new(
+        FakeGuard {
+            installed: true,
+            ..Default::default()
+        },
+        ServiceSession::new(host),
+    );
+    let mut conn = Connection::with_caller(Some(user));
+    let hello = || {
+        RequestLine::new(
+            1,
+            Request::Hello {
+                version: PROTOCOL_VERSION,
+                client: "test".into(),
+            },
+        )
+    };
+    core.handle(&mut conn, hello());
+    let connected = core.handle(
+        &mut conn,
+        RequestLine::new(2, Request::Connect { params: params() }),
+    );
+    assert!(matches!(connected.line.result, Some(Response::Connected)));
+    let unlock = || {
+        RequestLine::new(
+            3,
+            Request::Unlock {
+                confirm: UNLOCK_CONFIRM.into(),
+            },
+        )
+    };
+    assert_eq!(
+        core.handle(&mut conn, unlock()).line.error.unwrap().code,
+        ErrorCode::ForbiddenNotElevatedAdmin
+    );
+    assert_eq!(core.session().host.live_pins.get(), 1);
+    let mut admin = Connection::with_caller(Some(elevated_admin()));
+    core.handle(&mut admin, hello());
+    assert!(matches!(
+        core.handle(&mut admin, unlock()).line.result,
+        Some(Response::Unlocked { .. })
+    ));
+    assert_eq!(core.session().host.live_pins.get(), 0);
+    assert_eq!(core.guard().unlock_calls, 1);
+}
+
 fn observation_context(identity: bool) -> d::ObservationContext {
     d::ObservationContext::new(identity.then(|| d::SnapshotStamp {
         instance: d::InstanceId::from_bytes([1; 16]), generation: 1,

@@ -340,6 +340,13 @@ pub trait SessionHost {
     fn recover_interrupted(&mut self) -> bool {
         false
     }
+    /// Report a fatal observation before teardown. Only the owner may stop.
+    fn health_failure(
+        &mut self,
+        _running: &mut Self::Running,
+    ) -> Option<crate::diagnostics::DiagnosticFailure> {
+        None
+    }
     /// Passive read of this explicitly borrowed owner. Default is unavailable.
     fn passive_running(
         &mut self,
@@ -897,6 +904,27 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         }
         self.observation_context = Some(context);
     }
+    fn supervision_failure(
+        &mut self,
+        refresh_only: bool,
+    ) -> Option<crate::diagnostics::DiagnosticFailure> {
+        use crate::diagnostics as d;
+        if self.cleanup_pending {
+            return None;
+        }
+        let (running, _) = self.running.as_mut()?;
+        if self.host.plan_invalidated(running) {
+            return Some(d::DiagnosticFailure {
+                stage: d::FailureStage::Prepare,
+                kind: d::FailureKind::Failed,
+            });
+        }
+        if refresh_only {
+            return None;
+        }
+        self.host.health_failure(running)
+    }
+
     fn passive_observation(&mut self) -> crate::diagnostics::BackendObservation {
         use crate::diagnostics as d;
         let Some(context) = self.observation_context.clone() else {
@@ -1059,12 +1087,9 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         let Some((running, secrets)) = self.running.as_mut() else {
             return Ok(LanRefresh::Unchanged);
         };
-        let result = self.host.refresh(running);
-        if self.host.plan_invalidated(running) {
-            self.cleanup_pending = true;
-            self.probe_target = None;
-        }
-        result.map_err(|e| failed(secrets.redact_msg(&e)))
+        self.host
+            .refresh(running)
+            .map_err(|e| failed(secrets.redact_msg(&e)))
     }
 
     fn import_landing(
@@ -1503,6 +1528,8 @@ mod tests {
             std::sync::Arc<std::sync::Mutex<Option<crate::diagnostics::RunningObservation>>>,
         >,
         observed: Option<crate::diagnostics::RunningObservation>,
+        fatal_probe: bool,
+        invalid_plan: bool,
         child_observation: Option<crate::diagnostics::ProcessObservation>,
         recorded: (bool, bool),
         record_exit_error: bool,
@@ -1676,6 +1703,19 @@ mod tests {
                 });
             }
             Ok(Running { _pins: plan.pins })
+        }
+        fn health_failure(
+            &mut self,
+            _: &mut Running,
+        ) -> Option<crate::diagnostics::DiagnosticFailure> {
+            use crate::diagnostics as d;
+            self.fatal_probe.then_some(d::DiagnosticFailure {
+                stage: d::FailureStage::Tun,
+                kind: d::FailureKind::Failed,
+            })
+        }
+        fn plan_invalidated(&self, _: &Running) -> bool {
+            self.invalid_plan
         }
         fn refresh(&mut self, _r: &mut Running) -> Result<LanRefresh, String> {
             self.log.push("refresh".into());

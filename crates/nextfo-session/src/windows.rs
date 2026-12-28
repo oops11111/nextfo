@@ -12,7 +12,7 @@ use nextfo_dataplane::clashrs_config::TUN_ADAPTER_NAME;
 use nextfo_dataplane::route_exceptions::{classify_host, HostLiteral};
 use nextfo_dataplane::tun_windows::{
     preflight_default_route, probe_tun_path, resolve_before_tun, tun_adapter_luid, PhysicalNic,
-    TunSessionError, WindowsTunGuard,
+    TunPathObservation, TunSessionError, WindowsTunGuard,
 };
 use nextfo_dataplane::{ClashRsSidecar, Dataplane};
 use nextfo_guard::{ApplyReport, CleanupReport, FirstHopInput, GuardError, GuardPolicy};
@@ -501,6 +501,100 @@ impl WindowsTunSteps {
     }
 }
 
+/// Fixed categories captured before the process and network owner are retired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthFailure {
+    Plan,
+    Exited,
+    ProcessUnknown,
+    TunUnknown,
+    Tun,
+    Dns,
+}
+
+impl WindowsTunSteps {
+    pub fn check_health(&mut self) -> Result<(), HealthFailure> {
+        if self.invalidated {
+            return Err(HealthFailure::Plan);
+        }
+        // Process existence alone was the old verdict (S-13). Add live
+        // TUN-adapter presence as measured evidence, throttled and with
+        // a consecutive-miss bound so enumeration churn cannot tear the
+        // session down on one sample. This still does not prove TUN
+        // forwarding or DNS hijacking, and a deadlocked dataplane whose
+        // adapter stays up still passes: degraded evidence, labelled as
+        // such, never recorded state dressed up as measurement.
+        self.dataplane
+            .check_running()
+            .map_err(|_| match self.dataplane.passive_child() {
+                nextfo_dataplane::clashrs_sidecar::ChildObservation::Exited => {
+                    HealthFailure::Exited
+                }
+                _ => HealthFailure::ProcessUnknown,
+            })?;
+        if !self.recorded_tun_ready {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if self
+            .last_tun_presence_probe
+            .is_some_and(|last| now.duration_since(last) < TUN_PRESENCE_PROBE_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.last_tun_presence_probe = Some(now);
+        // G-17: presence means the unique adapter with the TUN name is
+        // up AND its LUID equals the one permitted at setup. A same-name
+        // replacement adapter is Absent, not healthy. Presence alone is
+        // not enough: the gateway address, both split routes, and (once
+        // applied) the DNS hijack pair must also still be intact, or
+        // the probe counts as a miss under the same fatal bound.
+        let observation = match self.tun_luid {
+            Some(expected) => match tun_adapter_luid(TUN_ADAPTER_NAME, Duration::from_secs(2)) {
+                Ok(luid) if luid == expected => TunPresenceObservation::Present,
+                Ok(_) => TunPresenceObservation::Absent,
+                Err(_) => TunPresenceObservation::Unobservable,
+            },
+            None => match nextfo_netwatch::windows::enumerate_adapters() {
+                Ok(adapters) if tun_adapter_present(&adapters, TUN_ADAPTER_NAME) => {
+                    TunPresenceObservation::Present
+                }
+                Ok(_) => TunPresenceObservation::Absent,
+                Err(_) => TunPresenceObservation::Unobservable,
+            },
+        };
+        let path = match observation {
+            TunPresenceObservation::Present => probe_tun_path(self.plan.egress().index).ok(),
+            _ => None,
+        };
+        let Some(failure) = path_failure(observation, path, self.recorded_dns_applied) else {
+            self.tun_presence_misses = 0;
+            return Ok(());
+        };
+        self.tun_presence_misses = self.tun_presence_misses.saturating_add(1);
+        if tun_presence_miss_is_fatal(self.tun_presence_misses) {
+            Err(failure)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn path_failure(
+    adapter: TunPresenceObservation,
+    path: Option<TunPathObservation>,
+    dns_applied: bool,
+) -> Option<HealthFailure> {
+    use TunPresenceObservation::*;
+    match (adapter, path) {
+        (Absent, _) => Some(HealthFailure::Tun),
+        (Unobservable, _) | (Present, None) => Some(HealthFailure::TunUnknown),
+        (Present, Some(path)) if !path.intact(false) => Some(HealthFailure::Tun),
+        (Present, Some(path)) if !path.intact(dns_applied) => Some(HealthFailure::Dns),
+        _ => None,
+    }
+}
+
 impl TunSteps for WindowsTunSteps {
     fn network_event(&mut self) {
         self.plan.network_event();
@@ -546,75 +640,12 @@ impl TunSteps for WindowsTunSteps {
     }
 
     fn check_dataplane(&mut self) -> Result<(), String> {
-        if self.invalidated {
-            return Err("connection plan invalidated; cleanup required".into());
-        }
-        // Process existence alone was the old verdict (S-13). Add live
-        // TUN-adapter presence as measured evidence, throttled and with
-        // a consecutive-miss bound so enumeration churn cannot tear the
-        // session down on one sample. This still does not prove TUN
-        // forwarding or DNS hijacking, and a deadlocked dataplane whose
-        // adapter stays up still passes: degraded evidence, labelled as
-        // such, never recorded state dressed up as measurement.
-        self.dataplane.check_running()?;
-        if !self.recorded_tun_ready {
-            return Ok(());
-        }
-        let now = Instant::now();
-        if self
-            .last_tun_presence_probe
-            .is_some_and(|last| now.duration_since(last) < TUN_PRESENCE_PROBE_INTERVAL)
-        {
-            return Ok(());
-        }
-        self.last_tun_presence_probe = Some(now);
-        // G-17: presence means the unique adapter with the TUN name is
-        // up AND its LUID equals the one permitted at setup. A same-name
-        // replacement adapter is Absent, not healthy. Presence alone is
-        // not enough: the gateway address, both split routes, and (once
-        // applied) the DNS hijack pair must also still be intact, or
-        // the probe counts as a miss under the same fatal bound.
-        let observation = match self.tun_luid {
-            Some(expected) => match tun_adapter_luid(TUN_ADAPTER_NAME, Duration::from_secs(2)) {
-                Ok(luid) if luid == expected => TunPresenceObservation::Present,
-                Ok(_) => TunPresenceObservation::Absent,
-                Err(_) => TunPresenceObservation::Absent,
-            },
-            None => match nextfo_netwatch::windows::enumerate_adapters() {
-                Ok(adapters) if tun_adapter_present(&adapters, TUN_ADAPTER_NAME) => {
-                    TunPresenceObservation::Present
-                }
-                Ok(_) => TunPresenceObservation::Absent,
-                Err(_) => TunPresenceObservation::Unobservable,
-            },
-        };
-        let observation = match observation {
-            TunPresenceObservation::Present => match probe_tun_path(self.plan.egress().index) {
-                Ok(path) if path.intact(self.recorded_dns_applied) => {
-                    TunPresenceObservation::Present
-                }
-                Ok(_) => TunPresenceObservation::Absent,
-                Err(_) => TunPresenceObservation::Unobservable,
-            },
-            other => other,
-        };
-        match observation {
-            TunPresenceObservation::Present => {
-                self.tun_presence_misses = 0;
-                Ok(())
-            }
-            TunPresenceObservation::Absent | TunPresenceObservation::Unobservable => {
-                self.tun_presence_misses = self.tun_presence_misses.saturating_add(1);
-                if tun_presence_miss_is_fatal(self.tun_presence_misses) {
-                    Err(
-                        "TUN adapter/path not observed intact while the dataplane process runs; restoring routes and DNS"
-                            .into(),
-                    )
-                } else {
-                    Ok(())
-                }
-            }
-        }
+        self.check_health().map_err(|failure| match failure {
+            HealthFailure::Plan => "connection plan invalidated; cleanup required",
+            HealthFailure::Exited => "clash-rs dataplane exited; restoring routes and DNS",
+            HealthFailure::ProcessUnknown => "cannot inspect clash-rs dataplane; restoring routes and DNS",
+            HealthFailure::Tun | HealthFailure::TunUnknown | HealthFailure::Dns => "TUN adapter/path not observed intact while the dataplane process runs; restoring routes and DNS",
+        }.into())
     }
 
     fn finish_setup(&mut self) -> Result<(), String> {
@@ -669,6 +700,39 @@ impl TunSteps for WindowsTunSteps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_failure_separates_unavailable_evidence_routes_and_dns() {
+        use TunPresenceObservation::*;
+        let path = TunPathObservation {
+            adapter_up: true,
+            gateway_address: true,
+            lower_split: true,
+            upper_split: true,
+            dns_hijack_intact: false,
+        };
+        assert_eq!(path_failure(Present, Some(path), false), None);
+        assert_eq!(
+            path_failure(Present, Some(path), true),
+            Some(HealthFailure::Dns)
+        );
+        assert_eq!(
+            path_failure(
+                Present,
+                Some(TunPathObservation {
+                    upper_split: false,
+                    ..path
+                }),
+                true
+            ),
+            Some(HealthFailure::Tun)
+        );
+        assert_eq!(
+            path_failure(Present, None, true),
+            Some(HealthFailure::TunUnknown)
+        );
+        assert_eq!(path_failure(Absent, None, true), Some(HealthFailure::Tun));
+    }
 
     #[test]
     fn phase_one_failure_does_not_create_a_cleanup_owner_or_touch_tun_steps() {
