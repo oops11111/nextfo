@@ -56,3 +56,30 @@ state. Older registered MSI packages retain their own removal actions.
 The Windows and Linux host tests, historical R4 evidence and offline MSI
 readback do not establish live removal, third-party clearance or release
 acceptance. No signing or distribution is performed here.
+
+## Windows CI and local test builds
+
+Run from the repository root in PowerShell 7.4+ on x64 Windows, with the
+pinned Rust toolchain, MSVC and Windows SDK. Use a fresh external directory.
+
+```powershell
+./tools/local-msi/build-host.ps1 -OutputRoot $stage
+./tools/local-msi/package.ps1 -OutputRoot $stage -Archive $archive -Sha256 $approvedDigest
+```
+
+The archive is a separately reviewed ZIP containing only clash-rs.exe,
+LICENSE and licenses/ at its root. Use slash-separated file entries without
+directory entries. Keep the ZIP outside Git. Obtain its SHA-256 from the
+review record. The sidecar must also match sidecar.sha256. That pin binds
+the host build and packaging check to the same modified v0.11.0 binary.
+The scripts expect Cargo's default target directory. Output host/ contains
+only UI and CLI. The package/ directory contains the unsigned test MSI and
+SHA256SUMS.txt after metadata verification and a complete CAB comparison.
+
+Main pushes always build the two hosts and installer tools. Only after
+clearance for public CI artifacts, set both repository variables
+NEXTFO_MSI_INPUT_URL (credential-free HTTPS ZIP URL) and
+NEXTFO_MSI_INPUT_SHA256 (approved archive digest) to enable the separate
+MSI artifact. Missing both produces a host-only notice. Partial settings
+or invalid materials fail packaging. The independent artifact job does
+not attest to test success, grant release clearance or publish a release.

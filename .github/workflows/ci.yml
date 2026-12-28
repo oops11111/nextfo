@@ -176,7 +176,7 @@ jobs:
           cargo build --locked --release -p nextfo-cli --bin nextfo-cli
           --features nextfo-service/private-native-status-timing
 
-  # Unsigned host binaries only. Keep the private timing build out of this job.
+  # Unsigned CI builds. Keep the private timing build out of this job.
   windows-artifact:
     name: Windows x64 host binaries
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -196,25 +196,39 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Build default UI and CLI for the pinned embedded-Wintun sidecar
-        env:
-          NEXTFO_BUILD_CLASH_RS_SHA256: "4c30b4cb809b03ccc7c4608acedfb84a90de08007fc0d5037ed5883c26a4dd05"
-          RUSTFLAGS: "-D warnings -C target-feature=+crt-static"
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p nextfo-cli -p nextfo-ui --bins
-
-      - name: Stage both executables
+      - name: Build Windows hosts with icons and MSI tools
         shell: pwsh
-        run: |
-          $out = New-Item -ItemType Directory -Path nextfo-host
-          foreach ($name in 'nextfo-cli.exe', 'nextfo-ui.exe') {
-            Copy-Item -LiteralPath "target/x86_64-pc-windows-msvc/release/$name" -Destination $out.FullName -ErrorAction Stop
-          }
+        run: ./tools/local-msi/build-host.ps1 -OutputRoot "$env:RUNNER_TEMP/nextfo"
 
       - name: Upload Windows x64 host binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nextfo-windows-x64-${{ github.sha }}
-          path: nextfo-host/*.exe
+          path: ${{ runner.temp }}/nextfo/host/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Check full package inputs
+        shell: pwsh
+        env:
+          INPUT_URL: ${{ vars.NEXTFO_MSI_INPUT_URL }}
+          INPUT_SHA: ${{ vars.NEXTFO_MSI_INPUT_SHA256 }}
+        run: |
+          if (!$env:INPUT_URL -and !$env:INPUT_SHA) {
+            Write-Output '::notice::Host only. Full MSI requires approved sidecar and license inputs.'
+            return
+          }
+          if ($env:INPUT_URL -notmatch '^https://' -or $env:INPUT_SHA -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'Set both NEXTFO_MSI_INPUT_URL and NEXTFO_MSI_INPUT_SHA256'
+          }
+          ./tools/local-msi/package.ps1 -OutputRoot "$env:RUNNER_TEMP/nextfo" -Archive $env:INPUT_URL -Sha256 $env:INPUT_SHA
+
+      - name: Upload verified Windows x64 test MSI and checksum
+        if: vars.NEXTFO_MSI_INPUT_URL != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nextfo-msi-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/nextfo/package/
           if-no-files-found: error
           retention-days: 14
 
