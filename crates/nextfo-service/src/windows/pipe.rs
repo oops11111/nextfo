@@ -1,4 +1,4 @@
-//! `\\.\pipe\NextfoGuard` server: one instance, local clients only, DACL from
+//! `\\.\pipe\NextfoGuard` server: bounded instances, local clients only, DACL from
 //! [`crate::pipe_security::PIPE_SDDL`].
 
 use std::io::{self, BufReader, Read, Write};
@@ -91,7 +91,7 @@ pub struct PipeServer {
 unsafe impl Send for PipeServer {}
 
 impl PipeServer {
-    /// Creates the first and only instance of the pipe.
+    /// Creates the first instance of the pipe.
     pub fn create() -> io::Result<Self> {
         Self::create_with_stop(StopSignal::new()?)
     }
@@ -102,6 +102,21 @@ impl PipeServer {
     }
 
     fn create_named(name: &str, stop: StopSignal) -> io::Result<Self> {
+        Self::create_instance(name, stop, FILE_FLAG_FIRST_PIPE_INSTANCE)
+    }
+
+    pub(super) fn create_pair(stop: StopSignal) -> io::Result<[Self; 2]> {
+        Self::pair_named(PIPE_NAME, stop)
+    }
+
+    fn pair_named(name: &str, stop: StopSignal) -> io::Result<[Self; 2]> {
+        // Keep the exclusively created first handle alive throughout.
+        let first = Self::create_named(name, stop.clone())?;
+        let second = Self::create_instance(name, stop, 0)?;
+        Ok([first, second])
+    }
+
+    fn create_instance(name: &str, stop: StopSignal, flags: u32) -> io::Result<Self> {
         let descriptor = SecurityDescriptor::from_sddl(PIPE_SDDL);
         crate::startup_trace::mark(
             crate::startup_trace::Stage::PipeSecurity,
@@ -119,7 +134,7 @@ impl PipeServer {
         let handle = unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_ACCESS_DUPLEX | flags | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 MAX_INSTANCES,
                 BUFFER,
@@ -175,7 +190,7 @@ impl PipeServer {
     /// Served reads/writes run under a [`crate::server::ServeBudget`]
     /// (P1-15 / S-2): a sliding idle deadline (a silent client loses the
     /// instance), capped by an absolute connection lifetime and a
-    /// half-line limit, so dripping bytes cannot hold the single pipe
+    /// half-line limit, so dripping bytes cannot hold a pipe
     /// instance indefinitely. Expiry fails the transfer and the
     /// connection is disconnected; the WFP block is unaffected.
     pub fn io(&self) -> PipeIo<'_> {
@@ -378,16 +393,20 @@ impl Drop for RevertGuard {
 /// Only a custom action running as elevated LocalSystem may
 /// change network policy via the local MSI path.
 pub fn system_installer_identity() -> bool {
+    effective_admin(true)
+}
+
+pub(super) fn effective_admin(require_system: bool) -> bool {
+    let allowed =
+        |c: CallerIdentity| c.is_elevated_admin() && (!require_system || c.sid == "S-1-5-18");
     use windows_sys::Win32::{
         Security::{DuplicateToken, SecurityIdentification, TOKEN_DUPLICATE},
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
     let mut thread = std::ptr::null_mut();
-    // SAFETY: require both effective thread and host to be elevated SYSTEM.
+    // SAFETY: check both effective thread and host against the same policy.
     if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut thread) } != 0 {
-        if !token_identity(&OwnedToken(thread))
-            .is_ok_and(|c| c.sid == "S-1-5-18" && c.is_elevated_admin())
-        {
+        if !token_identity(&OwnedToken(thread)).is_ok_and(allowed) {
             return false;
         }
     } else if io::Error::last_os_error().raw_os_error()
@@ -412,7 +431,7 @@ pub fn system_installer_identity() -> bool {
             return false;
         }
     }
-    token_identity(&OwnedToken(dup)).is_ok_and(|c| c.sid == "S-1-5-18" && c.is_elevated_admin())
+    token_identity(&OwnedToken(dup)).is_ok_and(allowed)
 }
 
 struct OwnedToken(HANDLE);

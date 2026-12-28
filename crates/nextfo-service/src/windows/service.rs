@@ -425,9 +425,9 @@ fn run_service() -> windows_service::Result<()> {
         eprintln!("NextfoGuard: service identity query unavailable");
     }
 
-    let pipe = PipeServer::create_with_stop(stop.clone());
+    let pipe = PipeServer::create_pair(stop.clone());
     mark(Stage::PipeCreated, pipe.is_ok());
-    let server = match pipe {
+    let servers = match pipe {
         Ok(s) => s,
         Err(_) => {
             drop(reporter);
@@ -481,8 +481,9 @@ fn run_service() -> windows_service::Result<()> {
         Stage::PrivateTimingReady,
         timing_publication.is_some() || !crate::service_timing::candidate_build(),
     );
-    let (listen_tx, listen_rx) = mpsc::sync_channel(1);
-    let mut pipe_worker = {
+    let (listen_tx, listen_rx) = mpsc::sync_channel(servers.len());
+    let mut pipe_workers = servers.map(|server| {
+        let listen_tx = listen_tx.clone();
         let core = Arc::clone(&core);
         let lifetime = PipeLifetime {
             updates: Arc::clone(&updates),
@@ -505,11 +506,12 @@ fn run_service() -> windows_service::Result<()> {
             stop: stop.clone(),
             thread: thread.ok(),
         }
-    };
-    let running_status =
-        publish_after_listen(pipe_worker.thread.is_some(), listen_rx, &stop, || {
-            updates.running()
-        });
+    });
+    drop(listen_tx);
+    // Both listeners must be ready before advertising Running.
+    let first_ready =
+        pipe_workers.iter().all(|worker| worker.thread.is_some()) && listen_rx.recv().is_ok();
+    let running_status = publish_after_listen(first_ready, listen_rx, &stop, || updates.running());
 
     // No network work on clean startup. Only sealed records are eligible,
     // after SCM Running. Serialize recovery with pipe requests.
@@ -590,7 +592,10 @@ fn run_service() -> windows_service::Result<()> {
     // the receiver first prevents any notification from reaching service work
     // while stop cleanup proceeds.
     drop(event_rx);
-    let worker_joined = pipe_worker.join();
+    let mut worker_joined = true;
+    for worker in &mut pipe_workers {
+        worker_joined &= worker.join();
+    }
     updates.advance(2);
 
     // Fail-closed: stop the session, keep the WFP block.

@@ -23,7 +23,7 @@
 //! are four new requests. A v1 client gets `version_mismatch` from `hello`
 //! and must be upgraded together with the service (they ship as one
 //! binary). Clients follow state changes by **polling** `status` and
-//! comparing `revision` (no push channel: the pipe has one instance).
+//! comparing `revision` (no push channel).
 //!
 //! Replies carry either `result` or `error`:
 //!

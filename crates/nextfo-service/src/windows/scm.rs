@@ -219,6 +219,50 @@ fn verify_install_executable(executable: &Path) -> windows_service::Result<()> {
 
 type ResultScm<T> = windows_service::Result<T>;
 
+// A stopped guard can leave persistent filters behind. Recover only the
+// installed service matching this elevated CLI. Never install or reconfigure.
+pub(crate) fn start_for_unlock() -> ResultScm<bool> {
+    if !super::pipe::effective_admin(false) {
+        return Ok(false);
+    }
+    let exe = std::env::current_exe().map_err(windows_service::Error::Winapi)?;
+    verify_install_executable(&exe)?;
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START,
+    )?;
+    let config = service.query_config()?;
+    let expected = format!("\"{}\" service run", exe.display());
+    if config.service_type != ServiceType::OWN_PROCESS
+        || config.account_name.as_deref() != Some(std::ffi::OsStr::new("LocalSystem"))
+        || !config
+            .executable_path
+            .as_os_str()
+            .eq_ignore_ascii_case(&expected)
+        || !config
+            .dependencies
+            .contains(&ServiceDependency::Service("BFE".into()))
+    {
+        return Ok(false);
+    }
+    match service.query_status()?.current_state {
+        ServiceState::Stopped => service.start::<&str>(&[])?,
+        ServiceState::StartPending => (),
+        _ => return Ok(false),
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match service.query_status()?.current_state {
+            ServiceState::Running => return Ok(true),
+            ServiceState::StartPending if Instant::now() < until => {
+                sleep(Duration::from_millis(50))
+            }
+            _ => return Ok(false),
+        }
+    }
+}
+
 fn removal_error(reason: &'static str) -> windows_service::Error {
     windows_service::Error::Winapi(io::Error::other(reason))
 }

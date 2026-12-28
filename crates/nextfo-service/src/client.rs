@@ -409,12 +409,89 @@ pub fn call_status(name: &str, budget: Duration) -> Result<Response, ClientError
     client.call(Request::Status)
 }
 
+// Only a missing endpoint, before Hello or any business bytes, permits
+// a bounded service start. Never retry peer validation or a sent command.
+fn open_for_request<T>(
+    request: &Request,
+    mut open: impl FnMut() -> io::Result<T>,
+    start: impl FnOnce() -> bool,
+) -> io::Result<T> {
+    let first = open();
+    if matches!(request, Request::Unlock { confirm } | Request::ReleaseProtection { confirm }
+        if crate::protocol::confirm_ok(confirm))
+        && first.as_ref().is_err_and(|e| e.raw_os_error() == Some(2))
+        && start()
+    {
+        return open();
+    }
+    first
+}
+
 /// One connection, hello, request and reply. No request is replayed.
 pub fn call_pipe(request: Request, name: &str) -> Result<Response, ClientError> {
-    let mut client = connect_pipe()
-        .map_err(|e| ClientError::Failed(ClientFailure::from_io(FailureStage::Open, &e, false)))?;
+    let mut client = open_for_request(&request, connect_pipe, || {
+        #[cfg(windows)]
+        {
+            crate::windows::scm::start_for_unlock().unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+    .map_err(|e| ClientError::Failed(ClientFailure::from_io(FailureStage::Open, &e, false)))?;
     client.hello(name)?;
     client.call(request)
+}
+
+#[test]
+fn unlock_start_only_before_open_with_confirmation() {
+    let confirm = crate::protocol::UNLOCK_CONFIRM.to_owned();
+    for req in [
+        Request::Unlock {
+            confirm: confirm.clone(),
+        },
+        Request::ReleaseProtection { confirm },
+    ] {
+        let mut opens = 0;
+        let result = open_for_request(
+            &req,
+            || {
+                opens += 1;
+                if opens == 1 {
+                    Err(io::Error::from_raw_os_error(2))
+                } else {
+                    Ok(())
+                }
+            },
+            || true,
+        );
+        assert!(result.is_ok());
+        assert_eq!(opens, 2);
+        for code in [5, 231] {
+            assert!(open_for_request::<()>(
+                &req,
+                || Err(io::Error::from_raw_os_error(code)),
+                || panic!()
+            )
+            .is_err());
+        }
+        assert!(
+            open_for_request::<()>(&req, || Err(io::Error::from_raw_os_error(2)), || false)
+                .is_err()
+        );
+    }
+    for req in [
+        Request::Status,
+        Request::Unlock {
+            confirm: String::new(),
+        },
+    ] {
+        assert!(
+            open_for_request::<()>(&req, || Err(io::Error::from_raw_os_error(2)), || panic!())
+                .is_err()
+        );
+    }
 }
 
 /// Not available off Windows.

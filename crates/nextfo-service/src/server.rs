@@ -46,12 +46,12 @@ fn send<W: Write>(writer: &mut W, line: &ResponseLine) -> io::Result<()> {
 
 /// Consecutive blank (all-whitespace) lines after which the connection is
 /// closed without a reply (S-2). Blank lines carry no request; without a
-/// cap one client could hold the single pipe instance forever.
+/// cap one client could hold a pipe instance forever.
 const MAX_CONSECUTIVE_BLANK_LINES: usize = 100;
 
 /// Absolute lifetime of one served connection (P1-15 / S-2). The sliding
 /// idle deadline alone can be held forever by dripping one byte (or one
-/// complete request) per idle window, occupying the single pipe instance.
+/// complete request) per idle window, occupying a pipe instance.
 /// Production clients are one-shot (hello + one request, business budget
 /// 120 s), so 15 minutes is generous for any legitimate exchange while
 /// still bounding how long one connection can deny the management plane.
@@ -247,7 +247,7 @@ where
     let mut timing_tag = crate::service_timing::ConnectionTag::default();
     let mut resolve = Some(resolve_caller);
     let mut buf = Vec::new();
-    // A client that sends only blank lines forever must not hold the one
+    // A client that sends only blank lines forever must not hold a
     // pipe instance (S-2). The cap counts consecutive blank lines; any
     // real line resets it.
     let mut blank_lines = 0usize;

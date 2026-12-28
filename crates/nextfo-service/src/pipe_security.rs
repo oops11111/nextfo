@@ -6,8 +6,8 @@
 //!   user (`IU`). Nobody else (no Everyone, Authenticated Users, Network or
 //!   Anonymous ACE), and `IU` cannot create pipe instances
 //!   (`FILE_CREATE_PIPE_INSTANCE`, 0x4) or change the DACL.
-//! - The pipe is created with `PIPE_REJECT_REMOTE_CLIENTS`, a single
-//!   instance, and `FILE_FLAG_FIRST_PIPE_INSTANCE`, so it cannot be reached
+//! - The pipe is created with `PIPE_REJECT_REMOTE_CLIENTS`, two instances
+//!   and `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first handle, so it cannot be reached
 //!   over SMB and cannot be squatted while the service runs.
 
 /// SDDL of the pipe's security descriptor.
@@ -23,8 +23,8 @@ pub const FILE_CREATE_PIPE_INSTANCE: u32 = 0x0000_0004;
 /// `PIPE_REJECT_REMOTE_CLIENTS`.
 pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
 
-/// Maximum pipe instances (one client at a time).
-pub const MAX_INSTANCES: u32 = 1;
+/// Maximum pipe instances (one idle peer cannot monopolize the endpoint).
+pub const MAX_INSTANCES: u32 = 2;
 
 /// One parsed ACE: (type, rights, trustee).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,9 +94,9 @@ mod tests {
     }
 
     #[test]
-    fn remote_clients_rejected_single_instance() {
+    fn remote_clients_rejected_two_bounded_instances() {
         assert_eq!(PIPE_REJECT_REMOTE_CLIENTS, 8);
-        assert_eq!(MAX_INSTANCES, 1);
+        assert_eq!(MAX_INSTANCES, 2);
     }
 
     #[test]

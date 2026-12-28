@@ -30,6 +30,43 @@ fn fixture() -> (String, StopSignal, PipeServer) {
     (name, stop, server)
 }
 
+#[test]
+#[ignore = "requires elevated admin for second production-DACL instance on a unique test pipe"]
+fn isolated_server_unlock_while_one_peer_is_idle() {
+    let (name, stop, original) = fixture();
+    assert!(PipeServer::pair_named(&name, stop.clone()).is_err());
+    drop(original);
+    let servers = PipeServer::pair_named(&name, stop.clone()).unwrap();
+    let shared = Arc::new(core());
+    let workers = servers.map(|server| {
+        let shared = shared.clone();
+        std::thread::spawn(move || server.serve(&shared))
+    });
+    let idle = open(&name);
+    let mut peer = open(&name);
+    peer.write_all(hello(PROTOCOL_VERSION).as_bytes()).unwrap();
+    assert!(matches!(reply(&peer).result, Some(Response::Hello { .. })));
+    peer.write_all(
+        encode_request(&RequestLine::new(
+            2,
+            Request::Unlock {
+                confirm: crate::protocol::UNLOCK_CONFIRM.into(),
+            },
+        ))
+        .as_bytes(),
+    )
+    .unwrap();
+    assert!(matches!(
+        reply(&peer).result,
+        Some(Response::Unlocked { .. })
+    ));
+    stop.request();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    drop(idle);
+}
+
 fn open(name: &str) -> File {
     assert!(name.starts_with(r"\\.\pipe\NextfoTestStop-"));
     OpenOptions::new()

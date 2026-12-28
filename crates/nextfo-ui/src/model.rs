@@ -1960,6 +1960,9 @@ impl ViewModel {
             && (matches!(
                 self.resident(),
                 Some(Resident::Connecting | Resident::Protected | Resident::Blocked(_))
+            ) || matches!(
+                self.link_failure,
+                Some(Failure::Busy | Failure::Unreachable)
             ) || (self.link_failure.is_some() && self.may_need_unlock))
     }
 
@@ -2956,6 +2959,20 @@ pub(crate) mod tests {
             9,
         );
         assert_eq!(vm.meta.check_url_present, None);
+    }
+
+    #[test]
+    fn emergency_unlock_survives_failed_poll_without_prior_block_evidence() {
+        for failure in [Failure::Busy, Failure::Unreachable] {
+            for mut vm in [ViewModel::new(), vm_in(UiState::Unprotected)] {
+                vm.apply_poll(Err(failure));
+                assert_eq!(vm.resident(), None);
+                assert!(vm.unlock_available());
+                vm.open_unlock();
+                assert!(vm.overlay().is_some());
+                assert!(vm.pending.is_none());
+            }
+        }
     }
 
     #[test]
