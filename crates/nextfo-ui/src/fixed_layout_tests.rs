@@ -216,10 +216,13 @@ fn dashboard_keeps_compact_rows_and_primary_action_at_all_scales() {
                 let accel = find(Key::ActAccel);
                 assert!(primary.bottom() < exit.top());
                 assert!(exit.bottom() < accel.top());
-                let first = find(Key::ActDiagnostics);
-                let last = find(Key::ActionAccel);
-                assert!(first.bottom() < last.top());
-                assert!(first.right() < last.left());
+                // Diagnostics and acceleration live in the bottom
+                // navigation now: same row, acceleration left of it.
+                let diag = find(Key::ActDiagnostics);
+                let accel_nav = find(Key::ActionAccel);
+                assert!(accel_nav.right() < diag.left());
+                assert!((accel_nav.center().y - diag.center().y).abs() < 4.);
+                find(Key::ActUnlock);
                 find(Key::LoginConnect);
                 if state == UiState::Protected {
                     find(Key::ReleaseNow);

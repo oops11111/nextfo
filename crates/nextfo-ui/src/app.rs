@@ -2479,7 +2479,17 @@ impl NextfoApp {
                 self.header(ui);
                 if self.vm.view() == View::Diagnostics {
                     ui.add_space(10.0);
-                    self.diagnostic_panel(ui);
+                    // Reserve the bottom strip for the navigation bar,
+                    // same as the other pages.
+                    let full = ui.available_rect_before_wrap();
+                    let page = egui::Rect::from_min_max(
+                        full.min,
+                        egui::pos2(full.right(), full.bottom() - 86.),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
+                        ui.shrink_clip_rect(page);
+                        self.diagnostic_panel(ui);
+                    });
                     return;
                 }
                 if let Some(fr) = &self.first_run {
@@ -2524,8 +2534,10 @@ impl NextfoApp {
                     }
                 });
             });
-        if self.first_run.is_none() && self.vm.view() != View::Diagnostics {
-            self.page_fabs(&ctx);
+        if self.first_run.is_none() {
+            if self.vm.view() != View::Diagnostics {
+                self.page_fabs(&ctx);
+            }
             self.bottom_nav(&ctx);
         }
         self.unlock_overlay(&ctx);

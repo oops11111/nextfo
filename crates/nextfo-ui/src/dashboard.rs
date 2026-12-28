@@ -113,6 +113,7 @@ pub(super) enum Glyph {
     Lock,
     Folder,
     Diag,
+    Gear,
     Speed,
     Unlock,
 }
@@ -208,6 +209,22 @@ pub(super) fn draw_glyph(p: &egui::Painter, center: Pos2, size: f32, g: Glyph, c
             (18., 12.),
             (23., 12.),
         ]),
+        Glyph::Gear => {
+            p.circle_stroke(center, size * 0.30, s);
+            p.circle_filled(center, size * 0.09, col);
+            for (x1, y1, x2, y2) in [
+                (12., 1.5, 12., 5.),
+                (12., 19., 12., 22.5),
+                (1.5, 12., 5., 12.),
+                (19., 12., 22.5, 12.),
+                (4.6, 4.6, 7.1, 7.1),
+                (16.9, 16.9, 19.4, 19.4),
+                (19.4, 4.6, 16.9, 7.1),
+                (7.1, 16.9, 4.6, 19.4),
+            ] {
+                p.line(vec![xy(x1, y1), xy(x2, y2)], s);
+            }
+        }
         Glyph::Speed => path(&[
             (13., 2.),
             (4., 14.),
@@ -401,16 +418,17 @@ impl NextfoApp {
         ui.add_space(6.);
     }
 
-    /// Bottom navigation: 主 / 出口 / 前置 / 设置. Drawn over the page
-    /// bottom; pages reserve space for it in `draw_ui`.
+    /// Bottom navigation: 主 / 出口 / 加速 / 诊断 / 设置. Drawn over
+    /// the page bottom; pages reserve space for it in `draw_ui`.
     pub(super) fn bottom_nav(&mut self, ctx: &egui::Context) {
         let lang = self.vm.lang;
         let view = self.vm.view();
-        let items: [(Glyph, Key, View); 4] = [
+        let items: [(Glyph, Key, View); 5] = [
             (Glyph::Shield, Key::NavHome, View::Main),
             (Glyph::Server, Key::CardExit, View::ExitPanel),
             (Glyph::Speed, Key::ActionAccel, View::AccelPanel),
-            (Glyph::Diag, Key::NavSettings, View::Settings),
+            (Glyph::Diag, Key::ActDiagnostics, View::Diagnostics),
+            (Glyph::Gear, Key::NavSettings, View::Settings),
         ];
         let mut go: Option<View> = None;
         egui::Area::new(Id::unique("nextfo-bottom-nav"))
@@ -438,7 +456,7 @@ impl NextfoApp {
                                     c(palette::STONE)
                                 };
                                 let (r, resp) =
-                                    ui.allocate_exact_size(vec2(82., 44.), Sense::click());
+                                    ui.allocate_exact_size(vec2(65., 44.), Sense::click());
                                 let p = ui.painter();
                                 draw_glyph(p, r.center() - vec2(0., 9.), 19., glyph, col);
                                 p.text(
@@ -473,6 +491,10 @@ impl NextfoApp {
                 self.vm.show(View::AccelPanel);
                 self.sub_input.clear();
                 self.list_fronts();
+            }
+            View::Diagnostics => {
+                self.vm.show(View::Diagnostics);
+                self.refresh();
             }
             other => self.vm.show(other),
         }
@@ -528,7 +550,7 @@ impl NextfoApp {
         clicked
     }
 
-    /// Settings page: real actions only (language, diagnostics, log
+    /// Settings page: real actions only (language, log
     /// folder, emergency unlock, about). No decorative switches.
     pub(super) fn settings_panel(&mut self, ui: &mut egui::Ui) {
         let lang = self.vm.lang;
@@ -569,15 +591,10 @@ impl NextfoApp {
             });
         });
         ui.add_space(10.);
-        let diag = self.secondary_action(SecondaryAction::Diagnostics);
         let log = self.secondary_action(SecondaryAction::Send(Command::OpenLogDir));
         let unlock = self.secondary_action(SecondaryAction::OpenUnlock);
         let mut clicked: Option<Secondary> = None;
-        for (glyph, s) in [
-            (Glyph::Diag, diag),
-            (Glyph::Folder, log),
-            (Glyph::Unlock, unlock),
-        ] {
+        for (glyph, s) in [(Glyph::Folder, log), (Glyph::Unlock, unlock)] {
             let label = s.label.text(lang);
             let color = if s.danger {
                 c(palette::OCHRE_RED)
@@ -829,60 +846,39 @@ impl NextfoApp {
         }
     }
 
+    /// Home keeps only the emergency unlock: exit file, acceleration
+    /// and diagnostics live in the bottom navigation, and the safety
+    /// action must stay one tap from home.
     fn secondary_rows(&mut self, ui: &mut egui::Ui) {
         let lang = self.vm.lang;
-        let mut clicked = None;
-        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
-        for slots in [
-            (SecondaryAction::Diagnostics, Glyph::Diag),
-            (SecondaryAction::OpenUnlock, Glyph::Unlock),
-            (SecondaryAction::ExitFilePanel, Glyph::File),
-            (SecondaryAction::AccelPanel, Glyph::Speed),
-        ]
-        .chunks(2)
-        {
-            ui.horizontal(|ui| {
-                for &(action, glyph) in slots {
-                    let s = self.secondary_action(action);
-                    let label = match action {
-                        SecondaryAction::ExitFilePanel => Key::LandingFile,
-                        SecondaryAction::AccelPanel => Key::ActionAccel,
-                        _ => s.label,
-                    };
-                    let color = if s.danger {
-                        c(palette::OCHRE_RED)
-                    } else {
-                        c(palette::INK)
-                    };
-                    let btn =
-                        egui::Button::new(RichText::new(label.text(lang)).size(13.).color(color))
-                            .min_size(vec2(w, 37.))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(control_border())
-                            .corner_radius(8);
-                    let response = ui.add_enabled(s.enabled, btn);
-                    draw_glyph(
-                        ui.painter(),
-                        response.rect.left_center() + vec2(18., 0.),
-                        16.,
-                        glyph,
-                        if s.enabled { color } else { c(palette::STONE) },
-                    );
-                    #[cfg(test)]
-                    if s.action == SecondaryAction::OpenUnlock {
-                        ui_submit_integration_tests::record_hit(
-                            ui,
-                            ui_submit_integration_tests::Control::Open,
-                            &response,
-                        );
-                    }
-                    if response.clicked() {
-                        clicked = Some(s);
-                    }
-                }
-            });
-        }
-        if let Some(s) = clicked {
+        let s = self.secondary_action(SecondaryAction::OpenUnlock);
+        let label = s.label;
+        let color = if s.danger {
+            c(palette::OCHRE_RED)
+        } else {
+            c(palette::INK)
+        };
+        let w = ui.available_width();
+        let btn = egui::Button::new(RichText::new(label.text(lang)).size(13.).color(color))
+            .min_size(vec2(w, 37.))
+            .fill(Color32::TRANSPARENT)
+            .stroke(control_border())
+            .corner_radius(8);
+        let response = ui.add_enabled(s.enabled, btn);
+        draw_glyph(
+            ui.painter(),
+            response.rect.left_center() + vec2(18., 0.),
+            16.,
+            Glyph::Unlock,
+            if s.enabled { color } else { c(palette::STONE) },
+        );
+        #[cfg(test)]
+        ui_submit_integration_tests::record_hit(
+            ui,
+            ui_submit_integration_tests::Control::Open,
+            &response,
+        );
+        if response.clicked() {
             self.dispatch_secondary(s);
         }
     }
