@@ -10,15 +10,33 @@ const HOVER: Color32 = Color32::from_rgb(240, 240, 234);
 // EDGE is only 1.4:1 against CARD, too faint to find a control by; this grey
 // is 3.6:1 on CARD and 4.0:1 on PAPER (WCAG 1.4.11 asks for 3:1).
 const EDGE_CONTROL: Color32 = Color32::from_rgb(154, 154, 146);
+thread_local! {
+    /// Monitor scale last seen by `setup_style`; egui drawing is
+    /// single-threaded, so border helpers without a `Context` read it here.
+    static PIXELS_PER_POINT: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+/// Snap a thin stroke width to a whole number of physical pixels (at
+/// least one), so 1.0pt at 125%/150% does not tessellate into adjacent
+/// half-transparent pixels. egui 0.37 already rounds rect/line centres
+/// (`Stroke::round_center_to_pixel`); the width is ours to fix.
+pub(super) fn thin_stroke(width: f32, color: Color32) -> Stroke {
+    let ppp = PIXELS_PER_POINT.with(|p| p.get()).max(0.5);
+    Stroke::new((width * ppp).round().max(1.0) / ppp, color)
+}
+/// True when the monitor scale changed since `setup_style` last ran.
+pub(super) fn scale_changed(ctx: &egui::Context) -> bool {
+    (PIXELS_PER_POINT.with(|p| p.get()) - ctx.pixels_per_point()).abs() > f32::EPSILON
+}
 /// Decorative rules and card outlines.
 pub(super) fn border() -> Stroke {
-    Stroke::new(1., EDGE)
+    thin_stroke(1., EDGE)
 }
 /// Outline of anything the user can operate.
 pub(super) fn control_border() -> Stroke {
-    Stroke::new(1., EDGE_CONTROL)
+    thin_stroke(1., EDGE_CONTROL)
 }
 pub(super) fn setup_style(ctx: &egui::Context) {
+    PIXELS_PER_POINT.with(|p| p.set(ctx.pixels_per_point()));
     ctx.set_theme(egui::Theme::Light);
     let mut v = egui::Visuals::light();
     v.override_text_color = Some(c(palette::INK));
@@ -28,12 +46,12 @@ pub(super) fn setup_style(ctx: &egui::Context) {
     v.extreme_bg_color = Color32::WHITE;
     v.hyperlink_color = c(palette::TEAL);
     v.selection.bg_fill = Color32::from_rgb(214, 240, 228);
-    v.selection.stroke = Stroke::new(1.5, c(palette::TEAL));
+    v.selection.stroke = thin_stroke(1.5, c(palette::TEAL));
     v.widgets.noninteractive.bg_stroke = border();
     v.widgets.inactive.bg_stroke = control_border();
     v.widgets.inactive.weak_bg_fill = c(palette::CARD);
     v.widgets.hovered.weak_bg_fill = HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(1., c(palette::TEAL));
+    v.widgets.hovered.bg_stroke = thin_stroke(1., c(palette::TEAL));
     v.widgets.active.bg_stroke = v.widgets.hovered.bg_stroke;
     v.widgets.inactive.corner_radius = 8.into();
     v.widgets.hovered.corner_radius = 8.into();
@@ -827,7 +845,7 @@ impl NextfoApp {
                 if s.enabled {
                     p.line(
                         vec![tip - vec2(2., 4.), tip + vec2(2., 0.), tip + vec2(-2., 4.)],
-                        Stroke::new(1.4, c(palette::MUTED)),
+                        thin_stroke(1.4, c(palette::MUTED)),
                     );
                 }
                 resp.widget_info(|| {
@@ -964,4 +982,19 @@ impl NextfoApp {
 }
 fn state_is_protected(vm: &ViewModel) -> bool {
     vm.resident() == Some(Resident::Protected)
+}
+
+#[cfg(test)]
+mod thin_stroke_tests {
+    use super::*;
+
+    #[test]
+    fn thin_widths_snap_to_whole_physical_pixels() {
+        for (ppp, want) in [(1.0, 1.0), (1.25, 0.8), (1.5, 4.0 / 3.0), (2.0, 1.0)] {
+            PIXELS_PER_POINT.with(|p| p.set(ppp));
+            assert_eq!(border().width, want, "ppp {ppp}");
+            assert!((border().width * ppp).fract().abs() < 1e-6);
+        }
+        PIXELS_PER_POINT.with(|p| p.set(1.0));
+    }
 }

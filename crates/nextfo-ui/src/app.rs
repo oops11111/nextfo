@@ -38,7 +38,8 @@ const DIALOG_WIDTH: f32 = 324.;
 #[path = "dashboard.rs"]
 mod dashboard;
 use dashboard::{
-    action_button, border, draw_glyph, overlay_frame, panel_footer, setup_style, Glyph,
+    action_button, border, draw_glyph, overlay_frame, panel_footer, scale_changed, setup_style,
+    thin_stroke, Glyph,
 };
 
 /// Which backend the UI talks to.
@@ -1279,7 +1280,7 @@ impl NextfoApp {
             ButtonStyle::Outline => (
                 Color32::WHITE,
                 c(palette::INK),
-                Stroke::new(1.0, c(palette::STONE)),
+                thin_stroke(1.0, c(palette::STONE)),
             ),
         };
         let width = ui.available_width();
@@ -1826,7 +1827,7 @@ fn wide_button(ui: &mut egui::Ui, text: &str, fill: Rgb, enabled: bool) -> bool 
             .color(Color32::WHITE),
     )
     .fill(c(fill))
-    .stroke(Stroke::new(1.0, c(fill)))
+    .stroke(thin_stroke(1.0, c(fill)))
     .corner_radius(CornerRadius::same(22))
     .min_size(Vec2::new(width, 44.0));
     ui.vertical_centered(|ui| ui.add_enabled(enabled, button))
@@ -2535,6 +2536,11 @@ impl eframe::App for NextfoApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Moving between monitors changes pixels_per_point; re-snap the
+        // thin border widths in the visuals to whole physical pixels.
+        if scale_changed(ui.ctx()) {
+            setup_style(ui.ctx());
+        }
         self.draw_ui(ui);
     }
 }

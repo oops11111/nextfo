@@ -136,7 +136,7 @@ fn traffic(ui: &mut egui::Ui, lang: Lang) {
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 108.0), egui::Sense::hover());
         let painter = ui.painter();
-        let grid = Stroke::new(1.0, Color32::from_white_alpha(14));
+        let grid = thin_stroke(1.0, Color32::from_white_alpha(14));
         for i in 1..8 {
             painter.vline(
                 rect.left() + rect.width() * i as f32 / 8.0,
