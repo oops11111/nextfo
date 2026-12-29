@@ -29,7 +29,18 @@ pub(super) fn check_url_plaintext(path: &std::path::Path) -> bool {
     if file.take(1 << 20).read_to_end(&mut bytes).is_err() {
         return false;
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    // JSON keys can occur anywhere on a line. Inspect only the root field,
+    // and let the decoder handle escaped slashes and quoted strings.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            return doc
+                .get("check_url")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|url| url.trim().starts_with("http://"));
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
     text.lines().any(|line| {
         let line = line.trim().trim_start_matches(['"', '\'']);
         let Some(rest) = line.strip_prefix("check_url") else {
@@ -416,6 +427,18 @@ mod tests {
         assert!(!check_url_plaintext(&write(
             "d.yaml",
             "# check_url: http://example.com/ip\nname: x\n"
+        )));
+        assert!(check_url_plaintext(&write(
+            "compact.json",
+            r#"{"landing":{},"check_url":"http:\/\/example.com\/ip"}"#
+        )));
+        assert!(!check_url_plaintext(&write(
+            "nested.json",
+            "{\n  \"landing\": {\n    \"check_url\": \"http://example.com/ip\"\n  }\n}"
+        )));
+        assert!(!check_url_plaintext(&write(
+            "secure.json",
+            r#"{"check_url":"https://example.com/ip"}"#
         )));
         assert!(!check_url_plaintext(&dir.join("missing.yaml")));
         let _ = std::fs::remove_dir_all(&dir);

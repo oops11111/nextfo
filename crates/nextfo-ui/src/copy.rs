@@ -156,7 +156,7 @@ copy_table! {
     // 「主页」/「语言」 glyphs are outside the embedded subset, hence 主 / 中文.
     NavHome => "主", "Home";
     NavSettings => "设置", "Settings";
-    FlowExit => "选出口", "Exit";
+    FlowExit => "选出口", "Select exit";
     FlowFront => "前置加速", "Front";
     FlowTunnel => "建隧道", "Tunnel";
     FlowCheck => "验出口", "Verify";
@@ -294,6 +294,9 @@ copy_table! {
     ConnDns => "DNS 设置失败", "DNS setup failed";
     ConnRestore => "路由或 DNS 恢复失败", "Route or DNS restore failed";
     ConnStart => "会话启动失败，阶段未知", "Session startup failed at an unknown stage";
+    ConnPreparation => "会话准备失败", "Session preparation failed";
+    ConnPlanValidation => "会话验证失败", "Session plan validation failed";
+
     ConnWinHash => "Wintun 文件验证未通过", "Wintun integrity check failed";
     ConnSupervision => "无法确认隧道进程正在运行，请检查守卫状态", "Cannot verify the tunnel process is running. Check guard status";
     ConnRestrictedLaunch => "无法以受限权限启动隧道进程", "Cannot start the tunnel process with restricted privileges";

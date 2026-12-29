@@ -313,7 +313,7 @@ impl NextfoApp {
             Some(Resident::Blocked(_)) => c(palette::OCHRE_RED),
             _ => c(palette::INK),
         };
-        ui.add_space(14.);
+        ui.add_space(3.);
         ui.label(
             RichText::new(self.vm.state_word().text(lang))
                 .size(38.)
@@ -372,7 +372,7 @@ impl NextfoApp {
             Key::FlowTunnel,
             Key::FlowCheck,
         ];
-        ui.add_space(10.);
+        ui.add_space(4.);
         ui.columns(4, |cols| {
             for (i, label) in labels.iter().enumerate() {
                 let is_done = i < done;
@@ -392,9 +392,9 @@ impl NextfoApp {
                     c(palette::STONE)
                 };
                 cols[i].vertical_centered(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
                     let p = ui.painter();
-                    p.circle_filled(r.center(), 15., fill);
+                    p.circle_filled(r.center(), r.width() / 2., fill);
                     let mark = if is_done {
                         "\u{2713}".to_string()
                     } else {
@@ -415,7 +415,6 @@ impl NextfoApp {
                 });
             }
         });
-        ui.add_space(6.);
     }
 
     /// Bottom navigation: 主 / 出口 / 加速 / 诊断 / 设置. Drawn over
@@ -766,7 +765,7 @@ impl NextfoApp {
                         sw: bottom,
                         se: bottom,
                     })
-                    .min_size(vec2(w, 38.));
+                    .min_size(vec2(w, 36.));
                 let resp = ui.add_enabled(s.enabled, button);
                 let r = resp.rect;
                 let p = ui.painter();
@@ -885,9 +884,7 @@ impl NextfoApp {
     pub(super) fn dashboard(&mut self, ui: &mut egui::Ui) {
         let gap = 3.;
         ui.spacing_mut().item_spacing.y = gap;
-        ui.add_space(gap);
         self.hero(ui);
-        ui.add_space(gap);
         self.main_button(ui);
         ui.add_space(gap);
         egui::ScrollArea::vertical()
@@ -898,7 +895,7 @@ impl NextfoApp {
                 self.sources(ui);
                 // Set the list apart from the action buttons below it; the
                 // joined list above is ~10px shorter than three cards.
-                ui.add_space(gap + 5.);
+                ui.add_space(gap);
                 self.secondary_rows(ui);
                 ui.horizontal_wrapped(|ui| {
                     self.login_controls(ui);

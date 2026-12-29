@@ -277,11 +277,39 @@ pub fn verify_plan_sources(
     Ok(expected.clone())
 }
 
+/// Fixed, non-secret startup phases safe to return to the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartPhase {
+    Preparation,
+    GuardPhase1,
+    TunStart,
+    PlanValidation,
+    GuardPhase2,
+    DataplaneLiveness,
+    DnsSetup,
+}
+
+impl StartPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Preparation => "preparation",
+            Self::GuardPhase1 => "guard phase 1",
+            Self::TunStart => "TUN start",
+            Self::PlanValidation => "plan validation",
+            Self::GuardPhase2 => "guard phase 2",
+            Self::DataplaneLiveness => "dataplane liveness",
+            Self::DnsSetup => "DNS setup",
+        }
+    }
+}
+
 /// A startup failure may still own partial runtime resources. The message
 /// is redacted by ServiceSession; Debug never expands it or the owner.
 pub struct StartFailure<R> {
     /// Failure detail, not safe for direct logging.
     pub message: String,
+    /// A fixed phase, independent of the untrusted message.
+    pub phase: Option<StartPhase>,
     /// Resources whose cleanup has not been confirmed.
     pub cleanup: Option<R>,
 }
@@ -292,6 +320,7 @@ impl<R> StartFailure<R> {
         Self {
             message: message.into(),
             cleanup: None,
+            phase: None,
         }
     }
 
@@ -300,7 +329,12 @@ impl<R> StartFailure<R> {
         Self {
             message: message.into(),
             cleanup: Some(owner),
+            phase: None,
         }
+    }
+    pub fn at_phase(mut self, phase: Option<StartPhase>) -> Self {
+        self.phase = phase;
+        self
     }
 }
 
@@ -667,8 +701,16 @@ impl<H: SessionHost> ServiceSession<H> {
                 self.probe_target = Some(target);
                 Ok(())
             }
-            Err(StartFailure { message, cleanup }) => {
+            Err(StartFailure {
+                message,
+                cleanup,
+                phase,
+            }) => {
                 let detail = secrets.redact_msg(&message);
+                let detail = match phase {
+                    Some(phase) => format!("{}: {detail}", phase.label()),
+                    None => detail,
+                };
                 if let Some(owner) = cleanup {
                     self.running = Some((owner, secrets));
                     self.cleanup_pending = true;
@@ -1499,6 +1541,7 @@ mod tests {
         start_error: Option<String>,
         start_results: std::collections::VecDeque<Result<(), String>>,
         retain_failed_start: bool,
+        start_phase: Option<StartPhase>,
         stop_error: Option<String>,
         stop_results: std::collections::VecDeque<Result<(), String>>,
         refresh_result: Option<Result<LanRefresh, String>>,
@@ -1698,8 +1741,9 @@ mod tests {
             if let Err(message) = result {
                 return Err(if self.retain_failed_start {
                     StartFailure::with_owner(message, Running { _pins: plan.pins })
+                        .at_phase(self.start_phase)
                 } else {
-                    StartFailure::without_owner(message)
+                    StartFailure::without_owner(message).at_phase(self.start_phase)
                 });
             }
             Ok(Running { _pins: plan.pins })
@@ -2541,7 +2585,8 @@ mod tests {
         let user = standard_user();
         let mut host = host_for(&user.sid);
         host.retain_failed_start = true;
-        host.start_results = [Err("partial startup failed".into()), Ok(())].into();
+        host.start_phase = Some(StartPhase::TunStart);
+        host.start_results = [Err("failed for 198.51.100.1".into()), Ok(())].into();
         host.stop_results = [Err("cleanup remains pending".into()), Ok(())].into();
         let mut core = ServiceCore::new(
             FakeGuard {
@@ -2563,13 +2608,12 @@ mod tests {
                 client: "fixture".into(),
             },
         );
-        assert_eq!(
-            call(&mut core, Request::Connect { params: params() })
-                .error
-                .unwrap()
-                .code,
-            ErrorCode::Failed
-        );
+        let error = call(&mut core, Request::Connect { params: params() })
+            .error
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Failed);
+        assert!(error.message.contains("TUN start"));
+        assert!(!error.message.contains("198.51.100.1"));
         assert!(core.session().cleanup_pending());
         assert_eq!(core.session().host().live_pins.get(), 1);
         let Response::Status { status } = call(&mut core, Request::Status).result.unwrap() else {

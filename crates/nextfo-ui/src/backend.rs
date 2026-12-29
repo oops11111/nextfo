@@ -245,6 +245,18 @@ fn connect_failure(e: ClientError) -> Failure {
         .strip_prefix("session start failed: ")
         .and_then(|t| t.strip_suffix("; any Nextfo block stays"))
     {
+        let (detail, phase) = [
+            ("preparation: ", C::Preparation),
+            ("guard phase 1: ", C::GuardOne),
+            ("TUN start: ", C::Tun),
+            ("plan validation: ", C::PlanValidation),
+            ("guard phase 2: ", C::GuardTwo),
+            ("dataplane liveness: ", C::Supervision),
+            ("DNS setup: ", C::Dns),
+        ]
+        .into_iter()
+        .find_map(|(prefix, phase)| detail.strip_prefix(prefix).map(|d| (d, phase)))
+        .unwrap_or((detail, C::Start));
         if detail.starts_with("the service work directory could not be secured; connect refused") {
             C::RunDir
         } else if detail.starts_with(
@@ -274,7 +286,7 @@ fn connect_failure(e: ClientError) -> Failure {
         } else if detail.starts_with("restoring routes / DNS failed") {
             C::Restore
         } else {
-            C::Start
+            phase
         }
     } else {
         match msg {
@@ -1949,6 +1961,15 @@ mod connect_failure_tests {
 ("session start failed: TUN start failed: TUN start failed: dataplane start failed: restricted sidecar token launch failed; any Nextfo block stays", "C17"),
 ("session start failed: TUN start failed: PRIVATE_TEST restricted sidecar token launch failed; any Nextfo block stays", "C10"),
 ("session start failed: TUN start failed: dataplane start failed: restricted sidecar token launch failed PRIVATE_TEST; any Nextfo block stays", "C10"),
+("session start failed: guard phase 1: PRIVATE_TEST; any Nextfo block stays", "C09"),
+("session start failed: TUN start: PRIVATE_TEST; any Nextfo block stays", "C10"),
+("session start failed: guard phase 2: PRIVATE_TEST; any Nextfo block stays", "C11"),
+("session start failed: DNS setup: PRIVATE_TEST; any Nextfo block stays", "C12"),
+("session start failed: dataplane liveness: PRIVATE_TEST; any Nextfo block stays", "C16"),
+("session start failed: preparation: PRIVATE_TEST; any Nextfo block stays", "C18"),
+("session start failed: plan validation: PRIVATE_TEST; any Nextfo block stays", "C19"),
+("session start failed: future phase: PRIVATE_TEST; any Nextfo block stays", "C14"),
+("session start failed: TUN start: cannot locate the physical default route: PRIVATE_TEST; any Nextfo block stays", "C07"),
 ] {
 let f=connect_failure(rejected(ErrorCode::Failed,msg));
 assert_eq!(f.code(),Some(code));

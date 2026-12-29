@@ -1191,8 +1191,8 @@ impl NextfoApp {
         )
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(27))
-        .min_size(Vec2::new(width, 54.0));
+        .corner_radius(CornerRadius::same(24))
+        .min_size(Vec2::new(width, 48.0));
         let response = ui
             .vertical_centered(|ui| ui.add_enabled(self.vm.main_enabled(), button))
             .inner;
@@ -1236,12 +1236,23 @@ impl NextfoApp {
 
     fn panel_header(&mut self, ui: &mut egui::Ui, title: Key) {
         let lang = self.vm.lang;
-        ui.label(
-            RichText::new(title.text(lang))
-                .size(24.)
-                .strong()
-                .color(c(palette::INK)),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(title.text(lang))
+                    .size(24.)
+                    .strong()
+                    .color(c(palette::INK)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let back = egui::Button::new(Key::PanelBack.text(lang));
+                if ui
+                    .add_enabled(self.vm.panel_busy().is_none(), back)
+                    .clicked()
+                {
+                    self.vm.show(View::Main);
+                }
+            });
+        });
         ui.add_space(10.);
     }
     fn panel_status(&self, ui: &mut egui::Ui) {

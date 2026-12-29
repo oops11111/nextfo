@@ -134,6 +134,7 @@ struct AllowlistedHost<F> {
     context: OperationContext,
     fetched: Vec<Corpus>,
     denied: Cell<usize>,
+    offline_dns: bool,
 }
 impl<F> AllowlistedHost<F> {
     fn deny(&self) {
@@ -198,6 +199,17 @@ where
         self.store
             .write_subscription(sid, copy, url)
             .map_err(|_| "store_pair".into())
+    }
+    // Offline tests use only the fixed corpus origin, without resolving DNS.
+    fn ensure_subscription_host_global(&mut self, host: &str, port: u16) -> Result<(), FetchError> {
+        if self.offline_dns {
+            return if host == "raw.githubusercontent.com" && port == 443 {
+                Ok(())
+            } else {
+                Err(FetchError::InvalidUrl)
+            };
+        }
+        crate::http::ensure_resolved_host_global(host, port)
     }
     fn http_get(&mut self, url: &str, max: usize) -> Result<Vec<u8>, FetchError> {
         let corpus = Corpus::from_url(url)?;
@@ -307,7 +319,7 @@ fn updated(reply: ResponseLine) -> Check<()> {
     )
 }
 
-fn run_group<F>(ack: Option<&str>, fetch: &mut F) -> Result<(), GroupFailure>
+fn run_group<F>(ack: Option<&str>, offline_dns: bool, fetch: &mut F) -> Result<(), GroupFailure>
 where
     F: FnMut(Corpus, usize, &OperationContext) -> Result<Vec<u8>, FetchError>,
 {
@@ -335,6 +347,7 @@ where
             context: OperationContext::setup(Arc::new(|| false)),
             fetched: Vec::new(),
             denied: Cell::new(0),
+            offline_dns,
         };
         let core = Mutex::new(ServiceCore::new(
             FakeGuard::default(),
@@ -440,7 +453,7 @@ where
 #[test]
 fn subscription_isolation_offline_sequence_and_cleanup() {
     let mut calls = 0;
-    let result = run_group(Some(SUBSCRIPTION_ACK), &mut |corpus, _, context| {
+    let result = run_group(Some(SUBSCRIPTION_ACK), true, &mut |corpus, _, context| {
         calls += 1;
         context.remaining().map_err(|_| FetchError::Network)?;
         Ok(match corpus {
@@ -460,7 +473,7 @@ fn subscription_isolation_offline_sequence_and_cleanup() {
 fn subscription_isolation_offline_gate_allowlist_and_hash_refuse() {
     for ack in [None, Some(""), Some("not-approved")] {
         let mut calls = 0;
-        let result = run_group(ack, &mut |_, _, _| {
+        let result = run_group(ack, true, &mut |_, _, _| {
             calls += 1;
             Err(FetchError::Network)
         });
@@ -482,7 +495,7 @@ fn subscription_isolation_offline_gate_allowlist_and_hash_refuse() {
     }
     assert!(!corpus_matches(Corpus::Anytls, BROKEN));
     let mut calls = 0;
-    let result = run_group(Some(SUBSCRIPTION_ACK), &mut |_, _, _| {
+    let result = run_group(Some(SUBSCRIPTION_ACK), true, &mut |_, _, _| {
         calls += 1;
         Ok(BROKEN.to_vec())
     });
@@ -528,6 +541,7 @@ fn subscription_isolation_offline_denied_leaves_and_wrong_order_never_fetch() {
         context: OperationContext::setup(Arc::new(|| false)),
         fetched: Vec::new(),
         denied: Cell::new(0),
+        offline_dns: true,
     };
     let max = crate::fs_trust::MAX_CLIENT_FILE_BYTES as usize;
     assert!(host.http_get(Corpus::Broken.url(), max).is_err());
@@ -573,7 +587,7 @@ fn subscription_isolation_offline_denied_leaves_and_wrong_order_never_fetch() {
 fn subscription_isolation_native_fixed_https() {
     let ack = std::env::var("NEXTFO_SUBSCRIPTION_NATIVE_ACK").ok();
     let mut index = 0;
-    let result = run_group(ack.as_deref(), &mut |corpus, max, context| {
+    let result = run_group(ack.as_deref(), false, &mut |corpus, max, context| {
         index += 1;
         let started = std::time::Instant::now();
         let result =

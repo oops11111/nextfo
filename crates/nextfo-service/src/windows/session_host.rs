@@ -31,7 +31,9 @@ use crate::fs_trust::{FileRefusal, MAX_CLIENT_FILE_BYTES};
 use crate::geo_table;
 use crate::http::FetchError;
 use crate::service_session::landing_from_bytes;
-use crate::service_session::{BinKind, SessionHost, SessionPlan, StartFailure, StoreItem};
+use crate::service_session::{
+    BinKind, SessionHost, SessionPlan, StartFailure, StartPhase, StoreItem,
+};
 
 /// clash-rs control SOCKS listener inside a service session.
 pub const SERVICE_CONTROL_SOCKS: &str = "127.0.0.1:17890";
@@ -155,6 +157,21 @@ impl WindowsHost {
         self.store
             .as_ref()
             .ok_or_else(|| "the service config directory could not be secured".to_string())
+    }
+}
+
+fn outcome_phase(o: &Outcome) -> Option<StartPhase> {
+    match o {
+        Outcome::Phase1Failed { .. } => Some(StartPhase::GuardPhase1),
+        Outcome::FailedBlockKept { step } => match *step {
+            "TUN start" => Some(StartPhase::TunStart),
+            "plan validation" => Some(StartPhase::PlanValidation),
+            "guard phase 2" => Some(StartPhase::GuardPhase2),
+            "dataplane liveness" => Some(StartPhase::DataplaneLiveness),
+            "DNS setup" => Some(StartPhase::DnsSetup),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -312,7 +329,7 @@ impl SessionHost for WindowsHost {
             &mut quiet,
             &mut |_w: String| {},
         )
-        .map_err(StartFailure::without_owner)?;
+        .map_err(|e| StartFailure::without_owner(e).at_phase(Some(StartPhase::Preparation)))?;
         let store = self.store.clone();
         let sources = plan.sources;
         let revision = plan.revision;
@@ -382,14 +399,15 @@ impl SessionHost for WindowsHost {
                 Ok(running)
             }
             Err(outcome) => {
+                let phase = outcome_phase(&outcome);
                 let message = match warns.first() {
                     Some(first) => format!("{}: {first}", outcome_text(&outcome)),
                     None => outcome_text(&outcome),
                 };
                 if running.steps.has_cleanup_resources() || running.marker.clear().is_err() {
-                    Err(StartFailure::with_owner(message, running))
+                    Err(StartFailure::with_owner(message, running).at_phase(phase))
                 } else {
-                    Err(StartFailure::without_owner(message))
+                    Err(StartFailure::without_owner(message).at_phase(phase))
                 }
             }
         }
@@ -632,5 +650,37 @@ mod operation_tests {
         assert!(nextfo_core::operation::OperationContext::cleanup()
             .remaining()
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod startup_phase_tests {
+    use super::*;
+
+    #[test]
+    fn known_outcomes_only() {
+        assert_eq!(
+            outcome_phase(&Outcome::Phase1Failed {
+                kept_previous: false
+            }),
+            Some(StartPhase::GuardPhase1)
+        );
+        for (step, phase) in [
+            ("TUN start", StartPhase::TunStart),
+            ("plan validation", StartPhase::PlanValidation),
+            ("guard phase 2", StartPhase::GuardPhase2),
+            ("dataplane liveness", StartPhase::DataplaneLiveness),
+            ("DNS setup", StartPhase::DnsSetup),
+        ] {
+            assert_eq!(
+                outcome_phase(&Outcome::FailedBlockKept { step }),
+                Some(phase)
+            );
+        }
+        assert_eq!(
+            outcome_phase(&Outcome::FailedBlockKept { step: "unknown" }),
+            None
+        );
+        assert_eq!(outcome_phase(&Outcome::RestoreFailedBlockKept), None);
     }
 }
