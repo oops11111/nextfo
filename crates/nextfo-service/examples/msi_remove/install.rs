@@ -242,6 +242,167 @@ pub extern "system" fn NextfoCheckInstall(install: u32) -> u32 {
     .unwrap_or(1603)
 }
 
+// An in-place update is a reinstall of the same machine product. It never
+// invokes PrepareUninstall, guard unlock, service deletion or data cleanup.
+fn upgrade_target(root: &Path, target: &str, product: &str) -> bool {
+    product.eq_ignore_ascii_case("{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}")
+        && root
+            .join("Nextfo")
+            .as_os_str()
+            .eq_ignore_ascii_case(target.strip_suffix('\\').unwrap_or(target))
+}
+
+fn validate_upgrade(install: u32) -> Result<(), ()> {
+    // SAFETY: the deferred DLL receives the resolved target and product code.
+    let data = read_value(|buf, len| unsafe {
+        MsiGetPropertyW(install, wide("CustomActionData").as_ptr(), buf, len)
+    })?;
+    let (target, product) = data.rsplit_once('|').ok_or(())?;
+    let root = std::path::PathBuf::from(program_files().map_err(|_| ())?);
+    if !upgrade_target(&root, target, product) || existing_product(product) != Ok(false) {
+        return Err(());
+    }
+    let dir = root.join("Nextfo");
+    let _pins = super::cleanup::pin_ancestors(&dir)?;
+    if !trusted(&root) || !trusted(&dir) {
+        return Err(());
+    }
+    // Do not follow nested junctions when MSI rewrites license files.
+    let mut dirs = vec![dir.clone()];
+    while let Some(parent) = dirs.pop() {
+        for entry in fs::read_dir(parent).map_err(|_| ())? {
+            let path = entry.map_err(|_| ())?.path();
+            let file = super::cleanup::open(&path, 0).map_err(|_| ())?;
+            let directory = file.metadata().map_err(|_| ())?.is_dir();
+            super::cleanup::check(&file, directory)?;
+            if directory {
+                if !trusted(&path) {
+                    return Err(());
+                }
+                dirs.push(path);
+            }
+        }
+    }
+    for name in ["nextfo-cli.exe", "nextfo-ui.exe", "clash-rs.exe"] {
+        let path = dir.join(name);
+        let facts = object_facts(path.to_str().ok_or(())?).map_err(|_| ())?;
+        fs_trust::check_admin_file(&facts).map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+fn upgrade_phase(install: u32, phase: &str) -> Result<(), ()> {
+    use super::{
+        Duration, Instant, Local, Removal, ServiceManager, ServiceManagerAccess, ServiceState,
+    };
+    use nextfo_service::{
+        diagnostics::{DiagnosticSession, Freshness, GuardObservation},
+        protocol::{Request, Response},
+        windows::pipe_client::connect_uninstaller,
+    };
+    if !super::authorized_action(install, false) {
+        return Err(());
+    }
+    if phase == "preflight" {
+        validate_upgrade(install)?;
+    }
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|_| ())?;
+    let mut local = Local {
+        install,
+        manager,
+        service: None,
+        process: None,
+        pins: Vec::new(),
+        deadline: Instant::now() + Duration::from_secs(15),
+    };
+    if !local.open().map_err(|_| ())? {
+        return Err(());
+    }
+    local.verify().map_err(|_| ())?;
+    let state = local.state().map_err(|_| ())?;
+    if phase == "stopped" {
+        if state != ServiceState::Stopped {
+            return Err(());
+        }
+        // A racing connection must not be mistaken for a clean shutdown.
+        local.check_clean().map_err(|_| ())?;
+        local.restored().map_err(|_| ())?;
+        // Refuse a pending-reboot mix of old and new executables.
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::path::PathBuf::from(program_files().map_err(|_| ())?).join("Nextfo");
+        for name in ["nextfo-cli.exe", "nextfo-ui.exe", "clash-rs.exe"] {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+                .open(dir.join(name))
+                .map_err(|_| ())?;
+            super::cleanup::check(&file, false)?;
+        }
+        return Ok(());
+    }
+    if state != ServiceState::Running {
+        return Err(());
+    }
+    let mut peer = connect_uninstaller().map_err(|_| ())?;
+    peer.hello("nextfo-msi").map_err(|_| ())?;
+    let Ok(Response::Diagnosed { report }) = peer.call(Request::Diagnose) else {
+        return Err(());
+    };
+    if report.freshness != Freshness::Current
+        || report.guard != GuardObservation::Clean
+        || report.session != DiagnosticSession::Idle
+        || report.cleanup_pending
+    {
+        return Err(());
+    }
+    local.check_clean().map_err(|_| ())
+}
+
+fn upgrade_action(install: u32, phase: &str) -> u32 {
+    std::panic::catch_unwind(|| {
+        if upgrade_phase(install,phase).is_ok() {
+            message(install,0x04000000,&format!("Nextfo update | {phase} ok"));
+            0
+        } else {
+            message(install,0x01000000,match phase {
+                "preflight" => "升级检查未通过。请先解除保护、退出托盘程序，并确认守卫服务运行且无待清理会话。 (M01)",
+                "stopped" => "文件被占用，或无法确认服务已停止、网络已恢复。请退出托盘程序后重试。 (M02)",
+                _ => "新版守卫应答或状态检查失败，正在回滚。 (M03)",
+            });
+            1603
+        }
+    }).unwrap_or(1603)
+}
+
+#[no_mangle]
+pub extern "system" fn NextfoCheckUpgrade(install: u32) -> u32 {
+    upgrade_action(install, "preflight")
+}
+#[no_mangle]
+pub extern "system" fn NextfoStopped(install: u32) -> u32 {
+    upgrade_action(install, "stopped")
+}
+#[no_mangle]
+pub extern "system" fn NextfoHealthy(install: u32) -> u32 {
+    upgrade_action(install, "healthy")
+}
+
+#[test]
+fn upgrade_only_accepts_matching_product_and_native_directory() {
+    let root = Path::new(r"C:\Program Files");
+    let code = "{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}";
+    assert!(upgrade_target(root, r"C:\Program Files\Nextfo\", code));
+    assert!(!upgrade_target(root, r"C:\Program Files\Nextfo", "other"));
+    assert!(!upgrade_target(root, r"C:\Program Files\Nextfo.old", code));
+    assert!(!upgrade_target(
+        root,
+        r"C:\Program Files\Nextfo\..\Nextfo",
+        code
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

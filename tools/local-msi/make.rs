@@ -136,6 +136,7 @@ fn main() {
         let mut hdr = vec![];
         let mut data = vec![];
         let mut ui = 0;
+        let mut cli = 0;
         let count = list.lines().count();
         assert!((708..=32767).contains(&count));
         assert_eq!(
@@ -177,6 +178,9 @@ fn main() {
                     );
                     comps += &format!("C{i}\t{guid}\t{d}\t256\t\tF{i}\n");
                     fc += &format!("Main\tC{i}\n");
+                    if path == "nextfo-cli.exe" {
+                        cli = i;
+                    }
                     if path == "nextfo-ui.exe" {
                         ui = i
                     }
@@ -224,9 +228,10 @@ fn main() {
         }
         assert_eq!(cab.len(), size);
         fs::write("data.cab", &cab).unwrap();
-        let product = new_code();
+        // Preserve the existing x64 product family for MSI minor updates.
+        let product = "{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}";
         let package = new_code();
-        t!("Property","Property","Property Value","s72 l0",&format!("ProductName\tNextfo\nARPPRODUCTICON\tNextfo.ico\nProductVersion\t0.1.20\nProductLanguage\t1033\nProductCode\t{product}\nManufacturer\tNextfo\nALLUSERS\t1\nLIMITUI\t1\nMsiLogging\tiwearmo\nMSIRESTARTMANAGERCONTROL\tDisableShutdown\nARPNOMODIFY\t1\nARPNOREPAIR\t1\nINSTALLLEVEL\t1"));
+        t!("Property","Property","Property Value","s72 l0",&format!("ProductName\tNextfo\nARPPRODUCTICON\tNextfo.ico\nProductVersion\t0.1.21\nProductLanguage\t1033\nProductCode\t{product}\nManufacturer\tNextfo\nALLUSERS\t1\nLIMITUI\t1\nMsiLogging\tiwearmo\nMSIRESTARTMANAGERCONTROL\tDisableShutdown\nARPNOMODIFY\t1\nARPNOREPAIR\t1\nINSTALLLEVEL\t1"));
         t!(
             "Directory",
             "Directory",
@@ -305,7 +310,7 @@ fn main() {
             "s72 s72",
             "HASGUARD\tGuardReg"
         );
-        t!("LaunchCondition","Condition","Condition Description","s255 l255","VersionNT64 >= 603\tA modern x64 Windows system is required.\nInstalled OR NOT HASGUARD\tNextfoGuard is registered. Remove the previous installation first.");
+        t!("LaunchCondition","Condition","Condition Description","s255 l255","VersionNT64 >= 603\tA modern x64 Windows system is required.\nInstalled OR NOT HASGUARD\tNextfoGuard is registered under another product. Check the installed Nextfo product code before updating.");
         t!("Icon", "Name", "Name Data", "s72 v0", "");
         for sql in [
             "UPDATE `Property` SET `Value`='跨步 Nextfo' WHERE `Property`='ProductName'",
@@ -324,10 +329,19 @@ fn main() {
             MsiCloseHandle(view);
             if record!=0 {MsiCloseHandle(record);}
         }
+        assert_ne!(cli, 0);
+        // Install-side start + stop only. Never delete or recreate the service.
+        t!(
+            "ServiceControl",
+            "ServiceControl",
+            "ServiceControl Name Event Arguments Wait Component_",
+            "s72 l255 i2 L255 I2 s72",
+            &format!("NextfoUpgradeService\tNextfoGuard\t3\t\t1\tC{cli}")
+        );
         // Only the cached Binary stream can supply code to the deferred action.
         t!("Binary", "Name", "Name Data", "s72 v0", "");
         t!("CustomAction","Action","Action Type Source Target","s72 i2 S72 S255",
-            "NextfoSetTarget\t51\tNextfoCheckInstall\t[APPDIR]|[ProductCode]\nNextfoCheckInstall\t3073\tGuardAction\tNextfoCheckInstall\nNextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoRollbackGuard\t3329\tGuardAction\tNextfoRollbackGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tUse full uninstall to remove NextfoGuard before reinstalling.");
+            "NextfoSetTarget\t51\tNextfoCheckInstall\t[APPDIR]|[ProductCode]\nNextfoCheckInstall\t3073\tGuardAction\tNextfoCheckInstall\nNextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoRollbackGuard\t3329\tGuardAction\tNextfoRollbackGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tClose Nextfo, ensure the installed guard is running and idle, then run Nextfo-Update.exe with rollback enabled.\nNextfoUpgradeTarget\t51\tNextfoCheckUpgrade\t[APPDIR]|[ProductCode]\nNextfoCheckUpgrade\t3073\tGuardAction\tNextfoCheckUpgrade\nNextfoStopped\t3073\tGuardAction\tNextfoStopped\nNextfoHealthy\t3073\tGuardAction\tNextfoHealthy");
         let mut action_view = 0;
         ok(MsiDatabaseOpenViewA(
             db,
@@ -346,7 +360,19 @@ fn main() {
         let mut seq = String::new();
         seq += "NextfoSetTarget\tNOT Installed\t710\nNextfoCheckInstall\tNOT Installed\t720\n";
         // InstallValidate 600, InstallInitialize 700, RemoveFiles 1100.
-        seq+="NextfoRejectMaintenance\tInstalled AND (UPGRADINGPRODUCTCODE OR ((HASGUARD OR &Main=2) AND NOT (REMOVE~=\"ALL\")))\t650\n";
+        let update = r#"Installed AND HASGUARD AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE AND (REINSTALL~="ALL" OR REINSTALL~="Main") AND REINSTALLMODE~="vamus" AND NOT RollbackDisabled AND NOT DISABLEROLLBACK"#;
+        let eligible = update.strip_prefix("Installed AND ").unwrap();
+        seq += &format!("NextfoRejectMaintenance\tInstalled AND NOT ((REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE) OR ({eligible}))\t650\n");
+        for (name, index) in [
+            ("NextfoUpgradeTarget", 810),
+            ("NextfoCheckUpgrade", 820),
+            ("StopServices", 850),
+            ("NextfoStopped", 860),
+            ("StartServices", 1250),
+            ("NextfoHealthy", 1260),
+        ] {
+            seq += &format!("{name}\t{update}\t{index}\n");
+        }
         seq +=
             "NextfoRollbackGuard\tInstalled AND REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE\t749\n";
         seq +=
@@ -376,7 +402,7 @@ fn main() {
         ok(MsiGetSummaryInformationA(db, null(), 10, &mut s));
         for (k, x) in [
             (2, "Installation Database"),
-            (3, "Nextfo Fix20"),
+            (3, "Nextfo 0.1.21"),
             (4, "Nextfo"),
             (7, "x64;1033"),
             (9, package.as_str()),

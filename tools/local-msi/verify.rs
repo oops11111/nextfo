@@ -140,7 +140,7 @@ fn main() {
         let prop = |k| cell(db, "Property", "Value", "Property", k);
         assert_eq!(prop("ALLUSERS"), "1");
         verify_shortcuts(db);
-        assert_eq!(prop("ProductVersion"), "0.1.20");
+
         assert_eq!(prop("MsiLogging"), "iwearmo");
         assert_eq!(prop("ProductName"), "跨步 Nextfo");
         assert_eq!(prop("MSIRESTARTMANAGERCONTROL"), "DisableShutdown");
@@ -149,6 +149,58 @@ fn main() {
                 .parse::<u16>()
                 .unwrap()
         };
+        assert_eq!(
+            prop("ProductCode"),
+            "{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}"
+        );
+        assert_eq!(prop("ProductVersion"), "0.1.21");
+        let service = |col| {
+            cell(
+                db,
+                "ServiceControl",
+                col,
+                "ServiceControl",
+                "NextfoUpgradeService",
+            )
+        };
+        assert_eq!(service("Name"), "NextfoGuard");
+        assert_eq!(service("Event"), "3");
+        assert_eq!(service("Wait"), "1");
+        let key = cell(
+            db,
+            "Component",
+            "KeyPath",
+            "Component",
+            &service("Component_"),
+        );
+        assert!(cell(db, "File", "FileName", "File", &key).ends_with("|nextfo-cli.exe"));
+        let upgrade = cell(
+            db,
+            "InstallExecuteSequence",
+            "Condition",
+            "Action",
+            "NextfoCheckUpgrade",
+        );
+        for name in [
+            "NextfoUpgradeTarget",
+            "StopServices",
+            "NextfoStopped",
+            "StartServices",
+            "NextfoHealthy",
+        ] {
+            assert_eq!(
+                cell(db, "InstallExecuteSequence", "Condition", "Action", name),
+                upgrade
+            );
+        }
+        for name in ["NextfoCheckUpgrade", "NextfoStopped", "NextfoHealthy"] {
+            assert_eq!(cell(db, "CustomAction", "Type", "Action", name), "3073");
+            assert_eq!(
+                cell(db, "CustomAction", "Source", "Action", name),
+                "GuardAction"
+            );
+            assert_eq!(cell(db, "CustomAction", "Target", "Action", name), name);
+        }
         let check = "NextfoCheckInstall";
         let setter = "NextfoSetTarget";
         for (name, ty, source, target) in [
@@ -173,9 +225,16 @@ fn main() {
             "NextfoRollbackGuard",
             action,
             commit,
+            "ProcessComponents",
+            "NextfoUpgradeTarget",
+            "NextfoCheckUpgrade",
+            "StopServices",
+            "NextfoStopped",
             "RemoveShortcuts",
             "RemoveFiles",
             "InstallFiles",
+            "StartServices",
+            "NextfoHealthy",
             "CreateShortcuts",
             "InstallFinalize",
         ]
@@ -221,11 +280,42 @@ fn main() {
         ok(MsiCloseHandle(view));
         let launch = "Installed OR NOT HASGUARD";
         assert!(!cell(db, "LaunchCondition", "Description", "Condition", launch).is_empty());
+        for (key, val) in [
+            ("Installed", "1"),
+            ("HASGUARD", "1"),
+            ("REINSTALL", "ALL"),
+            ("REINSTALLMODE", "vamus"),
+        ] {
+            ok(MsiSetPropertyW(h, w(key).as_ptr(), w(val).as_ptr()));
+        }
+        for (key, bad, original) in [
+            ("REMOVE", "ALL", ""),
+            ("UPGRADINGPRODUCTCODE", "1", ""),
+            ("REINSTALL", "Other", "ALL"),
+            ("REINSTALLMODE", "omus", "vamus"),
+            ("DISABLEROLLBACK", "1", ""),
+            ("RollbackDisabled", "1", ""),
+            ("HASGUARD", "", "1"),
+        ] {
+            assert_eq!(MsiEvaluateConditionW(h, w(&upgrade).as_ptr()), 1);
+            assert_eq!(MsiEvaluateConditionW(h, w(&m).as_ptr()), 0);
+            assert_eq!(MsiEvaluateConditionW(h, w(&c).as_ptr()), 0);
+            ok(MsiSetPropertyW(h, w(key).as_ptr(), w(bad).as_ptr()));
+            assert_eq!(MsiEvaluateConditionW(h, w(&upgrade).as_ptr()), 0, "{key}");
+            if key != "REMOVE" {
+                assert_eq!(MsiEvaluateConditionW(h, w(&m).as_ptr()), 1, "{key}");
+            }
+            ok(MsiSetPropertyW(h, w(key).as_ptr(), w(original).as_ptr()));
+        }
+        for key in ["REINSTALL", "REINSTALLMODE"] {
+            ok(MsiSetPropertyW(h, w(key).as_ptr(), w("").as_ptr()));
+        }
         for (installed, remove, upgrading, registered, should_run, refuse, allowed) in [
             ("", "", "", "", 0, 0, 1),
             ("", "", "", "1", 0, 0, 0),
             ("", "ALL", "", "1", 0, 0, 0),
             ("1", "", "", "1", 0, 1, 1),
+            ("1", "", "", "", 0, 1, 1),
             ("1", "ALL", "", "", 1, 0, 1),
             ("1", "ALL", "", "1", 1, 0, 1),
             ("1", "all", "", "1", 1, 0, 1),
@@ -247,6 +337,7 @@ fn main() {
             }
             for (expr, expected) in [
                 ("NOT Installed", i32::from(installed.is_empty())),
+                (upgrade.as_str(), 0),
                 (gate.as_str(), 0),
                 (c.as_str(), should_run),
                 (m.as_str(), refuse),
@@ -262,7 +353,7 @@ fn main() {
         ok(MsiCloseHandle(db));
         ok(MsiCloseHandle(h));
         println!(
-            "PASS MSI metadata, manual shortcut ownership (no autostart), action binding, order {order:?}, 9 restricted condition scenarios"
+            "PASS MSI metadata, manual shortcut ownership (no autostart), action binding, order {order:?}, 10 base and 8 upgrade scenarios"
         );
     }
 }

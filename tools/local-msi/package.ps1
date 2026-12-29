@@ -57,5 +57,14 @@ try {
     Write-Output "Verified $($paths.Count) CAB members"
     $out = New-Item -ItemType Directory package
     $msi = Copy-Item Nextfo-Fix20-x64.msi "$($out.FullName)/Nextfo-x64-$commit.msi" -PassThru
-    "$((Get-FileHash $msi.FullName).Hash)  $($msi.Name)" | Set-Content package/SHA256SUMS.txt -Encoding ascii
+    $updater = Join-Path $out.FullName 'Nextfo-Update.exe'
+    $old = $env:NEXTFO_UPDATE_MSI
+    try {
+        $env:NEXTFO_UPDATE_MSI = $msi.FullName
+        rustc --edition 2021 -D warnings -C target-feature=+crt-static -O "$PSScriptRoot/update.rs" -o $updater -C "link-arg=$stage/Nextfo.res"
+    } finally { $env:NEXTFO_UPDATE_MSI = $old }
+    $probe = Start-Process -FilePath $updater -ArgumentList '--verify-only' -WindowStyle Hidden -Wait -PassThru
+    if ($probe.ExitCode -ne 0) { throw 'Embedded update verification failed' }
+    @("$((Get-FileHash $msi.FullName).Hash)  $($msi.Name)",
+      "$((Get-FileHash $updater).Hash)  Nextfo-Update.exe") | Set-Content package/SHA256SUMS.txt -Encoding ascii
 } finally { Pop-Location }

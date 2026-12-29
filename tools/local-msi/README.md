@@ -1,4 +1,4 @@
-# Nextfo local MSI authoring (Fix20)
+# Nextfo local MSI authoring (0.1.21)
 
 These Windows x64 authoring and readback tools accompany the Rust host. The
 workspace build alone does not supply the reviewed recipient materials or a
@@ -16,15 +16,28 @@ the staging tree or any user configuration.
   Stage Nextfo.ico, msi_remove.dll, the approved input/ tree and its ordered
   relative paths in list.txt. Run make.exe Nextfo-Fix20-x64.msi and verify.exe
   there. Independently compare every expanded CAB entry with its reviewed input.
-  The builder generates fresh product and package codes per local build.
-  Component GUIDs are derived from each file's install-relative path, so
-  the same file keeps the same component identity across builds (they
-  differ from the old list-index GUIDs; the required full uninstall of the
-  old product removes its components first).
+  This build keeps the cbd90cf ProductCode and path-derived component GUIDs
+  and generates a fresh package code. Preserve component membership and
+  feature layout for this minor update. Other product families are excluded.
   A fresh install checks the actual resolved application directory in a
   deferred SYSTEM action. Only a missing or empty trusted directory under
   the native Program Files root is eligible, with no registered guard or
   existing machine-wide Nextfo product. There is no recursive overwrite.
+
+## Updating the matching 0.1.20 installation
+
+Disconnect and explicitly unlock, then exit the tray UI. Leave NextfoGuard
+running. Run Nextfo-Update.exe, which checks the machine product and version,
+verifies the embedded package and invokes MSI with REINSTALL=ALL and
+REINSTALLMODE=vamus. Use the standalone MSI for fresh installs.
+The update checks the trusted path, service identity, clean idle diagnostics
+and WFP state. MSI stops the service before file replacement, checks recovery
+and file availability, restarts the service and checks health before commit.
+No uninstall cleanup is scheduled. Keep rollback enabled. A failed update
+requires checking service and network state before reconnecting.
+The --verify-only switch only tests extraction and byte comparison.
+Test actual replacement, saved configuration, rollback and subsequent
+removal on an isolated Windows machine before distribution.
 
 The all-users package owns one shortcut on the UI component: the Start menu
 launches the UI without arguments. Per the R1 decision there is no autostart,
@@ -73,7 +86,7 @@ directory entries. Keep the ZIP outside Git. Obtain its SHA-256 from the
 review record. The sidecar must also match sidecar.sha256. That pin binds
 the host build and packaging check to the same modified v0.11.0 binary.
 The scripts expect Cargo's default target directory. Output host/ contains
-only UI and CLI. The package/ directory contains the unsigned test MSI and
+only UI and CLI. The package/ directory contains the unsigned test MSI, Nextfo-Update.exe and
 SHA256SUMS.txt after metadata verification and a complete CAB comparison.
 
 Main pushes always build the two hosts and installer tools. Only after
