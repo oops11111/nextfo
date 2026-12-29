@@ -481,6 +481,7 @@ mod tests {
         let held = c.lock().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let (read_tx, read_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
         let worker = {
             let c = Arc::clone(&c);
             let stop = Arc::clone(&stop);
@@ -490,8 +491,12 @@ mod tests {
                     &c,
                     Cursor::new(hello_line().into_bytes()),
                     &mut out,
-                    || {
+                    move || {
                         read_tx.send(()).unwrap();
+                        // Hold admission until the test has set stop, so
+                        // the race is deterministic: stop lands while this
+                        // connection is still being admitted.
+                        let _ = go_rx.recv();
                         Ok(Some(standard_user()))
                     },
                     || stop.load(Ordering::SeqCst),
@@ -503,6 +508,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();
         stop.store(true, Ordering::SeqCst);
+        go_tx.send(()).unwrap();
         drop(held);
         let (result, out) = worker.join().unwrap();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
