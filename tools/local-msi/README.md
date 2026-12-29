@@ -27,15 +27,16 @@ the staging tree or any user configuration.
 ## Updating the matching 0.1.20 installation
 
 Disconnect and explicitly unlock, then exit the tray UI. Leave NextfoGuard
-running. Run Nextfo-Update.exe, which checks the machine product and version,
-verifies the embedded package and invokes MSI with REINSTALL=ALL and
-REINSTALLMODE=vamus. Use the standalone MSI for fresh installs.
+running. Confirm the machine product is 0.1.20 with ProductCode
+`{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}`. From the package directory use
+`msiexec.exe /i "Nextfo-0.1.21-x64.msi" REINSTALL=ALL REINSTALLMODE=vamus`
+after renaming the package to that filename. For fresh installs omit both
+REINSTALL properties.
 The update checks the trusted path, service identity, clean idle diagnostics
 and WFP state. MSI stops the service before file replacement, checks recovery
 and file availability, restarts the service and checks health before commit.
 No uninstall cleanup is scheduled. Keep rollback enabled. A failed update
 requires checking service and network state before reconnecting.
-The --verify-only switch only tests extraction and byte comparison.
 Test actual replacement, saved configuration, rollback and subsequent
 removal on an isolated Windows machine before distribution.
 
@@ -86,7 +87,7 @@ directory entries. Keep the ZIP outside Git. Obtain its SHA-256 from the
 review record. The sidecar must also match sidecar.sha256. That pin binds
 the host build and packaging check to the same modified v0.11.0 binary.
 The scripts expect Cargo's default target directory. Output host/ contains
-only UI and CLI. The package/ directory contains the unsigned test MSI, Nextfo-Update.exe and
+only UI and CLI. The package/ directory contains the unsigned test MSI and
 SHA256SUMS.txt after metadata verification and a complete CAB comparison.
 
 Main pushes always build the two hosts and installer tools. Only after
