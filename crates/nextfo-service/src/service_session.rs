@@ -281,6 +281,7 @@ pub fn verify_plan_sources(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartPhase {
     Preparation,
+    OtherTunnel,
     GuardPhase1,
     TunStart,
     PlanValidation,
@@ -293,6 +294,7 @@ impl StartPhase {
     fn label(self) -> &'static str {
         match self {
             Self::Preparation => "preparation",
+            Self::OtherTunnel => "foreign tunnel",
             Self::GuardPhase1 => "guard phase 1",
             Self::TunStart => "TUN start",
             Self::PlanValidation => "plan validation",

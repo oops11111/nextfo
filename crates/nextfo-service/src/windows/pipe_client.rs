@@ -16,6 +16,7 @@ use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use crate::client::{request_budget, Client, ClientError, LOCAL_BUDGET};
 #[cfg(feature = "i2-owner-pipe")]
 use crate::client::{ClientFailure, FailureStage};
+use crate::pipe_security::{EMERGENCY_PIPE, STATUS_PIPE};
 use crate::protocol::{Request, Response, PIPE_NAME};
 
 #[derive(Clone, Debug)]
@@ -96,13 +97,22 @@ impl PipeClient {
     /// Short first requests share open + hello's absolute deadline. Long
     /// business requests get their own budget after the handshake.
     pub fn call(&mut self, request: Request) -> Result<Response, ClientError> {
+        self.call_with_receipt(request, |_| {})
+    }
+
+    /// Notify the caller of task acceptance while awaiting the final reply.
+    pub fn call_with_receipt(
+        &mut self,
+        request: Request,
+        receipt: impl FnOnce(u64),
+    ) -> Result<Response, ClientError> {
         let budget = request_budget(&request);
         if !self.first_request || budget != LOCAL_BUDGET {
             *self.deadline.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now() + budget;
         }
         self.first_request = false;
         let observe = matches!(request, Request::ReadSnapshot | Request::Status);
-        let result = self.inner.call(request);
+        let result = self.inner.call_with_receipt(request, receipt);
         if observe {
             mark(
                 Stage::StatusReply,
@@ -129,6 +139,29 @@ pub(crate) fn connect_until(deadline: Instant) -> io::Result<PipeClient> {
     connect_named_until(PIPE_NAME, deadline)
 }
 
+fn endpoint(request: &Request) -> &'static str {
+    match request {
+        Request::Status
+        | Request::ReadSnapshot
+        | Request::Diagnose
+        | Request::WaitChange { .. } => STATUS_PIPE,
+        Request::Unlock { confirm } | Request::ReleaseProtection { confirm }
+            if crate::protocol::confirm_ok(confirm) =>
+        {
+            EMERGENCY_PIPE
+        }
+        _ => PIPE_NAME,
+    }
+}
+
+pub(crate) fn connect_request(request: &Request) -> io::Result<PipeClient> {
+    connect_named_until(endpoint(request), Instant::now() + LOCAL_BUDGET)
+}
+
+pub(crate) fn connect_status_until(deadline: Instant) -> io::Result<PipeClient> {
+    connect_named_until(STATUS_PIPE, deadline)
+}
+
 #[cfg(test)]
 pub(super) fn connect_named(name: &str, budget: Duration) -> io::Result<PipeClient> {
     connect_named_until(name, Instant::now() + budget)
@@ -146,12 +179,27 @@ pub fn connect_uninstaller() -> io::Result<PipeClient> {
         Some(SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT),
     )
 }
+// Compatibility with older services. Restrict the fallback to the file-open
+// stage: never retry a peer verification failure, Hello, or a sent request.
+fn open_compatible<T>(name: &str, mut open: impl FnMut(&str) -> io::Result<T>) -> io::Result<T> {
+    match open(name) {
+        Err(error)
+            if matches!(name, STATUS_PIPE | EMERGENCY_PIPE)
+                && error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32) =>
+        {
+            open(PIPE_NAME)
+        }
+        result => result,
+    }
+}
+
 fn connect_named_qos(name: &str, deadline: Instant, qos: Option<u32>) -> io::Result<PipeClient> {
     mark(Stage::OpenBegin, true);
-    let opened = open_pipe_file(name, deadline, qos);
+    let opened = open_compatible(name, |path| open_pipe_file(path, deadline, qos));
     mark(Stage::OpenEnd, opened.is_ok());
     let file = opened?;
-    if name == PIPE_NAME {
+    if !cfg!(test) || matches!(name, PIPE_NAME | STATUS_PIPE | EMERGENCY_PIPE) {
         let verified = verify_pipe_server(&file);
         mark(Stage::PeerVerified, verified.is_ok());
         verified?;
@@ -438,7 +486,7 @@ fn random_initial_request_id_with(fill: impl FnOnce(&mut [u8; 8]) -> bool) -> io
 /// business request is sent, so no subscription URL or file path is
 /// ever handed to an impersonator. Every query failure refuses; nothing
 /// here falls back to the weaker LocalSystem-only check. Test pipes
-/// (any name other than [`PIPE_NAME`]) are not verified: their server is
+/// (distinct from all production names) are not verified: their server is
 /// the test process itself, not the service.
 ///
 /// The installer owner-stop path (`connect_owner_stop_pipe`) deliberately
@@ -734,6 +782,62 @@ fn peer_identity_matches(
 mod tests {
     use super::*;
     use std::os::windows::io::AsRawHandle;
+
+    #[test]
+    fn lane_selection_reserves_emergency_for_confirmed_requests() {
+        for request in [
+            Request::Status,
+            Request::ReadSnapshot,
+            Request::Diagnose,
+            Request::WaitChange { after: 0 },
+        ] {
+            assert_eq!(endpoint(&request), STATUS_PIPE);
+        }
+        for request in [
+            Request::Unlock {
+                confirm: crate::protocol::UNLOCK_CONFIRM.into(),
+            },
+            Request::ReleaseProtection {
+                confirm: crate::protocol::UNLOCK_CONFIRM.into(),
+            },
+        ] {
+            assert_eq!(endpoint(&request), EMERGENCY_PIPE);
+        }
+        for request in [
+            Request::Disconnect,
+            Request::Unlock {
+                confirm: String::new(),
+            },
+        ] {
+            assert_eq!(endpoint(&request), PIPE_NAME);
+        }
+    }
+
+    #[test]
+    fn legacy_fallback_only_on_missing_lane_before_verification() {
+        for lane in [STATUS_PIPE, EMERGENCY_PIPE] {
+            for code in [2, 5, 231] {
+                let mut opened = Vec::new();
+                let result = open_compatible(lane, |name| {
+                    opened.push(name.to_owned());
+                    if name == PIPE_NAME {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from_raw_os_error(code))
+                    }
+                });
+                assert_eq!(result.is_ok(), code == 2);
+                assert_eq!(
+                    opened,
+                    if code == 2 {
+                        vec![lane, PIPE_NAME]
+                    } else {
+                        vec![lane]
+                    }
+                );
+            }
+        }
+    }
 
     #[cfg(feature = "i2-owner-pipe")]
     #[test]

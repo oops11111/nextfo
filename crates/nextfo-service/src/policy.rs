@@ -76,6 +76,12 @@ const fn gated(op: Op, rules: RequestPolicy) -> RequestPolicy {
 pub fn policy(request: &Request) -> RequestPolicy {
     match request {
         Request::Hello { .. } | Request::Status => read(None),
+        Request::WaitChange { .. } => RequestPolicy {
+            refused_below_v2: true,
+            refused_after_legacy_hello: true,
+            needs_negotiated_v2: true,
+            ..gated(Op::Diagnose, read(None))
+        },
         Request::Diagnose | Request::ReadSnapshot => gated(Op::Diagnose, read(None)),
         Request::Check { .. } => gated(Op::Check, read(Some(AuditOp::Check))),
         Request::OpenLogDir => gated(Op::OpenLogDir, read(Some(AuditOp::OpenLogDir))),

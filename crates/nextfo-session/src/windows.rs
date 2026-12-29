@@ -110,6 +110,29 @@ pub fn prepare(
     say: &mut dyn FnMut(String),
     warn: &mut dyn FnMut(String),
 ) -> Result<Prepared, String> {
+    prepare_checked(request, cache, block, say, warn).map_err(|err| match err {
+        PreparationError::Route(e) => e.to_string(),
+        PreparationError::Other(message) => message,
+    })
+}
+
+/// Keep the typed route failure until the service can choose a safe public category.
+pub enum PreparationError {
+    Route(TunSessionError),
+    Other(String),
+}
+impl From<String> for PreparationError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+pub fn prepare_checked(
+    request: PrepareRequest<'_>,
+    cache: &mut dyn HopCache,
+    block: &dyn BlockPresence,
+    say: &mut dyn FnMut(String),
+    warn: &mut dyn FnMut(String),
+) -> Result<Prepared, PreparationError> {
     let PrepareRequest {
         landing,
         front,
@@ -117,7 +140,7 @@ pub fn prepare(
         ticket,
         revision,
     } = request;
-    let nic = preflight_default_route().map_err(|e| e.to_string())?;
+    let nic = preflight_default_route().map_err(PreparationError::Route)?;
 
     let resolve_one = |host: &str,
                        cache: &mut dyn HopCache,

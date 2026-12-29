@@ -141,6 +141,8 @@ pub enum FrontHealth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Wait for a publication, bounded by the local request budget.
+    WaitChange { after: u64 },
     /// Read the interactive caller's last saved landing without using the source path.
     SavedLanding,
     /// Explicit, single selection only. Never accepts a target address.
@@ -685,6 +687,14 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    /// Ordered receipt on the submitting connection, never a completion.
+    TaskAccepted {
+        task_id: u64,
+    },
+    /// Wakeup only. Obtain a new status before changing the displayed state.
+    Change {
+        sequence: u64,
+    },
     SavedLanding {
         #[serde(deserialize_with = "Option::<LandingSummary>::deserialize")]
         landing: Option<LandingSummary>,

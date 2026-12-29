@@ -217,6 +217,26 @@ pub fn snapshot_with<F: PassiveFactory, C: Clock>(
         Ok(_) => protocol(),
         Err((error, _issued)) => error,
     };
+    if matches!(
+        failure,
+        ReadFailure::Transport(ClientFailure {
+            stage: FailureStage::Read,
+            kind: FailureKind::Busy,
+            ..
+        })
+    ) {
+        // An authenticated busy response is not a protocol downgrade. Do not
+        // turn one status tick into repeated calls against a busy owner.
+        return SnapshotRead {
+            diagnostic: DiagnosticRead::Fallback {
+                compatibility: Compatibility::Unconfirmed,
+                diagnostic_failure: failure,
+                status: Err(failure),
+            },
+            status: None,
+            snapshot_failure: Some(failure),
+        };
+    }
     // Stateless passive fallback. The probe consumes the SAME original4s,
     // including open/hello failures; BadRequest is never ExplicitUnsupported.
     let diagnostic = diagnose_until(factory, clock, name, deadline);
@@ -266,7 +286,7 @@ impl PassiveFactory for NativeFactory {
     type Connection = crate::client::PipeClient;
     fn open(&mut self, deadline: Instant) -> Result<Self::Connection, ReadFailure> {
         #[cfg(windows)]
-        let connection = crate::windows::pipe_client::connect_until(deadline);
+        let connection = crate::windows::pipe_client::connect_status_until(deadline);
         #[cfg(not(windows))]
         let connection = {
             let _ = deadline;

@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use nextfo_netwatch::{Debouncer, ReapplyOutcome};
 use nextfo_session::first_hop_cache::{FileHopCache, RealBlockPresence, CACHE_FILE_NAME};
 use nextfo_session::windows::{
-    adapter_detector, prepare, PrepareRequest, RealGuard, WindowsTunSteps,
+    adapter_detector, prepare_checked, PreparationError, PrepareRequest, RealGuard, WindowsTunSteps,
 };
 use nextfo_session::{ActiveSession, AdapterDetector, Outcome};
 
@@ -84,6 +84,19 @@ pub struct WindowsHost {
     cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
+fn preparation_failure(error: PreparationError) -> StartFailure<Running> {
+    use nextfo_dataplane::tun_windows::TunSessionError;
+    let (message, phase) = match error {
+        PreparationError::Route(TunSessionError::OtherTunOwnsDefault(_)) => (
+            "default route conflict".to_string(),
+            StartPhase::OtherTunnel,
+        ),
+        PreparationError::Route(e) => (e.to_string(), StartPhase::Preparation),
+        PreparationError::Other(e) => (e, StartPhase::Preparation),
+    };
+    StartFailure::without_owner(message).at_phase(Some(phase))
+}
+
 impl WindowsHost {
     /// `run_dir` is the protected work directory (`None` when it could not
     /// be secured: connect is then refused). Leftover session directories
@@ -135,6 +148,15 @@ impl WindowsHost {
             return Err("session startup unavailable".into());
         }
         Ok(())
+    }
+
+    pub(super) fn with_control(mut self, control: std::sync::Arc<crate::server::Control>) -> Self {
+        let stop = self.cancelled;
+        let interrupt = control.cancellation();
+        self.cancelled = std::sync::Arc::new(move || {
+            stop() || interrupt.load(std::sync::atomic::Ordering::Acquire)
+        });
+        self
     }
 
     pub fn with_stop(mut self, stop: super::pipe::StopSignal) -> Self {
@@ -316,7 +338,7 @@ impl SessionHost for WindowsHost {
         // must not choose the address the service permits.
         let mut cache = FileHopCache::new(run_dir.join(CACHE_FILE_NAME));
         let mut quiet = |_line: String| {};
-        let prepared = prepare(
+        let prepared = prepare_checked(
             PrepareRequest {
                 landing: &plan.landing,
                 front: plan.front.as_ref(),
@@ -329,7 +351,9 @@ impl SessionHost for WindowsHost {
             &mut quiet,
             &mut |_w: String| {},
         )
-        .map_err(|e| StartFailure::without_owner(e).at_phase(Some(StartPhase::Preparation)))?;
+        .map_err(preparation_failure)?;
+        self.ensure_registration_finished()
+            .map_err(StartFailure::without_owner)?;
         let store = self.store.clone();
         let sources = plan.sources;
         let revision = plan.revision;
@@ -637,6 +661,20 @@ mod operation_tests {
         assert!(host.http_context().is_cleanup());
     }
     #[test]
+    fn emergency_interrupt_does_not_cancel_cleanup_or_future_setup() {
+        use std::sync::{atomic::Ordering, Arc};
+        let control = Arc::new(crate::server::Control::new());
+        let host = WindowsHost::new(None).with_control(control.clone());
+        control.cancellation().store(true, Ordering::Release);
+        assert!(host.ensure_registration_finished().is_err());
+        assert!(nextfo_core::operation::OperationContext::cleanup()
+            .remaining()
+            .is_ok());
+        control.cancellation().store(false, Ordering::Release);
+        assert!(host.ensure_registration_finished().is_ok());
+    }
+
+    #[test]
     fn host_stop_signal_cancels_setup_but_not_recovery_budget() {
         let stop = super::super::pipe::StopSignal::new().unwrap();
         let host = WindowsHost::new(None).with_stop(stop.clone());
@@ -656,6 +694,17 @@ mod operation_tests {
 #[cfg(test)]
 mod startup_phase_tests {
     use super::*;
+
+    #[test]
+    fn foreign_tunnel_category_drops_route_details() {
+        let err = preparation_failure(PreparationError::Route(
+            nextfo_dataplane::tun_windows::TunSessionError::OtherTunOwnsDefault(
+                "Private 0.0.0.0/0".into(),
+            ),
+        ));
+        assert_eq!(err.phase, Some(StartPhase::OtherTunnel));
+        assert_eq!(err.message, "default route conflict");
+    }
 
     #[test]
     fn known_outcomes_only() {

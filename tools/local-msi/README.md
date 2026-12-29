@@ -1,4 +1,4 @@
-# Nextfo local MSI authoring (0.1.21)
+# Nextfo local MSI authoring (0.1.22)
 
 These Windows x64 authoring and readback tools accompany the Rust host. The
 workspace build alone does not supply the reviewed recipient materials or a
@@ -24,13 +24,13 @@ the staging tree or any user configuration.
   the native Program Files root is eligible, with no registered guard or
   existing machine-wide Nextfo product. There is no recursive overwrite.
 
-## Updating the matching 0.1.20 installation
+## Updating the matching 0.1.20 or 0.1.21 installation
 
 Disconnect and explicitly unlock, then exit the tray UI. Leave NextfoGuard
-running. Confirm the machine product is 0.1.20 with ProductCode
+running. Confirm the machine product is 0.1.20 or 0.1.21 with ProductCode
 `{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}`. From the package directory use
-`msiexec.exe /i "Nextfo-0.1.21-x64.msi" REINSTALL=ALL REINSTALLMODE=vamus`
-after renaming the package to that filename. For fresh installs omit both
+`msiexec.exe /i "<original-package-name>.msi" REINSTALL=ALL REINSTALLMODE=vamus`
+using a copy of the new package under the original registered MSI filename in a new folder. A different basename can trigger Windows Installer error 1316. For fresh installs omit both
 REINSTALL properties.
 The update checks the trusted path, service identity, clean idle diagnostics
 and WFP state. MSI stops the service before file replacement, checks recovery

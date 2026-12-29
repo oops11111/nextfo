@@ -112,6 +112,8 @@ fn fixture(scene: Scene, lang: Lang) -> (NextfoApp, Receiver<Ticketed<Job>>) {
         filter: Default::default(),
         watch: Default::default(),
         backend_started: true,
+        live: None,
+        accepted: None,
         vm,
         jobs,
         updates,

@@ -229,6 +229,7 @@ copy_table! {
     ActCheck => "检查", "Check";
     ActLogDir => "日志文件夹", "Log folder";
     ActUnlock => "紧急解除", "Emergency unlock";
+    CancelAndRelease => "取消并解除保护", "Cancel and turn off protection";
     ReleaseNow => "断开并解除保护", "Disconnect and turn off protection";
     ReleaseBlocked => "解除保护", "Turn off protection";
 

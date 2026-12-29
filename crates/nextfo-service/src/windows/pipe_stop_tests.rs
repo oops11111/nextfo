@@ -31,6 +31,29 @@ fn fixture() -> (String, StopSignal, PipeServer) {
 }
 
 #[test]
+#[ignore = "requires elevated admin for second production-DACL instance on unique test pipes"]
+fn isolated_lanes_have_independent_capacity_and_fail_together() {
+    let (name, stop, original) = fixture();
+    drop(original);
+    let status = format!("{name}.Status");
+    let emergency = format!("{name}.Emergency");
+    let names = [name.as_str(), status.as_str(), emergency.as_str()];
+    let occupied = PipeServer::create_named(&emergency, stop.clone()).unwrap();
+    assert!(PipeServer::lanes_named(names, stop.clone()).is_err());
+    drop(occupied);
+    // Recreating all three proves the failed attempt released earlier handles.
+    let servers = PipeServer::lanes_named(names, stop.clone()).unwrap();
+    let _ordinary = [open(&name), open(&name)];
+    let _passive = [open(&status), open(&status)];
+    let _recovery = [open(&emergency), open(&emergency)];
+    assert!(matches!(servers[0].1, Lane::Normal));
+    assert!(matches!(servers[2].1, Lane::Status));
+    assert!(matches!(servers[4].1, Lane::Emergency));
+    stop.request();
+    assert!(servers.iter().all(|(server, _)| server.stop.is_requested()));
+}
+
+#[test]
 #[ignore = "requires elevated admin for second production-DACL instance on a unique test pipe"]
 fn isolated_server_unlock_while_one_peer_is_idle() {
     let (name, stop, original) = fixture();

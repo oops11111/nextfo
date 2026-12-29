@@ -146,6 +146,7 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
             | (Request::Status, Response::Status { .. })
             | (Request::Diagnose, Response::Diagnosed { .. })
             | (Request::ReadSnapshot, Response::Snapshot { .. })
+            | (Request::WaitChange { .. }, Response::Change { .. })
             | (
                 Request::Connect { .. } | Request::Retry,
                 Response::Connected
@@ -240,6 +241,7 @@ pub struct Client<R, W> {
     next_id: u64,
     usable: bool,
     negotiated_version: Option<u32>,
+    receipts: bool,
 }
 
 impl<R: BufRead, W: Write> Client<R, W> {
@@ -260,6 +262,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
             next_id: initial_id,
             usable: true,
             negotiated_version: None,
+            receipts: false,
         })
     }
 
@@ -271,6 +274,14 @@ impl<R: BufRead, W: Write> Client<R, W> {
 
     /// Sends one request and reads its reply.
     pub fn call(&mut self, request: Request) -> Result<Response, ClientError> {
+        self.call_with_receipt(request, |_| {})
+    }
+
+    pub fn call_with_receipt(
+        &mut self,
+        request: Request,
+        receipt: impl FnOnce(u64),
+    ) -> Result<Response, ClientError> {
         // I-11: a downgraded (previous-version) peer is read-only. Refuse
         // mutating requests locally, before any byte is written; the
         // connection stays usable for read-only requests.
@@ -327,18 +338,39 @@ impl<R: BufRead, W: Write> Client<R, W> {
         self.writer.flush().map_err(|e| {
             ClientError::Failed(ClientFailure::from_io(FailureStage::Flush, &e, unknown))
         })?;
-        let mut buf = Vec::new();
-        match read_line_limited(&mut self.reader, &mut buf).map_err(|e| {
-            ClientError::Failed(ClientFailure::from_io(FailureStage::Read, &e, unknown))
-        })? {
-            LineRead::Eof => return Err(protocol(FailureStage::Read)),
-            LineRead::TooLong => return Err(protocol(FailureStage::Decode)),
-            LineRead::Line => {}
-        }
-        let resp = decode_response(&buf).map_err(|_| protocol(FailureStage::Decode))?;
-        if resp.id != id || (requires_v2 && resp.v != PROTOCOL_VERSION) {
-            return Err(protocol(FailureStage::Decode));
-        }
+        let mut receipt = Some(receipt);
+        let resp = loop {
+            let mut buf = Vec::new();
+            match read_line_limited(&mut self.reader, &mut buf).map_err(|e| {
+                ClientError::Failed(ClientFailure::from_io(FailureStage::Read, &e, unknown))
+            })? {
+                LineRead::Eof => return Err(protocol(FailureStage::Read)),
+                LineRead::TooLong => return Err(protocol(FailureStage::Decode)),
+                LineRead::Line => {}
+            }
+            let resp = decode_response(&buf).map_err(|_| protocol(FailureStage::Decode))?;
+            if resp.id != id || (requires_v2 && resp.v != PROTOCOL_VERSION) {
+                return Err(protocol(FailureStage::Decode));
+            }
+            if let Some(Response::TaskAccepted { task_id }) = &resp.result {
+                if !self.receipts
+                    || resp.error.is_some()
+                    || resp.v != PROTOCOL_VERSION
+                    || *task_id == 0
+                    || !matches!(
+                        line.request,
+                        Request::Connect { .. } | Request::Retry | Request::Disconnect
+                    )
+                {
+                    return Err(protocol(FailureStage::Decode));
+                }
+                receipt
+                    .take()
+                    .ok_or_else(|| protocol(FailureStage::Decode))?(*task_id);
+                continue;
+            }
+            break resp;
+        };
         match (resp.result, resp.error) {
             (Some(r), None) if reply_matches(&line.request, &r) => {
                 self.usable = true;
@@ -346,6 +378,14 @@ impl<R: BufRead, W: Write> Client<R, W> {
             }
             (None, Some(e)) => {
                 self.usable = true;
+                if e.code == crate::protocol::ErrorCode::Failed && e.message == crate::server::BUSY
+                {
+                    return Err(ClientError::Failed(ClientFailure {
+                        stage: FailureStage::Read,
+                        kind: FailureKind::Busy,
+                        outcome_unknown: false,
+                    }));
+                }
                 Err(ClientError::Rejected(e))
             }
             _ => Err(protocol(FailureStage::Decode)),
@@ -354,6 +394,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
 
     /// Sends `hello`; returns the server name.
     pub fn hello(&mut self, client: &str) -> Result<String, ClientError> {
+        self.receipts = client.ends_with(" +tasks/1");
         let result = self
             .call(Request::Hello {
                 version: PROTOCOL_VERSION,
@@ -397,7 +438,9 @@ pub use crate::windows::pipe_client::{connect_pipe, PipeClient};
 /// finite recovery loops so their last attempt cannot exceed the budget.
 pub fn call_status(name: &str, budget: Duration) -> Result<Response, ClientError> {
     #[cfg(windows)]
-    let connection = crate::windows::pipe_client::connect_with_budget(budget.min(LOCAL_BUDGET));
+    let connection = crate::windows::pipe_client::connect_status_until(
+        std::time::Instant::now() + budget.min(LOCAL_BUDGET),
+    );
     #[cfg(not(windows))]
     let connection = {
         let _ = budget;
@@ -429,7 +472,19 @@ fn open_for_request<T>(
 
 /// One connection, hello, request and reply. No request is replayed.
 pub fn call_pipe(request: Request, name: &str) -> Result<Response, ClientError> {
-    let mut client = open_for_request(&request, connect_pipe, || {
+    call_pipe_observed(request, name, |_| {})
+}
+
+pub fn call_pipe_observed(
+    request: Request,
+    name: &str,
+    receipt: impl FnOnce(u64),
+) -> Result<Response, ClientError> {
+    #[cfg(windows)]
+    let open = || crate::windows::pipe_client::connect_request(&request);
+    #[cfg(not(windows))]
+    let open = connect_pipe;
+    let mut client = open_for_request(&request, open, || {
         #[cfg(windows)]
         {
             crate::windows::scm::start_for_unlock().unwrap_or(false)
@@ -440,8 +495,15 @@ pub fn call_pipe(request: Request, name: &str) -> Result<Response, ClientError> 
         }
     })
     .map_err(|e| ClientError::Failed(ClientFailure::from_io(FailureStage::Open, &e, false)))?;
-    client.hello(name)?;
-    client.call(request)
+    if matches!(
+        request,
+        Request::Connect { .. } | Request::Retry | Request::Disconnect
+    ) {
+        client.hello(&format!("{name} +tasks/1"))?;
+    } else {
+        client.hello(name)?;
+    }
+    client.call_with_receipt(request, receipt)
 }
 
 #[test]

@@ -66,7 +66,7 @@ fn unavailable_diagnostic() -> DiagnosticRead {
 
 /// How often the worker polls `status` (protocol v2 chose polling; the
 /// `revision` counter tells the UI whether anything changed).
-pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// One request / reply exchange with the service.
 pub trait Backend {
@@ -92,6 +92,13 @@ pub trait Backend {
             snapshot_failure: None,
         }
     }
+    fn call_observed(
+        &mut self,
+        request: Request,
+        _accepted: &mut dyn FnMut(u64),
+    ) -> Result<Response, Failure> {
+        self.call(request)
+    }
     /// Sends `request`, returns the reply.
     fn call(&mut self, request: Request) -> Result<Response, Failure>;
     fn release_protection(&mut self) -> Result<(), Failure> {
@@ -116,9 +123,8 @@ pub trait Backend {
     }
 }
 
-/// The real service pipe. Each exchange opens the pipe, says `hello` and
-/// closes it again, so the UI never holds the (single-client) pipe between
-/// polls and the CLI keeps working next to it.
+/// Authenticated per-request transport. The service separates read,
+/// command and emergency admission.
 #[derive(Debug, Default)]
 pub struct PipeBackend;
 
@@ -146,6 +152,13 @@ impl Backend for PipeBackend {
         nextfo_service::diagnostic_client::diagnose(&client_name())
     }
     fn call(&mut self, request: Request) -> Result<Response, Failure> {
+        self.call_observed(request, &mut |_| {})
+    }
+    fn call_observed(
+        &mut self,
+        request: Request,
+        accepted: &mut dyn FnMut(u64),
+    ) -> Result<Response, Failure> {
         // Confirmed UI Unlock has a separate privileged dispatch, never an
         // ordinary-token attempt (including after elevation fails).
         if matches!(
@@ -167,7 +180,8 @@ impl Backend for PipeBackend {
             } else {
                 failure_of
             };
-        nextfo_service::client::call_pipe(request, &client_name()).map_err(classify)
+        nextfo_service::client::call_pipe_observed(request, &client_name(), accepted)
+            .map_err(classify)
     }
 
     fn unlock(&mut self) -> Result<(), Failure> {
@@ -247,6 +261,7 @@ fn connect_failure(e: ClientError) -> Failure {
     {
         let (detail, phase) = [
             ("preparation: ", C::Preparation),
+            ("foreign tunnel: ", C::OtherTun),
             ("guard phase 1: ", C::GuardOne),
             ("TUN start: ", C::Tun),
             ("plan validation: ", C::PlanValidation),
@@ -391,6 +406,15 @@ fn run_command_observed(
     front: Option<&str>,
     observed: &mut dyn FnMut(DiagnosticRead) -> bool,
 ) -> Outcome {
+    run_command_events(backend, cmd, front, observed, &mut |_| {})
+}
+fn run_command_events(
+    backend: &mut dyn Backend,
+    cmd: Command,
+    front: Option<&str>,
+    observed: &mut dyn FnMut(DiagnosticRead) -> bool,
+    accepted: &mut dyn FnMut(u64),
+) -> Outcome {
     if cmd == Command::Unlock {
         return match backend.unlock() {
             // P1-41: the elevated CLI's exit code alone does not prove
@@ -424,7 +448,7 @@ fn run_command_observed(
     } else {
         None
     };
-    match backend.call(request_for(cmd, front)) {
+    match backend.call_observed(request_for(cmd, front), accepted) {
         Ok(Response::Check { report }) if cmd == Command::Check => {
             let after = backend.diagnose();
             let stamp = eligible_stamp(&after);
@@ -443,7 +467,7 @@ fn run_command_observed(
     }
 }
 
-fn release_once(backend: &mut dyn Backend) -> Outcome {
+pub(crate) fn release_once(backend: &mut dyn Backend) -> Outcome {
     use nextfo_service::protocol::{SessionState, UiState};
     if let Err(error) = backend.release_protection() {
         return Outcome::Failed(Command::Unlock, error);
@@ -567,6 +591,7 @@ fn exits_reply(reply: Result<Response, Failure>) -> ExitsReply {
 /// Messages from the worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
+    Accepted(u64),
     SavedLanding(Instant, Result<Option<LandingSummary>, Failure>),
     /// Reply to a list, select or remove request; the flag is true for a
     /// select, which changes the exit in use.
@@ -765,12 +790,7 @@ pub fn run_worker(
                 Err(TryRecvError::Disconnected) => return,
             },
         };
-        // P1-39: the pipe is single-client, so a poll cannot run beside a
-        // command on a second connection; true separation needs a
-        // multi-client service. What the UI can do is stop queued polls
-        // from delaying commands: refreshes that piled up during a long
-        // command coalesce into the one poll after it, and a queued real
-        // job runs before any of them.
+        // Coalesce notifications and fallback polls behind interactive jobs.
         if matches!(
             next.as_ref().map(|j| &j.value),
             Some(Job::Refresh | Job::StartupRefresh(_))
@@ -945,11 +965,18 @@ pub fn run_worker(
                 }
                 Job::Run(cmd) => {
                     let mut listening = true;
-                    let outcome =
-                        run_command_observed(backend, cmd, front.as_deref(), &mut |read| {
+                    let outcome = run_command_events(
+                        backend,
+                        cmd,
+                        front.as_deref(),
+                        &mut |read| {
                             listening = publish(ticket, Update::Diagnostic(read));
                             listening
-                        });
+                        },
+                        &mut |id| {
+                            publish(ticket, Update::Accepted(id));
+                        },
+                    );
                     if !listening {
                         return;
                     }
@@ -1014,6 +1041,10 @@ pub fn run_worker(
             }
         } else if recovery.is_none() {
             let snapshot = backend.snapshot();
+            if matches!(snapshot.snapshot_failure,Some(ReadFailure::Transport(f)) if f.kind==FailureKind::Busy && f.stage==nextfo_service::client::FailureStage::Read)
+            {
+                startup_error = Some(Failure::Busy);
+            }
             captured_status = snapshot.status;
             let read = snapshot.diagnostic;
             if !publish(ticket, Update::Diagnostic(read)) {
@@ -1967,6 +1998,7 @@ mod connect_failure_tests {
 ("session start failed: DNS setup: PRIVATE_TEST; any Nextfo block stays", "C12"),
 ("session start failed: dataplane liveness: PRIVATE_TEST; any Nextfo block stays", "C16"),
 ("session start failed: preparation: PRIVATE_TEST; any Nextfo block stays", "C18"),
+("session start failed: foreign tunnel: details withheld; any Nextfo block stays", "C06"),
 ("session start failed: plan validation: PRIVATE_TEST; any Nextfo block stays", "C19"),
 ("session start failed: future phase: PRIVATE_TEST; any Nextfo block stays", "C14"),
 ("session start failed: TUN start: cannot locate the physical default route: PRIVATE_TEST; any Nextfo block stays", "C07"),

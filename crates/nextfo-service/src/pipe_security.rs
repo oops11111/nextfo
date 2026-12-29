@@ -23,7 +23,13 @@ pub const FILE_CREATE_PIPE_INSTANCE: u32 = 0x0000_0004;
 /// `PIPE_REJECT_REMOTE_CLIENTS`.
 pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
 
-/// Maximum pipe instances (one idle peer cannot monopolize the endpoint).
+/// Local status and emergency endpoints use the same SDDL as the command pipe.
+#[cfg(any(windows, test))]
+pub(crate) const STATUS_PIPE: &str = r"\\.\pipe\NextfoGuard.Status";
+#[cfg(any(windows, test))]
+pub(crate) const EMERGENCY_PIPE: &str = r"\\.\pipe\NextfoGuard.Emergency";
+
+/// Maximum instances per pipe (one idle peer cannot monopolize the endpoint).
 pub const MAX_INSTANCES: u32 = 2;
 
 /// One parsed ACE: (type, rights, trustee).
@@ -90,6 +96,17 @@ mod tests {
         let (_, aces) = parse_dacl(PIPE_SDDL).unwrap();
         for t in ["SY", "BA"] {
             assert_eq!(aces.iter().find(|a| a.trustee == t).unwrap().rights, "GA");
+        }
+    }
+
+    #[test]
+    fn lanes_have_distinct_local_endpoints() {
+        let names = [crate::protocol::PIPE_NAME, STATUS_PIPE, EMERGENCY_PIPE];
+        for (i, name) in names.iter().enumerate() {
+            assert!(name.starts_with(r"\\.\pipe\"));
+            assert!(names[..i]
+                .iter()
+                .all(|other| !name.eq_ignore_ascii_case(other)));
         }
     }
 

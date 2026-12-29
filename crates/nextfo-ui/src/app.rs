@@ -457,6 +457,8 @@ mod saved_exit;
 mod sign_in;
 
 struct NextfoApp {
+    live: Option<LiveControl>,
+    accepted: Option<(u64, u64)>,
     landing: saved_exit::SavedExit,
     exits: exit_picker::ExitPicker,
     filter: observation_filter::Filter,
@@ -485,6 +487,77 @@ struct NextfoApp {
     fixture_effects: Option<std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>>>,
 }
 
+/// A notification is only a hint to re-read. Never apply it as status.
+/// A one-slot channel bounds wakeups while the UI is hidden or busy.
+struct LiveControl {
+    changes: Receiver<()>,
+    updates: Sender<Ticketed<Update>>,
+    ctx: egui::Context,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for LiveControl {
+    fn drop(&mut self) {
+        self.alive
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+impl LiveControl {
+    fn start(ctx: egui::Context, updates: Sender<Ticketed<Update>>) -> Self {
+        let (tx, changes) = mpsc::sync_channel(1);
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let running = alive.clone();
+        let wake = ctx.clone();
+        // Read-only fallback polling remains active if notifications are unavailable.
+        let _watcher = std::thread::Builder::new()
+            .name("nextfo-change".into())
+            .spawn(move || {
+                use nextfo_service::protocol::{Request, Response};
+                let mut after = 0;
+                while running.load(std::sync::atomic::Ordering::Acquire) {
+                    match nextfo_service::client::call_pipe(
+                        Request::WaitChange { after },
+                        &crate::backend::client_name(),
+                    ) {
+                        Ok(Response::Change { sequence }) => {
+                            if sequence != after {
+                                after = sequence;
+                                if tx.try_send(()).is_ok() {
+                                    wake.request_repaint()
+                                }
+                            }
+                        }
+                        Err(nextfo_service::client::ClientError::Rejected(_)) => break,
+                        _ => std::thread::sleep(std::time::Duration::from_secs(3)),
+                    }
+                }
+            });
+        Self {
+            changes,
+            updates,
+            ctx,
+            alive,
+        }
+    }
+    fn release(&self, ticket: u64) -> bool {
+        let tx = self.updates.clone();
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name("nextfo-emergency".into())
+            .spawn(move || {
+                let outcome = crate::backend::release_once(&mut PipeBackend);
+                let _ = tx.send(Ticketed {
+                    ticket,
+                    value: Update::Outcome(outcome),
+                });
+                let _ = tx.send(Ticketed {
+                    ticket,
+                    value: Update::Status(crate::backend::poll_status(&mut PipeBackend)),
+                });
+                ctx.request_repaint();
+            })
+            .is_ok()
+    }
+}
 impl NextfoApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
@@ -498,6 +571,7 @@ impl NextfoApp {
         let (job_tx, job_rx) = mpsc::channel();
         let (up_tx, up_rx) = mpsc::channel();
         let wake_ctx = ctx.clone();
+        let live_tx = up_tx.clone();
         let sign_in = matches!(&backend, BackendChoice::SignIn);
         let real_backend = !matches!(&backend, BackendChoice::None);
         let backend_started = start_backend_worker(
@@ -579,6 +653,9 @@ impl NextfoApp {
             backend_started,
             vm,
             jobs: job_tx,
+            live: (real_backend && backend_started)
+                .then(|| LiveControl::start(ctx.clone(), live_tx)),
+            accepted: None,
             updates: up_rx,
             tray_rx,
             tray,
@@ -1008,6 +1085,24 @@ impl NextfoApp {
     }
 
     fn release_action(&self) -> Option<Key> {
+        // A queued UI click is not admission. Only interrupt a command after
+        // the service has acknowledged it on this ticket.
+        if self.live.is_some()
+            && self.backend_started
+            && !self.exiting
+            && self.first_run.is_none()
+            && self.vm.view() == View::Main
+            && self.vm.overlay().is_none()
+            && self
+                .accepted
+                .is_some_and(|(ticket, id)| id != 0 && self.vm.accepts_ticket(ticket))
+            && matches!(
+                self.vm.pending(),
+                Some(Command::Connect | Command::Retry | Command::Disconnect)
+            )
+        {
+            return Some(Key::CancelAndRelease);
+        }
         use crate::model::{BlockKind, Resident};
         if !self.backend_started
             || self.exiting
@@ -1034,7 +1129,12 @@ impl NextfoApp {
         self.login.cancel();
         self.stop_watch();
         if let Some(ticket) = self.vm.start_ticketed(Command::Unlock) {
-            if self.queue(Job::ReleaseProtection).is_err() {
+            self.accepted = None;
+            let started = match &self.live {
+                Some(live) => live.release(ticket),
+                None => self.queue(Job::ReleaseProtection).is_ok(),
+            };
+            if !started {
                 self.vm.command_not_queued(ticket, Command::Unlock);
             }
         }
@@ -2319,6 +2419,14 @@ impl NextfoApp {
 impl eframe::App for NextfoApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut polled = false;
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.changes.try_recv().is_ok())
+            && !self.exiting
+        {
+            let _ = self.queue(Job::Refresh);
+        }
         while let Ok(Ticketed {
             ticket,
             value: update,
@@ -2348,7 +2456,14 @@ impl eframe::App for NextfoApp {
                         fr.recovery_finished();
                     }
                 }
-                Update::Outcome(o) => self.handle_outcome(o),
+                Update::Accepted(id) => self.accepted = Some((ticket, id)),
+                Update::Outcome(o) => {
+                    self.accepted = None;
+                    self.handle_outcome(o);
+                    if self.live.is_some() && self.vm.pending().is_none() {
+                        let _ = self.queue(Job::Refresh);
+                    }
+                }
                 Update::Data(r) => self.handle_data_reply(ctx, r),
             }
         }
@@ -4850,4 +4965,29 @@ mod startup_list_queue_tests {
             assert_eq!(vm.meta, saved_meta(true, true));
         }
     }
+}
+
+#[test]
+fn only_current_admitted_commands_offer_cancellation() {
+    let (jobs, _jobs) = mpsc::channel();
+    let (updates, rx) = mpsc::channel();
+    let mut app = ui_submit_integration_tests::own_app(jobs, rx);
+    let (_tx, changes) = mpsc::channel();
+    app.live = Some(LiveControl {
+        changes,
+        updates,
+        ctx: egui::Context::default(),
+        alive: Default::default(),
+    });
+    let ticket = app.vm.start_ticketed(Command::Connect).unwrap();
+    assert!(app.release_action().is_none());
+    app.accepted = Some((ticket, 19));
+    assert_eq!(app.release_action(), Some(Key::CancelAndRelease));
+    let newer = app.vm.start_ticketed(Command::Retry).unwrap();
+    assert_ne!(newer, ticket);
+    assert!(app.release_action().is_none());
+    app.accepted = Some((newer, 20));
+    assert_eq!(app.release_action(), Some(Key::CancelAndRelease));
+    app.vm.start(Command::Unlock);
+    assert!(app.release_action().is_none());
 }

@@ -337,11 +337,12 @@ impl Drop for PipeLifetime {
 // A dropped sender signals an accept failure or thread exit before submission.
 fn publish_after_listen(
     spawned: bool,
+    expected: usize,
     ready: mpsc::Receiver<()>,
     stop: &StopSignal,
     publish: impl FnOnce() -> windows_service::Result<()>,
 ) -> windows_service::Result<()> {
-    if !spawned || ready.recv().is_err() {
+    if !spawned || expected == 0 || (0..expected).any(|_| ready.recv().is_err()) {
         mark(Stage::AcceptIssued, false);
         return Err(windows_service::Error::Winapi(std::io::Error::other(
             "pipe listener unavailable",
@@ -425,7 +426,7 @@ fn run_service() -> windows_service::Result<()> {
         eprintln!("NextfoGuard: service identity query unavailable");
     }
 
-    let pipe = PipeServer::create_pair(stop.clone());
+    let pipe = PipeServer::create_lanes(stop.clone());
     mark(Stage::PipeCreated, pipe.is_ok());
     let servers = match pipe {
         Ok(s) => s,
@@ -453,11 +454,13 @@ fn run_service() -> windows_service::Result<()> {
     let audit = sink_for(&log_setup);
     let registration_done = Arc::new(AtomicBool::new(false));
     let process_tx = event_tx.clone();
+    let control = Arc::new(crate::server::Control::new());
     let host = WindowsHost::new(dirs.run)
         .with_process_wake(Arc::new(move || {
             let _ = process_tx.send(Event::ProcessWake);
         }))
         .with_stop(stop.clone())
+        .with_control(Arc::clone(&control))
         .with_registration(Arc::clone(&registration_done))
         .with_store(dirs.config);
     mark(Stage::WorkdirCleanup, true);
@@ -476,15 +479,35 @@ fn run_service() -> windows_service::Result<()> {
         .with_log_dir(log_dir),
     ));
     mark(Stage::CoreReady, true);
+    // Keep the dispatcher's lifetime in its stop predicate. A panic or early
+    // exit must wake the service owner just like a failed pipe worker.
+    let worker_stop = stop.clone();
+    let lifetime = PipeLifetime {
+        updates: Arc::clone(&updates),
+        events: event_tx.clone(),
+    };
+    let dispatcher = control.spawn(Arc::clone(&core), move || {
+        let _keep_alive = &lifetime;
+        worker_stop.is_requested()
+    });
+    if dispatcher.is_err() {
+        mark(Stage::WorkerStart, false);
+        stop.request();
+    }
+    let mut dispatcher = JoinOnStop {
+        stop: stop.clone(),
+        thread: dispatcher.ok(),
+    };
     let timing_publication = crate::service_timing::initialize();
     mark(
         Stage::PrivateTimingReady,
         timing_publication.is_some() || !crate::service_timing::candidate_build(),
     );
     let (listen_tx, listen_rx) = mpsc::sync_channel(servers.len());
-    let mut pipe_workers = servers.map(|server| {
+    let mut pipe_workers = servers.map(|(server, lane)| {
         let listen_tx = listen_tx.clone();
         let core = Arc::clone(&core);
+        let control = Arc::clone(&control);
         let lifetime = PipeLifetime {
             updates: Arc::clone(&updates),
             events: event_tx.clone(),
@@ -494,7 +517,7 @@ fn run_service() -> windows_service::Result<()> {
             .spawn(move || {
                 let _lifetime = lifetime;
                 mark(Stage::WorkerStart, true);
-                server.serve_ready(&core, move || {
+                server.serve_ready(&core, lane, &control, move || {
                     mark(Stage::AcceptIssued, true);
                     let _ = listen_tx.send(());
                 });
@@ -508,16 +531,20 @@ fn run_service() -> windows_service::Result<()> {
         }
     });
     drop(listen_tx);
-    // Both listeners must be ready before advertising Running.
-    let first_ready =
-        pipe_workers.iter().all(|worker| worker.thread.is_some()) && listen_rx.recv().is_ok();
-    let running_status = publish_after_listen(first_ready, listen_rx, &stop, || updates.running());
+    // Every lane must be available before advertising Running.
+    let spawned =
+        dispatcher.thread.is_some() && pipe_workers.iter().all(|worker| worker.thread.is_some());
+    let running_status =
+        publish_after_listen(spawned, pipe_workers.len(), listen_rx, &stop, || {
+            updates.running()
+        });
 
     // No network work on clean startup. Only sealed records are eligible,
     // after SCM Running. Serialize recovery with pipe requests.
     if interrupted && running_status.is_ok() && !stop.is_requested() {
         if let Ok(mut owner) = core.lock() {
             if !stop.is_requested() {
+                control.invalidate();
                 owner.recover_at_startup();
             }
         }
@@ -572,7 +599,11 @@ fn run_service() -> windows_service::Result<()> {
         // Don't queue behind an active request or delay stop admission.
         if let Ok(mut owner) = core.try_lock() {
             if !stop.is_requested() {
+                let before = owner.revision();
                 owner.reap_exited_child();
+                if before != owner.revision() {
+                    control.invalidate();
+                }
                 process_pending = false;
             }
         }
@@ -582,7 +613,10 @@ fn run_service() -> windows_service::Result<()> {
             let _report = crate::server::with_running_core(
                 &core,
                 || stop.is_requested(),
-                |core| core.on_network_change(),
+                |core| {
+                    control.invalidate();
+                    core.on_network_change()
+                },
             );
         }
     }
@@ -592,7 +626,7 @@ fn run_service() -> windows_service::Result<()> {
     // the receiver first prevents any notification from reaching service work
     // while stop cleanup proceeds.
     drop(event_rx);
-    let mut worker_joined = true;
+    let mut worker_joined = dispatcher.thread.is_some() && dispatcher.join();
     for worker in &mut pipe_workers {
         worker_joined &= worker.join();
     }
@@ -693,7 +727,7 @@ mod tests {
                 stop.request();
             }
             let mut calls = 0;
-            let status = publish_after_listen(spawned, rx, &stop, || {
+            let status = publish_after_listen(spawned, 1, rx, &stop, || {
                 calls += 1;
                 Ok(())
             });
@@ -701,6 +735,17 @@ mod tests {
             assert_eq!(calls, usize::from(spawned && issued && !stopping));
         }
     }
+    #[test]
+    fn running_is_withheld_if_any_lane_fails_to_listen() {
+        let stop = StopSignal::new().unwrap();
+        let (tx, rx) = mpsc::sync_channel(6);
+        for _ in 0..5 {
+            tx.send(()).unwrap();
+        }
+        drop(tx);
+        assert!(publish_after_listen(true, 6, rx, &stop, || panic!("missing listener")).is_err());
+    }
+
     #[test]
     fn unexpected_worker_exit_wakes_owner_and_fails_closed() {
         let stop = StopSignal::new().unwrap();

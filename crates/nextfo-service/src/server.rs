@@ -3,6 +3,15 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::sync::Mutex;
+#[path = "control.rs"]
+mod control;
+use crate::protocol::{ErrorCode, ProtocolError, Request, RequestLine, Response, PROTOCOL_VERSION};
+pub use control::{Control, Lane};
+pub(crate) const BUSY: &str = "service owner busy";
+
+#[cfg(test)]
+#[path = "control_tests.rs"]
+mod control_tests;
 #[cfg(any(windows, test))]
 use std::time::{Duration, Instant};
 
@@ -223,8 +232,8 @@ where
 /// A request whose final admission check precedes stop may finish normally.
 pub fn serve_connection_until<R, W, G, S, F, C>(
     core: &Mutex<ServiceCore<G, S>>,
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     resolve_caller: F,
     stopping: C,
 ) -> io::Result<()>
@@ -236,6 +245,35 @@ where
     F: FnOnce() -> io::Result<Option<CallerIdentity>>,
     C: Fn() -> bool,
 {
+    serve_connection_on_lane(
+        core,
+        reader,
+        writer,
+        resolve_caller,
+        stopping,
+        Lane::Normal,
+        &Control::new(),
+    )
+}
+
+/// Separate admission queues share the same authenticated framing.
+pub fn serve_connection_on_lane<
+    R: BufRead,
+    W: Write,
+    G: GuardBackend,
+    S: SessionBackend,
+    F: FnOnce() -> io::Result<Option<CallerIdentity>>,
+    C: Fn() -> bool,
+>(
+    core: &Mutex<ServiceCore<G, S>>,
+    mut reader: R,
+    mut writer: W,
+    resolve_caller: F,
+    stopping: C,
+    lane: Lane,
+    control: &Control,
+) -> io::Result<()> {
+    let mut receipts = false;
     let check_stop = || {
         if stopping() {
             Err(io::Error::from(io::ErrorKind::ConnectionAborted))
@@ -301,8 +339,28 @@ where
             Decoded::Request(req) => {
                 let hello_role = timing_tag.hello_candidate(&req.request, conn.caller());
                 timing_scope = timing_tag.status(&req.request);
-                let reply =
-                    with_running_core(core, &stopping, |guard| guard.handle(&mut conn, req))?;
+                let reply = if let Request::Hello { client, version } = &req.request {
+                    receipts = client.ends_with(" +tasks/1")
+                        && *version == PROTOCOL_VERSION
+                        && req.v == PROTOCOL_VERSION;
+                    conn.fast_hello(&req)
+                } else {
+                    let mut dispatch = control::Dispatch {
+                        core,
+                        conn: &mut conn,
+                        lane,
+                        stopping: &stopping,
+                    };
+                    control.dispatch(&mut dispatch, req, |id, task_id| {
+                        if receipts {
+                            send(
+                                &mut writer,
+                                &ResponseLine::ok(id, Response::TaskAccepted { task_id }),
+                            )?;
+                        }
+                        Ok(())
+                    })?
+                };
                 timing_tag.after_hello(hello_role, &reply.line);
                 (reply.line, reply.close)
             }

@@ -553,6 +553,8 @@ pub(super) fn own_app(
         filter: Default::default(),
         watch: Default::default(),
         backend_started: true,
+        live: None,
+        accepted: None,
         vm: ViewModel::new(),
         jobs,
         updates,
@@ -1061,6 +1063,7 @@ fn draw_fake_run(deadline_at_release: bool) {
                 Update::Status(s) => {
                     app.vm.apply_poll(s);
                 }
+                Update::Accepted(id) => app.accepted = Some((ticket, id)),
                 Update::Outcome(o) => app.handle_outcome(o),
                 Update::RecoveryFinished => app.vm.recovery_finished(),
                 Update::FrontChecked(..)

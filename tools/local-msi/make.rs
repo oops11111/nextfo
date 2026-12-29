@@ -231,7 +231,7 @@ fn main() {
         // Preserve the existing x64 product family for MSI minor updates.
         let product = "{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}";
         let package = new_code();
-        t!("Property","Property","Property Value","s72 l0",&format!("ProductName\tNextfo\nARPPRODUCTICON\tNextfo.ico\nProductVersion\t0.1.21\nProductLanguage\t1033\nProductCode\t{product}\nManufacturer\tNextfo\nALLUSERS\t1\nLIMITUI\t1\nMsiLogging\tiwearmo\nMSIRESTARTMANAGERCONTROL\tDisableShutdown\nARPNOMODIFY\t1\nARPNOREPAIR\t1\nINSTALLLEVEL\t1"));
+        t!("Property","Property","Property Value","s72 l0",&format!("ProductName\tNextfo\nARPPRODUCTICON\tNextfo.ico\nProductVersion\t0.1.22\nProductLanguage\t1033\nProductCode\t{product}\nManufacturer\tNextfo\nALLUSERS\t1\nLIMITUI\t1\nMsiLogging\tiwearmo\nMSIRESTARTMANAGERCONTROL\tDisableShutdown\nARPNOMODIFY\t1\nARPNOREPAIR\t1\nINSTALLLEVEL\t1"));
         t!(
             "Directory",
             "Directory",
@@ -402,7 +402,7 @@ fn main() {
         ok(MsiGetSummaryInformationA(db, null(), 10, &mut s));
         for (k, x) in [
             (2, "Installation Database"),
-            (3, "Nextfo 0.1.21"),
+            (3, "Nextfo 0.1.22"),
             (4, "Nextfo"),
             (7, "x64;1033"),
             (9, package.as_str()),

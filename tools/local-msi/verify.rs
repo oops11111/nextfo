@@ -153,7 +153,7 @@ fn main() {
             prop("ProductCode"),
             "{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}"
         );
-        assert_eq!(prop("ProductVersion"), "0.1.21");
+        assert_eq!(prop("ProductVersion"), "0.1.22");
         let service = |col| {
             cell(
                 db,

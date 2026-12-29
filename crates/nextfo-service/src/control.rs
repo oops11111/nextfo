@@ -1,0 +1,398 @@
+//! The pipe threads own authentication and framing. Only the serialized
+//! owner can touch network state. A receipt never implies a successful change.
+use super::*;
+use crate::core::Reply;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lane {
+    Normal,
+    Status,
+    Emergency,
+}
+
+pub(super) struct Dispatch<'a, G, S, C> {
+    pub core: &'a Mutex<ServiceCore<G, S>>,
+    pub conn: &'a mut Connection,
+    pub lane: Lane,
+    pub stopping: &'a C,
+}
+struct Task {
+    epoch: u64,
+    conn: Connection,
+    request: RequestLine,
+    answer: mpsc::SyncSender<Reply>,
+}
+struct Publication {
+    sequence: u64,
+    captured: Option<(Instant, Response)>,
+}
+pub struct Control {
+    sender: OnceLock<mpsc::SyncSender<Task>>,
+    next: AtomicU64,
+    epoch: AtomicU64,
+    active: AtomicBool,
+    waiting: AtomicBool,
+    interrupt: Arc<AtomicBool>,
+    publication: Mutex<Publication>,
+    changed: Condvar,
+}
+impl Default for Control {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+fn reject(id: u64, code: ErrorCode, reason: &str) -> Reply {
+    Reply {
+        line: ResponseLine::err(id, ProtocolError::new(code, reason)),
+        close: false,
+    }
+}
+fn busy(id: u64) -> Reply {
+    reject(id, ErrorCode::Failed, BUSY)
+}
+struct Reset<'a>(&'a AtomicBool);
+impl Drop for Reset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release)
+    }
+}
+impl Control {
+    pub fn new() -> Self {
+        Self {
+            sender: OnceLock::new(),
+            next: AtomicU64::new(1),
+            epoch: AtomicU64::new(0),
+            active: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            publication: Mutex::new(Publication {
+                sequence: 1,
+                captured: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.interrupt)
+    }
+    pub fn invalidate(&self) {
+        let mut p = self.publication.lock().unwrap();
+        p.sequence = p.sequence.wrapping_add(1);
+        p.captured = None;
+        self.changed.notify_all();
+    }
+    pub fn sequence(&self) -> u64 {
+        self.publication.lock().unwrap().sequence
+    }
+    pub(super) fn watching(&self) -> bool {
+        self.waiting.load(Ordering::Acquire)
+    }
+    pub fn wait_change(&self, after: u64) -> u64 {
+        let p = self.publication.lock().unwrap();
+        self.changed
+            .wait_timeout_while(p, Duration::from_millis(900), |p| p.sequence == after)
+            .unwrap()
+            .0
+            .sequence
+    }
+    pub fn spawn<G: GuardBackend + Send + 'static, S: SessionBackend + Send + 'static>(
+        self: &Arc<Self>,
+        core: Arc<Mutex<ServiceCore<G, S>>>,
+        stop: impl Fn() -> bool + Send + 'static,
+    ) -> io::Result<std::thread::JoinHandle<()>> {
+        let (tx, rx) = mpsc::sync_channel::<Task>(1);
+        self.sender
+            .set(tx)
+            .map_err(|_| io::Error::other("dispatcher already started"))?;
+        let ctl = self.clone();
+        std::thread::Builder::new()
+            .name("nextfo-commands".into())
+            .spawn(move || {
+                while !stop() {
+                    let mut task = match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(t) => t,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if !stop() && ctl.watching() && !ctl.interrupt.load(Ordering::Acquire) {
+                                ctl.sample_if_due(&core, &stop)
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let result = with_running_core(&core, &stop, |owner| {
+                        if task.epoch != ctl.epoch.load(Ordering::Acquire)
+                            || ctl.interrupt.load(Ordering::Acquire)
+                        {
+                            return busy(task.request.id);
+                        }
+                        ctl.invalidate();
+                        let result = owner.handle(&mut task.conn, task.request);
+                        ctl.invalidate();
+                        result
+                    });
+                    ctl.active.store(false, Ordering::Release);
+                    if let Ok(reply) = result {
+                        let _ = task.answer.send(reply);
+                    }
+                }
+            })
+    }
+
+    // Only sample while a UI is subscribed. Do not hold the publication
+    // lock during WFP or process inspection, and never queue behind a command.
+    fn sample_if_due<G: GuardBackend, S: SessionBackend>(
+        &self,
+        core: &Mutex<ServiceCore<G, S>>,
+        stop: &impl Fn() -> bool,
+    ) {
+        if self
+            .publication
+            .lock()
+            .unwrap()
+            .captured
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(800))
+        {
+            return;
+        }
+        let Ok(mut owner) = core.try_lock() else {
+            return;
+        };
+        if stop() || self.active.load(Ordering::Acquire) || self.interrupt.load(Ordering::Acquire) {
+            return;
+        }
+        let data = owner.passive_snapshot();
+        let mut p = self.publication.lock().unwrap();
+        if p.captured.as_ref().is_none_or(|(_, prev)| *prev != data) {
+            p.sequence = p.sequence.wrapping_add(1);
+            self.changed.notify_all();
+        }
+        p.captured = Some((Instant::now(), data));
+    }
+
+    pub(super) fn dispatch<G: GuardBackend, S: SessionBackend, C: Fn() -> bool>(
+        &self,
+        d: &mut Dispatch<'_, G, S, C>,
+        req: RequestLine,
+        receipt: impl FnOnce(u64, u64) -> io::Result<()>,
+    ) -> io::Result<Reply> {
+        let id = req.id;
+        let lane = d.lane;
+        let conn = &mut *d.conn;
+        let passive = matches!(
+            req.request,
+            Request::Status
+                | Request::ReadSnapshot
+                | Request::Diagnose
+                | Request::WaitChange { .. }
+        );
+        let emergency = matches!(
+            req.request,
+            Request::Unlock { .. } | Request::ReleaseProtection { .. }
+        );
+        if (lane == Lane::Status && !passive) || (lane == Lane::Emergency && !emergency) {
+            return Ok(reject(id, ErrorCode::BadRequest, "wrong pipe for request"));
+        }
+        if !conn.greeted() {
+            return Ok(reject(id, ErrorCode::HelloRequired, "send hello first"));
+        }
+        if lane == Lane::Status {
+            if !conn.permits_passive(&req) {
+                return Ok(reject(
+                    id,
+                    ErrorCode::VersionMismatch,
+                    "unsupported passive request",
+                ));
+            }
+            if let Request::WaitChange { after } = req.request {
+                // Reserve at least one status listener for a direct query.
+                if self.waiting.swap(true, Ordering::AcqRel) {
+                    return Ok(busy(id));
+                }
+                let _waiting = Reset(&self.waiting);
+                return Ok(Reply {
+                    line: ResponseLine::ok(
+                        id,
+                        Response::Change {
+                            sequence: self.wait_change(after),
+                        },
+                    ),
+                    close: false,
+                });
+            }
+            // Never let a busy owner or a previous operation certify protection.
+            // Explicit Status and Diagnose always require a new observation.
+            if (d.stopping)() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if matches!(req.request, Request::ReadSnapshot) {
+                if let Some((time, data)) = &self.publication.lock().unwrap().captured {
+                    if time.elapsed() < Duration::from_secs(1)
+                        && matches!(data, Response::Snapshot { diagnostic, status }
+                            if diagnostic.freshness == crate::diagnostics::Freshness::Current
+                            && status.ui != crate::protocol::UiState::Protected)
+                    {
+                        return Ok(Reply {
+                            line: ResponseLine::ok(id, data.clone()),
+                            close: false,
+                        });
+                    }
+                }
+            }
+            let Ok(mut owner) = d.core.try_lock() else {
+                return Ok(busy(id));
+            };
+            if (d.stopping)() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let before = owner.revision();
+            let reply = owner.handle(conn, req);
+            if before != owner.revision() {
+                self.invalidate()
+            }
+            let mut p = self.publication.lock().unwrap();
+            p.captured = match &reply.line.result {
+                Some(data @ Response::Snapshot { .. }) => Some((Instant::now(), data.clone())),
+                _ => None,
+            };
+            return Ok(reply);
+        }
+        if let Some(sender) = self.sender.get().filter(|_| {
+            matches!(
+                req.request,
+                Request::Connect { .. } | Request::Disconnect | Request::Retry
+            )
+        }) {
+            let epoch = self.epoch.load(Ordering::Acquire);
+            if self
+                .active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Ok(busy(id));
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            let task_id = self.next.fetch_add(1, Ordering::Relaxed);
+            if task_id == 0
+                || self.interrupt.load(Ordering::Acquire)
+                || sender
+                    .try_send(Task {
+                        epoch,
+                        conn: conn.clone(),
+                        request: req,
+                        answer: tx,
+                    })
+                    .is_err()
+            {
+                self.active.store(false, Ordering::Release);
+                return Ok(busy(id));
+            }
+            receipt(id, task_id)?;
+            loop {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(reply) => return Ok(reply),
+                    Err(mpsc::RecvTimeoutError::Timeout) if !(d.stopping)() => continue,
+                    Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                }
+            }
+        }
+        let interrupt_guard = if lane == Lane::Emergency && conn.can_interrupt(&req) {
+            if self.interrupt.swap(true, Ordering::AcqRel) {
+                return Ok(busy(id));
+            }
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            Some(Reset(&self.interrupt))
+        } else {
+            None
+        };
+        if interrupt_guard.is_some() {
+            // Bound waiting for a non-cooperative operation. Never remove filters
+            // in parallel with restoration, or execute a timed-out queued release.
+            let start = Instant::now();
+            loop {
+                if (d.stopping)() {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                if start.elapsed() >= Duration::from_secs(15) {
+                    return Ok(busy(id));
+                }
+                if let Ok(mut owner) = d.core.try_lock() {
+                    if (d.stopping)() {
+                        return Err(io::ErrorKind::ConnectionAborted.into());
+                    }
+                    self.invalidate();
+                    let reply = owner.handle(conn, req);
+                    self.invalidate();
+                    return Ok(reply);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        with_running_core(d.core, d.stopping, |owner| {
+            let change = crate::policy::policy(&req.request).mutates;
+            if change {
+                self.invalidate()
+            }
+            let before = owner.revision();
+            let reply = owner.handle(conn, req);
+            if change || owner.revision() != before {
+                self.invalidate()
+            }
+            reply
+        })
+    }
+}
+
+#[test]
+fn snapshot_cache_requires_current_unexpired_non_protected_data() {
+    use crate::core::fakes::{FakeGuard, FakeSession};
+    use crate::diagnostics::Freshness;
+    use crate::protocol::UiState;
+    let ctl = Control::new();
+    let core = Mutex::new(ServiceCore::new(
+        FakeGuard::default(),
+        FakeSession::default(),
+    ));
+    let mut conn = Connection::new();
+    conn.fast_hello(&RequestLine::new(
+        1,
+        Request::Hello {
+            version: PROTOCOL_VERSION,
+            client: "test".into(),
+        },
+    ));
+    let mut owner = core.lock().unwrap();
+    let snapshot = owner.passive_snapshot();
+    for (state, freshness, age, usable) in [
+        (UiState::Unprotected, Freshness::Current, 0, true),
+        (UiState::Unprotected, Freshness::Stale, 0, false),
+        (UiState::Unprotected, Freshness::Current, 2, false),
+        (UiState::Protected, Freshness::Current, 0, false),
+    ] {
+        let mut data = snapshot.clone();
+        let Response::Snapshot { diagnostic, status } = &mut data else {
+            panic!()
+        };
+        status.ui = state;
+        diagnostic.freshness = freshness;
+        ctl.publication.lock().unwrap().captured =
+            Some((Instant::now() - Duration::from_secs(age), data));
+        let mut dispatch = Dispatch {
+            core: &core,
+            conn: &mut conn,
+            lane: Lane::Status,
+            stopping: &|| false,
+        };
+        let reply = ctl
+            .dispatch(
+                &mut dispatch,
+                RequestLine::new(2, Request::ReadSnapshot),
+                |_, _| panic!(),
+            )
+            .unwrap();
+        assert_eq!(reply.line.result.is_some(), usable);
+    }
+}

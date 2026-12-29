@@ -402,6 +402,59 @@ pub struct Connection {
 }
 
 impl Connection {
+    pub(crate) fn permits_passive(&self, req: &RequestLine) -> bool {
+        let rules = policy(&req.request);
+        version_accepted(req.v)
+            && !(self.legacy_hello && rules.refused_after_legacy_hello)
+            && !(req.v < PROTOCOL_VERSION && rules.refused_below_v2)
+            && match rules.gate {
+                Gate::Central(op, crate::policy::Precondition::None) => {
+                    authorize(op, self.caller()).is_ok()
+                }
+                _ => matches!(req.request, Request::Status),
+            }
+    }
+    pub(crate) fn can_interrupt(&self, req: &RequestLine) -> bool {
+        self.hello
+            && !self.legacy_hello
+            && req.v == PROTOCOL_VERSION
+            && matches!(&req.request,Request::ReleaseProtection{confirm} if confirm_ok(confirm))
+            && authorize(Op::Unlock, self.caller()).is_ok()
+    }
+    pub(crate) fn fast_hello(&mut self, req: &RequestLine) -> Reply {
+        let id = req.id;
+        let Request::Hello { version, .. } = &req.request else {
+            unreachable!()
+        };
+        let version = *version;
+        if !version_accepted(req.v) || !version_accepted(version) {
+            return Reply {
+                        line: ResponseLine::err(
+                            id,
+                            ProtocolError::new(
+                                ErrorCode::VersionMismatch,
+                                format!(
+                                    "client speaks protocol version {version}; server speaks {PROTOCOL_VERSION}"
+                                ),
+                            ),
+                        ),
+                        close: true,
+                    };
+        }
+        self.hello = true;
+        self.legacy_hello |= req.v < PROTOCOL_VERSION || version < PROTOCOL_VERSION;
+        Reply {
+            line: ResponseLine::ok(
+                id,
+                Response::Hello {
+                    version: PROTOCOL_VERSION,
+                    server: format!("nextfo-service {}", env!("CARGO_PKG_VERSION")),
+                },
+            ),
+            close: false,
+        }
+    }
+
     /// A fresh connection (no `hello` yet, caller unknown).
     pub fn new() -> Self {
         Self::default()
@@ -766,6 +819,14 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             last_failure: self.diagnostic_failure,
         };
         (report, capture)
+    }
+
+    pub(crate) fn passive_snapshot(&mut self) -> Response {
+        let (diagnostic, capture) = self.diagnose_capture();
+        Response::Snapshot {
+            diagnostic,
+            status: self.status_report(capture),
+        }
     }
 
     fn status_report(&self, capture: Result<GuardSummary, String>) -> StatusReport {
@@ -1145,28 +1206,11 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(180));
                 ok(Response::Disconnected { block_kept: true })
             }
-            Request::Hello { version, .. } => {
-                if !version_accepted(version) {
-                    return Reply {
-                        line: ResponseLine::err(
-                            id,
-                            ProtocolError::new(
-                                ErrorCode::VersionMismatch,
-                                format!(
-                                    "client speaks protocol version {version}; server speaks {PROTOCOL_VERSION}"
-                                ),
-                            ),
-                        ),
-                        close: true,
-                    };
-                }
-                conn.hello = true;
-                conn.legacy_hello |= req.v < PROTOCOL_VERSION || version < PROTOCOL_VERSION;
-                ok(Response::Hello {
-                    version: PROTOCOL_VERSION,
-                    server: format!("nextfo-service {}", env!("CARGO_PKG_VERSION")),
-                })
-            }
+            Request::Hello { .. } => conn.fast_hello(&req),
+            Request::WaitChange { .. } => err(
+                ErrorCode::Unsupported,
+                "notification transport unavailable".into(),
+            ),
             _ if !conn.hello => err(ErrorCode::HelloRequired, "send hello first".into()),
             Request::Status => {
                 // P1-14/S-6: a plain Status must not report Protected for
@@ -1184,13 +1228,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     status: self.status_report(capture),
                 })
             }
-            Request::ReadSnapshot => {
-                let (diagnostic, capture) = self.diagnose_capture();
-                ok(Response::Snapshot {
-                    diagnostic,
-                    status: self.status_report(capture),
-                })
-            }
+            Request::ReadSnapshot => ok(self.passive_snapshot()),
             Request::Diagnose => ok(Response::Diagnosed {
                 report: self.diagnose(),
             }),

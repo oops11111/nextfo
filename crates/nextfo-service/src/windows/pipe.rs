@@ -29,8 +29,9 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use super::pipe_operation::{Buffer, Operation};
 pub use super::pipe_stop::StopSignal;
 use crate::authz::CallerIdentity;
-use crate::pipe_security::{MAX_INSTANCES, PIPE_SDDL};
+use crate::pipe_security::{EMERGENCY_PIPE, MAX_INSTANCES, PIPE_SDDL, STATUS_PIPE};
 use crate::protocol::PIPE_NAME;
+use crate::server::{Control, Lane};
 
 const BUFFER: u32 = 64 * 1024;
 
@@ -105,8 +106,26 @@ impl PipeServer {
         Self::create_instance(name, stop, FILE_FLAG_FIRST_PIPE_INSTANCE)
     }
 
-    pub(super) fn create_pair(stop: StopSignal) -> io::Result<[Self; 2]> {
-        Self::pair_named(PIPE_NAME, stop)
+    /// On a name collision, drop all previously created handles.
+    pub(super) fn create_lanes(stop: StopSignal) -> io::Result<[(Self, Lane); 6]> {
+        Self::lanes_named([PIPE_NAME, STATUS_PIPE, EMERGENCY_PIPE], stop)
+    }
+
+    fn lanes_named(
+        [normal, status, emergency]: [&str; 3],
+        stop: StopSignal,
+    ) -> io::Result<[(Self, Lane); 6]> {
+        let [a, b] = Self::pair_named(normal, stop.clone())?;
+        let [c, d] = Self::pair_named(status, stop.clone())?;
+        let [e, f] = Self::pair_named(emergency, stop)?;
+        Ok([
+            (a, Lane::Normal),
+            (b, Lane::Normal),
+            (c, Lane::Status),
+            (d, Lane::Status),
+            (e, Lane::Emergency),
+            (f, Lane::Emergency),
+        ])
     }
 
     fn pair_named(name: &str, stop: StopSignal) -> io::Result<[Self; 2]> {
@@ -218,7 +237,7 @@ impl PipeServer {
         &self,
         core: &Mutex<crate::core::ServiceCore<G, S>>,
     ) {
-        self.serve_ready(core, || {});
+        self.serve_ready(core, Lane::Normal, &Control::new(), || {});
     }
 
     /// Serves serially until stopped. A close-after-reply gets a bounded,
@@ -227,6 +246,8 @@ impl PipeServer {
     pub(crate) fn serve_ready<G, S>(
         &self,
         core: &Mutex<crate::core::ServiceCore<G, S>>,
+        lane: Lane,
+        control: &Control,
         ready: impl FnOnce(),
     ) where
         G: crate::core::GuardBackend,
@@ -271,7 +292,7 @@ impl PipeServer {
                 break;
             }
             let io = self.io();
-            let served = crate::server::serve_connection_until(
+            let served = crate::server::serve_connection_on_lane(
                 core,
                 BufReader::new(io),
                 self.io(),
@@ -280,6 +301,8 @@ impl PipeServer {
                 // unprivileged.
                 || self.client_identity().map(Some),
                 || self.stop.is_requested(),
+                lane,
+                control,
             );
             if served.is_ok() && !self.stop.is_requested() {
                 let mut drain = PipeIo {
