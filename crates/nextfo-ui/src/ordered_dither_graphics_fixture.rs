@@ -237,7 +237,12 @@ fn run_graphics_child(dithering: bool) {
             Ok(Box::new(CloseAfterFirstUi))
         }),
     )
-    .unwrap_or_else(|_| panic!("owned eframe graphics loop failed"));
+    .unwrap_or_else(|error| {
+        panic!(
+            "owned graphics stage={}",
+            crate::fixture_window_error(&error)
+        )
+    });
 }
 
 struct CloseAfterFirstUi;

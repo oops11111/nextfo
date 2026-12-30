@@ -1325,7 +1325,7 @@ impl NextfoApp {
     fn failure_line(&self, ui: &mut egui::Ui) {
         // A failed front-list read is shown here too when no command
         // failure takes precedence.
-        if let Some(f) = self.vm.last_failure().or(self.vm.list_failure()) {
+        if let Some(f) = self.vm.dashboard_failure() {
             let lang = self.vm.lang;
             let text = match f.code() {
                 Some(code) => format!("{} ({code})", f.key().text(lang)),
@@ -2832,6 +2832,14 @@ mod diagnostic_layout_tests {
 #[cfg(test)]
 #[path = "tray_icon_tests.rs"]
 mod tray_icon_tests;
+
+#[cfg(test)]
+fn create_capture_dir(directory: &std::path::Path) -> std::io::Result<()> {
+    // Only the shared parent may be reused. Never merge evidence from two runs.
+    let parent = directory.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(parent)?;
+    std::fs::create_dir(directory)
+}
 
 #[cfg(test)]
 #[path = "ui_submit_integration_tests.rs"]

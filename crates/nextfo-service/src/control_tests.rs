@@ -62,6 +62,37 @@ fn status_lane_rejects_even_an_admin_mutation() {
     assert_eq!(core.lock().unwrap().guard().unlock_calls, 0);
 }
 #[test]
+fn ordinary_unlock_never_waits_for_or_interrupts_the_owner() {
+    use std::sync::{atomic::Ordering, mpsc};
+    for lane in [Lane::Emergency, Lane::Normal] {
+        let core = fixture();
+        let ctl = Control::new();
+        let held = core.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let lines = exchange(
+                    &core,
+                    &ctl,
+                    lane,
+                    Request::Unlock {
+                        confirm: UNLOCK_CONFIRM.into(),
+                    },
+                );
+                let _ = tx.send(lines);
+            });
+            let reply = rx.recv_timeout(Duration::from_secs(2));
+            let cancelled = ctl.cancellation().load(Ordering::Acquire);
+            drop(held);
+            assert!(!cancelled);
+            let lines = reply.expect("ordinary unlock queued behind the owner");
+            assert_eq!(lines[1].error.as_ref().unwrap().message, BUSY);
+        });
+        assert_eq!(core.lock().unwrap().guard().unlock_calls, 0);
+    }
+}
+
+#[test]
 fn only_confirmed_elevated_release_can_interrupt_setup() {
     let mut conn = Connection::with_caller(Some(standard_user()));
     let hello = RequestLine::new(

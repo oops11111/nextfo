@@ -1401,30 +1401,6 @@ mod tests {
         let _ = fs::remove_file(&link_spec);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn fifo_staged_member_is_rejected_without_blocking() {
-        let dir = TempDir::new();
-        let fifo = dir.path("old-member.bin");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo available on unix test hosts");
-        assert!(status.success());
-        let new_path = dir.path("new-member.bin");
-        fs::write(&new_path, b"new expanded member bytes").unwrap();
-        let spec_path = write_spec(
-            &dir,
-            &fifo.display().to_string(),
-            &new_path.display().to_string(),
-        );
-        assert_eq!(
-            build_from_spec(&spec_path),
-            Err(PackageInputError::InputUnavailable)
-        );
-        let _ = fs::remove_file(&fifo);
-    }
-
     fn journal_manifest(bundle: &PackageInputBundle, attempt: AttemptId) -> Manifest {
         let mut manifest = crate::tests::valid_fixture();
         let old_digest = bundle.old_package_member.sha256.clone();

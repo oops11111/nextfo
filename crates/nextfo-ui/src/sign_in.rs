@@ -208,6 +208,10 @@ mod tests {
             },
         ] {
             let (mut a, rx) = ready(None);
+            a.handle_status(Err(crate::model::Failure::Busy));
+            a.tick_login(Instant::now());
+            assert!(a.login.waiting());
+            assert!(rx.try_recv().is_err());
             a.handle_status(Err(crate::model::Failure::Unreachable));
             a.tick_login(Instant::now());
             assert!(rx.try_recv().is_err());

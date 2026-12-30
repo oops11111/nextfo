@@ -308,7 +308,11 @@ impl Control {
         } else {
             None
         };
-        if interrupt_guard.is_some() {
+        if emergency {
+            // Only an authorized emergency release can wait for cancellation.
+            // Ordinary unlock must not queue behind a setup or race an already
+            // admitted task, including clients using the original pipe.
+            let may_wait = interrupt_guard.is_some();
             // Bound waiting for a non-cooperative operation. Never remove filters
             // in parallel with restoration, or execute a timed-out queued release.
             let start = Instant::now();
@@ -323,10 +327,19 @@ impl Control {
                     if (d.stopping)() {
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     }
+                    if !may_wait
+                        && (self.active.load(Ordering::Acquire)
+                            || self.interrupt.load(Ordering::Acquire))
+                    {
+                        return Ok(busy(id));
+                    }
                     self.invalidate();
                     let reply = owner.handle(conn, req);
                     self.invalidate();
                     return Ok(reply);
+                }
+                if !may_wait {
+                    return Ok(busy(id));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -344,6 +357,57 @@ impl Control {
             reply
         })
     }
+}
+
+#[test]
+fn ordinary_unlock_cannot_overtake_admitted_work_even_with_free_core() {
+    use crate::authz::fakes::elevated_admin;
+    use crate::core::fakes::{FakeGuard, FakeSession};
+    let ctl = Control::new();
+    let core = Mutex::new(ServiceCore::new(
+        FakeGuard {
+            installed: true,
+            ..Default::default()
+        },
+        FakeSession::default(),
+    ));
+    let mut conn = Connection::with_caller(Some(elevated_admin()));
+    conn.fast_hello(&RequestLine::new(
+        1,
+        Request::Hello {
+            version: PROTOCOL_VERSION,
+            client: "test".into(),
+        },
+    ));
+    let mut d = Dispatch {
+        core: &core,
+        conn: &mut conn,
+        lane: Lane::Emergency,
+        stopping: &|| false,
+    };
+    let unlock = |id| {
+        RequestLine::new(
+            id,
+            Request::Unlock {
+                confirm: crate::protocol::UNLOCK_CONFIRM.into(),
+            },
+        )
+    };
+    for flag in [&ctl.active, ctl.interrupt.as_ref()] {
+        flag.store(true, Ordering::Release);
+        let reply = ctl
+            .dispatch(&mut d, unlock(2), |_, _| unreachable!())
+            .unwrap();
+        assert_eq!(reply.line.error.unwrap().message, BUSY);
+        assert_eq!(core.lock().unwrap().guard().unlock_calls, 0);
+        assert!(flag.load(Ordering::Acquire));
+        flag.store(false, Ordering::Release);
+    }
+    let reply = ctl
+        .dispatch(&mut d, unlock(3), |_, _| unreachable!())
+        .unwrap();
+    assert!(matches!(reply.line.result, Some(Response::Unlocked { .. })));
+    assert_eq!(core.lock().unwrap().guard().unlock_calls, 1);
 }
 
 #[test]

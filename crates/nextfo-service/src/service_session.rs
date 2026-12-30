@@ -2734,7 +2734,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_start_unlock_is_honest_and_explicit_disconnect_still_recovers() {
+    fn failed_start_refuses_unlock_until_explicit_disconnect_recovers() {
         use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
         use crate::protocol::{
             Request, RequestLine, Response, UiState, PROTOCOL_VERSION, UNLOCK_CONFIRM,
@@ -2769,19 +2769,16 @@ mod tests {
             .line
             .error
             .is_some());
-        assert!(core
-            .handle(
-                &mut conn,
-                RequestLine::new(
-                    3,
-                    Request::Unlock {
-                        confirm: UNLOCK_CONFIRM.into()
-                    }
-                )
-            )
-            .line
-            .error
-            .is_none());
+        let unlock = || Request::Unlock {
+            confirm: UNLOCK_CONFIRM.into(),
+        };
+        let denied = core.handle(&mut conn, RequestLine::new(3, unlock()));
+        assert_eq!(
+            denied.line.error.unwrap().code,
+            crate::protocol::ErrorCode::DisconnectFirst
+        );
+        assert_eq!(core.guard().unlock_calls, 0);
+        assert!(core.guard().installed);
         let Response::Status { status } = core
             .handle(&mut conn, RequestLine::new(4, Request::Status))
             .line
@@ -2790,7 +2787,7 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(status.ui, UiState::Unprotected);
+        assert!(matches!(status.ui, UiState::Blocked { .. }));
         assert!(core.session().cleanup_pending());
         assert!(core
             .handle(
@@ -2808,7 +2805,12 @@ mod tests {
         assert!(!core.session().cleanup_pending());
         assert_eq!(core.session().host().started.len(), 1);
         assert_eq!(core.session().host().live_pins.get(), 0);
+        assert_eq!(core.guard().unlock_calls, 0);
+        assert!(core.guard().installed);
+        let reply = core.handle(&mut conn, RequestLine::new(7, unlock()));
+        assert!(matches!(reply.line.result, Some(Response::Unlocked { .. })));
         assert_eq!(core.guard().unlock_calls, 1);
+        assert!(!core.guard().installed);
     }
 
     #[test]

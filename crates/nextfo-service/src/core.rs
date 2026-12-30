@@ -1605,8 +1605,15 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 if let Err(e) = authorize(Op::Unlock, conn.caller()) {
                     return err(e.code, e.message);
                 }
-                // An elevated request may arrive before the next UI status tick.
+                // Supervision may retire a failed session. Idle alone is not
+                // restoration evidence: partial startup can retain resources.
                 self.supervise(false);
+                if self.session.cleanup_pending() {
+                    return err(
+                        ErrorCode::DisconnectFirst,
+                        "session cleanup pending; disconnect before unlocking".into(),
+                    );
+                }
                 if self.state == SessionState::Connected {
                     return err(
                         ErrorCode::DisconnectFirst,
@@ -1616,8 +1623,16 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 self.watch = Default::default();
                 match self.guard.unlock() {
                     Ok(u) => {
-                        self.block_reason = None;
+                        // The removal may already have taken effect even if
+                        // readback fails. Invalidate old state; do not replay.
                         self.bump();
+                        if !matches!(self.guard.status(), Ok(guard) if guard.is_clean()) {
+                            return err(
+                                ErrorCode::Failed,
+                                "guard release could not be verified".into(),
+                            );
+                        }
+                        self.block_reason = None;
                         ok(Response::Unlocked {
                             filters_deleted: u.filters_deleted,
                             was_noop: u.was_noop,
@@ -2938,6 +2953,19 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn ordinary_unlock_requires_clean_readback() {
+        let mut core = core_with_block();
+        let mut conn = hello(&mut core);
+        core.guard.fail_status = true;
+        assert_eq!(
+            code(&send(&mut core, &mut conn, unlock())),
+            ErrorCode::Failed
+        );
+        assert_eq!(core.guard.unlock_calls, 1);
+        assert!(!core.guard.installed);
     }
 
     #[test]

@@ -237,6 +237,8 @@ copy_table! {
     FooterProtected => "你的 VPS 运营方可以看到出口流量", "Your VPS operator can see your exit traffic";
 
     // Service pipe not reachable (not a resident state).
+    ServiceBusy => "守卫服务正忙", "Guard service busy";
+    ServiceBusyLine => "保护状态未确认，稍后自动刷新", "Protection unconfirmed. Retrying status automatically.";
     ServiceUnreachable => "未连接到守卫服务", "Guard service not reachable";
     ServiceUnreachableLine => "阻断由服务维持，与本界面是否打开无关", "The block is kept by the service, whether or not this window is open";
 

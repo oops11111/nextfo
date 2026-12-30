@@ -209,7 +209,13 @@ where
                 Err(FetchError::InvalidUrl)
             };
         }
-        crate::http::ensure_resolved_host_global(host, port)
+        crate::http::ensure_resolved_host_global(host, port).inspect_err(|err| {
+            let reason = match err {
+                FetchError::InvalidUrl => "empty_or_non_global",
+                _ => "resolution_failed",
+            };
+            eprintln!("subscription stage=dns reason={reason}");
+        })
     }
     fn http_get(&mut self, url: &str, max: usize) -> Result<Vec<u8>, FetchError> {
         let corpus = Corpus::from_url(url)?;

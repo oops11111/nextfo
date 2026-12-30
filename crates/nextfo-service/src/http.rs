@@ -364,6 +364,8 @@ mod tests {
             "https://10.0.0.5/x",
             "https://192.168.1.1/x",
             "https://169.254.169.254/latest/meta-data",
+            "https://198.18.0.1/x",
+            "https://198.19.255.254/x",
             "https://[::1]/x",
             "https://[fd00::1]/x",
             "https://[fe80::1]/x",

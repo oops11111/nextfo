@@ -155,7 +155,11 @@ fn subscription_fixed_input_native() {
             }),
         )
     });
-    assert!(matches!(result, Ok(Ok(()))), "fixed input window failed");
+    match result {
+        Err(()) => panic!("fixed input stage=ack_required"),
+        Ok(Err(error)) => panic!("fixed input stage={}", crate::fixture_window_error(&error)),
+        Ok(Ok(())) => {}
+    }
     // Window return is NOT subscription, worker-join or safety acceptance.
 }
 

@@ -93,14 +93,15 @@ pulls in the `windows-sys` 0.61 line already in the lockfile. No GPL code.
 | Service crash / kill | not cleaned up by the service | **kept** (persistent WFP filters survive the process) |
 | `service uninstall` (deletion completed) | stopped | **cleared** (guard rules removed; public access restored) |
 | `service uninstall` (only marked for deletion, or SCM call failed) | stopped | **kept**, command exits non-zero (clear it with `guard unlock --i-understand`) |
-| `unlock` request with the exact `confirm` text, from an elevated Administrator | must be idle | removed |
+| `unlock` request with the exact `confirm` text, from an elevated Administrator | idle with no cleanup pending | removed, success requires clean WFP readback |
+| `release_protection` with exact confirmation from an elevated Administrator | requires confirmed blocking, no outstanding cleanup and successful restoration of any active session | removal verified by clean WFP readback |
 | `unlock` (or unlocking `disconnect`) from anyone else | unchanged | **kept** (`forbidden_not_elevated_admin`) |
 | Network change / resume from sleep, re-detect / policy / apply fails | keeps running | previous policy **kept** (`KeptPrevious`), never unlocked |
 | Network change / resume, plan validation fails | stopped, cleanup-pending, manual reconnect | **kept**, never unlocked |
 | `nextfo-cli guard unlock --i-understand` (no service) | n/a | removed |
 
 The stop handler only signals the service loop; the loop stops accepting
-clients, joins the pipe worker, then finalizes the core owner and calls
+clients, joins the dispatcher and pipe workers, then finalizes the core owner and calls
 `on_stop` (which never calls `GuardBackend::unlock`). A heartbeat keeps
 `StopPending` observable while the worker and the cleanup finish, and
 `Stopped` is reported only after both are done: an extra core owner or a
@@ -109,11 +110,40 @@ rather than reporting `Stopped` behind unfinished cleanup. Unit tests:
 `stop_never_unlocks_even_with_unlock_on_exit`,
 `stop_when_idle_touches_nothing`, `stop_with_failed_disconnect_still_keeps_block`.
 
+Ordinary service `Unlock` never cancels an admitted task. It returns busy
+if the core lock is held, a session task is admitted or an interruption is
+in progress. It is not queued for later execution. An idle session can
+still have pending cleanup after failed startup. Complete `service disconnect`
+before requesting unlock in that case.
+
+Only confirmed, authorized `ReleaseProtection` on the emergency pipe can
+request setup cancellation. Its 15-second budget covers **lock acquisition**
+only. A timeout returns busy without scheduling a later release. Neither
+service command treats a failed readback as proof of WFP removal or retention.
+Check state before taking further action.
+
 Recovery when the service is gone or broken is unchanged: run
 `nextfo-cli guard unlock --i-understand` as Administrator; it talks to WFP
-directly and needs no service, pipe, UI, or state file.
+directly and needs no service, pipe, UI, or state file. This separate
+recovery command cannot confirm session cleanup or DNS and route recovery.
 
-## Pipe `\\.\pipe\NextfoGuard`
+## Local control pipes
+
+Each name has two instances (`pipe_security::MAX_INSTANCES = 2`).
+All six listeners must be ready before the service reports Running.
+Each instance serves one connection at a time.
+
+| Pipe | Requests after hello |
+| --- | --- |
+| `\\.\pipe\NextfoGuard` | Normal commands and compatible requests from older clients |
+| `\\.\pipe\NextfoGuard.Status` | `Status`, `Diagnose`, `ReadSnapshot` and `WaitChange` only |
+| `\\.\pipe\NextfoGuard.Emergency` | `Unlock` and `ReleaseProtection` only |
+
+The same authentication and command authorization apply across all names.
+Hello does not wait for the core lock. Network state changes remain serialized.
+For clients advertising `+tasks/1`, `TaskAccepted` acknowledges admission of
+a connect, retry or disconnect. Only the final reply reports the outcome.
+Do not replay an operation after an unknown outcome.
 
 - Security descriptor (SDDL, protected DACL):
   `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012008b;;;IU)`. SYSTEM and
@@ -121,11 +151,9 @@ directly and needs no service, pipe, UI, or state file.
   `FILE_GENERIC_READ | FILE_WRITE_DATA` only (no `FILE_CREATE_PIPE_INSTANCE`,
   no `WRITE_DAC`). No other trustee. The client opens the pipe with exactly
   that mask.
-- `PIPE_REJECT_REMOTE_CLIENTS`, byte mode, one instance,
-  `FILE_FLAG_FIRST_PIPE_INSTANCE` (a squatter cannot pre-create or add an
-  instance while the service runs).
-- One client at a time; the core lock is held only while a request is
-  handled.
+- All instances use `PIPE_REJECT_REMOTE_CLIENTS` and byte mode. The first
+  instance of **each name** uses `FILE_FLAG_FIRST_PIPE_INSTANCE`. A pre-existing
+  endpoint prevents startup. The interactive user cannot add an instance.
 - The client verifies the pipe server before sending anything: the
   process at the other end must run as LocalSystem (queried through
   `GetNamedPipeServerProcessId` and its token SID). Any other server,
@@ -133,10 +161,9 @@ directly and needs no service, pipe, UI, or state file.
   hello. Whether a standard user can query a SYSTEM process token has
   not been confirmed on a live machine; if the query is denied, the
   client refuses the connection rather than connecting.
-- A served connection has a sliding 300-second idle deadline (reset by
-  every transfer carrying data) and closes after 100 consecutive blank
-  lines, so a silent client cannot hold the single pipe instance
-  forever.
+- A served connection has a sliding 300-second idle deadline, a 60-second limit
+  for partial lines and a 900-second absolute connection lifetime. More
+  than 100 consecutive blank lines also closes the connection.
 
 ## Protocol (version 2 since PR-e1; version 1 below is historical)
 
@@ -244,22 +271,15 @@ reboot, crash, service restart, or a CLI session), `guard_unreadable`
 (fail-closed assumption; this also wins while a session runs). A successful
 `unlock` or connect clears the recorded reason.
 
-### Update mechanism: polling (chosen)
+### State notifications and polling
 
-The UI **polls** `status` (about once a second while visible, slower in the
-background) and redraws only when `revision` differs from the last value it
-saw. `revision` grows on every session / block change made through the
-service (connect or retry attempt, disconnect, unlock, service-stop
-disconnect). Changes made outside the service (a CLI `guard unlock`) do not
-bump it, so the UI should also compare `ui` itself.
-
-A long-lived push subscription was rejected for now: the pipe has exactly
-one instance (`pipe_security::MAX_INSTANCES = 1`) and serves one client at
-a time, so a client parked on a subscription would lock every other client
-(including the emergency `guard unlock --via-service`) out. Polling keeps
-each connection short. Because requests are handled one at a time,
-`connecting` is rarely observable through `status`; the UI shows it locally
-while its own `connect` / `retry` request is pending.
+The UI uses `WaitChange` as a hint to refresh and retains a three-second
+poll interval. Only one waiter may hold a status instance, for up to 900 ms
+per wait. A sequence number does not certify protection. `ReadSnapshot` can
+reuse a current snapshot less than one second old only if its UI state is
+not `Protected`. `Status` and `Diagnose` require fresh observations.
+A contended status request can return busy. Changes outside the service
+may not advance its revision.
 
 ### Landing and front sources never cross
 
@@ -605,6 +625,7 @@ or by an agent after the operator's explicit approval; never by a test.
 | Command | Request |
 | --- | --- |
 | `guard status --via-service` | `status` |
+| `guard release --i-understand --via-service` | `release_protection` with confirmation and setup cancellation on the emergency pipe |
 | `guard unlock --i-understand --via-service` | `unlock` with `confirm` (ack checked locally first, exit 2 without it) |
 | `connect --exit-file … --tun --guard --i-understand --via-service` | `connect` (absolute paths; `--clash-bin` / `--wintun-dll` passed as absolute paths and checked by the service; `--wintun-sha256` refused) |
 | `service disconnect` | `disconnect` |

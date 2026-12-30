@@ -1106,17 +1106,21 @@ struct PollBackoff(u8);
 
 impl PollBackoff {
     fn observe(&mut self, status: &Result<StatusReport, Failure>, base: Duration) -> Duration {
-        if matches!(
-            status,
-            Err(Failure::Busy | Failure::Timeout | Failure::Unreachable)
-        ) {
-            let multiplier = 1u32 << self.0.min(2);
-            self.0 = self.0.saturating_add(1);
-            base.saturating_mul(multiplier).min(Duration::from_secs(4))
-        } else {
-            self.0 = 0;
-            base
-        }
+        // Schedule a new passive poll through the interruptible job wait.
+        // Never sleep inside a request or replay a command after contention.
+        let (initial, max_shift) = match status {
+            Err(Failure::Busy) => (base.min(Duration::from_millis(250)), 4),
+            Err(Failure::Timeout | Failure::Unreachable) => (base, 2),
+            _ => {
+                self.0 = 0;
+                return base;
+            }
+        };
+        let multiplier = 1u32 << self.0.min(max_shift);
+        self.0 = self.0.saturating_add(1);
+        initial
+            .saturating_mul(multiplier)
+            .min(Duration::from_secs(4))
     }
 }
 
@@ -1622,12 +1626,85 @@ mod tests {
     }
 
     #[test]
+    fn busy_poll_worker_recovers_only_from_a_new_snapshot() {
+        use nextfo_service::client::{ClientFailure, FailureStage};
+        use nextfo_service::diagnostic_client::SnapshotRead;
+        struct Contended(u8);
+        impl Backend for Contended {
+            fn call(&mut self, _: Request) -> Result<Response, Failure> {
+                panic!("busy snapshot must not trigger a fallback or command");
+            }
+            fn snapshot(&mut self) -> SnapshotRead {
+                self.0 += 1;
+                match self.0 {
+                    1 => SnapshotRead {
+                        diagnostic: unavailable_diagnostic(),
+                        status: None,
+                        snapshot_failure: Some(ReadFailure::Transport(ClientFailure {
+                            kind: FailureKind::Busy,
+                            stage: FailureStage::Read,
+                            outcome_unknown: false,
+                        })),
+                    },
+                    2 => SnapshotRead {
+                        diagnostic: diagnostic(1, 1),
+                        status: Some(status(UiState::Unprotected, 2)),
+                        snapshot_failure: None,
+                    },
+                    _ => panic!("stop was ignored"),
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let (up, updates) = mpsc::channel();
+        let wakes = std::cell::Cell::new(0);
+        let mut backend = Contended(0);
+        run_worker(
+            &mut backend,
+            &rx,
+            &up,
+            &|| {
+                wakes.set(wakes.get() + 1);
+                if wakes.get() == 4 {
+                    tx.send(tag(Job::Stop)).unwrap();
+                }
+            },
+            Duration::ZERO,
+        );
+        let out: Vec<_> = updates.try_iter().map(|u| u.value).collect();
+        assert!(matches!(&out[..],[
+            Update::Diagnostic(_),Update::Status(Err(Failure::Busy)),
+            Update::Diagnostic(_),Update::Status(Ok(s))
+        ] if s.ui==UiState::Unprotected));
+        assert_eq!(backend.0, 2);
+    }
+
+    #[test]
+    fn busy_poll_rechecks_quickly_then_backs_off_and_resets() {
+        let mut backoff = PollBackoff::default();
+        for ms in [250, 500, 1000, 2000, 4000, 4000] {
+            assert_eq!(
+                backoff.observe(&Err(Failure::Busy), POLL_INTERVAL),
+                Duration::from_millis(ms)
+            );
+        }
+        assert_eq!(
+            backoff.observe(&Ok(status(UiState::Unprotected, 1)), POLL_INTERVAL),
+            POLL_INTERVAL
+        );
+        assert_eq!(
+            backoff.observe(&Err(Failure::Busy), POLL_INTERVAL),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
     fn status_failures_keep_their_class_and_backoff_is_bounded() {
         let mut backoff = PollBackoff::default();
         let base = Duration::from_secs(1);
         for expected in [1, 2, 4, 4] {
             assert_eq!(
-                backoff.observe(&Err(Failure::Busy), base),
+                backoff.observe(&Err(Failure::Unreachable), base),
                 Duration::from_secs(expected)
             );
         }

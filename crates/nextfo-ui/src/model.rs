@@ -1775,6 +1775,14 @@ impl ViewModel {
         self.last_failure.or(self.link_failure)
     }
 
+    /// Poll contention is already explained in the heading. Never hide an
+    /// independent command failure, even when that command also returned Busy.
+    pub fn dashboard_failure(&self) -> Option<Failure> {
+        self.last_failure
+            .or(self.link_failure.filter(|e| *e != Failure::Busy))
+            .or(self.list_failure)
+    }
+
     /// Check line (protected only).
     /// True when a past check learned this exit has no check address,
     /// so the Check action is greyed out until a new import.
@@ -1810,6 +1818,7 @@ impl ViewModel {
     pub fn state_word(&self) -> Key {
         match self.resident() {
             Some(r) => r.word(),
+            None if self.link_failure == Some(Failure::Busy) => Key::ServiceBusy,
             None => Key::ServiceUnreachable,
         }
     }
@@ -1819,6 +1828,7 @@ impl ViewModel {
     pub fn state_line(&self) -> Option<Key> {
         match self.resident() {
             Some(r) => r.line(),
+            None if self.link_failure == Some(Failure::Busy) => Some(Key::ServiceBusyLine),
             None => Some(Key::ServiceUnreachableLine),
         }
     }
@@ -2979,6 +2989,28 @@ pub(crate) mod tests {
                 assert!(vm.pending.is_none());
             }
         }
+    }
+
+    #[test]
+    fn busy_poll_invalidates_protection_without_claiming_disconnection() {
+        let mut vm = vm_in(UiState::Protected);
+        assert!(vm.apply_poll(Err(Failure::Busy)));
+        assert_eq!(vm.resident(), None);
+        assert_eq!(vm.tray_shape(), Shape::HollowCircle);
+        assert_eq!(vm.main_button().action, MainAction::Refresh);
+        assert!(vm.unlock_available());
+        assert_eq!(vm.state_word().zh(), "守卫服务正忙");
+        assert_eq!(vm.state_line(), Some(Key::ServiceBusyLine));
+        assert_eq!(vm.dashboard_failure(), None);
+        vm.last_failure = Some(Failure::Busy);
+        assert_eq!(vm.dashboard_failure(), Some(Failure::Busy));
+        vm.last_failure = None;
+        assert!(vm.apply_poll(Err(Failure::Unreachable)));
+        assert_eq!(vm.state_word(), Key::ServiceUnreachable);
+        assert!(vm.apply_poll(Err(Failure::Busy)));
+        assert!(vm.apply_poll(Ok(status(UiState::Unprotected, 1))));
+        assert_eq!(vm.state_word(), Key::StateUnprotected);
+        assert_eq!(vm.last_failure(), None);
     }
 
     #[test]

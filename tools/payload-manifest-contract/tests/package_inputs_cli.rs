@@ -56,6 +56,31 @@ fn invoke(command: &str, spec: &Path, output: &Path) -> Output {
         .expect("run the local offline input tool")
 }
 
+// Keep external process creation out of the journal unit-test process.
+// A fork can transiently retain another thread's file lock until exec,
+// even with close-on-exec descriptors.
+#[cfg(unix)]
+#[test]
+fn fifo_staged_member_is_rejected_without_blocking() {
+    use nextfo_payload_manifest_contract::package_inputs::{build_from_spec, PackageInputError};
+    let dir = TempDir::new();
+    let fifo = dir.path("old-member.bin");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo available on unix test hosts");
+    assert!(status.success());
+    let new_path = dir.path("new-member.bin");
+    fs::write(&new_path, b"new expanded member bytes").unwrap();
+    let spec_path = dir.path("spec.txt");
+    fs::write(&spec_path, spec_text(&fifo, &new_path)).unwrap();
+    assert_eq!(
+        build_from_spec(&spec_path),
+        Err(PackageInputError::InputUnavailable)
+    );
+    fs::remove_file(&fifo).unwrap();
+}
+
 #[test]
 fn cli_generate_is_reproducible_and_readback_is_verified() {
     let dir = TempDir::new();

@@ -238,6 +238,7 @@ pub(super) fn draw_diagnostic_content(
                     | Key::StateBlocked
                     | Key::StateConnecting
                     | Key::StateUnprotected
+                    | Key::ServiceBusy
                     | Key::ServiceUnreachable
             ) =>
         {

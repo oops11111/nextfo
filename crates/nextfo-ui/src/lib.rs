@@ -43,5 +43,15 @@ mod ordered_dither_tests;
 #[cfg(all(test, windows))]
 mod ordered_dither_graphics_fixture;
 
+#[cfg(all(test, windows))]
+fn fixture_window_error(error: &eframe::Error) -> &'static str {
+    match error {
+        eframe::Error::OpenGL(_) => "opengl",
+        eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..) => "gl_context",
+        eframe::Error::Winit(_) | eframe::Error::WinitEventLoop(_) => "window_loop",
+        eframe::Error::AppCreation(_) => "app_creation",
+    }
+}
+
 #[cfg(windows)]
 pub mod app;

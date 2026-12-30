@@ -683,7 +683,7 @@ fn native() -> Result<(), ()> {
     selection_none()?;
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/d-live/ui-reconnect-own-window-native");
-    std::fs::create_dir(&directory).map_err(|_| ())?;
+    super::create_capture_dir(&directory).map_err(|_| ())?;
     let (jobs, rx) = mpsc::channel();
     let (updates, up) = mpsc::channel();
     // Both the Vm and worker retain the admitted None, never an implicit error fallback.

@@ -581,13 +581,18 @@ fn with_ack(ack: Option<&str>, work: impl FnOnce() -> Result<(), ()>) -> Result<
     work()
 }
 fn native_run(ack: Option<&str>) -> Result<(), ()> {
+    if !gate(ack) {
+        eprintln!("submit stage=ack_required");
+    }
     with_ack(ack, native_body)
 }
 fn native_body() -> Result<(), ()> {
     use winit::platform::windows::EventLoopBuilderExtWindows;
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/d-live/ui-submit-own-window-native");
-    std::fs::create_dir(&directory).map_err(|_| ())?; // existing output is never overwritten
+    super::create_capture_dir(&directory).map_err(|err| {
+        eprintln!("submit stage=capture_directory kind={:?}", err.kind());
+    })?;
     let (jobs, rx) = mpsc::channel();
     let (updates, up) = mpsc::channel();
     let worker = std::thread::Builder::new()
@@ -637,11 +642,18 @@ fn native_body() -> Result<(), ()> {
     // Outer scope owns the actual JoinHandle even when native window creation fails.
     // Stop is queued once. Join may wait for a real outstanding OS operation; no detach/kill/replay.
     let joined = owner.finish();
-    if window.is_ok() && joined && accepted.load(std::sync::atomic::Ordering::SeqCst) {
-        Ok(())
-    } else {
-        Err(())
+    if let Err(error) = window {
+        eprintln!(
+            "submit stage={} joined={joined}",
+            crate::fixture_window_error(&error)
+        );
+        return Err(());
     }
+    if !joined || !accepted.load(std::sync::atomic::Ordering::SeqCst) {
+        eprintln!("submit stage=completion joined={joined}");
+        return Err(());
+    }
+    Ok(())
 }
 #[test]
 #[ignore = "real own native window + installed pipe + confirmed elevation; Root recovery/baseline approval required"]
@@ -651,6 +663,29 @@ fn ui_submit_own_window_native() {
         native_run(ack.as_deref()).is_ok(),
         "own-window-submit fixed failure; not native acceptance"
     );
+}
+
+#[test]
+fn capture_dir_bootstraps_parent_but_never_reuses_evidence() {
+    let root = std::env::temp_dir().join(format!(
+        "nextfo-capture-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let parent = root.join("d-live");
+    let out = parent.join("submit");
+    super::create_capture_dir(&out).unwrap();
+    assert_eq!(
+        super::create_capture_dir(&out).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    std::fs::remove_dir(out).unwrap();
+    std::fs::remove_dir(parent).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 #[test]

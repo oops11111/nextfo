@@ -82,11 +82,13 @@ fn open_fixture(dir: &Path, role: &str) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(process) }
 }
 
+#[track_caller]
 fn assert_exit(process: &OwnedHandle, timeout: u32, expected: u32) {
     // SAFETY: the process remains pinned across the bounded wait.
     assert_eq!(
         unsafe { WaitForSingleObject(process.as_raw_handle(), timeout) },
-        expected
+        expected,
+        "fixture process wait; timeout_ms={timeout}"
     );
 }
 
