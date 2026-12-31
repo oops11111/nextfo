@@ -376,6 +376,9 @@ pub trait SessionHost {
     fn recover_interrupted(&mut self) -> bool {
         false
     }
+    fn fatal_tun_evidence(&self, _running: &Self::Running) -> Option<crate::audit::TunEvidence> {
+        None
+    }
     /// Report a fatal observation before teardown. Only the owner may stop.
     fn health_failure(
         &mut self,
@@ -947,6 +950,9 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             self.plan_authority.session_changed();
         }
         self.observation_context = Some(context);
+    }
+    fn fatal_tun_evidence(&self) -> Option<crate::audit::TunEvidence> {
+        self.host.fatal_tun_evidence(&self.running.as_ref()?.0)
     }
     fn supervision_failure(
         &mut self,

@@ -587,13 +587,14 @@ pub(super) fn restore_exact(
 // Split defaults are installed by the child. A restarted service has no
 // create receipt for those routes. Never infer ownership from their shape.
 pub(super) fn check_splits(runner: &dyn Runner) -> Result<(), TunSessionError> {
+    let adapter = crate::clashrs_config::TUN_ADAPTER_NAME;
     let (gateway, _) = crate::clashrs_config::TUN_GATEWAY
         .split_once('/')
         .expect("fixed TUN prefix");
     let script = format!(
         r#"{PS_UTF8}$ErrorActionPreference = 'Stop'
 $left = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |
-  Where-Object {{ $_.DestinationPrefix -in @('0.0.0.0/1','128.0.0.0/1') -and $_.NextHop -eq '{gateway}' }})
+  Where-Object {{ $_.DestinationPrefix -in @('0.0.0.0/1','128.0.0.0/1') -and ($_.NextHop -eq '{gateway}' -or ($_.NextHop -eq '0.0.0.0' -and $_.InterfaceAlias -eq '{adapter}')) }})
 if ($left.Count -ne 0) {{ exit 2 }}
 [Console]::Out.Write('{{"state":"absent"}}')
 exit 0"#

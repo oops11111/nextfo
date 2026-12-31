@@ -224,6 +224,7 @@ pub struct WindowsTunSteps {
     /// S-13 live TUN-presence probe throttle / consecutive-miss count.
     last_tun_presence_probe: Option<Instant>,
     tun_presence_misses: u32,
+    fatal_path: Option<TunPathObservation>,
     /// G-17: LUID observed at setup; the live probe must match it, not
     /// merely find some up adapter with the TUN name.
     tun_luid: Option<u64>,
@@ -425,6 +426,7 @@ impl WindowsTunSteps {
                 recorded_dns_applied: false,
                 last_tun_presence_probe: None,
                 tun_presence_misses: 0,
+                fatal_path: None,
                 tun_luid: None,
             },
             hop,
@@ -536,7 +538,13 @@ pub enum HealthFailure {
 }
 
 impl WindowsTunSteps {
+    /// Only the failed sample, never a previous successful observation.
+    pub fn fatal_path(&self) -> Option<TunPathObservation> {
+        self.fatal_path
+    }
+
     pub fn check_health(&mut self) -> Result<(), HealthFailure> {
+        self.fatal_path = None;
         if self.invalidated {
             return Err(HealthFailure::Plan);
         }
@@ -596,6 +604,7 @@ impl WindowsTunSteps {
         };
         self.tun_presence_misses = self.tun_presence_misses.saturating_add(1);
         if tun_presence_miss_is_fatal(self.tun_presence_misses) {
+            self.fatal_path = path;
             Err(failure)
         } else {
             Ok(())
@@ -686,6 +695,7 @@ impl TunSteps for WindowsTunSteps {
     }
 
     fn restore(&mut self) -> Result<(), String> {
+        self.fatal_path = None;
         self.tun_luid = None;
         self.recorded_tun_ready = false;
         self.recorded_dns_applied = false;

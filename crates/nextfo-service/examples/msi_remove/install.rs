@@ -9,7 +9,12 @@ use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 
 #[link(name = "msi")]
 extern "system" {
-    fn MsiGetPropertyW(install: u32, property: *const u16, buf: *mut u16, len: *mut u32) -> u32;
+    pub(super) fn MsiGetPropertyW(
+        install: u32,
+        property: *const u16,
+        buf: *mut u16,
+        len: *mut u32,
+    ) -> u32;
     fn MsiEnumProductsExW(
         product: *const u16,
         sid: *const u16,
@@ -34,7 +39,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn read_value(read: impl FnOnce(*mut u16, *mut u32) -> u32) -> Result<String, ()> {
+pub(super) fn read_value(read: impl FnOnce(*mut u16, *mut u32) -> u32) -> Result<String, ()> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     if read(buf.as_mut_ptr(), &mut len) != 0 || len == 0 || len as usize >= buf.len() {

@@ -60,7 +60,7 @@ labels!(dns, DnsEvidence, {
 labels!(failure_stage, FailureStage, {
     Prepare => "前期准备", "Preparation";
     Guard => "守卫", "Guard";
-    Tun => "启动 TUN", "TUN startup";
+    Tun => "TUN 健康检查", "TUN health check";
     Dns => "设置 DNS", "DNS setup";
     Connect => "建立连接", "Connection";
     Restore => "恢复资源", "Resource recovery";

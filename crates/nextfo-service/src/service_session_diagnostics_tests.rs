@@ -10,6 +10,7 @@ fn supervised_stop_retires_only_confirmed_owners_and_keeps_the_block() {
     for (network, fail) in [(false, false), (false, true), (true, false), (true, true)] {
         let admin = elevated_admin();
         let mut host = host_for(&admin.sid);
+        let audit = crate::audit::MemorySink::default();
         host.fatal_probe = !network;
         host.invalid_plan = network;
         host.child_observation = Some(d::ProcessObservation::Running);
@@ -22,7 +23,7 @@ fn supervised_stop_retires_only_confirmed_owners_and_keeps_the_block() {
                 ..Default::default()
             },
             ServiceSession::new(host),
-        );
+        ).with_audit(audit.clone());
         let mut conn = Connection::with_caller(Some(admin));
         let mut id = 0;
         macro_rules! call {
@@ -50,6 +51,10 @@ fn supervised_stop_retires_only_confirmed_owners_and_keeps_the_block() {
         let stops =
             |s: &ServiceSession<FakeHost>| s.host.log.iter().filter(|v| *v == "stop").count();
         assert_eq!(stops(core.session()), 1);
+        assert_eq!(
+            audit.records().iter().filter(|row| row.op == crate::audit::AuditOp::TunHealth).count(),
+            usize::from(!network)
+        );
         assert_eq!(core.session().host.live_pins.get(), usize::from(fail));
         assert!(core.guard().installed);
         let Response::Diagnosed { report } = call!(Request::Diagnose).result.unwrap() else {

@@ -133,6 +133,9 @@ pub trait SessionBackend {
     fn set_observation_context(&mut self, context: d::ObservationContext) {
         self.set_diagnostic_generation(context.stamp);
     }
+    fn fatal_tun_evidence(&self) -> Option<crate::audit::TunEvidence> {
+        None
+    }
     /// Refresh callbacks only check plan invalidation. Status ticks also probe health.
     fn supervision_failure(&mut self, _refresh_only: bool) -> Option<d::DiagnosticFailure> {
         None
@@ -721,6 +724,15 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         self.watch = Default::default();
         self.advance_diagnostics();
         self.note_diagnostic_failure(failure.stage, failure.kind);
+        if failure.stage == d::FailureStage::Tun {
+            self.audit.record(&AuditRecord::now(
+                None,
+                AuditOp::TunHealth,
+                AuditOutcome::TunFailure {
+                    evidence: self.session.fatal_tun_evidence(),
+                },
+            ));
+        }
         if self.session.disconnect().is_ok() && !self.session.cleanup_pending() {
             self.state = SessionState::Idle;
             self.unlock_on_exit = false;

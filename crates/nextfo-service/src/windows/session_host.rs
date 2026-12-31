@@ -241,6 +241,16 @@ impl SessionHost for WindowsHost {
         .is_ok()
     }
 
+    fn fatal_tun_evidence(&self, running: &Running) -> Option<crate::audit::TunEvidence> {
+        let path = running.steps.fatal_path()?;
+        Some(crate::audit::TunEvidence {
+            adapter_up: path.adapter_up,
+            gateway_address: path.gateway_address,
+            lower_split: path.lower_split,
+            upper_split: path.upper_split,
+        })
+    }
+
     fn health_failure(
         &mut self,
         running: &mut Running,

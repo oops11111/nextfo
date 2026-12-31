@@ -292,6 +292,7 @@ copy_table! {
     ConnRoute => "无法确认网卡默认路由", "Physical default route unavailable";
     ConnResolve => "第一跳地址解析失败", "First hop resolution failed";
     ConnGuardOne => "守卫第一阶段失败", "Guard phase one failed";
+    ConnTunPath => "上次隧道检查失败，请检查网卡和路由", "Last tunnel check failed. Check the adapter and routes";
     ConnTun => "TUN 启动失败", "TUN startup failed";
     ConnGuardTwo => "守卫第 2 阶段失败", "Guard phase two failed";
     ConnDns => "DNS 设置失败", "DNS setup failed";

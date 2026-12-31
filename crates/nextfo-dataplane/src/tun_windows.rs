@@ -676,8 +676,8 @@ try {{
     $address = @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
       Where-Object {{ $_.IPAddress -eq '{gateway}' -and $_.PrefixLength -eq {prefix} -and $_.AddressState -eq 'Preferred' }}).Count -gt 0
     $routes = @(Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
-    $lower = @($routes | Where-Object {{ $_.DestinationPrefix -eq '0.0.0.0/1' }}).Count -gt 0
-    $upper = @($routes | Where-Object {{ $_.DestinationPrefix -eq '128.0.0.0/1' }}).Count -gt 0
+    $lower = @($routes | Where-Object {{ $_.DestinationPrefix -eq '0.0.0.0/1' -and ($_.NextHop -eq '{gateway}' -or $_.NextHop -eq '0.0.0.0') }}).Count -gt 0
+    $upper = @($routes | Where-Object {{ $_.DestinationPrefix -eq '128.0.0.0/1' -and ($_.NextHop -eq '{gateway}' -or $_.NextHop -eq '0.0.0.0') }}).Count -gt 0
   }}
 }} catch {{ }}
 @{{ up = $up; address = $address; lowerRoute = $lower; upperRoute = $upper }} | ConvertTo-Json -Compress
@@ -775,8 +775,8 @@ try {{
     $address = @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
       Where-Object {{ $_.IPAddress -eq '{gateway}' -and $_.PrefixLength -eq {prefix} -and $_.AddressState -eq 'Preferred' }}).Count -gt 0
     $routes = @(Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
-    $lower = @($routes | Where-Object {{ $_.DestinationPrefix -eq '0.0.0.0/1' -and $_.NextHop -eq '{gateway}' }}).Count -gt 0
-    $upper = @($routes | Where-Object {{ $_.DestinationPrefix -eq '128.0.0.0/1' -and $_.NextHop -eq '{gateway}' }}).Count -gt 0
+    $lower = @($routes | Where-Object {{ $_.DestinationPrefix -eq '0.0.0.0/1' -and ($_.NextHop -eq '{gateway}' -or $_.NextHop -eq '0.0.0.0') }}).Count -gt 0
+    $upper = @($routes | Where-Object {{ $_.DestinationPrefix -eq '128.0.0.0/1' -and ($_.NextHop -eq '{gateway}' -or $_.NextHop -eq '0.0.0.0') }}).Count -gt 0
   }}
   $v4 = Get-DnsClientServerAddress -InterfaceIndex {egress_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue
   $v6 = Get-DnsClientServerAddress -InterfaceIndex {egress_index} -AddressFamily IPv6 -ErrorAction SilentlyContinue
@@ -1906,6 +1906,9 @@ pub(super) fn cleanup_split_defaults(runner: &dyn Runner) -> Result<(), String> 
          }}\n\
          function Remove-SplitDefault {{\n\
            param([string]$destination)\n\
+           # On-link alone does not establish ownership. Leave it pending, never remove it.\n\
+           $onLink = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop | Where-Object {{ $_.DestinationPrefix -eq $destination -and $_.NextHop -eq '0.0.0.0' -and $_.InterfaceAlias -eq '{TUN_ADAPTER_NAME}' }})\n\
+           if ($onLink.Count -ne 0) {{ return 'conflict' }}\n\
            if ($adapters.Count -ne 1) {{\n\
              if (@(Get-SplitRows $destination).Count -eq 0) {{ return 'absent' }}\n\
              return 'conflict'\n\
@@ -2301,6 +2304,8 @@ mod tests {
         assert!(script.contains("InterfaceOperationalStatus"));
         assert!(script.contains(".Name -ceq 'nextfo'"));
         assert!(script.contains("PrefixLength -eq 24"));
+        assert_eq!(script.matches("$_.NextHop -eq '198.18.0.1'").count(), 2);
+        assert_eq!(script.matches("$_.NextHop -eq '0.0.0.0'").count(), 2);
         assert!(!script.contains("InterfaceDescription"));
     }
 
@@ -3429,6 +3434,8 @@ mod tests {
         assert!(script.contains("Get-NetAdapter -Name 'nextfo'"), "{script}");
         assert!(script.contains("198.18.0.1"), "{script}");
         assert!(script.contains("Remove-NetRoute"), "{script}");
+        assert!(script.contains("$_.NextHop -eq '0.0.0.0' -and $_.InterfaceAlias -eq 'nextfo'"));
+        assert!(script.contains("if ($onLink.Count -ne 0) { return 'conflict' }"));
         assert!(
             script.contains("$_.DestinationPrefix -eq $destination")
                 && script.contains("$_.InterfaceIndex -eq $adapters[0].ifIndex")

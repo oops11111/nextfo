@@ -5,6 +5,8 @@
 mod cleanup;
 #[path = "msi_remove/install.rs"]
 mod install;
+#[path = "msi_remove/rollback.rs"]
+mod rollback;
 use nextfo_service::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
 use std::{
     ffi::OsStr,
@@ -478,7 +480,17 @@ impl Removal for Local {
         let pid = self
             .service()?
             .query_status()
-            .map_err(|_| Failure::Query)?
+            .map_err(|error| {
+                let code = match error {
+                    windows_service::Error::Winapi(e) => e.raw_os_error(),
+                    _ => None,
+                };
+                info(
+                    self.install,
+                    &format!("U03 QueryServiceStatusEx win32={code:?}"),
+                );
+                Failure::Query
+            })?
             .process_id
             .filter(|pid| *pid != 0)
             .ok_or(Failure::Identity)?;
@@ -491,6 +503,8 @@ impl Removal for Local {
             )
         };
         if handle.is_null() {
+            let code = std::io::Error::last_os_error().raw_os_error();
+            info(self.install, &format!("U03 OpenProcess win32={code:?}"));
             return Err(Failure::Query);
         }
         self.process = Some(unsafe { OwnedHandle::from_raw_handle(handle) });
@@ -553,6 +567,14 @@ impl Removal for Local {
         Ok(())
     }
     fn unlock(&mut self) -> Result<()> {
+        // Arm rollback only after identity and restoration checks succeeded.
+        let status = nextfo_guard::engine::status().map_err(|_| Failure::Guard)?;
+        let state = if self.service.is_some() {
+            Some(self.state()?)
+        } else {
+            None
+        };
+        rollback::save(self.install, state, !status.is_clean())?;
         info(self.install, "WFP unlock begin");
         if nextfo_guard::emergency_unlock(true).is_err() {
             info(self.install, "WFP unlock failed");
@@ -709,7 +731,7 @@ fn report(install: u32, error: Failure) {
         Failure::CleanupBusy=>"服务已移除，数据仍被占用，清理未完成。请关闭占用程序后重试卸载。 (U11)",
         Failure::Data=>"服务已移除，数据清理未完成。请检查目录结构、权限和待恢复状态后重试卸载。 (U08)",
         Failure::Identity=>"守卫服务与本安装包不匹配，未删除服务。 (U02)",
-        Failure::Query=>"无法核实守卫服务状态，请检查管理员权限。 (U03)",
+        Failure::Query=>"无法核实守卫服务状态，请查看安装日志中的失败步骤和错误码。 (U03)",
         Failure::Stop=>"守卫未正常停止。请检查服务状态后重试卸载。 (U04)",
         Failure::Delete=>"无法删除守卫服务。请检查权限后重试卸载。 (U05)",
         Failure::Pending=>"未确认守卫已停止或删除。请关闭服务管理窗口，稍后重试卸载。 (U06)",
@@ -755,7 +777,7 @@ pub extern "system" fn NextfoRollbackGuard(install: u32) -> u32 {
             return 1603;
         }
         info(install, "rollback guard restore begin");
-        match restore_guard_after_rollback(install) {
+        match restore_guard_after_rollback(install).and_then(|()| rollback::clear(install)) {
             Ok(()) => {
                 info(install, "rollback guard restore ok");
                 0
@@ -781,6 +803,16 @@ fn authorized_rollback(install: u32) -> bool {
     correct_phase && nextfo_service::windows::pipe::system_installer_identity()
 }
 fn restore_guard_after_rollback(install: u32) -> Result<()> {
+    let Some(before) = rollback::load(install)? else {
+        info(install, "rollback: removal never reached unlock, no change");
+        return Ok(());
+    };
+    if before.block {
+        restore_block(install)?;
+    }
+    if !before.present {
+        return Ok(());
+    }
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -798,7 +830,7 @@ fn restore_guard_after_rollback(install: u32) -> Result<()> {
         // Removal did not delete the service. Only touch a registration
         // that is exactly ours, and start it if it is stopped.
         local.verify()?;
-        if local.state()? == ServiceState::Stopped {
+        if before.running && local.state()? == ServiceState::Stopped {
             local
                 .service()?
                 .start::<&str>(&[])
@@ -809,10 +841,14 @@ fn restore_guard_after_rollback(install: u32) -> Result<()> {
         // Files are restored before this action runs (rollback script
         // order), so the registered executable exists again.
         let exe = format!(r"{}\Nextfo\nextfo-cli.exe", program_files()?);
-        nextfo_service::windows::scm::install(std::path::Path::new(&exe))
+        nextfo_service::windows::scm::register(std::path::Path::new(&exe), before.running)
             .map_err(|_| Failure::Delete)?;
-        info(install, "rollback: guard service re-registered and started");
+        info(install, "rollback: guard service registration restored");
     }
+    Ok(())
+}
+
+fn restore_block(install: u32) -> Result<()> {
     // Re-block only when removal actually unlocked. A still-installed
     // session policy is left alone; an unreadable status fails closed
     // by reporting, never by assuming protection.
@@ -881,6 +917,9 @@ fn execute(install: u32, commit: bool) -> u32 {
                     local.check_clean()?;
                     let outcome = cleanup::cleanup().map_err(cleanup_failure)?;
                     info(install, "managed data cleanup ok");
+                    if rollback::clear(install).is_err() {
+                        info(install, "rollback metadata cleanup failed");
+                    }
                     if outcome == cleanup::Completion::Preserved {
                         info(
                             install,

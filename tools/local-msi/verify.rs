@@ -153,7 +153,7 @@ fn main() {
             prop("ProductCode"),
             "{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}"
         );
-        assert_eq!(prop("ProductVersion"), "0.1.22");
+        assert_eq!(prop("ProductVersion"), "0.1.24");
         let service = |col| {
             cell(
                 db,
@@ -164,7 +164,10 @@ fn main() {
             )
         };
         assert_eq!(service("Name"), "NextfoGuard");
-        assert_eq!(service("Event"), "3");
+        // Install start/stop and uninstall stop, never delete or restart on removal.
+        let event = service("Event").parse::<u16>().unwrap();
+        assert_eq!(event, 1 | 2 | 32);
+        assert_eq!(event & (8 | 16 | 128), 0);
         assert_eq!(service("Wait"), "1");
         let key = cell(
             db,
@@ -222,6 +225,7 @@ fn main() {
             setter,
             check,
             "NextfoRequireRollback",
+            "NextfoRemovalId",
             "NextfoRollbackGuard",
             action,
             commit,
@@ -252,6 +256,26 @@ fn main() {
                 "Condition",
                 "Action",
                 "NextfoRollbackGuard"
+            ),
+            c
+        );
+        for (col, value) in [
+            ("Type", "1"),
+            ("Source", "GuardAction"),
+            ("Target", "NextfoRemovalId"),
+        ] {
+            assert_eq!(
+                cell(db, "CustomAction", col, "Action", "NextfoRemovalId"),
+                value
+            );
+        }
+        assert_eq!(
+            cell(
+                db,
+                "InstallExecuteSequence",
+                "Condition",
+                "Action",
+                "NextfoRemovalId"
             ),
             c
         );

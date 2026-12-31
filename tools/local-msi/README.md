@@ -1,4 +1,4 @@
-# Nextfo local MSI authoring (0.1.22)
+# Nextfo local MSI authoring (0.1.24)
 
 These Windows x64 authoring and readback tools accompany the Rust host. The
 workspace build alone does not supply the reviewed recipient materials or a
@@ -24,10 +24,10 @@ the staging tree or any user configuration.
   the native Program Files root is eligible, with no registered guard or
   existing machine-wide Nextfo product. There is no recursive overwrite.
 
-## Updating the matching 0.1.20 or 0.1.21 installation
+## Updating the matching 0.1.20 through 0.1.23 installation
 
 Disconnect and explicitly unlock, then exit the tray UI. Leave NextfoGuard
-running. Confirm the machine product is 0.1.20 or 0.1.21 with ProductCode
+running. Confirm the machine product is 0.1.20 through 0.1.23 with ProductCode
 `{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}`. From the package directory use
 `msiexec.exe /i "<original-package-name>.msi" REINSTALL=ALL REINSTALLMODE=vamus`
 using a copy of the new package under the original registered MSI filename in a new folder. A different basename can trigger Windows Installer error 1316. For fresh installs omit both
@@ -48,12 +48,17 @@ target, arguments, ownership and action order, and that it is the only
 shortcut row.
 
 Only full removal schedules the privileged drain, WFP unlock and SCM removal.
-A rollback custom action is sequenced immediately before the removal action:
-if a later uninstall step fails and MSI rolls back, it re-registers and
-starts the guard service (files are restored first) and re-applies a
-block-only WFP policy when the guard had been unlocked, so the product is
-not left registered but unprotected. The drained session is not restored;
-reconnect from the UI.
+NextfoRemovalId generates a fresh nonce for the removal, rollback and
+commit actions. Before unlocking, the SYSTEM action writes and reads back
+a DWORD named Nextfo.Uninstall.<nonce> under HKLM\SOFTWARE. It records
+service presence, running state and whether WFP was nonempty. Rollback
+before that checkpoint makes no protection changes. Later rollback restores
+the recorded service registration and running state and only reapplies
+blocking if WFP was previously nonempty and is now clean. Commit and
+successful rollback clear the value. An interrupted transaction can leave
+an unused value whose nonce is never reused. The drained session requires
+a new connection. For U03 after session drain begins, check the MSI log
+for QueryServiceStatusEx or OpenProcess and its Win32 error code.
 Preflight checks the data tree before service removal. At commit, the
 installer checks and pins the tree again before deleting recognized
 machine-owned files. It preserves other trusted regular files and their
@@ -97,3 +102,14 @@ NEXTFO_MSI_INPUT_SHA256 (approved archive digest) to enable the separate
 MSI artifact. Missing both produces a host-only notice. Partial settings
 or invalid materials fail packaging. The independent artifact job does
 not attest to test success, grant release clearance or publish a release.
+
+## Uninstall with the guard running
+
+The service control entry declares stop on removal for NextfoGuard on the
+CLI component. The deferred NextfoRemoveGuard action still owns the full
+removal sequence. Standard stop and start actions run only for updates.
+Keep Restart Manager shutdown disabled so network recovery happens first.
+On a test VM, exit the tray UI, leave the service running and uninstall
+from Settings. Check for a files-in-use prompt, confirm the service is gone
+and verify network recovery. Repeat with another application holding a file
+to check that unrelated locks are still reported.

@@ -475,6 +475,7 @@ pub enum ConnectIssue {
     Resolve,
     GuardOne,
     Tun,
+    TunPath,
     GuardTwo,
     Dns,
     Restore,
@@ -498,6 +499,7 @@ impl ConnectIssue {
             Self::Resolve => Key::ConnResolve,
             Self::GuardOne => Key::ConnGuardOne,
             Self::Tun => Key::ConnTun,
+            Self::TunPath => Key::ConnTunPath,
             Self::GuardTwo => Key::ConnGuardTwo,
             Self::Dns => Key::ConnDns,
             Self::Restore => Key::ConnRestore,
@@ -521,6 +523,7 @@ impl ConnectIssue {
             Self::Resolve => "C08",
             Self::GuardOne => "C09",
             Self::Tun => "C10",
+            Self::TunPath => "C20",
             Self::GuardTwo => "C11",
             Self::Dns => "C12",
             Self::Restore => "C13",
@@ -1778,6 +1781,25 @@ impl ViewModel {
     /// Poll contention is already explained in the heading. Never hide an
     /// independent command failure, even when that command also returned Busy.
     pub fn dashboard_failure(&self) -> Option<Failure> {
+        use nextfo_service::diagnostic_client::DiagnosticRead;
+        use nextfo_service::diagnostics as d;
+        if matches!(
+            self.last_failure,
+            None | Some(Failure::Rejected(ErrorCode::Failed))
+        ) && self.link_failure.is_none()
+            && self.list_failure.is_none()
+            && self.resident() == Some(Resident::Blocked(BlockKind::LinkFailed))
+            && self.diagnostic_current()
+            && matches!(self.diagnostic(), Some(DiagnosticRead::Detailed(r))
+            if r.stamp.is_some() && r.freshness == d::Freshness::Current
+            && r.guard == d::GuardObservation::Blocking
+            && r.session == d::DiagnosticSession::Idle && !r.cleanup_pending
+            && r.last_failure == Some(d::DiagnosticFailure {
+                stage: d::FailureStage::Tun, kind: d::FailureKind::Failed
+            }))
+        {
+            return Some(Failure::Connect(ConnectIssue::TunPath));
+        }
         self.last_failure
             .or(self.link_failure.filter(|e| *e != Failure::Busy))
             .or(self.list_failure)
@@ -2239,6 +2261,46 @@ pub(crate) mod tests {
             ui,
             revision,
         }
+    }
+
+    #[test]
+    fn current_blocked_tun_failure_explains_generic_rejection_only() {
+        use nextfo_service::diagnostics as d;
+        let mut vm = vm_in(blocked(BlockReason::ConnectFailed));
+        let generic = Failure::Rejected(ErrorCode::Failed);
+        vm.last_failure = Some(generic);
+        let mut read = diagnostic(1, 2);
+        let nextfo_service::diagnostic_client::DiagnosticRead::Detailed(r) = &mut read else {
+            unreachable!()
+        };
+        r.session = d::DiagnosticSession::Idle;
+        r.last_failure = Some(d::DiagnosticFailure {
+            stage: d::FailureStage::Tun,
+            kind: d::FailureKind::Failed,
+        });
+        r.freshness = d::Freshness::Stale;
+        vm.apply_diagnostic(vm.ticket(), read);
+        assert_eq!(vm.dashboard_failure(), Some(generic));
+        let Some(nextfo_service::diagnostic_client::DiagnosticRead::Detailed(r)) =
+            vm.diagnostic.as_mut()
+        else {
+            unreachable!()
+        };
+        r.freshness = d::Freshness::Current;
+        r.cleanup_pending = true;
+        assert_eq!(vm.dashboard_failure(), Some(generic));
+        let Some(nextfo_service::diagnostic_client::DiagnosticRead::Detailed(r)) =
+            vm.diagnostic.as_mut()
+        else {
+            unreachable!()
+        };
+        r.cleanup_pending = false;
+        assert_eq!(vm.dashboard_failure().unwrap().code(), Some("C20"));
+        vm.last_failure = Some(Failure::Unknown);
+        assert_eq!(vm.dashboard_failure(), Some(Failure::Unknown));
+        vm.last_failure = Some(generic);
+        vm.diagnostic_ticket = None;
+        assert_eq!(vm.dashboard_failure(), Some(generic));
     }
 
     fn vm_in(ui: UiState) -> ViewModel {

@@ -282,7 +282,19 @@ fn repair_root_policy_refuses_unknown_trees_before_any_write() {
     let policy = temp("policy");
     let d = policy.join("dir");
     fs::create_dir(&d).unwrap();
-    let file = open(&d, READ_CONTROL).unwrap();
+    let file = policy_handle(&d).unwrap();
+    // I08: Policy::Other alone cannot distinguish an untrusted owner from
+    // ERROR_ACCESS_DENIED when reading the descriptor.
+    let mut sd = null_mut();
+    // SAFETY: live temporary fixture, matching descriptor allocation and free.
+    unsafe {
+        let status = GetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            null_mut(),null_mut(),null_mut(),null_mut(),&mut sd);
+        assert_eq!(status,0);
+        assert!(!sd.is_null());
+        LocalFree(sd);
+    }
     // A desktop user owns the directory (Other); a runner's elevated admin
     // token creates it owned by Administrators with inherited write grants.
     // Either way it is not the exact service-private policy.

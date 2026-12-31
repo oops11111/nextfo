@@ -72,6 +72,11 @@ pub fn is_not_installed(e: &windows_service::Error) -> bool {
 
 /// Registers and starts the service (Administrator).
 pub fn install(executable: &Path) -> windows_service::Result<()> {
+    register(executable, true)
+}
+
+/// Installer rollback must preserve a previously stopped service.
+pub fn register(executable: &Path, start_now: bool) -> windows_service::Result<()> {
     verify_install_executable(executable)?;
     let manager = ServiceManager::local_computer(
         None::<&str>,
@@ -104,6 +109,9 @@ pub fn install(executable: &Path) -> windows_service::Result<()> {
             e,
             service.delete(),
         ));
+    }
+    if !start_now {
+        return Ok(());
     }
     use crate::startup_trace::{mark, Stage};
     mark(Stage::StartRequested, true);

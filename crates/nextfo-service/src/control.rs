@@ -53,6 +53,25 @@ fn reject(id: u64, code: ErrorCode, reason: &str) -> Reply {
 fn busy(id: u64) -> Reply {
     reject(id, ErrorCode::Failed, BUSY)
 }
+#[test]
+fn short_read_contention_is_bounded_and_skips_active_commands() {
+    let ctl = Control::new();
+    let core = Mutex::new(1);
+    let mut held = Some(core.lock().unwrap());
+    let owner = ctl
+        .read_owner(&core, &|| false, || {
+            drop(held.take());
+        })
+        .unwrap();
+    let mut pauses = 0;
+    assert!(ctl.read_owner(&core, &|| false, || pauses += 1).is_none());
+    assert_eq!(pauses, 5);
+    ctl.active.store(true, std::sync::atomic::Ordering::Release);
+    assert!(ctl.read_owner(&core, &|| false, || panic!()).is_none());
+    drop(owner);
+    assert!(ctl.read_owner(&core, &|| true, || panic!()).is_none());
+}
+
 struct Reset<'a>(&'a AtomicBool);
 impl Drop for Reset<'_> {
     fn drop(&mut self) {
@@ -60,6 +79,33 @@ impl Drop for Reset<'_> {
     }
 }
 impl Control {
+    // Give a short passive sample time to publish. Never block on the owner
+    // mutex, queue a command, or use an old snapshot as proof of protection.
+    fn read_owner<'a, T>(
+        &self,
+        core: &'a Mutex<T>,
+        stop: &impl Fn() -> bool,
+        mut pause: impl FnMut(),
+    ) -> Option<std::sync::MutexGuard<'a, T>> {
+        for attempt in 0..=5 {
+            if stop() {
+                return None;
+            }
+            match core.try_lock() {
+                Ok(owner) => return Some(owner),
+                Err(std::sync::TryLockError::WouldBlock)
+                    if attempt < 5
+                        && !self.active.load(Ordering::Acquire)
+                        && !self.interrupt.load(Ordering::Acquire) =>
+                {
+                    pause()
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub fn new() -> Self {
         Self {
             sender: OnceLock::new(),
@@ -242,7 +288,12 @@ impl Control {
                     }
                 }
             }
-            let Ok(mut owner) = d.core.try_lock() else {
+            let Some(mut owner) = self.read_owner(d.core, d.stopping, || {
+                std::thread::sleep(Duration::from_millis(10))
+            }) else {
+                if (d.stopping)() {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
                 return Ok(busy(id));
             };
             if (d.stopping)() {

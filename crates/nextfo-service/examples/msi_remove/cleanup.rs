@@ -578,7 +578,7 @@ pub(super) fn diagnose_root_policy() -> &'static str {
         Ok(pins) => pins,
         Err(()) => return "ancestors",
     };
-    let probe = |path: &Path| match open(path, FILE_READ_ATTRIBUTES) {
+    let probe = |path: &Path| match policy_handle(path) {
         Ok(file) => Ok(Some(file)),
         Err(e) if absent(&e) => Ok(None),
         Err(_) => Err("open"),
@@ -800,6 +800,10 @@ fn child(parent: Kind, name: &str) -> Option<Kind> {
         (Session, "clash-rs.exe" | "config.yaml") => Some(File),
         _ => None,
     }
+}
+
+fn policy_handle(path: &Path) -> io::Result<File> {
+    open(path, READ_CONTROL)
 }
 
 pub(super) fn open(path: &Path, access: u32) -> io::Result<File> {
@@ -1293,11 +1297,10 @@ fn repair_inner(
     may_repair: &dyn Fn(&File) -> bool,
     private_after_reset: &dyn Fn(&File) -> bool,
 ) -> Result<bool, &'static str> {
-    // Only attributes are needed to find the tree: a SYSTEM-private root
-    // denies READ_CONTROL to a non-elevated token, which must not be
-    // mistaken for a missing tree.
+    // open adds FILE_READ_ATTRIBUTES. The pinned handles also need
+    // READ_CONTROL for owner/DACL queries. Access denied is not absence.
     let probe = |path: &Path| -> Result<Option<File>, &'static str> {
-        match open(path, FILE_READ_ATTRIBUTES) {
+        match policy_handle(path) {
             Ok(file) => Ok(Some(file)),
             Err(e) if absent(&e) => Ok(None),
             Err(_) => Err("open"),

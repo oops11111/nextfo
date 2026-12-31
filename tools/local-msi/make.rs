@@ -231,7 +231,7 @@ fn main() {
         // Preserve the existing x64 product family for MSI minor updates.
         let product = "{69980A67-993F-4BEC-A1F3-4D2E9F2AB7D3}";
         let package = new_code();
-        t!("Property","Property","Property Value","s72 l0",&format!("ProductName\tNextfo\nARPPRODUCTICON\tNextfo.ico\nProductVersion\t0.1.22\nProductLanguage\t1033\nProductCode\t{product}\nManufacturer\tNextfo\nALLUSERS\t1\nLIMITUI\t1\nMsiLogging\tiwearmo\nMSIRESTARTMANAGERCONTROL\tDisableShutdown\nARPNOMODIFY\t1\nARPNOREPAIR\t1\nINSTALLLEVEL\t1"));
+        t!("Property","Property","Property Value","s72 l0",&format!("ProductName\tNextfo\nARPPRODUCTICON\tNextfo.ico\nProductVersion\t0.1.24\nProductLanguage\t1033\nProductCode\t{product}\nManufacturer\tNextfo\nALLUSERS\t1\nLIMITUI\t1\nMsiLogging\tiwearmo\nMSIRESTARTMANAGERCONTROL\tDisableShutdown\nARPNOMODIFY\t1\nARPNOREPAIR\t1\nINSTALLLEVEL\t1"));
         t!(
             "Directory",
             "Directory",
@@ -330,18 +330,21 @@ fn main() {
             if record!=0 {MsiCloseHandle(record);}
         }
         assert_ne!(cli, 0);
-        // Install-side start + stop only. Never delete or recreate the service.
+        // Declare uninstall-stop (32) on the CLI component for files-in-use
+        // detection. Keep standard StopServices/StartServices upgrade-only.
+        // On removal NextfoRemoveGuard exclusively owns verified network
+        // restoration, unlock, stop and deletion before RemoveFiles.
         t!(
             "ServiceControl",
             "ServiceControl",
             "ServiceControl Name Event Arguments Wait Component_",
             "s72 l255 i2 L255 I2 s72",
-            &format!("NextfoUpgradeService\tNextfoGuard\t3\t\t1\tC{cli}")
+            &format!("NextfoUpgradeService\tNextfoGuard\t35\t\t1\tC{cli}")
         );
         // Only the cached Binary stream can supply code to the deferred action.
         t!("Binary", "Name", "Name Data", "s72 v0", "");
         t!("CustomAction","Action","Action Type Source Target","s72 i2 S72 S255",
-            "NextfoSetTarget\t51\tNextfoCheckInstall\t[APPDIR]|[ProductCode]\nNextfoCheckInstall\t3073\tGuardAction\tNextfoCheckInstall\nNextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoRollbackGuard\t3329\tGuardAction\tNextfoRollbackGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tClose Nextfo, ensure the installed guard is running and idle, then use msiexec /i with REINSTALL=ALL REINSTALLMODE=vamus and rollback enabled.\nNextfoUpgradeTarget\t51\tNextfoCheckUpgrade\t[APPDIR]|[ProductCode]\nNextfoCheckUpgrade\t3073\tGuardAction\tNextfoCheckUpgrade\nNextfoStopped\t3073\tGuardAction\tNextfoStopped\nNextfoHealthy\t3073\tGuardAction\tNextfoHealthy");
+            "NextfoSetTarget\t51\tNextfoCheckInstall\t[APPDIR]|[ProductCode]\nNextfoCheckInstall\t3073\tGuardAction\tNextfoCheckInstall\nNextfoRemovalId\t1\tGuardAction\tNextfoRemovalId\nNextfoRemoveGuard\t3073\tGuardAction\tNextfoRemoveGuard\nNextfoRollbackGuard\t3329\tGuardAction\tNextfoRollbackGuard\nNextfoCommitCleanup\t3585\tGuardAction\tNextfoCommitCleanup\nNextfoRequireRollback\t19\t\tFull removal requires Windows Installer rollback. No changes made.\nNextfoRejectMaintenance\t19\t\tClose Nextfo, ensure the installed guard is running and idle, then use msiexec /i with REINSTALL=ALL REINSTALLMODE=vamus and rollback enabled.\nNextfoUpgradeTarget\t51\tNextfoCheckUpgrade\t[APPDIR]|[ProductCode]\nNextfoCheckUpgrade\t3073\tGuardAction\tNextfoCheckUpgrade\nNextfoStopped\t3073\tGuardAction\tNextfoStopped\nNextfoHealthy\t3073\tGuardAction\tNextfoHealthy");
         let mut action_view = 0;
         ok(MsiDatabaseOpenViewA(
             db,
@@ -374,7 +377,7 @@ fn main() {
             seq += &format!("{name}\t{update}\t{index}\n");
         }
         seq +=
-            "NextfoRollbackGuard\tInstalled AND REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE\t749\n";
+            "NextfoRemovalId\tInstalled AND REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE\t740\nNextfoRollbackGuard\tInstalled AND REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE\t749\n";
         seq +=
             "NextfoRemoveGuard\tInstalled AND REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE\t750\n";
         seq+="NextfoRequireRollback\tInstalled AND REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE AND (RollbackDisabled OR DISABLEROLLBACK)\t725\n";
@@ -402,7 +405,7 @@ fn main() {
         ok(MsiGetSummaryInformationA(db, null(), 10, &mut s));
         for (k, x) in [
             (2, "Installation Database"),
-            (3, "Nextfo 0.1.22"),
+            (3, "Nextfo 0.1.24"),
             (4, "Nextfo"),
             (7, "x64;1033"),
             (9, package.as_str()),

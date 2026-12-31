@@ -35,6 +35,7 @@ use crate::protocol::ErrorCode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditOp {
+    TunHealth,
     /// `connect`.
     Connect,
     /// `disconnect`.
@@ -79,6 +80,9 @@ pub enum AuditOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "outcome")]
 pub enum AuditOutcome {
+    TunFailure {
+        evidence: Option<TunEvidence>,
+    },
     /// Session started.
     Connected,
     /// Session stopped.
@@ -125,6 +129,15 @@ pub enum AuditOutcome {
     /// The caller's identity could not be established and the connection
     /// was refused without serving any request (S-10).
     CallerIdentityUnresolved,
+}
+
+/// Boolean observations only. None means no usable path sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunEvidence {
+    pub adapter_up: bool,
+    pub gateway_address: bool,
+    pub lower_split: bool,
+    pub upper_split: bool,
 }
 
 /// One audit line.
@@ -464,6 +477,35 @@ mod tests {
         ));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn tun_fault_keeps_only_flags_and_distinguishes_no_sample() {
+        for evidence in [
+            None,
+            Some(TunEvidence {
+                adapter_up: true,
+                gateway_address: true,
+                lower_split: false,
+                upper_split: true,
+            }),
+        ] {
+            let line = AuditRecord::at(
+                0,
+                None,
+                AuditOp::TunHealth,
+                AuditOutcome::TunFailure { evidence },
+            )
+            .to_line();
+            let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["op"], "tun_health");
+            assert_eq!(parsed["outcome"], "tun_failure");
+            assert_eq!(parsed["evidence"], serde_json::to_value(evidence).unwrap());
+            if let Some(fields) = parsed["evidence"].as_object() {
+                assert_eq!(fields.len(), 4);
+                assert!(fields.values().all(|v| v.is_boolean()));
+            }
+        }
     }
 
     fn rec(i: usize) -> AuditRecord {
