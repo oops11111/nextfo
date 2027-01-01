@@ -572,6 +572,8 @@ pub struct ServiceCore<G, S> {
     unlock_on_exit: bool,
     /// Owner of the current session; see [`SessionOwner`].
     session_owner: SessionOwner,
+    // Only a failed automatic stop can schedule follow-up work.
+    restore_retry: Option<(std::time::Instant, u8)>,
     watch: front_watch::Window,
     fronts: front_observations::History,
     last_port_check: Option<std::time::Instant>,
@@ -673,6 +675,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             state: SessionState::Idle,
             unlock_on_exit: false,
             session_owner,
+            restore_retry: None,
             watch: Default::default(),
             fronts: Default::default(),
             last_port_check: None,
@@ -725,6 +728,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         }
     }
     fn advance_diagnostics(&mut self) -> bool {
+        self.restore_retry = None;
         if let Some(next) = self
             .generation
             .checked_add(1)
@@ -768,6 +772,11 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         if self.session.disconnect().is_ok() && !self.session.cleanup_pending() {
             self.state = SessionState::Idle;
             self.unlock_on_exit = false;
+        } else if self.session.cleanup_pending() {
+            self.restore_retry = Some((
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                2,
+            ));
         }
         self.block_reason = Some(BlockReason::ConnectFailed);
         self.bump();

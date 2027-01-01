@@ -19,7 +19,11 @@ pub(super) struct Dispatch<'a, G, S, C> {
     pub lane: Lane,
     pub stopping: &'a C,
 }
+// A disconnect may wait briefly for a passive sample. Only the winner of
+// this one-shot claim can either start cleanup or refuse it before execution.
+const ADMISSION: Duration = Duration::from_millis(750);
 struct Task {
+    admission: Option<(Instant, Arc<AtomicBool>)>,
     epoch: u64,
     conn: Connection,
     request: RequestLine,
@@ -61,17 +65,19 @@ fn short_read_contention_is_bounded_and_skips_active_commands() {
     let core = Mutex::new(1);
     let mut held = Some(core.lock().unwrap());
     let owner = ctl
-        .read_owner(&core, &|| false, || {
+        .read_owner(&core, &|| false, 5, || {
             drop(held.take());
         })
         .unwrap();
     let mut pauses = 0;
-    assert!(ctl.read_owner(&core, &|| false, || pauses += 1).is_none());
+    assert!(ctl
+        .read_owner(&core, &|| false, 5, || pauses += 1)
+        .is_none());
     assert_eq!(pauses, 5);
     ctl.active.store(true, std::sync::atomic::Ordering::Release);
-    assert!(ctl.read_owner(&core, &|| false, || panic!()).is_none());
+    assert!(ctl.read_owner(&core, &|| false, 5, || panic!()).is_none());
     drop(owner);
-    assert!(ctl.read_owner(&core, &|| true, || panic!()).is_none());
+    assert!(ctl.read_owner(&core, &|| true, 5, || panic!()).is_none());
 }
 
 struct Reset<'a>(&'a AtomicBool);
@@ -87,16 +93,17 @@ impl Control {
         &self,
         core: &'a Mutex<T>,
         stop: &impl Fn() -> bool,
+        attempts: usize,
         mut pause: impl FnMut(),
     ) -> Option<std::sync::MutexGuard<'a, T>> {
-        for attempt in 0..=5 {
+        for attempt in 0..=attempts {
             if stop() {
                 return None;
             }
             match core.try_lock() {
                 Ok(owner) => return Some(owner),
                 Err(std::sync::TryLockError::WouldBlock)
-                    if attempt < 5
+                    if attempt < attempts
                         && !self.active.load(Ordering::Acquire)
                         && !self.interrupt.load(Ordering::Acquire) =>
                 {
@@ -187,7 +194,9 @@ impl Control {
                         }
                         Err(_) => break,
                     };
-                    let result = with_running_core(&core, &stop, |owner| {
+                    let request_id = task.request.id;
+                    let admission = task.admission.take();
+                    let execute = |owner: &mut ServiceCore<G, S>| {
                         if task.epoch != ctl.epoch.load(Ordering::Acquire)
                             || ctl.interrupt.load(Ordering::Acquire)
                         {
@@ -197,7 +206,39 @@ impl Control {
                         let result = owner.handle(&mut task.conn, task.request);
                         ctl.invalidate();
                         result
-                    });
+                    };
+                    let result = if let Some((deadline, claimed)) = admission {
+                        loop {
+                            if stop() {
+                                break Err(io::ErrorKind::ConnectionAborted.into());
+                            }
+                            if Instant::now() >= deadline
+                                || claimed.load(Ordering::Acquire)
+                                || ctl.interrupt.load(Ordering::Acquire)
+                            {
+                                break Ok(busy(request_id));
+                            }
+                            match core.try_lock() {
+                                Ok(mut owner) => {
+                                    if stop()
+                                        || Instant::now() >= deadline
+                                        || claimed.swap(true, Ordering::AcqRel)
+                                    {
+                                        break Ok(busy(request_id));
+                                    }
+                                    break Ok(execute(&mut owner));
+                                }
+                                Err(std::sync::TryLockError::Poisoned(_)) => {
+                                    break Ok(busy(request_id))
+                                }
+                                Err(std::sync::TryLockError::WouldBlock) => {
+                                    std::thread::sleep(Duration::from_millis(5))
+                                }
+                            }
+                        }
+                    } else {
+                        with_running_core(&core, &stop, execute)
+                    };
                     ctl.active.store(false, Ordering::Release);
                     if let Ok(reply) = result {
                         let _ = task.answer.send(reply);
@@ -340,7 +381,7 @@ impl Control {
                     }
                 }
             }
-            let Some(mut owner) = self.read_owner(d.core, d.stopping, || {
+            let Some(mut owner) = self.read_owner(d.core, d.stopping, 60, || {
                 std::thread::sleep(Duration::from_millis(10))
             }) else {
                 if (d.stopping)() {
@@ -399,11 +440,14 @@ impl Control {
                 return Ok(busy(id));
             }
             let (tx, rx) = mpsc::sync_channel(1);
+            let admission = matches!(req.request, Request::Disconnect)
+                .then(|| (Instant::now() + ADMISSION, Arc::new(AtomicBool::new(false))));
             let task_id = self.next.fetch_add(1, Ordering::Relaxed);
             if task_id == 0
                 || self.interrupt.load(Ordering::Acquire)
                 || sender
                     .try_send(Task {
+                        admission: admission.clone(),
                         epoch,
                         conn: conn.clone(),
                         request: req,
@@ -418,7 +462,14 @@ impl Control {
             loop {
                 match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(reply) => return Ok(reply),
-                    Err(mpsc::RecvTimeoutError::Timeout) if !(d.stopping)() => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !(d.stopping)() => {
+                        if let Some((deadline, claimed)) = &admission {
+                            if Instant::now() >= *deadline && !claimed.swap(true, Ordering::AcqRel)
+                            {
+                                return Ok(busy(id));
+                            }
+                        }
+                    }
                     Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
                 }
             }
@@ -437,6 +488,14 @@ impl Control {
             // Ordinary unlock must not queue behind a setup or race an already
             // admitted task, including clients using the original pipe.
             let may_wait = interrupt_guard.is_some();
+            let epoch = self.epoch.load(Ordering::Acquire);
+            let next = self.next.load(Ordering::Acquire);
+            let interfered = || {
+                self.active.load(Ordering::Acquire)
+                    || self.interrupt.load(Ordering::Acquire)
+                    || self.epoch.load(Ordering::Acquire) != epoch
+                    || self.next.load(Ordering::Acquire) != next
+            };
             // Bound waiting for a non-cooperative operation. Never remove filters
             // in parallel with restoration, or execute a timed-out queued release.
             let start = Instant::now();
@@ -444,26 +503,22 @@ impl Control {
                 if (d.stopping)() {
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }
-                if start.elapsed() >= Duration::from_secs(15) {
+                if start.elapsed() >= Duration::from_secs(15)
+                    || (!may_wait && (interfered() || start.elapsed() >= ADMISSION))
+                {
                     return Ok(busy(id));
                 }
                 if let Ok(mut owner) = d.core.try_lock() {
                     if (d.stopping)() {
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     }
-                    if !may_wait
-                        && (self.active.load(Ordering::Acquire)
-                            || self.interrupt.load(Ordering::Acquire))
-                    {
+                    if !may_wait && interfered() {
                         return Ok(busy(id));
                     }
                     self.invalidate();
                     let reply = owner.handle(conn, req);
                     self.invalidate();
                     return Ok(reply);
-                }
-                if !may_wait {
-                    return Ok(busy(id));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -583,4 +638,154 @@ fn snapshot_cache_requires_current_unexpired_non_protected_data() {
             .unwrap();
         assert_eq!(reply.line.result.is_some(), usable);
     }
+}
+
+#[cfg(test)]
+fn connect_fixture(
+    core: &Mutex<ServiceCore<crate::core::fakes::FakeGuard, crate::core::fakes::FakeSession>>,
+    conn: &mut Connection,
+) {
+    let connect = Request::Connect {
+        params: crate::protocol::ConnectParams {
+            exit_file: "synthetic.yaml".into(),
+            sub_file: None,
+            front_id: None,
+            front_name: None,
+            front_ref: None,
+            unlock_on_exit: false,
+            clash_bin: None,
+            wintun_dll: None,
+            imported_landing: false,
+            stored_subscription: false,
+        },
+    };
+    assert_eq!(
+        core.lock()
+            .unwrap()
+            .handle(conn, RequestLine::new(2, connect))
+            .line
+            .result,
+        Some(Response::Connected)
+    );
+}
+#[test]
+fn transient_reader_contention_allows_status_and_ordinary_unlock_refusal() {
+    use crate::authz::fakes::elevated_admin;
+    use crate::core::fakes::{FakeGuard, FakeSession};
+    let ctl = Control::new();
+    let core = Mutex::new(ServiceCore::new(
+        FakeGuard {
+            installed: true,
+            ..Default::default()
+        },
+        FakeSession::default(),
+    ));
+    let mut conn = Connection::with_caller(Some(elevated_admin()));
+    conn.fast_hello(&RequestLine::new(
+        1,
+        Request::Hello {
+            version: PROTOCOL_VERSION,
+            client: "test".into(),
+        },
+    ));
+    connect_fixture(&core, &mut conn);
+    for index in 0..=55 {
+        let (lane, request) = if index < 55 {
+            (Lane::Status, Request::Status)
+        } else {
+            (
+                Lane::Emergency,
+                Request::Unlock {
+                    confirm: crate::protocol::UNLOCK_CONFIRM.into(),
+                },
+            )
+        };
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let m = &core;
+            if index < 34 || index == 55 {
+                scope.spawn(move || {
+                    let _held = m.lock().unwrap();
+                    tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(120));
+                });
+                rx.recv().unwrap();
+            }
+            let reply = ctl
+                .dispatch(
+                    &mut Dispatch {
+                        core: &core,
+                        conn: &mut conn,
+                        lane,
+                        stopping: &|| false,
+                    },
+                    RequestLine::new(2, request),
+                    |_, _| panic!(),
+                )
+                .unwrap();
+            if lane == Lane::Status {
+                assert!(matches!(reply.line.result, Some(Response::Status { .. })));
+            } else {
+                assert_eq!(reply.line.error.unwrap().code, ErrorCode::DisconnectFirst);
+            }
+        });
+    }
+    assert_eq!(core.lock().unwrap().guard().unlock_calls, 0);
+}
+
+#[test]
+fn expired_disconnect_never_runs_after_owner_returns() {
+    use crate::authz::fakes::elevated_admin;
+    use crate::core::fakes::{FakeGuard, FakeSession};
+    let ctl = Arc::new(Control::new());
+    let core = Arc::new(Mutex::new(ServiceCore::new(
+        FakeGuard::default(),
+        FakeSession::default(),
+    )));
+    let end = Arc::new(AtomicBool::new(false));
+    let stop = end.clone();
+    let mut conn = Connection::with_caller(Some(elevated_admin()));
+    conn.fast_hello(&RequestLine::new(
+        1,
+        Request::Hello {
+            version: PROTOCOL_VERSION,
+            client: "fixture".into(),
+        },
+    ));
+    connect_fixture(&core, &mut conn);
+    let worker = ctl
+        .spawn(core.clone(), move || stop.load(Ordering::Acquire))
+        .unwrap();
+    let held = core.lock().unwrap();
+    let mut d = Dispatch {
+        core: &core,
+        conn: &mut conn,
+        lane: Lane::Normal,
+        stopping: &|| false,
+    };
+    let reply = ctl
+        .dispatch(&mut d, RequestLine::new(2, Request::Disconnect), |_, _| {
+            Ok(())
+        })
+        .unwrap();
+    drop(held);
+    assert_eq!(reply.line.error.unwrap().message, BUSY);
+    let until = Instant::now() + Duration::from_secs(2);
+    while ctl.active.load(Ordering::Acquire) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!ctl.active.load(Ordering::Acquire));
+    assert_eq!(core.lock().unwrap().session().disconnects, 0);
+    let next = ctl
+        .dispatch(&mut d, RequestLine::new(4, Request::Disconnect), |_, _| {
+            Ok(())
+        })
+        .unwrap();
+    end.store(true, Ordering::Release);
+    worker.join().unwrap();
+    assert_eq!(
+        next.line.result,
+        Some(Response::Disconnected { block_kept: true })
+    );
+    assert_eq!(core.lock().unwrap().session().disconnects, 1);
 }

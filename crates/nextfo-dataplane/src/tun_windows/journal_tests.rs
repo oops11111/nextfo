@@ -566,3 +566,34 @@ fn forged_record_shapes_never_reach_the_helper() {
         assert!(fake.calls().is_empty(), "{record}");
     }
 }
+
+#[test]
+fn failed_dns_and_single_bypass_route_retire_together_on_retry() {
+    let fake = Arc::new(Fake::default());
+    let log = Arc::new(Recording::default());
+    let mut g = setup(&fake, &log);
+    fake.give(CREATED);
+    add(&mut g).unwrap();
+    *log.fail_at.lock().unwrap() = Some(3);
+    fake.give("[]");
+    snapshot(&fake, &nic());
+    fake.give("");
+    snapshot(&fake, &changed(true, false));
+    assert!(g.apply_physical_dns_hijack_target().is_err());
+    *log.fail_at.lock().unwrap() = None;
+    snapshot(&fake, &changed(true, false));
+    fake.give("");
+    snapshot(&fake, &changed(true, false));
+    fake.give(PRESENT);
+    assert!(g.restore().is_err());
+    assert_eq!(g.pending_steps(), (true, true));
+    snapshot(&fake, &changed(true, false));
+    fake.give("");
+    snapshot(&fake, &nic());
+    fake.give(REMOVED);
+    g.restore().unwrap();
+    assert!(!g.has_cleanup_resources());
+    let empty = Fake::default();
+    journal::replay_with(&log.latest(), &empty).unwrap();
+    assert!(empty.calls().is_empty());
+}

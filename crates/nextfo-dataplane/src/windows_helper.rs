@@ -277,6 +277,22 @@ struct Capture {
     eof: bool,
 }
 impl Capture {
+    // Only called after root termination AND an empty Job. No legitimate
+    // producer remains. Never spin on an unexpected outstanding writer or
+    // accept partial output as a successful network observation.
+    fn finish_after_exit(&mut self) -> io::Result<()> {
+        while !self.eof {
+            let before = self.bytes.len();
+            if self.drain()? {
+                return Err(failure("helper output limit exceeded"));
+            }
+            if !self.eof && self.bytes.len() == before {
+                return Err(failure("helper output did not close after exit"));
+            }
+        }
+        Ok(())
+    }
+
     /// Single reader, byte pipe: read no more than Peek reported available.
     /// A fixed chunk per stream keeps stderr/stdout and cancellation fair.
     fn drain(&mut self) -> io::Result<bool> {
@@ -555,21 +571,9 @@ fn run_observed(
                 if accounting.ActiveProcesses == 0
                     && WaitForSingleObject(owner.process.0, 0) == WAIT_OBJECT_0
                 {
-                    // No process can still write. Drain remaining buffered bytes.
-                    while !stdout.eof || !stderr.eof {
-                        for stream in [&mut stdout, &mut stderr] {
-                            match stream.drain() {
-                                Ok(true) => {
-                                    error.get_or_insert_with(|| {
-                                        failure("helper output limit exceeded")
-                                    });
-                                }
-                                Err(e) => {
-                                    error.get_or_insert(e);
-                                    stream.eof = true;
-                                }
-                                _ => {}
-                            }
+                    for stream in [&mut stdout, &mut stderr] {
+                        if let Err(e) = stream.finish_after_exit() {
+                            error.get_or_insert(e);
                         }
                     }
                     owner.confirmed = true;
@@ -610,6 +614,31 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+
+    #[test]
+    fn post_exit_capture_requires_eof_even_with_buffered_data() {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        for held in [false, true] {
+            let (mut capture, writer) = pipe(&SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: null_mut(),
+                bInheritHandle: 0,
+            })
+            .unwrap();
+            let mut written = 0;
+            // SAFETY: synchronous, local pipe with both ends alive.
+            assert_ne!(
+                unsafe { WriteFile(writer.0, b"abc".as_ptr(), 3, &mut written, null_mut()) },
+                0
+            );
+            assert_eq!(written, 3);
+            let retained = held.then_some(writer);
+            assert_eq!(capture.finish_after_exit().is_err(), held);
+            assert_eq!(capture.bytes, b"abc");
+            assert_eq!(capture.eof, !held);
+            drop(retained);
+        }
+    }
 
     #[test]
     fn version_probe_rejects_arguments_without_starting_work() {

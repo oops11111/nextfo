@@ -192,6 +192,37 @@ mod watch_cases {
     }
 
     #[test]
+    fn killed_child_retry_then_disconnect_retires_each_generation_once() {
+        let (mut c, mut tx) = start();
+        for round in 1..=3 {
+            observe(&mut c, d::ProcessObservation::Exited, true);
+            c.reap_exited_child();
+            assert_eq!(c.state(), SessionState::Idle);
+            assert_eq!(
+                send(&mut c, &mut tx, Request::Retry).line.result,
+                Some(Response::Connected)
+            );
+            observe(&mut c, d::ProcessObservation::Running, false);
+            assert_eq!(
+                send(&mut c, &mut tx, Request::Disconnect).line.result,
+                Some(Response::Disconnected { block_kept: true })
+            );
+            assert_eq!(c.session.disconnects, round * 2);
+            assert!(!c.session.cleanup_pending);
+            assert_eq!(c.guard.unlock_calls, 0);
+            if round < 3 {
+                let params = c.session.connects[0].clone();
+                assert_eq!(
+                    send(&mut c, &mut tx, Request::Connect { params })
+                        .line
+                        .result,
+                    Some(Response::Connected)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn idle_reaper_restores_once_and_preserves_authorized_watch() {
         let (mut c, _) = start();
         c.reap_exited_child();

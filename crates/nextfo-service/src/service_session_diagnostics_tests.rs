@@ -300,3 +300,79 @@ fn core_without_public_identity_invalidates_current_owner_and_never_probes_after
         assert!(!core.session().host.log.iter().any(|s| s == "stop" || s == "refresh"));
     }
 }
+
+#[test]
+fn health_stop_retries_only_retained_resources_and_never_unlocks() {
+    use crate::core::{fakes::FakeGuard, Connection, ServiceCore};
+    use crate::protocol::{Request, RequestLine, Response, PROTOCOL_VERSION};
+    use std::time::{Duration, Instant};
+    for failures in 1..=3 {
+        let user = elevated_admin();
+        let mut host = host_for(&user.sid);
+        host.fatal_probe = true;
+        host.child_observation = Some(d::ProcessObservation::Running);
+        for _ in 0..failures {
+            host.stop_results
+                .push_back(Err("pending DNS and route".into()));
+        }
+        let mut core = ServiceCore::new(
+            FakeGuard {
+                installed: true,
+                ..Default::default()
+            },
+            ServiceSession::new(host),
+        );
+        let mut conn = Connection::with_caller(Some(user));
+        core.handle(
+            &mut conn,
+            RequestLine::new(
+                1,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "fixture".into(),
+                },
+            ),
+        );
+        assert_eq!(
+            core.handle(
+                &mut conn,
+                RequestLine::new(2, Request::Connect { params: params() })
+            )
+            .line
+            .result,
+            Some(Response::Connected)
+        );
+        let before = Instant::now();
+        core.reap_exited_child();
+        assert!(core.session().cleanup_pending());
+        assert!(core.retry_supervised_restore(before));
+        assert_eq!(
+            core.session()
+                .host
+                .log
+                .iter()
+                .filter(|e| *e == "stop")
+                .count(),
+            1
+        );
+        for delay in [10, 20, 30, 40] {
+            core.retry_supervised_restore(before + Duration::from_secs(delay));
+        }
+        assert_eq!(
+            core.session()
+                .host
+                .log
+                .iter()
+                .filter(|e| *e == "stop")
+                .count(),
+            (failures + 1).min(3)
+        );
+        assert_eq!(core.session().cleanup_pending(), failures == 3);
+        assert_eq!(
+            core.session().host.live_pins.get(),
+            usize::from(failures == 3)
+        );
+        assert!(core.guard().installed);
+        assert_eq!(core.guard().unlock_calls, 0);
+    }
+}
