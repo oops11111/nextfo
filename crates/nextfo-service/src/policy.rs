@@ -76,7 +76,7 @@ const fn gated(op: Op, rules: RequestPolicy) -> RequestPolicy {
 pub fn policy(request: &Request) -> RequestPolicy {
     match request {
         Request::Hello { .. } | Request::Status => read(None),
-        Request::WaitChange { .. } => RequestPolicy {
+        Request::SubscribeSnapshot | Request::WaitChange { .. } => RequestPolicy {
             refused_below_v2: true,
             refused_after_legacy_hello: true,
             needs_negotiated_v2: true,
@@ -102,12 +102,12 @@ pub fn policy(request: &Request) -> RequestPolicy {
             gate: Gate::Central(Op::ListExits, Precondition::None),
             ..read(Some(AuditOp::ListExits))
         },
-        Request::CheckFront { .. } => RequestPolicy {
+        Request::TestRoute { .. } | Request::CheckFront { .. } => RequestPolicy {
             needs_negotiated_v2: true,
             refused_after_legacy_hello: true,
             ..gated(Op::Check, change(AuditOp::Check))
         },
-        Request::SelectExit { .. } => RequestPolicy {
+        Request::SelectRoute { .. } | Request::SelectExit { .. } => RequestPolicy {
             needs_negotiated_v2: true,
             gate: Gate::Central(
                 Op::SelectExit,
@@ -119,6 +119,14 @@ pub fn policy(request: &Request) -> RequestPolicy {
             needs_negotiated_v2: true,
             gate: Gate::Central(Op::RemoveExit, Precondition::None),
             ..change(AuditOp::RemoveExit)
+        },
+        Request::ImportExitContent { .. } => RequestPolicy {
+            needs_negotiated_v2: true,
+            gate: Gate::Central(
+                Op::ImportExits,
+                Precondition::CleanIdle("disconnect before importing exits"),
+            ),
+            ..change(AuditOp::ImportExits)
         },
         Request::ImportExits { url, .. } => {
             // A link is downloaded directly; a file is only read.
@@ -148,7 +156,7 @@ pub fn policy(request: &Request) -> RequestPolicy {
             ),
             ..change(AuditOp::ImportLanding)
         },
-        Request::ImportSubscription { .. } => RequestPolicy {
+        Request::ImportRoutes { .. } | Request::ImportSubscription { .. } => RequestPolicy {
             gate: Gate::Central(
                 Op::UpdateSubscription,
                 Precondition::IdleSession("disconnect before importing a subscription"),
@@ -159,7 +167,7 @@ pub fn policy(request: &Request) -> RequestPolicy {
         Request::UpdateSubscription { .. } => {
             gated(Op::UpdateSubscription, change(AuditOp::UpdateSubscription))
         }
-        Request::WatchFront { .. } => change(AuditOp::WatchFront),
+        Request::WatchGroup { .. } | Request::WatchFront { .. } => change(AuditOp::WatchFront),
     }
 }
 

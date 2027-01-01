@@ -16,6 +16,7 @@ fn painted_texts(
 }
 
 enum FrameView {
+    Unified,
     Initial,
     Dashboard(UiState),
     ListBottom,
@@ -89,6 +90,9 @@ fn render_at(
         }
         Some(id)
     } else { None };
+if matches!(view, FrameView::Unified) {
+        app.exits.routes.details = false;
+    }
     if let FrameView::Dashboard(state) = view {
         app.vm.show(View::Main);
         app.vm
@@ -178,7 +182,7 @@ fn dashboard_keeps_compact_rows_and_primary_action_at_all_scales() {
                 (
                     UiState::Unprotected,
                     Key::StateUnprotected,
-                    Key::BtnEnableConnect,
+                    Key::FrStepConnect,
                 ),
                 (
                     UiState::Connecting,
@@ -205,27 +209,19 @@ fn dashboard_keeps_compact_rows_and_primary_action_at_all_scales() {
                         .unwrap_or_else(|| panic!("missing {key:?} at {size:?} {lang:?} {state:?}"))
                         .1
                 };
-                let head = find(title);
                 let primary = find(action);
-                assert!(primary.top() > head.bottom());
-                assert!(
-                    (primary.center().x - width / 2.).abs() < 4.,
-                    "primary alignment {size:?} {primary:?}"
-                );
-                let exit = find(Key::CardExit);
-                let accel = find(Key::ActAccel);
-                assert!(primary.bottom() < exit.top());
-                assert!(exit.bottom() < accel.top());
-                // Diagnostics and acceleration live in the bottom
-                // navigation now: same row, acceleration left of it.
-                let diag = find(Key::ActDiagnostics);
-                let accel_nav = find(Key::ActionAccel);
-                assert!(accel_nav.right() < diag.left());
-                assert!((accel_nav.center().y - diag.center().y).abs() < 4.);
-                find(Key::ActUnlock);
-                find(Key::LoginConnect);
-                if state == UiState::Protected {
-                    find(Key::ReleaseNow);
+                let emergency = find(Key::ActUnlock);
+                let exit = find(Key::HomeLocation);
+                let config = find(Key::HomeConfig);
+                let accel = find(Key::FlowFront);
+                assert!(exit.bottom()<config.top() && config.bottom()<accel.top());
+                assert!(accel.bottom()<primary.top() && primary.right()<emergency.left());
+                assert!(primary.center().x < width*0.35 && emergency.center().x > width*0.65);
+                assert!((primary.center().y-emergency.center().y).abs()<3.);
+                assert!(emergency.bottom()<find(Key::NavHome).top());
+                assert!(find(Key::NavRoutes).right()<find(Key::NavSettings).left());
+                for removed in [title, Key::LoginConnect, Key::CheckPassed] {
+                    assert!(!painted.iter().any(|(text,_,_)| text==removed.text(lang)));
                 }
             }
         }
@@ -335,7 +331,7 @@ fn required_labels(scene: Scene) -> Vec<Key> {
             Key::FrContinue,
         ],
         Scene::ReadyLong => vec![Key::RowLanding, Key::RowAccel, Key::BtnEnableConnect],
-        Scene::ExitResidentLong => vec![
+        Scene::ExitResidentLong => vec![Key::ExitPaste,Key::ExitsImportLink,Key::ExitsImportFile,
             Key::LandingReload,
             Key::PanelBack,
             Key::FrFileName,
@@ -441,4 +437,42 @@ fn fixed_window_unbroken_120_character_filename_keeps_value_keys_and_actions_vis
         "unbroken_filename_required_text_failure: {}",
         failures.join("; ")
     );
+}
+
+#[test]
+fn route_table_and_apply_fit_at_supported_scales() {
+    let size = Vec2::from(WINDOW_SIZE);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    for lang in [Lang::Zh, Lang::En] {
+        for scale in [1., 1.25, 1.5] {
+            let painted = render_at(
+                Scene::AccelResident150,
+                lang,
+                None,
+                size,
+                scale,
+                FrameView::Unified,
+            );
+            for key in [
+                Key::RoutesFile,
+                Key::RoutesUrl,
+                Key::RoutesShare,
+                Key::RoutesApply,
+                Key::RoutesName,
+                Key::RoutesTest,
+            ] {
+                let label = key.text(lang);
+                assert!(
+                    painted.iter().any(|(text, rect, clip)| text == label
+                        && screen.expand(2.).contains_rect(*rect)
+                        && clip.expand(2.).contains_rect(*rect)),
+                    "missing {label} {scale} {:?}",
+                    painted
+                        .iter()
+                        .filter(|(text, _, _)| text.starts_with(label))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
 }

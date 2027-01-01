@@ -16,12 +16,30 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         path: FrontCheckPath,
         now: Instant,
     ) -> Outcome {
+        self.measured_check(
+            caller,
+            QualityFrontRef::try_from(front_ref)
+                .ok()
+                .map(PortTarget::Front),
+            path,
+            now,
+            &mut None,
+        )
+    }
+    pub(super) fn measured_check(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        target: Option<PortTarget>,
+        path: FrontCheckPath,
+        now: Instant,
+        ms: &mut Option<u32>,
+    ) -> Outcome {
         let Some(user) = caller.filter(|user| {
             user.is_interactive && crate::service_session::store_dir_name(&user.sid).is_some()
         }) else {
             return Outcome::Unavailable;
         };
-        let Ok(id) = QualityFrontRef::try_from(front_ref) else {
+        let Some(id) = target else {
             return Outcome::Unavailable;
         };
         if self.session.cleanup_pending() || self.connecting {
@@ -42,9 +60,12 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     return Outcome::Busy;
                 }
                 self.last_port_check = Some(now);
-                let result = self.session.check_front_port(user, &id, &mut || {
-                    self.guard.status().is_ok_and(|g| g.is_clean())
-                });
+                let result = self.session.check_front_port(
+                    user,
+                    &id,
+                    &mut || self.guard.status().is_ok_and(|g| g.is_clean()),
+                    ms,
+                );
                 if self.session.cleanup_pending()
                     || !self.guard.status().is_ok_and(|g| g.is_clean())
                 {
@@ -53,6 +74,9 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 result
             }
             FrontCheckPath::Protected { stamp } => {
+                let PortTarget::Front(id) = id else {
+                    return Outcome::Unavailable;
+                };
                 if self.state != SessionState::Connected
                     || !matches!(&self.session_owner, SessionOwner::Known(sid) if sid == &user.sid)
                     || self

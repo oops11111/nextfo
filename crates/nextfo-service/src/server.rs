@@ -337,6 +337,11 @@ pub fn serve_connection_on_lane<
                 (ResponseLine::err(id, error), close)
             }
             Decoded::Request(req) => {
+                if matches!(req.request, Request::ImportExitContent { .. }) {
+                    drop(nextfo_core::secret::SecretBytes::from(std::mem::take(
+                        &mut buf,
+                    )));
+                }
                 let hello_role = timing_tag.hello_candidate(&req.request, conn.caller());
                 timing_scope = timing_tag.status(&req.request);
                 let reply = if let Request::Hello { client, version } = &req.request {

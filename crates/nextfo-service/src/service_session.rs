@@ -351,6 +351,9 @@ impl<R> std::fmt::Debug for StartFailure<R> {
 /// Host operations (real: `windows::session_host::WindowsHost`).
 pub trait SessionHost {
     /// All stages of one manual check share this cancellable budget.
+    fn listed_exit_bytes(&mut self, _sid: &str, _id: ExitId) -> Option<SecretBytes> {
+        None
+    }
     fn front_port_context(&self) -> Option<nextfo_core::operation::OperationContext> {
         None
     }
@@ -446,6 +449,15 @@ pub trait SessionHost {
         Err("exit listing is not available".into())
     }
     /// Removes a listed exit that is not in use, with its file.
+    fn use_node(
+        &mut self,
+        _dir: &str,
+        _name: &str,
+        _protocol: &str,
+        _bytes: &[u8],
+    ) -> Result<(), String> {
+        Err("route selection unsupported".into())
+    }
     fn remove_exit(&mut self, _sid: &str, _id: ExitId) -> Result<(), String> {
         Err("exit removal is not available".into())
     }
@@ -934,10 +946,11 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
     fn check_front_port(
         &mut self,
         caller: &CallerIdentity,
-        id: &crate::protocol::front_quality::QualityFrontRef,
+        id: &crate::core::PortTarget,
         clean: &mut dyn FnMut() -> bool,
+        ms: &mut Option<u32>,
     ) -> crate::protocol::FrontCheckResult {
-        self.probe_front_port(caller, id, clean)
+        self.probe_front_port(caller, id, clean, ms)
             .unwrap_or(crate::protocol::FrontCheckResult::Unavailable)
     }
 
@@ -1275,7 +1288,16 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             }
             _ => return Err(failed("give one file or one link")),
         };
-        let parsed = fronts_from_bytes(&bytes)?;
+        self.import_exit_content(&bytes, caller)
+    }
+
+    fn import_exit_content(
+        &mut self,
+        bytes: &[u8],
+        caller: Option<&CallerIdentity>,
+    ) -> Result<(), SessionError> {
+        let dir = caller_store(caller)?;
+        let parsed = fronts_from_bytes(bytes)?;
         // S-45: duplicates (within this batch or already listed) neither
         // consume the MAX_EXITS budget nor count as a successful import.
         let mut seen: Vec<SecretBytes> = Vec::new();
@@ -1297,6 +1319,7 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
             match recorded {
                 Ok(true) => added += 1,
                 Ok(false) => {}
+                Err(_) if added == 0 => return Err(failed("exit storage unavailable or full")),
                 Err(_) => {
                     // The list is full or the store failed; keep what was added.
                     break;
@@ -1329,6 +1352,38 @@ impl<H: SessionHost> SessionBackend for ServiceSession<H> {
         self.host.activate_exit(dir, id).map_err(failed)
     }
 
+    fn select_route(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        id: &str,
+    ) -> Result<(), SessionError> {
+        let dir = caller_store(caller)?;
+        let bytes = self
+            .host
+            .store_read(dir, StoreItem::SubscriptionCopy)
+            .ok()
+            .flatten()
+            .map(SecretBytes::from)
+            .ok_or_else(|| failed(STALE_FRONT_REF))?;
+        let node = resolve_front_ref(&bytes, id)?;
+        let (file, protocol) =
+            exit_file_from_node(&node).ok_or_else(|| failed("unsupported exit"))?;
+        self.host
+            .use_node(dir, &clean_name(&node.name), protocol, &file)
+            .map_err(|_| failed("route selection failed"))
+    }
+    fn import_routes(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        bytes: &[u8],
+    ) -> Result<SubscriptionSummary, SessionError> {
+        let dir = caller_store(caller)?;
+        let summary = subscription_summary(bytes)?;
+        self.host
+            .store_subscription(dir, bytes, None)
+            .map_err(|_| failed("subscription store failed"))?;
+        Ok(summary)
+    }
     fn import_subscription(
         &mut self,
         path: &str,
@@ -1599,6 +1654,10 @@ mod tests {
     }
 
     impl SessionHost for FakeHost {
+        fn listed_exit_bytes(&mut self, sid: &str, id: ExitId) -> Option<SecretBytes> {
+            let (owner, bytes) = self.files.get(EXIT_PATH)?;
+            (owner == sid && id.to_string() == "e1").then(|| SecretBytes::from(bytes.clone()))
+        }
         fn front_port_context(&self) -> Option<nextfo_core::operation::OperationContext> {
             let cancelled = self.port.cancel.clone();
             Some(nextfo_core::operation::OperationContext::with_budget(
@@ -3303,6 +3362,17 @@ mod tests {
     }
 
     #[test]
+    fn exit_content_import_is_local_and_requires_a_caller_and_compatible_nodes() {
+        let user = standard_user();
+        let mut s = ServiceSession::new(host_for(&user.sid));
+        assert!(s.import_exit_content(SUB.as_bytes(), None).is_err());
+        assert!(s.import_exit_content(b"proxies: []", Some(&user)).is_err());
+        assert!(s.import_exit_content(SUB.as_bytes(), Some(&user)).is_ok());
+        assert!(s.host().fetched.is_empty());
+        assert!(s.host().store.is_empty());
+    }
+
+    #[test]
     fn update_subscription_fetches_validates_and_stores_per_caller() {
         let user = standard_user();
         let mut h = host_for(&user.sid);
@@ -3399,6 +3469,22 @@ mod tests {
         assert_eq!(s.host().fetched.len(), before);
     }
 
+    #[test]
+    fn pasted_routes_are_caller_scoped_and_bad_input_keeps_the_copy() {
+        let user = standard_user();
+        let mut session = ServiceSession::new(host_for(&user.sid));
+        let link = b"ss://YWVzLTEyOC1nY206dGVzdA@1.1.1.1:443#test";
+        assert!(session.import_routes(None, link).is_err());
+        assert_eq!(
+            session
+                .import_routes(Some(&user), link)
+                .unwrap()
+                .usable_fronts,
+            1
+        );
+        assert!(session.import_routes(Some(&user), b"invalid").is_err());
+        assert_eq!(session.list_fronts(Some(&user)).unwrap().fronts.len(), 1);
+    }
     #[test]
     fn connect_with_stored_subscription_uses_the_callers_copy() {
         let user = standard_user();

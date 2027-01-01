@@ -117,7 +117,7 @@ copy_table! {
     // Panels.
     PanelBack => "‹ 返回", "‹ Back";
     ExitPanelTitle => "落地（出口）", "Landing (exit)";
-    ExitPanelBody => "只从本地文件导入。", "Only from a local file.";
+    ExitPanelBody => "请选择本地出口文件。", "Choose a local exit file.";
     ImportTime => "导入时间", "Imported at";
     LandingReload => "读取已保存出口", "Reload saved exit";
     LandingStored => "已保存的出口", "Saved exit";
@@ -153,8 +153,38 @@ copy_table! {
     AccelNoList => "还没有节点，请更新订阅或导入节点文件", "No nodes yet. Update or import a file.";
 
     // Bottom navigation and the home connection flow (2026-12-27 redesign).
-    // 「主页」/「语言」 glyphs are outside the embedded subset, hence 主 / 中文.
-    NavHome => "主", "Home";
+    RoutesTitle => "线路管理", "Routes";
+    RoutesName => "线路名称", "Route";
+    RoutesListFile => "订阅文件（替换线路列表）", "Subscription file (replace list)";
+    RoutesExitFile => "单个出口文件（保留订阅）", "Single exit file (keep list)";
+    RoutesFile => "导入文件", "Import file";
+    RoutesUrl => "订阅链接", "Subscription";
+    RoutesShare => "粘贴分享链接", "Paste share link";
+    RoutesTest => "全部检测", "Test all";
+    RoutesTesting => "待检测", "Pending";
+    RoutesCancel => "停止检测", "Stop tests";
+    RoutesDelay => "延迟", "Latency";
+    RoutesActive => "已选加速", "Boost";
+    RoutesEmpty => "请先导入线路", "Import routes to start";
+    RoutesOne => "检测此线路", "Test route";
+    RoutesApply => "应用选择", "Apply selection";
+    RoutesFail => "不通", "Failed";
+    RoutesUse => "设为当前加速", "Use for boost";
+    RoutesDirect => "不使用加速", "Disable boost";
+    RoutesMore => "更多选项", "More options";
+    RoutesReplace => "替换当前订阅。保护关闭时将直连检测节点端口。", "Replace this subscription. When protection is off, test node ports directly.";
+    RoutesImport => "导入", "Import";
+    RoutesApplied => "已应用选择", "Selection applied";
+    SmartBoost => "智能加速", "Smart acceleration";
+    BoostGroup => "加速组", "Group";
+    RoutePeriod => "检测间隔", "Check interval";
+    RouteThreshold => "延迟超过", "Latency threshold";
+    RouteCount => "连续异常", "Consecutive failures";
+    RouteCooldown => "切换后冷却", "Switch cooldown";
+    GroupHint => "仅在加速组内切换，出口保持不变。", "Switch within this group. Keep the same exit.";
+    NavRoutes => "线路", "Routes";
+    NavHome => "主页", "Home";
+    SyncingStatus => "正在同步状态", "Syncing status";
     NavSettings => "设置", "Settings";
     FlowExit => "选出口", "Select exit";
     FlowFront => "前置加速", "Front";
@@ -165,6 +195,11 @@ copy_table! {
 
     // Secondary actions (last row).
     ActImportExit => "导入出口文件", "Import exit file";
+    HomeVerifying => "正在验证出口", "Verifying exit";
+    HomeRestoring => "正在断开或恢复网络", "Disconnecting or restoring network";
+    HomeLocation => "出口位置", "Location";
+    HomeConfig => "出口配置", "Exit config";
+    HomeLanguage => "中/英", "中/英";
     Brand => "Nextfo Guard", "Nextfo Guard";
     DiagProtection => "保护状态", "Protection";
     DiagLatency => "响应时间", "Latency";
@@ -190,8 +225,19 @@ copy_table! {
     ExitsInUse => "当前使用", "In use";
     ExitsUnverified => "未验证出口", "Unverified exit";
     ExitsEstimate => "只是估计", "estimate only";
+    ExitPaste => "粘贴", "Paste";
+    ExitImportBusy => "正在处理订阅，请稍候…", "Processing subscription…";
+    ExitImportOk => "已导入，出口总数", "Imported. Total exits";
+    ExitNeedsIdle => "请先确认守卫已就绪、保护已关闭且没有连接。", "Requires an idle guard with protection off.";
+    ExitAddress => "订阅地址不可用，请检查域名解析或导入文件。", "Address unavailable. Check DNS or import a file.";
+    ExitUserOnly => "请使用普通用户权限打开界面，或导入订阅文件。", "Open as a standard user or import a file.";
+    ExitTooBig => "订阅超过传输上限，请从文件导入。", "Subscription exceeds the transfer limit. Import a file.";
+    ExitInvalid => "未识别订阅内容，请检查文件或链接。", "Unrecognized subscription. Check the file or link.";
+    ExitNoNew => "没有新增出口。节点已存在或协议不支持。", "No new exits. Nodes already exist or are unsupported.";
+    ExitStorage => "出口列表已满或保存失败。", "Exit list full or unable to save.";
+    ExitUpdate => "请更新守卫服务，或从文件导入。", "Update the guard service or import a file.";
     ExitsImportTitle => "从订阅导入出口节点", "Import exit nodes from a subscription";
-    ExitsLinkHint => "订阅链接（不会保存）", "Subscription link (not saved)";
+    ExitsLinkHint => "HTTPS 订阅链接（不会保存）", "Subscription link (not saved)";
     ExitsImportLink => "从链接导入", "Import from link";
     ExitsImportFile => "从订阅文件导入", "Import from file";
     ExitsSupported => "仅导入 Shadowsocks AEAD 和 VLESS REALITY 节点", "Only Shadowsocks AEAD and VLESS REALITY nodes are imported";

@@ -621,6 +621,7 @@ fn run_service() -> windows_service::Result<()> {
         }
     }
     stop.request();
+    control.invalidate();
     updates.pending();
     // Callbacks remain read-only and can only send into this channel. Closing
     // the receiver first prevents any notification from reaching service work

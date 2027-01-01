@@ -130,6 +130,7 @@ fn fixture(scene: Scene, lang: Lang) -> (NextfoApp, Receiver<Ticketed<Job>>) {
         fixture_effects: Some(Default::default()),
         pending_since: None,
     };
+    app.exits.routes.details = matches!(scene, Scene::AccelResident150 | Scene::ExitResidentLong);
     match scene {
         Scene::FirstGuard | Scene::FirstPromise | Scene::FirstChooseExit => {
             let mut fr = FirstRun::new();

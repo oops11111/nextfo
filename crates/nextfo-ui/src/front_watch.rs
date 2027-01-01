@@ -30,6 +30,11 @@ impl NextfoApp {
             || self.exiting
             || self.vm.resident() != Some(Resident::Protected)
             || self.vm.chosen_front_name().is_none()
+            || !self
+                .vm
+                .meta
+                .group
+                .contains(self.vm.meta.front_ref.as_ref()?)
             || !self.vm.diagnostic_current()
             || self.vm.pending().is_some()
             || self.vm.panel_busy().is_some()
@@ -177,7 +182,15 @@ impl NextfoApp {
         self.watch.stamp = Some(stamp.clone());
         // A confirmed process exit needs no third failure or additional timer wait.
         if now >= due || self.vm.cleanup_may_be_pending() {
-            if self.queue(Job::Watch { front_ref, stamp }).is_err() {
+            let job = {
+                let members = self.ranked_members(&front_ref);
+                if !members.contains(&front_ref) {
+                    self.watch_failed(Key::WatchStopped);
+                    return;
+                }
+                Job::WatchGroup(front_ref, stamp, members)
+            };
+            if self.queue(job).is_err() {
                 self.watch_failed(Key::WatchStopped);
                 return;
             }
@@ -195,6 +208,7 @@ impl NextfoApp {
             Ok((FrontHealth::Exhausted, _)) => return self.watch_failed(Key::WatchExhausted),
             Ok((state @ (FrontHealth::Switched | FrontHealth::Trying), id)) => {
                 if id.is_empty()
+                    || (!self.vm.meta.group.contains(&id))
                     || self.vm.meta.front_ref.as_ref() == Some(&id)
                     || !self
                         .vm
@@ -256,6 +270,8 @@ mod tests {
             unlisted: 0,
         }));
         assert!(app.vm.select_front(Some("a".into())));
+        assert!(app.watch_start_stamp().is_none());
+        app.vm.meta.group = vec!["a".into(), "b".into()];
         (app, rx)
     }
 
@@ -278,10 +294,7 @@ mod tests {
         app.tick_watch(now + PERIOD);
         assert_eq!(
             rx.try_recv().unwrap().value,
-            Job::Watch {
-                front_ref: "a".into(),
-                stamp: stamp(1, 1)
-            }
+            Job::WatchGroup("a".into(), stamp(1, 1), vec!["a".into(), "b".into()])
         );
         assert!(rx.try_recv().is_err());
         app.disable_watch();
@@ -368,10 +381,15 @@ mod tests {
             }
             assert_eq!(
                 rx.try_recv().unwrap().value,
-                Job::Watch {
-                    front_ref: if generation == 2 { "a" } else { "b" }.into(),
-                    stamp: stamp(1, generation)
-                }
+                Job::WatchGroup(
+                    if generation == 2 { "a" } else { "b" }.into(),
+                    stamp(1, generation),
+                    if generation == 2 {
+                        vec!["a".into(), "b".into()]
+                    } else {
+                        vec!["b".into(), "a".into()]
+                    }
+                )
             );
             if generation == 2 {
                 app.watch_finished(Ok((FrontHealth::Trying, "b".into())));
@@ -397,10 +415,7 @@ mod tests {
             let queue = |value| tx.send(Ticketed { ticket: 0, value }).unwrap();
             let mut fake = FakeBackend::default();
             queue(Job::SetFront(Some("a".into())));
-            queue(Job::Watch {
-                front_ref: "a".into(),
-                stamp: stamp(1, 2),
-            });
+            queue(Job::WatchGroup("a".into(), stamp(1, 2), vec!["a".into()]));
             let expected = if disconnect {
                 queue(Job::Run(Command::Disconnect));
                 fake.replies
@@ -411,7 +426,8 @@ mod tests {
                     state: FrontHealth::Healthy,
                     front_ref: "a".into(),
                 }));
-                Request::WatchFront {
+                Request::WatchGroup {
+                    members: vec!["a".into()],
                     front_ref: "a".into(),
                     stamp: stamp(1, 2),
                 }

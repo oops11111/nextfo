@@ -26,6 +26,8 @@ struct Task {
     answer: mpsc::SyncSender<Reply>,
 }
 struct Publication {
+    #[cfg(windows)]
+    channel: Option<crate::windows::shared_status::Writer>,
     sequence: u64,
     captured: Option<(Instant, Response)>,
 }
@@ -115,6 +117,8 @@ impl Control {
             waiting: AtomicBool::new(false),
             interrupt: Arc::new(AtomicBool::new(false)),
             publication: Mutex::new(Publication {
+                #[cfg(windows)]
+                channel: None,
                 sequence: 1,
                 captured: None,
             }),
@@ -128,12 +132,27 @@ impl Control {
         let mut p = self.publication.lock().unwrap();
         p.sequence = p.sequence.wrapping_add(1);
         p.captured = None;
+        #[cfg(windows)]
+        if let Some(channel) = &mut p.channel {
+            channel.publish(None);
+        }
         self.changed.notify_all();
     }
     pub fn sequence(&self) -> u64 {
         self.publication.lock().unwrap().sequence
     }
     pub(super) fn watching(&self) -> bool {
+        #[cfg(windows)]
+        if self
+            .publication
+            .lock()
+            .unwrap()
+            .channel
+            .as_ref()
+            .is_some_and(|ch| ch.subscribed())
+        {
+            return true;
+        }
         self.waiting.load(Ordering::Acquire)
     }
     pub fn wait_change(&self, after: u64) -> u64 {
@@ -210,8 +229,16 @@ impl Control {
         if stop() || self.active.load(Ordering::Acquire) || self.interrupt.load(Ordering::Acquire) {
             return;
         }
+        let before = self.sequence();
         let data = owner.passive_snapshot();
         let mut p = self.publication.lock().unwrap();
+        if stop() || p.sequence != before {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(channel) = &mut p.channel {
+            channel.publish(Some(&data));
+        }
         if p.captured.as_ref().is_none_or(|(_, prev)| *prev != data) {
             p.sequence = p.sequence.wrapping_add(1);
             self.changed.notify_all();
@@ -233,6 +260,7 @@ impl Control {
             Request::Status
                 | Request::ReadSnapshot
                 | Request::Diagnose
+                | Request::SubscribeSnapshot
                 | Request::WaitChange { .. }
         );
         let emergency = matches!(
@@ -251,6 +279,30 @@ impl Control {
                     id,
                     ErrorCode::VersionMismatch,
                     "unsupported passive request",
+                ));
+            }
+            if matches!(req.request, Request::SubscribeSnapshot) {
+                #[cfg(windows)]
+                {
+                    let mut p = self.publication.lock().unwrap();
+                    if p.channel.is_none() {
+                        p.channel = crate::windows::shared_status::Writer::create().ok();
+                    }
+                    if let Some(channel) = &mut p.channel {
+                        let id_channel = channel.subscribe();
+                        return Ok(Reply {
+                            line: ResponseLine::ok(
+                                id,
+                                Response::SnapshotChannel { id: id_channel },
+                            ),
+                            close: false,
+                        });
+                    }
+                }
+                return Ok(reject(
+                    id,
+                    ErrorCode::Failed,
+                    "snapshot channel unavailable",
                 ));
             }
             if let Request::WaitChange { after } = req.request {
@@ -305,6 +357,27 @@ impl Control {
                 self.invalidate()
             }
             let mut p = self.publication.lock().unwrap();
+            #[cfg(windows)]
+            {
+                // A newer contradictory partial observation revokes the pair.
+                // Matching partial reads never renew the shared timestamp.
+                let matches_previous = match (&p.captured, &reply.line.result) {
+                    (
+                        Some((_, Response::Snapshot { diagnostic, .. })),
+                        Some(Response::Diagnosed { report }),
+                    ) => diagnostic == report,
+                    (
+                        Some((_, Response::Snapshot { status, .. })),
+                        Some(Response::Status { status: latest }),
+                    ) => status == latest,
+                    _ => false,
+                };
+                if let Some(channel) = &mut p.channel {
+                    if !matches_previous && !(d.stopping)() {
+                        channel.publish(reply.line.result.as_ref());
+                    }
+                }
+            }
             p.captured = match &reply.line.result {
                 Some(data @ Response::Snapshot { .. }) => Some((Instant::now(), data.clone())),
                 _ => None,

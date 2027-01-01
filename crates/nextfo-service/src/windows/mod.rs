@@ -19,5 +19,6 @@ mod recovery;
 pub mod scm;
 pub mod service;
 pub mod session_host;
+pub mod shared_status;
 pub mod winhttp;
 mod winhttp_async;

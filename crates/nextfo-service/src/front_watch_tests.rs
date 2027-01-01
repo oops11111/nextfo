@@ -61,6 +61,43 @@ mod watch_cases {
         tick(c, t + Duration::from_secs(60), id)
     }
     #[test]
+    fn restricted_watch_never_falls_back_to_unselected_peer() {
+        let (mut c, _) = start();
+        let t = Instant::now();
+        assert!(c
+            .watch_limited(
+                Some(&standard_user()),
+                A.into(),
+                c.diagnostic_stamp().unwrap(),
+                t,
+                Some(&[B.into()])
+            )
+            .is_err());
+        for delay in [0, 30, 60] {
+            let reply = c
+                .watch_limited(
+                    Some(&standard_user()),
+                    A.into(),
+                    c.diagnostic_stamp().unwrap(),
+                    t + Duration::from_secs(delay),
+                    Some(&[A.into()]),
+                )
+                .unwrap();
+            if delay == 60 {
+                assert!(matches!(
+                    reply,
+                    Response::FrontWatch {
+                        state: FrontHealth::Exhausted,
+                        ..
+                    }
+                ));
+            }
+        }
+        assert_eq!(c.session.connects.len(), 1);
+        assert_eq!(c.guard.unlock_calls, 0);
+        assert!(c.guard.installed);
+    }
+    #[test]
     fn switch_once_after_three_spaced_misses_no_direct_no_loop() {
         let (mut c, _) = start();
         let t = Instant::now();

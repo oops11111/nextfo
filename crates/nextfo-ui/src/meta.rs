@@ -17,6 +17,9 @@ use std::path::PathBuf;
 /// UI-local metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Meta {
+    pub group: Vec<String>,
+    pub route_exit: Option<String>,
+    pub route_saved: Option<String>,
     /// Per-user opt-out. Older completed profiles default to connecting at sign-in.
     pub auto_connect_off: bool,
     /// Exit file name (no directory).
@@ -82,6 +85,11 @@ impl Meta {
         put("sub_usable", self.sub_usable.map(|n| n.to_string()));
         put("sub_failed", self.sub_failed.then(|| "1".to_string()));
         put("front_ref", self.front_ref.clone());
+        put("route_exit", self.route_exit.clone());
+        put("route_saved", self.route_saved.clone());
+        for id in self.group.iter().take(150) {
+            put("boost_member", Some(id.clone()));
+        }
         put(
             "check_url_present",
             self.check_url_present
@@ -120,6 +128,9 @@ impl Meta {
                     }
                 }
                 "front_ref" => m.front_ref = Some(v),
+                "route_exit" => m.route_exit = Some(v),
+                "route_saved" => m.route_saved = Some(v),
+                "boost_member" if m.group.len() < 150 && !m.group.contains(&v) => m.group.push(v),
                 _ => {}
             }
         }
@@ -310,6 +321,9 @@ mod tests {
     #[test]
     fn round_trips_and_ignores_junk() {
         let m = Meta {
+            group: vec!["0a1b2c3d4e5f-3".into()],
+            route_exit: None,
+            route_saved: None,
             landing_file: Some("vps-exit.yaml".into()),
             auto_connect_off: true,
             landing_protocol: Some("vless-reality".into()),

@@ -1101,7 +1101,8 @@ fn draw_fake_run(deadline_at_release: bool) {
                 Update::Accepted(id) => app.accepted = Some((ticket, id)),
                 Update::Outcome(o) => app.handle_outcome(o),
                 Update::RecoveryFinished => app.vm.recovery_finished(),
-                Update::FrontChecked(..)
+                Update::Tested(..)
+                | Update::FrontChecked(..)
                 | Update::SavedLanding(..)
                 | Update::Exits(..)
                 | Update::Observations(..)

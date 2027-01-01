@@ -37,6 +37,30 @@ mod front_port_tests {
     }
 
     #[test]
+    fn saved_exit_test_requires_matching_owner_and_public_target() {
+        let user = standard_user();
+        for (sid, host, expected) in [
+            (user.sid.as_str(), "1.1.1.1", true),
+            ("other", "1.1.1.1", false),
+            (user.sid.as_str(), "127.0.0.1", false),
+        ] {
+            let mut fake = host_for(sid);
+            fake.files.get_mut(EXIT_PATH).unwrap().1 = EXIT.replace("203.0.113.10", host).into_bytes();
+            fake.port.success = true;
+            let mut session = ServiceSession::new(fake);
+            let mut ms = None;
+            let result = session.probe_front_port(
+                &user,
+                &crate::core::PortTarget::Exit(ExitId::parse("e1").unwrap()),
+                &mut || true,
+                &mut ms,
+            );
+            assert_eq!(result == Some(Outcome::Reachable), expected);
+            assert_eq!(ms.is_some(), expected);
+            assert_eq!(session.host().port.calls.len(), usize::from(expected));
+        }
+    }
+    #[test]
     fn udp_only_subscription_has_no_tcp_target() {
         let mut fake = FakeHost::default();
         let copy = b"proxies:\n  - {name: fixture, type: hysteria2, server: edge.unit.net, port: 443, password: synthetic}\n";

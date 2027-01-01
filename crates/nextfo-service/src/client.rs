@@ -84,9 +84,14 @@ pub fn request_budget(request: &Request) -> Duration {
     match request {
         Request::Connect { .. }
         | Request::Retry
+        | Request::ImportRoutes { .. }
+        | Request::SelectRoute { .. }
+        | Request::WatchGroup { .. }
+        | Request::TestRoute { .. }
         | Request::ImportSubscription { .. }
         | Request::UpdateSubscription { .. }
         | Request::ImportExits { .. }
+        | Request::ImportExitContent { .. }
         | Request::CheckFront { .. }
         | Request::WatchFront { .. }
         | Request::Check { egress: true }
@@ -146,6 +151,7 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
             | (Request::Status, Response::Status { .. })
             | (Request::Diagnose, Response::Diagnosed { .. })
             | (Request::ReadSnapshot, Response::Snapshot { .. })
+            | (Request::SubscribeSnapshot, Response::SnapshotChannel { .. })
             | (Request::WaitChange { .. }, Response::Change { .. })
             | (
                 Request::Connect { .. } | Request::Retry,
@@ -174,9 +180,21 @@ fn reply_matches(request: &Request, response: &Response) -> bool {
                 Request::UpdateSubscription { .. } | Request::ImportSubscription { .. },
                 Response::SubscriptionUpdated { .. }
             )
-            | (Request::WatchFront { .. }, Response::FrontWatch { .. })
+            | (
+                Request::WatchGroup { .. } | Request::WatchFront { .. },
+                Response::FrontWatch { .. }
+            )
+            | (Request::TestRoute { .. }, Response::RouteTested { .. })
+            | (
+                Request::ImportRoutes { .. },
+                Response::SubscriptionUpdated { .. }
+            )
+            | (Request::SelectRoute { .. }, Response::Exits { .. })
             | (Request::ListFronts, Response::Fronts { .. })
-            | (Request::ImportExits { .. }, Response::Exits { .. })
+            | (
+                Request::ImportExits { .. } | Request::ImportExitContent { .. },
+                Response::Exits { .. }
+            )
             | (
                 Request::ListExits | Request::SelectExit { .. } | Request::RemoveExit { .. },
                 Response::Exits { .. }
@@ -330,8 +348,9 @@ impl<R: BufRead, W: Write> Client<R, W> {
         };
         self.next_id = next_id;
         let line = RequestLine::new(id, request);
+        let encoded = nextfo_core::secret::Secret::new(encode_request(&line));
         self.writer
-            .write_all(encode_request(&line).as_bytes())
+            .write_all(encoded.expose().as_bytes())
             .map_err(|e| {
                 ClientError::Failed(ClientFailure::from_io(FailureStage::Write, &e, unknown))
             })?;

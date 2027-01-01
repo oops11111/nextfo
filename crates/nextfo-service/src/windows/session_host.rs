@@ -508,6 +508,26 @@ impl SessionHost for WindowsHost {
         self.store()?.read(sid, item)
     }
 
+    fn use_node(
+        &mut self,
+        sid: &str,
+        name: &str,
+        protocol: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let exit = NewExit {
+            kind: ExitKind::LinkNode,
+            name,
+            protocol,
+            country: None,
+            imported_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        };
+        let store = self.store()?;
+        let (id, _) = store.record_exit(sid, exit, bytes)?;
+        store.activate_exit(sid, id)
+    }
     fn record_exit(
         &mut self,
         sid: &str,
@@ -535,6 +555,21 @@ impl SessionHost for WindowsHost {
             .map(|(_, added)| added)
     }
 
+    fn listed_exit_bytes(
+        &mut self,
+        sid: &str,
+        id: ExitId,
+    ) -> Option<nextfo_core::secret::SecretBytes> {
+        let store = self.store().ok()?;
+        let (list, _) = store.list_exits(sid).ok()?;
+        if !list.entries().iter().any(|e| e.id == id) {
+            return None;
+        }
+        store
+            .read_exit_blob(sid, id)
+            .ok()?
+            .map(nextfo_core::secret::SecretBytes::from)
+    }
     fn list_exits(&mut self, sid: &str) -> Result<(ExitList, Option<ExitId>), String> {
         self.store()?.list_exits(sid)
     }

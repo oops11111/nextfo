@@ -142,7 +142,24 @@ pub enum FrontHealth {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     /// Wait for a publication, bounded by the local request budget.
-    WaitChange { after: u64 },
+    WaitChange {
+        after: u64,
+    },
+    SubscribeSnapshot,
+    ImportRoutes {
+        content: ExitContent,
+    },
+    SelectRoute {
+        front_ref: String,
+    },
+    TestRoute {
+        front_ref: String,
+    },
+    WatchGroup {
+        front_ref: String,
+        stamp: crate::diagnostics::SnapshotStamp,
+        members: Vec<String>,
+    },
     /// Read the interactive caller's last saved landing without using the source path.
     SavedLanding,
     /// Explicit, single selection only. Never accepts a target address.
@@ -239,6 +256,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<SecretUrl>,
     },
+    /// Subscription fetched under the interactive user's token. Data only: no URL fetch.
+    ImportExitContent {
+        content: ExitContent,
+    },
     /// Delete a listed exit that is not in use, with its stored file.
     RemoveExit {
         /// Id from [`Response::Exits`].
@@ -334,6 +355,49 @@ pub struct FrontEntry {
     pub name: String,
     /// Protocol (`ss`, `vmess`, `vless`, `trojan`, `hysteria2`, `anytls`).
     pub protocol: String,
+}
+
+/// Secret UTF-8 subscription; leave space for the request envelope and a u64 id.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExitContent(String);
+
+impl ExitContent {
+    pub fn new(text: String) -> Option<Self> {
+        let content = Self(text);
+        let encoded = nextfo_core::secret::SecretBytes::from(serde_json::to_vec(&content).ok()?);
+        (!content.0.is_empty() && encoded.len() <= MAX_LINE_BYTES - 128).then_some(content)
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl Drop for ExitContent {
+    fn drop(&mut self) {
+        nextfo_core::secret::zero_string(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for ExitContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[subscription redacted]")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exit_content_limit_counts_json_escaping() {
+    assert!(ExitContent::new("\n".repeat(MAX_LINE_BYTES / 2)).is_none());
+    let content = ExitContent::new("x".repeat(MAX_LINE_BYTES - 130)).unwrap();
+    assert!(
+        encode_request(&RequestLine::new(
+            u64::MAX,
+            Request::ImportExitContent { content }
+        ))
+        .len()
+            <= MAX_LINE_BYTES
+    );
 }
 
 /// A URL that carries a secret (subscription token). `Debug` and
@@ -691,6 +755,10 @@ pub enum Response {
     TaskAccepted {
         task_id: u64,
     },
+    /// Random name of a read-only status channel, never a command credential.
+    SnapshotChannel {
+        id: crate::diagnostics::InstanceId,
+    },
     /// Wakeup only. Obtain a new status before changing the displayed state.
     Change {
         sequence: u64,
@@ -698,6 +766,10 @@ pub enum Response {
     SavedLanding {
         #[serde(deserialize_with = "Option::<LandingSummary>::deserialize")]
         landing: Option<LandingSummary>,
+    },
+    RouteTested {
+        result: FrontCheckResult,
+        millis: Option<u32>,
     },
     FrontChecked {
         result: FrontCheckResult,
@@ -1105,16 +1177,16 @@ fn audit_op_name(name: &str) -> Option<crate::audit::AuditOp> {
         "retry" => Some(AuditOp::Retry),
         "import_landing" => Some(AuditOp::ImportLanding),
         "saved_landing" => Some(AuditOp::SavedLanding),
-        "import_subscription" => Some(AuditOp::ImportSubscription),
-        "check" | "check_front" => Some(AuditOp::Check),
+        "import_subscription" | "import_routes" => Some(AuditOp::ImportSubscription),
+        "check" | "check_front" | "test_route" => Some(AuditOp::Check),
         "open_log_dir" => Some(AuditOp::OpenLogDir),
         "update_subscription" => Some(AuditOp::UpdateSubscription),
         "list_fronts" | "front_observations" => Some(AuditOp::ListFronts),
-        "watch_front" => Some(AuditOp::WatchFront),
+        "watch_front" | "watch_group" => Some(AuditOp::WatchFront),
         "list_exits" => Some(AuditOp::ListExits),
-        "select_exit" => Some(AuditOp::SelectExit),
+        "select_exit" | "select_route" => Some(AuditOp::SelectExit),
         "remove_exit" => Some(AuditOp::RemoveExit),
-        "import_exits" => Some(AuditOp::ImportExits),
+        "import_exits" | "import_exit_content" => Some(AuditOp::ImportExits),
         _ => None,
     }
 }
@@ -1345,6 +1417,9 @@ mod tests {
             Request::ImportExits {
                 path: None,
                 url: None,
+            },
+            Request::ImportExitContent {
+                content: ExitContent::new("fixture".into()).unwrap(),
             },
         ];
         for (i, r) in all.into_iter().enumerate() {

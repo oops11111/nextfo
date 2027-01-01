@@ -645,6 +645,19 @@ impl Drop for Native {
     }
 }
 
+/// User-context exit download. Never allow this path on a service token.
+pub fn get_exit_subscription(url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
+    crate::http::validate_subscription_url(url)?;
+    if !super::pipe::ordinary_interactive_user() {
+        return Err(FetchError::InvalidUrl);
+    }
+    get_with_context(
+        url,
+        max_bytes.min(crate::protocol::MAX_LINE_BYTES),
+        &OperationContext::with_budget(Duration::from_secs(25), Arc::new(|| false)),
+    )
+}
+
 pub fn get(url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
     get_with_context(url, max_bytes, &OperationContext::setup(Arc::new(|| false)))
 }

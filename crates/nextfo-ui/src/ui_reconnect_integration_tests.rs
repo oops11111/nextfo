@@ -1118,7 +1118,8 @@ fn pointer_run(deadline_release: bool, late_result: bool) {
                 Update::Accepted(id) => app.accepted = Some((ticket, id)),
                 Update::Outcome(o) => app.handle_outcome(o),
                 Update::RecoveryFinished => app.vm.recovery_finished(),
-                Update::FrontChecked(..)
+                Update::Tested(..)
+                | Update::FrontChecked(..)
                 | Update::SavedLanding(..)
                 | Update::Exits(..)
                 | Update::Observations(..)

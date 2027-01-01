@@ -91,19 +91,19 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 pub mod palette {
     use super::Rgb;
     /// Charcoal background.
-    pub const PAPER: Rgb = Rgb(0xF8, 0xF8, 0xF4);
+    pub const PAPER: Rgb = Rgb(0xff, 0xff, 0xff);
     /// Card background.
     pub const CARD: Rgb = Rgb(0xFF, 0xFF, 0xFF);
     /// Body text.
     pub const INK: Rgb = Rgb(0x19, 0x1B, 0x18);
     /// Secondary text.
-    pub const MUTED: Rgb = Rgb(0x8A, 0x8A, 0x82);
+    pub const MUTED: Rgb = Rgb(105, 113, 124);
     /// 石灰 (unprotected).
-    pub const STONE: Rgb = Rgb(0x9A, 0x9A, 0x92);
+    pub const STONE: Rgb = Rgb(114, 123, 133);
     /// 钢蓝 (connecting).
     pub const STEEL_BLUE: Rgb = Rgb(0x19, 0x1B, 0x18);
     /// 青绿 (protected).
-    pub const TEAL: Rgb = Rgb(0x0A, 0x8A, 0x5F);
+    pub const TEAL: Rgb = Rgb(40, 48, 56);
     /// 赭红 (blocked).
     pub const OCHRE_RED: Rgb = Rgb(0xC0, 0x39, 0x2B);
     /// Deeper 赭红 banner (link failed / guard unreadable).
@@ -1136,8 +1136,7 @@ impl ViewModel {
         }
     }
 
-    /// Applies one poll. Returns true when something visible changed (a
-    /// new `revision`, or the link came / went).
+    /// Applies one poll. Returns true when the sanitized report or link changed.
     pub fn apply_status(&mut self, poll: Option<StatusReport>) -> bool {
         let before = self.resident();
         let changed = match poll {
@@ -1151,7 +1150,11 @@ impl ViewModel {
                 if status.check_url_present.is_some() {
                     self.meta.check_url_present = status.check_url_present;
                 }
-                if status.ui != UiState::Protected {
+                if status.ui != UiState::Protected
+                    || status.guard_error.is_some()
+                    || status.session != SessionState::Connected
+                    || status.guard.as_ref().is_some_and(|g| !g.blocking_shape())
+                {
                     self.check = None;
                     self.check_report = None;
                     self.country = None;
@@ -1159,9 +1162,12 @@ impl ViewModel {
                     self.evidence_stamp = None;
                 }
                 self.may_need_unlock = !matches!(status.ui, UiState::Unprotected);
-                let changed =
-                    self.revision != Some(status.revision) || !matches!(self.link, Link::Status(_));
-                if changed {
+                // Recovery can reuse a revision. Compare all sanitized fields, but
+                // keep revision-based invalidation separate from display changes.
+                if matches!(&self.link, Link::Status(previous) if *previous == status) {
+                    return false;
+                }
+                if self.revision != Some(status.revision) || !matches!(self.link, Link::Status(_)) {
                     self.revision = Some(status.revision);
                     if Resident::from(status.ui) != Resident::Protected {
                         self.check = None;
@@ -1174,7 +1180,7 @@ impl ViewModel {
                     }
                 }
                 self.link = Link::Status(status);
-                changed
+                true
             }
             None => {
                 self.clear_evidence();
@@ -1380,6 +1386,11 @@ impl ViewModel {
         }
     }
 
+    pub(crate) fn return_from_route_file(&mut self) {
+        if self.view == View::ExitPanel && self.panel_busy.is_none() {
+            self.view = View::AccelPanel;
+        }
+    }
     /// Panel work in flight.
     pub fn panel_busy(&self) -> Option<PanelBusy> {
         self.panel_busy
@@ -1481,6 +1492,14 @@ impl ViewModel {
 
     /// 「更新订阅」 in the accel panel. An empty box updates from the stored
     /// link; otherwise the link must be https. Returns the call argument.
+    pub(crate) fn begin_share(&mut self) -> bool {
+        if self.view != View::AccelPanel || !self.panel_idle() {
+            return false;
+        }
+        self.panel_problem = None;
+        self.panel_busy = Some(PanelBusy::Subscribe);
+        true
+    }
     pub fn panel_subscribe(&mut self, input: &str) -> Option<Option<SecretUrl>> {
         if self.view != View::AccelPanel || !self.panel_idle() {
             return None;
@@ -3054,6 +3073,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn home_status_changes_only_on_new_information() {
+        assert_eq!(Key::NavHome.zh(), "主页");
+        let mut vm = ViewModel::new();
+        let first = status(UiState::Protected, 7);
+        assert!(vm.apply_poll(Ok(first.clone())));
+        assert!(!vm.apply_poll(Ok(first)));
+        assert!(vm.apply_poll(Ok(status(UiState::Unprotected, 7))));
+        assert!(vm.apply_poll(Err(Failure::Busy)));
+        assert!(!vm.apply_poll(Err(Failure::Busy)));
+        assert_eq!(vm.resident(), None);
+        assert!(vm.apply_poll(Ok(status(UiState::Protected, 7))));
+    }
+
+    #[test]
     fn busy_poll_invalidates_protection_without_claiming_disconnection() {
         let mut vm = vm_in(UiState::Protected);
         assert!(vm.apply_poll(Err(Failure::Busy)));
@@ -3610,5 +3643,165 @@ pub(crate) mod tests {
         assert_eq!(vm.exit_card().unwrap().result, Key::CardUnchecked);
         vm.apply_status(None);
         assert_eq!(vm.exit_card(), None);
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::tests::{diagnostic, report, stamp, status};
+    use super::*;
+    #[test]
+    fn signal_requires_matched_current_exit_and_drops_on_loss() {
+        let mut vm = ViewModel::new();
+        assert_eq!(vm.home_signal(), HomeSignal::Offline);
+        vm.apply_poll(Ok(status(UiState::Unprotected, 1)));
+        assert_eq!(vm.home_signal(), HomeSignal::Initial);
+        vm.apply_poll(Ok(status(UiState::Connecting, 2)));
+        assert_eq!(vm.home_signal(), HomeSignal::Connecting);
+        vm.apply_poll(Ok(status(UiState::Protected, 3)));
+        assert_eq!(vm.home_signal(), HomeSignal::Verifying);
+        vm.apply_diagnostic(vm.ticket(), diagnostic(1, 3));
+        vm.apply_outcome(
+            Outcome::Checked(report(EgressCheck::DiffersFromLanding, None), stamp(1, 3)),
+            0,
+        );
+        assert_eq!(vm.home_signal(), HomeSignal::CheckFailed);
+        vm.apply_outcome(
+            Outcome::Checked(report(EgressCheck::MatchesLanding, None), stamp(1, 3)),
+            0,
+        );
+        assert_eq!(vm.home_signal(), HomeSignal::Verified);
+        let mut unreadable = status(UiState::Protected, 3);
+        unreadable.guard_error = Some("unavailable".into());
+        vm.apply_poll(Ok(unreadable));
+        assert_eq!(vm.home_signal(), HomeSignal::Offline);
+        vm.apply_poll(Ok(status(UiState::Protected, 3)));
+        assert_ne!(vm.home_signal(), HomeSignal::Verified);
+        vm.apply_poll(Err(Failure::Unreachable));
+        assert_eq!(vm.home_signal(), HomeSignal::Offline);
+        vm.apply_poll(Ok(status(UiState::Protected, 3)));
+        assert_ne!(vm.home_signal(), HomeSignal::Verified);
+        vm.apply_poll(Ok(status(
+            UiState::Blocked {
+                reason: BlockReason::ConnectFailed,
+            },
+            4,
+        )));
+        assert_eq!(vm.home_signal(), HomeSignal::Blocked);
+    }
+    #[test]
+    fn animation_phases_are_exclusive_and_repeat() {
+        use HomeSignal::*;
+        let phases = |signal: HomeSignal, ms: u64| {
+            (0u64..6)
+                .map(|n| signal.frame(n * ms).0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(phases(Initial, 100), [None; 6]);
+        assert_eq!(phases(Blocked, 100), [Some(0); 6]);
+        assert_eq!(phases(Connecting, 100), [Some(1); 6]);
+        assert_eq!(phases(Verified, 100), [Some(2); 6]);
+        assert_eq!(
+            phases(Offline, 300),
+            [Some(0), Some(1), Some(2), Some(0), Some(1), Some(2)]
+        );
+        assert_eq!(phases(Verifying, 600), [Some(1), None].repeat(3));
+        assert_eq!(phases(CheckFailed, 250), [Some(0), None].repeat(3));
+        assert_eq!(phases(Restoring, 400), [Some(0), Some(1)].repeat(3));
+        assert_eq!(Offline.frame(299).1, Some(1));
+        assert_eq!(Initial.frame(100).1, None);
+    }
+    #[test]
+    fn cleanup_and_failed_check_never_look_idle_or_verified() {
+        let mut vm = ViewModel::new();
+        vm.apply_poll(Ok(status(UiState::Protected, 1)));
+        vm.start(Command::Check);
+        assert_eq!(vm.home_signal(), HomeSignal::Verifying);
+        vm.apply_outcome(Outcome::Failed(Command::Check, Failure::Timeout), 0);
+        assert_eq!(vm.home_signal(), HomeSignal::CheckFailed);
+        for cmd in [Command::Disconnect, Command::Unlock] {
+            vm.start(cmd);
+            assert_eq!(vm.home_signal(), HomeSignal::Restoring);
+            vm.apply_outcome(Outcome::Done(cmd), 0);
+        }
+        let mut no_url = status(UiState::Protected, 2);
+        no_url.check_url_present = Some(false);
+        vm.apply_poll(Ok(no_url));
+        assert_eq!(vm.home_signal(), HomeSignal::CheckFailed);
+        vm.apply_poll(Err(Failure::Busy));
+        assert_eq!(vm.home_signal(), HomeSignal::Offline);
+    }
+}
+
+#[cfg(any(windows, test))]
+/// Only a verified check for the active session can light green.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HomeSignal {
+    Initial,
+    Blocked,
+    Connecting,
+    Verified,
+    Offline,
+    Verifying,
+    CheckFailed,
+    Restoring,
+}
+
+#[cfg(any(windows, test))]
+impl HomeSignal {
+    /// Red, amber, green in order. Wake at the next phase boundary even
+    /// when the service is quiet. Static lights don't schedule any frames.
+    pub(crate) fn frame(self, ms: u64) -> (Option<usize>, Option<u64>) {
+        use HomeSignal::*;
+        let (step, pattern): (u64, &[Option<usize>]) = match self {
+            Initial => return (None, None),
+            Blocked => return (Some(0), None),
+            Connecting => return (Some(1), None),
+            Verified => return (Some(2), None),
+            Offline => (300, &[Some(0), Some(1), Some(2)]),
+            Verifying => (600, &[Some(1), None]),
+            CheckFailed => (250, &[Some(0), None]),
+            Restoring => (400, &[Some(0), Some(1)]),
+        };
+        (
+            pattern[((ms / step) % pattern.len() as u64) as usize],
+            Some(step - ms % step),
+        )
+    }
+}
+
+#[cfg(any(windows, test))]
+impl ViewModel {
+    pub(crate) fn home_signal(&self) -> HomeSignal {
+        use HomeSignal::*;
+        if matches!(self.link(),Link::Status(status) if status.guard_error.is_some()) {
+            return Offline;
+        }
+        match self.resident() {
+            None | Some(Resident::Blocked(BlockKind::GuardUnreadable)) => Offline,
+            _ if matches!(self.pending(), Some(Command::Disconnect | Command::Unlock))
+                || self.cleanup_may_be_pending =>
+            {
+                Restoring
+            }
+            _ if matches!(self.pending(), Some(Command::Connect | Command::Retry)) => Connecting,
+            Some(Resident::Blocked(_)) => Blocked,
+            Some(Resident::Unprotected) => Initial,
+            Some(Resident::Connecting) => Connecting,
+            Some(Resident::Protected) if self.check_url_absent() => CheckFailed,
+            Some(Resident::Protected) if self.pending() == Some(Command::Check) => Verifying,
+            Some(Resident::Protected)
+                if matches!(self.link(), Link::Status(status) if status.session==SessionState::Connected)
+                    && matches!(self.diagnostic(), Some(nextfo_service::diagnostic_client::DiagnosticRead::Detailed(d)) if d.service==ServiceCheck::Ok)
+                    && self.check_line() == Some(CheckLine::Passed)
+                    && self.check_stamp.is_some()
+                    && self.check_stamp == self.evidence_stamp
+                    && self.diagnostic_current() =>
+            {
+                Verified
+            }
+            Some(Resident::Protected) if self.auto_check_armed => Verifying,
+            Some(Resident::Protected) => CheckFailed,
+        }
     }
 }

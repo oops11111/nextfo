@@ -9,6 +9,7 @@ pub(super) struct Window {
     failures: u8,
     tried: Vec<String>,
     retrying: bool,
+    switched: Option<Instant>,
 }
 
 impl Window {
@@ -46,6 +47,21 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
         stamp: d::SnapshotStamp,
         now: Instant,
     ) -> Result<Response, ProtocolError> {
+        self.watch_limited(caller, front_ref, stamp, now, None)
+    }
+    pub(super) fn watch_limited(
+        &mut self,
+        caller: Option<&CallerIdentity>,
+        front_ref: String,
+        stamp: d::SnapshotStamp,
+        now: Instant,
+        group: Option<&[String]>,
+    ) -> Result<Response, ProtocolError> {
+        if group.is_some_and(|g| {
+            g.len() > crate::protocol::MAX_FRONTS_LISTED || !g.contains(&front_ref)
+        }) {
+            return Err(refused());
+        }
         authorize(Op::Check, caller)?;
         authorize(
             Op::Connect {
@@ -125,6 +141,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             return Err(refused());
         }
         self.watch.last = Some(now);
+        let mut slow = false;
         if !exited && !retrying {
             self.watch_blocking()?;
             let (result, _, elapsed) = self.timed_egress_probe(caller);
@@ -143,6 +160,19 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             }
             self.remember_front(caller, result, elapsed);
             match result {
+                EgressCheck::MatchesLanding
+                    if group.is_some()
+                        && elapsed > Duration::from_millis(200)
+                        && self.watch.switched.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= Duration::from_secs(300)
+                        }) =>
+                {
+                    self.watch.failures = self.watch.failures.saturating_add(1);
+                    if self.watch.failures < 3 {
+                        return Ok(reply(FrontHealth::Suspect, front_ref));
+                    }
+                    slow = true;
+                }
                 EgressCheck::MatchesLanding => {
                     self.watch.failures = 0;
                     self.watch.tried.clear();
@@ -179,7 +209,23 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 .skip(pos + 1)
                 .take(list.len() - 1)
                 .filter(|f| f.id != front_ref && !self.watch.tried.contains(&f.id))
-                .filter_map(|f| ranking(&f.id).map(|rank| (rank, &f.id)))
+                .filter(|f| group.is_none_or(|g| g.contains(&f.id)))
+                .filter_map(|f| {
+                    let rank = ranking(&f.id)?;
+                    let pos = group
+                        .and_then(|g| g.iter().position(|id| id == &f.id))
+                        .unwrap_or(0);
+                    if slow
+                        && !group.is_some_and(|g| {
+                            g.iter()
+                                .take_while(|id| **id != front_ref)
+                                .any(|id| id == &f.id)
+                        })
+                    {
+                        return None;
+                    }
+                    Some(((rank, pos), &f.id))
+                })
                 .min_by_key(|(rank, _)| *rank)
                 .map(|(_, id)| id.clone())
         };
@@ -187,6 +233,9 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             return Err(refused());
         }
         self.watch_blocking()?;
+        if slow && next.is_none() {
+            return Ok(reply(FrontHealth::Suspect, front_ref));
+        }
         self.watch.retrying = false;
         if !retrying {
             if !self.advance_diagnostics() {
@@ -223,6 +272,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
             self.watch.retrying = true;
             return Ok(reply(FrontHealth::Trying, next));
         }
+        self.watch.switched = Some(now);
         Ok(reply(FrontHealth::Switched, next))
     }
 }

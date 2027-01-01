@@ -452,6 +452,8 @@ mod front_check;
 mod front_watch;
 #[path = "observation_filter.rs"]
 mod observation_filter;
+#[path = "routes.rs"]
+mod routes;
 #[path = "saved_exit.rs"]
 mod saved_exit;
 #[path = "sign_in.rs"]
@@ -488,6 +490,31 @@ struct NextfoApp {
     fixture_effects: Option<std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>>>,
 }
 
+/// A watcher outage is itself a reason to verify status. A restarted service
+/// can reuse its last sequence, so the first reply after loss also counts.
+#[derive(Default)]
+struct ChangeCursor {
+    last: Option<u64>,
+}
+
+impl ChangeCursor {
+    fn observe(&mut self, next: Option<u64>) -> bool {
+        std::mem::replace(&mut self.last, next) != next
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn change_cursor_coalesces_repeats_and_rechecks_after_loss() {
+    let mut cursor = ChangeCursor::default();
+    assert!(cursor.observe(Some(1)));
+    assert!(!cursor.observe(Some(1)));
+    assert!(cursor.observe(Some(2)));
+    assert!(cursor.observe(None));
+    assert!(!cursor.observe(None));
+    assert!(cursor.observe(Some(2)));
+}
+
 /// A notification is only a hint to re-read. Never apply it as status.
 /// A one-slot channel bounds wakeups while the UI is hidden or busy.
 struct LiveControl {
@@ -513,22 +540,44 @@ impl LiveControl {
             .name("nextfo-change".into())
             .spawn(move || {
                 use nextfo_service::protocol::{Request, Response};
-                let mut after = 0;
+                let mut cursor = ChangeCursor::default();
+                #[cfg(windows)]
+                let mut retry = None;
                 while running.load(std::sync::atomic::Ordering::Acquire) {
-                    match nextfo_service::client::call_pipe(
-                        Request::WaitChange { after },
-                        &crate::backend::client_name(),
-                    ) {
-                        Ok(Response::Change { sequence }) => {
-                            if sequence != after {
-                                after = sequence;
-                                if tx.try_send(()).is_ok() {
-                                    wake.request_repaint()
-                                }
-                            }
+                    #[cfg(windows)]
+                    if retry.is_none_or(|at| std::time::Instant::now() >= at) {
+                        if crate::backend::shared_display::watch(&running, || {
+                            let _ = tx.try_send(());
+                            wake.request_repaint();
+                        }) {
+                            return;
                         }
-                        Err(nextfo_service::client::ClientError::Rejected(_)) => break,
-                        _ => std::thread::sleep(std::time::Duration::from_secs(3)),
+                        retry = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                    }
+                    let reply = nextfo_service::client::call_pipe(
+                        Request::WaitChange {
+                            after: cursor.last.unwrap_or(0),
+                        },
+                        &crate::backend::client_name(),
+                    );
+                    let sequence = match &reply {
+                        Ok(Response::Change { sequence }) => Some(*sequence),
+                        _ => None,
+                    };
+                    let changed = cursor.observe(sequence);
+                    if changed && tx.try_send(()).is_ok() {
+                        wake.request_repaint();
+                    }
+                    if matches!(reply, Err(nextfo_service::client::ClientError::Rejected(_))) {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        continue;
+                    }
+                    if sequence.is_none() {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                    } else if changed {
+                        // Bound bursts on the watcher only. WaitChange will see
+                        // the latest sequence when rearmed. Commands never wait.
+                        std::thread::sleep(std::time::Duration::from_millis(250));
                     }
                 }
             });
@@ -996,11 +1045,20 @@ impl NextfoApp {
             }
         } else {
             match reply {
-                DataReply::Imported(r) => self.vm.panel_imported(r, t),
+                DataReply::Imported(r) => {
+                    if r.is_ok() {
+                        self.exits.shown = None;
+                        self.vm.meta.route_exit = None;
+                        self.vm.meta.route_saved = None;
+                    }
+                    self.vm.panel_imported(r, t)
+                }
                 DataReply::Subscribed(r) => {
                     #[cfg(all(test, feature = "subscription-input-harness"))]
                     subscription_input_harness::completed(ctx, r.is_ok());
                     if self.vm.panel_subscribed(r, t) {
+                        self.exits.routes.after_import =
+                            self.vm.view() == View::AccelPanel && !self.exits.routes.details;
                         self.list_fronts();
                     }
                 }
@@ -1008,6 +1066,7 @@ impl NextfoApp {
                     if let Some(f) = self.vm.apply_fronts(r) {
                         self.set_front(f);
                     }
+                    self.routes_loaded();
                 }
             }
         }
@@ -1269,56 +1328,16 @@ impl NextfoApp {
         self.persist_meta();
     }
 
-    fn main_button(&mut self, ui: &mut egui::Ui) {
-        let lang = self.vm.lang;
-        let b = self.vm.main_button();
-        let (fill, text, stroke) = match b.style {
-            ButtonStyle::Solid(rgb) => (c(rgb), Color32::WHITE, Stroke::NONE),
-            ButtonStyle::Outline if b.label == Key::BtnDisconnect => {
-                (c(palette::INK), Color32::WHITE, Stroke::NONE)
+    fn run_main_action(&mut self, action: MainAction) {
+        match action {
+            MainAction::Send(cmd) => {
+                self.send(cmd);
             }
-            ButtonStyle::Outline => (
-                Color32::WHITE,
-                c(palette::INK),
-                thin_stroke(1.0, c(palette::STONE)),
-            ),
-        };
-        let width = ui.available_width();
-        let button = egui::Button::new(
-            RichText::new(b.label.text(lang))
-                .size(16.0)
-                .strong()
-                .color(text),
-        )
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(24))
-        .min_size(Vec2::new(width, 48.0));
-        let response = ui
-            .vertical_centered(|ui| ui.add_enabled(self.vm.main_enabled(), button))
-            .inner;
-        #[cfg(test)]
-        ui_reconnect_integration_tests::record_hit(ui, &response);
-        if response.clicked() {
-            match b.action {
-                MainAction::Send(cmd) => {
-                    self.send(cmd);
-                }
-                MainAction::Refresh => self.refresh(),
-                MainAction::AbandonWait => {
-                    self.vm.abandon_wait();
-                    self.refresh();
-                }
+            MainAction::Refresh => self.refresh(),
+            MainAction::AbandonWait => {
+                self.vm.abandon_wait();
+                self.refresh();
             }
-        }
-        if let Some(hint) = b.hint {
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new(hint.text(lang))
-                        .size(11.0)
-                        .color(c(palette::MUTED)),
-                );
-            });
         }
     }
 
@@ -1350,7 +1369,12 @@ impl NextfoApp {
                     .add_enabled(self.vm.panel_busy().is_none(), back)
                     .clicked()
                 {
-                    self.vm.show(View::Main);
+                    if self.exits.routes.details {
+                        self.exits.routes.details = false;
+                        self.vm.show(View::AccelPanel);
+                    } else {
+                        self.vm.show(View::Main);
+                    }
                 }
             });
         });
@@ -1383,7 +1407,7 @@ impl NextfoApp {
     }
 
     /// 「落地（出口）」: file name, protocol, import time, 「重新导入文件」, the
-    /// VPS-operator line. No input box, no subscription, no check address.
+    /// subscription import, caller's exit list and VPS-operator line.
     fn exit_panel(&mut self, ui: &mut egui::Ui) {
         let lang = self.vm.lang;
         let t = |k: Key| k.text(lang);
@@ -1403,37 +1427,9 @@ impl NextfoApp {
         panel_footer(
             ui,
             |ui| {
+                self.exits_ui(ui, lang);
+                ui.separator();
                 let dash = t(Key::RowEmpty);
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(32.), egui::Sense::hover());
-                        draw_glyph(
-                            ui.painter(),
-                            r.center(),
-                            26.,
-                            Glyph::Server,
-                            c(palette::TEAL),
-                        );
-                        ui.label(RichText::new(t(Key::CardExit)).strong().size(17.));
-                        if let Some(exit) = self.vm.exit_card() {
-                            let mut reply = t(exit.result).to_owned();
-                            if let Some(cc) = exit.country {
-                                reply.push_str(" · ");
-                                reply.push_str(cc.as_str());
-                            }
-                            ui.label(RichText::new(reply).color(c(palette::MUTED)));
-                        } else {
-                            ui.label(t(Key::CardUnchecked));
-                        }
-                    });
-                    ui.add_space(4.);
-                    ui.label(
-                        RichText::new(t(Key::FooterProtected))
-                            .size(13.)
-                            .color(c(palette::MUTED)),
-                    );
-                });
-                ui.add_space(14.);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t(Key::LandingFile)).strong().size(16.));
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.), egui::Sense::hover());
@@ -1477,9 +1473,38 @@ impl NextfoApp {
                     .size(12.)
                     .color(c(palette::MUTED)),
                 );
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(32.), egui::Sense::hover());
+                        draw_glyph(
+                            ui.painter(),
+                            r.center(),
+                            26.,
+                            Glyph::Server,
+                            c(palette::TEAL),
+                        );
+                        ui.label(RichText::new(t(Key::CardExit)).strong().size(17.));
+                        if let Some(exit) = self.vm.exit_card() {
+                            let mut reply = t(exit.result).to_owned();
+                            if let Some(cc) = exit.country {
+                                reply.push_str(" · ");
+                                reply.push_str(cc.as_str());
+                            }
+                            ui.label(RichText::new(reply).color(c(palette::MUTED)));
+                        } else {
+                            ui.label(t(Key::CardUnchecked));
+                        }
+                    });
+                    ui.add_space(4.);
+                    ui.label(
+                        RichText::new(t(Key::FooterProtected))
+                            .size(13.)
+                            .color(c(palette::MUTED)),
+                    );
+                });
+                ui.add_space(14.);
                 self.landing.feedback(ui, lang);
                 self.panel_status(ui);
-                self.exits_ui(ui, lang);
             },
             |ui| {
                 ui.horizontal(|ui| {
@@ -2443,6 +2468,7 @@ impl eframe::App for NextfoApp {
             match update {
                 Update::SavedLanding(start, result) => self.landing_read(start, result),
                 Update::Exits(start, changed, result) => self.exits_reply(start, changed, result),
+                Update::Tested(start, id, result) => self.route_tested(start, id, result),
                 Update::FrontChecked(start, result) => self.front_checked(start, result),
                 Update::Observations(start, result) => self.filter.accept(start, result),
                 Update::Diagnostic(read) => self.vm.apply_diagnostic(ticket, read),
@@ -2460,8 +2486,11 @@ impl eframe::App for NextfoApp {
                 Update::Accepted(id) => self.accepted = Some((ticket, id)),
                 Update::Outcome(o) => {
                     self.accepted = None;
+                    // The normal worker already polls after each job. Only the
+                    // separate emergency thread needs to advance its ticket.
+                    let emergency = self.vm.pending() == Some(Command::Unlock);
                     self.handle_outcome(o);
-                    if self.live.is_some() && self.vm.pending().is_none() {
+                    if emergency && self.live.is_some() && self.vm.pending().is_none() {
                         let _ = self.queue(Job::Refresh);
                     }
                 }
@@ -2509,15 +2538,18 @@ impl eframe::App for NextfoApp {
         }
         self.sync_landing();
         self.sync_exits();
+        self.tick_routes(ctx);
         // A command that waits past the budget offers "stop waiting".
-        // The worker wakes the UI every poll interval, so this is
-        // checked at least once a second.
+        // A slow command may keep the worker occupied past the idle interval.
         if self.vm.pending().is_some() {
             let since = *self
                 .pending_since
                 .get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= STALE_WAIT_BUDGET {
+            let remaining = STALE_WAIT_BUDGET.saturating_sub(since.elapsed());
+            if remaining.is_zero() {
                 self.vm.mark_pending_stale();
+            } else {
+                ctx.request_repaint_after(remaining);
             }
         } else {
             self.pending_since = None;
@@ -2550,20 +2582,7 @@ impl NextfoApp {
     fn page_fabs(&mut self, ctx: &egui::Context) {
         let lang = self.vm.lang;
         match self.vm.view() {
-            View::Main => {
-                let check = self.secondary_action(SecondaryAction::Send(Command::Check));
-                if Self::fab(
-                    ctx,
-                    "fab-home-check",
-                    196.,
-                    dashboard::Glyph::Checked,
-                    false,
-                    check.label.text(lang),
-                    check.enabled,
-                ) {
-                    self.send(Command::Check);
-                }
-            }
+            View::Main => {}
             View::ExitPanel => {
                 let idle = self.landing_idle() && !self.landing.waiting();
                 if Self::fab(
@@ -2620,6 +2639,7 @@ impl NextfoApp {
                     );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
                         ui.shrink_clip_rect(page);
+                        self.failure_line(ui);
                         self.diagnostic_panel(ui);
                     });
                     return;
@@ -2650,6 +2670,9 @@ impl NextfoApp {
                         View::Diagnostics => {
                             unreachable!("diagnostics precedes first-run view")
                         }
+                        View::ExitPanel | View::AccelPanel if !self.exits.routes.details => {
+                            self.routes_panel(ui)
+                        }
                         View::ExitPanel => {
                             ui.add_space(10.0);
                             self.exit_panel(ui);
@@ -2667,7 +2690,7 @@ impl NextfoApp {
                 });
             });
         if self.first_run.is_none() {
-            if self.vm.view() != View::Diagnostics {
+            if self.exits.routes.details && self.vm.view() != View::Diagnostics {
                 self.page_fabs(&ctx);
             }
             self.bottom_nav(&ctx);

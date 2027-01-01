@@ -2,7 +2,8 @@
 //! This is a TCP handshake only. The sole resolved endpoint is pinned by
 //! value, and the probe never authenticates, writes data or retries.
 use super::*;
-use crate::protocol::{front_quality::QualityFrontRef, FrontCheckResult as Outcome};
+use crate::core::PortTarget;
+use crate::protocol::FrontCheckResult as Outcome;
 use nextfo_core::capability::{front_wire_transport, WireTransport};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -80,7 +81,10 @@ fn absolute_name(host: &str) -> Option<String> {
 }
 
 impl<H: SessionHost> ServiceSession<H> {
-    fn subscription_copy(&mut self, sid: &str) -> Option<SecretBytes> {
+    fn route_copy(&mut self, sid: &str, id: &PortTarget) -> Option<SecretBytes> {
+        if let PortTarget::Exit(exit) = id {
+            return self.host.listed_exit_bytes(sid, *exit);
+        }
         self.host
             .store_read(sid, StoreItem::SubscriptionCopy)
             .ok()?
@@ -90,8 +94,9 @@ impl<H: SessionHost> ServiceSession<H> {
     pub(super) fn probe_front_port(
         &mut self,
         caller: &CallerIdentity,
-        id: &QualityFrontRef,
+        id: &PortTarget,
         clean: &mut dyn FnMut() -> bool,
+        ms: &mut Option<u32>,
     ) -> Option<Outcome> {
         let sid = caller_store(Some(caller)).ok()?;
         if !caller.is_interactive || self.running.is_some() || self.cleanup_pending {
@@ -103,15 +108,29 @@ impl<H: SessionHost> ServiceSession<H> {
         }
         context.remaining().ok()?;
         let (revision, host, port) = {
-            let bytes = self.subscription_copy(sid)?;
-            let node = resolve_front_ref(&bytes, id.as_str()).ok()?;
-            if front_wire_transport(&node.kind) != WireTransport::Tcp {
-                return Some(Outcome::Unsupported);
-            }
-            if matches!(node.port, 0 | 7897) {
+            let bytes = self.route_copy(sid, id)?;
+            let (server, port) = match id {
+                PortTarget::Front(key) => {
+                    let node = resolve_front_ref(&bytes, key.as_str()).ok()?;
+                    if front_wire_transport(&node.kind) != WireTransport::Tcp {
+                        return Some(Outcome::Unsupported);
+                    }
+                    (node.server, node.port)
+                }
+                PortTarget::Exit(_) => {
+                    let landing = nextfo_exitfile::parse_bytes(&bytes).ok()?.landing;
+                    if !landing.enabled_for_connect()
+                        || matches!(landing.params, nextfo_core::LandingParams::Hysteria2 { .. })
+                    {
+                        return Some(Outcome::Unsupported);
+                    }
+                    (landing.server, landing.port)
+                }
+            };
+            if matches!(port, 0 | 7897) {
                 return None;
             }
-            (source_revision(&bytes), node.server, node.port)
+            (source_revision(&bytes), server, port)
         };
         let addr = match host.parse::<IpAddr>() {
             Ok(ip) => ip,
@@ -133,7 +152,7 @@ impl<H: SessionHost> ServiceSession<H> {
         }
         let mut current = |s: &mut Self| {
             context.remaining().is_ok()
-                && s.subscription_copy(sid)
+                && s.route_copy(sid, id)
                     .is_some_and(|bytes| source_revision(&bytes) == revision)
                 && clean()
         };
@@ -141,13 +160,16 @@ impl<H: SessionHost> ServiceSession<H> {
             return None;
         }
         let budget = context.remaining().ok()?.min(MAX_DIAL);
+        let started = std::time::Instant::now();
         let reached = self
             .host
             .front_port_dial(SocketAddr::new(addr, port), budget)?;
+        let elapsed = started.elapsed();
         if !current(self) || context.remaining().is_err() {
             return None;
         }
         Some(if reached {
+            *ms = Some(elapsed.as_millis().clamp(1, u32::MAX as u128) as u32);
             Outcome::Reachable
         } else {
             Outcome::Unreachable

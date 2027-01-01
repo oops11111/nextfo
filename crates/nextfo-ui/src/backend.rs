@@ -2,6 +2,12 @@
 //! through `nextfo_service::client`, or a fake in tests) and the worker loop
 //! that polls `status` and runs commands off the UI thread.
 
+#[cfg(any(windows, test))]
+#[path = "exit_link.rs"]
+mod exit_link;
+#[cfg(windows)]
+#[path = "shared_display.rs"]
+pub(crate) mod shared_display;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -64,9 +70,8 @@ fn unavailable_diagnostic() -> DiagnosticRead {
     }
 }
 
-/// How often the worker polls `status` (protocol v2 chose polling; the
-/// `revision` counter tells the UI whether anything changed).
-pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Fallback when WaitChange is quiet. Jobs interrupt this wait immediately.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// One request / reply exchange with the service.
 pub trait Backend {
@@ -84,6 +89,11 @@ pub trait Backend {
     }
     fn diagnose(&mut self) -> DiagnosticRead {
         unavailable_diagnostic()
+    }
+    // None means a subscribed writer invalidated its publication. Do not
+    // compete for its owner lock or treat the old state as a new sample.
+    fn display_snapshot(&mut self) -> Option<nextfo_service::diagnostic_client::SnapshotRead> {
+        Some(self.snapshot())
     }
     fn snapshot(&mut self) -> nextfo_service::diagnostic_client::SnapshotRead {
         nextfo_service::diagnostic_client::SnapshotRead {
@@ -145,8 +155,17 @@ impl Backend for PipeBackend {
             },
         )
     }
-    fn snapshot(&mut self) -> nextfo_service::diagnostic_client::SnapshotRead {
-        nextfo_service::diagnostic_client::snapshot(&client_name())
+    fn display_snapshot(&mut self) -> Option<nextfo_service::diagnostic_client::SnapshotRead> {
+        #[cfg(windows)]
+        if let Some(reader) = shared_display::reader() {
+            let (diagnostic, status) = reader.read()?;
+            return Some(nextfo_service::diagnostic_client::SnapshotRead {
+                diagnostic: DiagnosticRead::Detailed(diagnostic),
+                status: Some(status),
+                snapshot_failure: None,
+            });
+        }
+        Some(nextfo_service::diagnostic_client::snapshot(&client_name()))
     }
     fn diagnose(&mut self) -> DiagnosticRead {
         nextfo_service::diagnostic_client::diagnose(&client_name())
@@ -167,9 +186,22 @@ impl Backend for PipeBackend {
         ) {
             return Err(Failure::Protocol);
         }
+        #[cfg(windows)]
+        let request = match request {
+            Request::ImportExits {
+                path: None,
+                url: Some(url),
+            } => exit_link::request(url)?,
+            other => other,
+        };
         let classify: fn(ClientError) -> Failure =
             if matches!(&request, Request::ImportLanding { .. }) {
                 import_failure
+            } else if matches!(
+                &request,
+                Request::ImportExits { .. } | Request::ImportExitContent { .. }
+            ) {
+                exit_import_failure
             } else if matches!(&request, Request::Connect { .. } | Request::Retry) {
                 connect_failure
             } else if matches!(
@@ -218,6 +250,34 @@ impl Backend for PipeBackend {
 /// `hello` client name.
 pub fn client_name() -> String {
     format!("nextfo-ui {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn exit_import_failure(e: ClientError) -> Failure {
+    use crate::copy::Key;
+    use nextfo_service::protocol::ErrorCode;
+    if let ClientError::Rejected(p) = &e {
+        if matches!(
+            p.code,
+            ErrorCode::Unsupported | ErrorCode::BadRequest | ErrorCode::VersionMismatch
+        ) {
+            return Failure::Subscription(Key::ExitUpdate);
+        }
+        if p.code == ErrorCode::Failed {
+            let key = match p.message.as_str() {
+                "no new node here could be added as an exit (already listed, or none usable)" => {
+                    Key::ExitNoNew
+                }
+                "exit storage unavailable or full" => Key::ExitStorage,
+                "subscription file could not be parsed (details withheld)"
+                | "subscription file is not UTF-8"
+                | "this is an exit file; fronts come only from a subscription" => Key::ExitInvalid,
+                m if m.starts_with("subscription URL refused:") => Key::ExitAddress,
+                _ => return subscription_failure(e),
+            };
+            return Failure::Subscription(key);
+        }
+    }
+    subscription_failure(e)
 }
 
 fn subscription_failure(e: ClientError) -> Failure {
@@ -507,6 +567,7 @@ pub enum DataCall {
     /// with the stored one (`None`).
     Subscribe(Option<SecretUrl>),
     ImportSubscription(String),
+    Share(nextfo_service::protocol::ExitContent),
     /// `list_fronts` (names, opaque ids and protocols only).
     ListFronts,
 }
@@ -532,9 +593,10 @@ pub fn run_data_call(backend: &mut dyn Backend, call: DataCall) -> DataReply {
                 Err(f) => Err(f),
             })
         }
-        call @ (DataCall::Subscribe(_) | DataCall::ImportSubscription(_)) => {
+        call @ (DataCall::Subscribe(_) | DataCall::Share(_) | DataCall::ImportSubscription(_)) => {
             let request = match call {
                 DataCall::Subscribe(url) => Request::UpdateSubscription { url },
+                DataCall::Share(content) => Request::ImportRoutes { content },
                 DataCall::ImportSubscription(path) => Request::ImportSubscription { path },
                 _ => unreachable!(),
             };
@@ -596,6 +658,11 @@ pub enum Update {
     /// Reply to a list, select or remove request; the flag is true for a
     /// select, which changes the exit in use.
     Exits(Instant, bool, ExitsReply),
+    Tested(
+        Instant,
+        String,
+        Result<(FrontCheckResult, Option<u32>), Failure>,
+    ),
     FrontChecked(Instant, Result<FrontCheckResult, Failure>),
     Observations(
         Instant,
@@ -619,6 +686,9 @@ pub enum Job {
     /// Local per-caller copy. No source path, file picker or connection.
     ReadLanding(Instant),
     ListExits(Instant),
+    TestRoute(Instant, String),
+    SelectRoute(Instant, String),
+    WatchGroup(String, SnapshotStamp, Vec<String>),
     SelectExit(Instant, String),
     RemoveExit(Instant, String),
     /// File path or link, exactly one.
@@ -631,10 +701,6 @@ pub enum Job {
     ReadObservations(Instant),
     /// One explicit elevation for a serialized disconnect and release.
     ReleaseProtection,
-    Watch {
-        front_ref: String,
-        stamp: SnapshotStamp,
-    },
     /// Explicit recovery: fresh passive preflight, then the original Disconnect once.
     Cleanup,
     /// Run a command, then poll.
@@ -769,6 +835,7 @@ pub fn run_worker(
     let mut backoff = PollBackoff::default();
     let mut startup: Option<StartupWindow> = None;
     let mut first_poll = true;
+    let mut missing_since = None;
     let mut recovery: Option<(std::time::Instant, u8)> = None;
     let mut ticket = 0;
     let mut queued = None;
@@ -842,6 +909,28 @@ pub fn run_worker(
                         return;
                     }
                 }
+                Job::TestRoute(start, id) => {
+                    let result = if recovery.is_some() || start.elapsed() > Duration::from_secs(5) {
+                        Err(Failure::StateUnconfirmed)
+                    } else {
+                        match backend.call(Request::TestRoute {
+                            front_ref: id.clone(),
+                        }) {
+                            Ok(Response::RouteTested { result, millis }) => Ok((result, millis)),
+                            Ok(_) => Err(Failure::Protocol),
+                            Err(f) => Err(f),
+                        }
+                    };
+                    if !publish(ticket, Update::Tested(start, id, result)) {
+                        return;
+                    }
+                }
+                Job::SelectRoute(start, front_ref) => {
+                    let result = exits_reply(backend.call(Request::SelectRoute { front_ref }));
+                    if !publish(ticket, Update::Exits(start, true, result)) {
+                        return;
+                    }
+                }
                 Job::SelectExit(start, exit) => {
                     let result = exits_reply(backend.call(Request::SelectExit { exit }));
                     if !publish(ticket, Update::Exits(start, true, result)) {
@@ -907,7 +996,12 @@ pub fn run_worker(
                         return;
                     }
                 }
-                Job::Watch { front_ref, stamp } => {
+                Job::WatchGroup(front_ref, stamp, members) => {
+                    let request = Request::WatchGroup {
+                        front_ref: front_ref.clone(),
+                        stamp,
+                        members,
+                    };
                     // Manual work already queued wins. Never retry a mutation
                     // with an uncertain result or issue a direct connection.
                     let reply = match jobs.try_recv() {
@@ -921,9 +1015,7 @@ pub fn run_worker(
                         {
                             Err(Failure::StateUnconfirmed)
                         }
-                        Err(TryRecvError::Empty) => match backend
-                            .call(Request::WatchFront { front_ref, stamp })
-                        {
+                        Err(TryRecvError::Empty) => match backend.call(request) {
                             Ok(Response::FrontWatch { state, front_ref }) => Ok((state, front_ref)),
                             Ok(_) => Err(Failure::Protocol),
                             Err(f) => Err(f),
@@ -1040,7 +1132,28 @@ pub fn run_worker(
                 Err(e) => startup_error = Some(e),
             }
         } else if recovery.is_none() {
-            let snapshot = backend.snapshot();
+            let Some(snapshot) = backend.display_snapshot() else {
+                // Coalesce the brief gap between invalidation and publication.
+                // Incoming jobs always interrupt the wait, including disconnect.
+                let elapsed = missing_since.get_or_insert_with(Instant::now).elapsed();
+                let delay = if elapsed >= Duration::from_millis(600) {
+                    if !publish(ticket, Update::Diagnostic(unavailable_diagnostic()))
+                        || !publish(ticket, Update::Status(Err(Failure::Unreachable)))
+                    {
+                        return;
+                    }
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_millis(100)
+                };
+                match jobs.recv_timeout(delay) {
+                    Ok(job) => queued = Some(job),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                continue;
+            };
+            missing_since = None;
             if matches!(snapshot.snapshot_failure,Some(ReadFailure::Transport(f)) if f.kind==FailureKind::Busy && f.stage==nextfo_service::client::FailureStage::Read)
             {
                 startup_error = Some(Failure::Busy);
@@ -1110,7 +1223,7 @@ impl PollBackoff {
         // Never sleep inside a request or replay a command after contention.
         let (initial, max_shift) = match status {
             Err(Failure::Busy) => (base.min(Duration::from_millis(250)), 4),
-            Err(Failure::Timeout | Failure::Unreachable) => (base, 2),
+            Err(Failure::Timeout | Failure::Unreachable) => (base.min(Duration::from_secs(3)), 2),
             _ => {
                 self.0 = 0;
                 return base;
@@ -1677,6 +1790,55 @@ mod tests {
             Update::Diagnostic(_),Update::Status(Ok(s))
         ] if s.ui==UiState::Unprotected));
         assert_eq!(backend.0, 2);
+    }
+
+    #[test]
+    fn invalidated_display_waits_for_publication_without_a_pipe_retry() {
+        struct Invalidated(bool);
+        impl Backend for Invalidated {
+            fn call(&mut self, _: Request) -> Result<Response, Failure> {
+                panic!("no pipe fallback")
+            }
+            fn display_snapshot(
+                &mut self,
+            ) -> Option<nextfo_service::diagnostic_client::SnapshotRead> {
+                if !std::mem::replace(&mut self.0, true) {
+                    return None;
+                }
+                Some(nextfo_service::diagnostic_client::SnapshotRead {
+                    diagnostic: diagnostic(1, 1),
+                    status: Some(status(UiState::Unprotected, 3)),
+                    snapshot_failure: None,
+                })
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let (up, updates) = mpsc::channel();
+        let wakes = std::cell::Cell::new(0);
+        run_worker(
+            &mut Invalidated(false),
+            &rx,
+            &up,
+            &|| {
+                wakes.set(wakes.get() + 1);
+                if wakes.get() == 2 {
+                    tx.send(tag(Job::Stop)).unwrap();
+                }
+            },
+            Duration::ZERO,
+        );
+        let out: Vec<_> = updates.try_iter().map(|u| u.value).collect();
+        assert!(matches!(&out[..],[Update::Diagnostic(_),Update::Status(Ok(s))] if s.revision==3));
+    }
+
+    #[test]
+    fn idle_poll_is_a_fifteen_second_fallback() {
+        assert_eq!(POLL_INTERVAL, Duration::from_secs(15));
+        let mut backoff = PollBackoff::default();
+        assert_eq!(
+            backoff.observe(&Err(Failure::Unreachable), POLL_INTERVAL),
+            Duration::from_secs(3)
+        );
     }
 
     #[test]

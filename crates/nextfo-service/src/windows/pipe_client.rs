@@ -144,6 +144,7 @@ fn endpoint(request: &Request) -> &'static str {
         Request::Status
         | Request::ReadSnapshot
         | Request::Diagnose
+        | Request::SubscribeSnapshot
         | Request::WaitChange { .. } => STATUS_PIPE,
         Request::Unlock { confirm } | Request::ReleaseProtection { confirm }
             if crate::protocol::confirm_ok(confirm) =>
@@ -789,6 +790,7 @@ mod tests {
             Request::Status,
             Request::ReadSnapshot,
             Request::Diagnose,
+            Request::SubscribeSnapshot,
             Request::WaitChange { after: 0 },
         ] {
             assert_eq!(endpoint(&request), STATUS_PIPE);

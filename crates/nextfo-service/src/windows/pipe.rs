@@ -420,8 +420,15 @@ pub fn system_installer_identity() -> bool {
 }
 
 pub(super) fn effective_admin(require_system: bool) -> bool {
-    let allowed =
-        |c: CallerIdentity| c.is_elevated_admin() && (!require_system || c.sid == "S-1-5-18");
+    effective_identity(|c| c.is_elevated_admin() && (!require_system || c.sid == "S-1-5-18"))
+}
+
+/// Only an ordinary interactive process may fetch a synthetic-DNS subscription.
+pub fn ordinary_interactive_user() -> bool {
+    effective_identity(|c| c.is_interactive && !c.is_elevated && !c.is_admin_member)
+}
+
+fn effective_identity(allowed: impl Fn(CallerIdentity) -> bool + Copy) -> bool {
     use windows_sys::Win32::{
         Security::{DuplicateToken, SecurityIdentification, TOKEN_DUPLICATE},
         System::Threading::{GetCurrentProcess, OpenProcessToken},

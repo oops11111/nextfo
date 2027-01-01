@@ -42,6 +42,11 @@ use crate::policy::{policy, Gate, Precondition};
 use crate::protocol::request_mutates;
 use crate::protocol::FrontHealth;
 use nextfo_session::plan::SourceRevision;
+/// Opaque references, never caller-supplied addresses.
+pub enum PortTarget {
+    Front(crate::protocol::front_quality::QualityFrontRef),
+    Exit(ExitId),
+}
 #[path = "front_check.rs"]
 mod front_check;
 #[path = "front_observations.rs"]
@@ -122,8 +127,9 @@ pub trait SessionBackend {
     fn check_front_port(
         &mut self,
         _caller: &CallerIdentity,
-        _id: &crate::protocol::front_quality::QualityFrontRef,
+        _id: &PortTarget,
         _clean: &mut dyn FnMut() -> bool,
+        _ms: &mut Option<u32>,
     ) -> crate::protocol::FrontCheckResult {
         crate::protocol::FrontCheckResult::Unavailable
     }
@@ -246,6 +252,22 @@ pub trait SessionBackend {
     /// Lists the usable fronts of the caller's stored subscription copy
     /// (read-only, local; no network). Entries carry no address, port,
     /// secret or URL. Default: unsupported.
+    fn select_route(
+        &mut self,
+        _caller: Option<&CallerIdentity>,
+        _id: &str,
+    ) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "route selection unavailable".into(),
+        ))
+    }
+    fn import_routes(
+        &mut self,
+        _caller: Option<&CallerIdentity>,
+        _bytes: &[u8],
+    ) -> Result<SubscriptionSummary, SessionError> {
+        Err(SessionError::Unsupported("route import unavailable".into()))
+    }
     fn list_fronts(&mut self, _caller: Option<&CallerIdentity>) -> Result<FrontList, SessionError> {
         Err(SessionError::Unsupported(
             "front listing is not available in this build".into(),
@@ -269,6 +291,16 @@ pub trait SessionBackend {
     ) -> Result<(), SessionError> {
         Err(SessionError::Unsupported(
             "exit import is not available in this build".into(),
+        ))
+    }
+    /// Parse in-memory subscription data, never a path or URL.
+    fn import_exit_content(
+        &mut self,
+        _bytes: &[u8],
+        _caller: Option<&CallerIdentity>,
+    ) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "exit content import unavailable".into(),
         ))
     }
     /// Removes an exit that is not in use. Default: unsupported.
@@ -1219,7 +1251,7 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                 ok(Response::Disconnected { block_kept: true })
             }
             Request::Hello { .. } => conn.fast_hello(&req),
-            Request::WaitChange { .. } => err(
+            Request::SubscribeSnapshot | Request::WaitChange { .. } => err(
                 ErrorCode::Unsupported,
                 "notification transport unavailable".into(),
             ),
@@ -1368,6 +1400,41 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
             }
+            Request::TestRoute { front_ref } => {
+                let mut millis = None;
+                let target = ExitId::parse(&front_ref).map(PortTarget::Exit).or_else(|| {
+                    crate::protocol::front_quality::QualityFrontRef::try_from(front_ref)
+                        .ok()
+                        .map(PortTarget::Front)
+                });
+                let result = self.measured_check(
+                    conn.caller(),
+                    target,
+                    crate::protocol::FrontCheckPath::Port,
+                    std::time::Instant::now(),
+                    &mut millis,
+                );
+                if result != crate::protocol::FrontCheckResult::Reachable {
+                    millis = None;
+                }
+                ok(Response::RouteTested { result, millis })
+            }
+            Request::WatchGroup {
+                front_ref,
+                stamp,
+                members,
+            } => {
+                match self.watch_limited(
+                    conn.caller(),
+                    front_ref,
+                    stamp,
+                    std::time::Instant::now(),
+                    Some(&members),
+                ) {
+                    Ok(response) => ok(response),
+                    Err(e) => err(e.code, e.message),
+                }
+            }
             Request::CheckFront { front_ref, path } => ok(Response::FrontChecked {
                 result: self.check_front(conn.caller(), front_ref, path, std::time::Instant::now()),
             }),
@@ -1429,6 +1496,29 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                     },
                 })
             }
+            Request::ImportRoutes { content } => {
+                match self.session.import_routes(conn.caller(), content.bytes()) {
+                    Ok(summary) => {
+                        self.fronts.invalidate(conn.caller());
+                        ok(Response::SubscriptionUpdated {
+                            usable_fronts: summary.usable_fronts,
+                            skipped: summary.skipped,
+                        })
+                    }
+                    Err(_) => err(ErrorCode::Failed, "route import refused".into()),
+                }
+            }
+            Request::SelectRoute { front_ref } => match self
+                .session
+                .select_route(conn.caller(), &front_ref)
+                .and_then(|()| self.session.list_exits(conn.caller()))
+            {
+                Ok((list, active)) => {
+                    self.fronts.invalidate(conn.caller());
+                    ok(exits_response(&list, active))
+                }
+                Err(_) => err(ErrorCode::Failed, "route cannot be used as exit".into()),
+            },
             Request::ImportSubscription { path } => {
                 match self.session.import_subscription(&path, conn.caller()) {
                     Ok(s) => {
@@ -1498,6 +1588,17 @@ impl<G: GuardBackend, S: SessionBackend> ServiceCore<G, S> {
                         self.fronts.invalidate(conn.caller());
                         ok(exits_response(&list, active))
                     }
+                    Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
+                    Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
+                }
+            }
+            Request::ImportExitContent { content } => {
+                let listed = self
+                    .session
+                    .import_exit_content(content.bytes(), conn.caller())
+                    .and_then(|()| self.session.list_exits(conn.caller()));
+                match listed {
+                    Ok((list, active)) => ok(exits_response(&list, active)),
                     Err(SessionError::Unsupported(m)) => err(ErrorCode::Unsupported, m),
                     Err(SessionError::Failed(m)) => err(ErrorCode::Failed, m),
                 }
@@ -3748,6 +3849,20 @@ mod tests {
     }
 
     const SUB_URL: &str = "https://sub.example.com/link?token=s3cret-token";
+
+    #[test]
+    fn downloaded_exit_content_still_requires_a_clean_idle_guard() {
+        let mut core = core_with_block();
+        let mut user = hello_as(&mut core, Some(standard_user()));
+        let request = Request::ImportExitContent {
+            content: crate::protocol::ExitContent::new("private-credential".into()).unwrap(),
+        };
+        assert!(!format!("{request:?}").contains("private-credential"));
+        assert_eq!(
+            code(&send(&mut core, &mut user, request)),
+            ErrorCode::BlockedNoSession
+        );
+    }
 
     #[test]
     fn exit_link_import_never_opens_a_path_through_the_block() {
